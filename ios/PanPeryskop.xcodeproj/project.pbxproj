@@ -1047,7 +1047,7 @@
 			mainGroup = 07B8FF87A61E75745B82EDAC;
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
-				4C8933925D10F0A62C46681A /* XCRemoteSwiftPackageReference "facebook-ios-sdk" */,
+				F974C7A417E904678D8EBEF6 /* XCRemoteSwiftPackageReference "facebook-ios-sdk" */,
 				B85630DB3BB8173A33C1FE3A /* XCRemoteSwiftPackageReference "firebase-ios-sdk" */,
 				F4B76D6ABBFB2973FB083892 /* XCRemoteSwiftPackageReference "KeychainAccess" */,
 				8AD969F7942CFF7D09173F7F /* XCLocalSwiftPackageReference "vendor/LazyPager" */,
@@ -1632,14 +1632,6 @@
 /* End XCLocalSwiftPackageReference section */
 
 /* Begin XCRemoteSwiftPackageReference section */
-		4C8933925D10F0A62C46681A /* XCRemoteSwiftPackageReference "facebook-ios-sdk" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/facebook/facebook-ios-sdk";
-			requirement = {
-				kind = upToNextMajorVersion;
-				minimumVersion = 18.1.1;
-			};
-		};
 		B85630DB3BB8173A33C1FE3A /* XCRemoteSwiftPackageReference "firebase-ios-sdk" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/firebase/firebase-ios-sdk";
@@ -1654,6 +1646,14 @@
 			requirement = {
 				kind = upToNextMajorVersion;
 				minimumVersion = 4.2.0;
+			};
+		};
+		F974C7A417E904678D8EBEF6 /* XCRemoteSwiftPackageReference "facebook-ios-sdk" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/meta/facebook-ios-sdk";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 19.0.1;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */
@@ -1675,12 +1675,12 @@
 		};
 		D20D4B3C5B1D12353018215E /* FacebookCore */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = 4C8933925D10F0A62C46681A /* XCRemoteSwiftPackageReference "facebook-ios-sdk" */;
+			package = F974C7A417E904678D8EBEF6 /* XCRemoteSwiftPackageReference "facebook-ios-sdk" */;
 			productName = FacebookCore;
 		};
 		ECE78BC91701B257C8E0B714 /* FacebookCore */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = 4C8933925D10F0A62C46681A /* XCRemoteSwiftPackageReference "facebook-ios-sdk" */;
+			package = F974C7A417E904678D8EBEF6 /* XCRemoteSwiftPackageReference "facebook-ios-sdk" */;
 			productName = FacebookCore;
 		};
 /* End XCSwiftPackageProductDependency section */

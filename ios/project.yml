@@ -21,8 +21,8 @@ packages:
     url: https://github.com/kishikawakatsumi/KeychainAccess
     from: 4.2.0
   FacebookSDK:
-    url: https://github.com/facebook/facebook-ios-sdk
-    from: 18.1.1
+    url: https://github.com/meta/facebook-ios-sdk
+    from: 19.0.1
   FirebaseSDK:
     url: https://github.com/firebase/firebase-ios-sdk
     from: 12.19.2
@@ -74,6 +74,7 @@ targets:
         FacebookAppID: "1316364160498615"
         FacebookClientToken: "b2e9d80b3cf0de4e2666209e39b06251"
         FacebookDisplayName: Pan Peryskop iOS
+        FBSDKAutoLogProductImprovementEnabled: false
         NSUserTrackingUsageDescription: "Pomaga nam mierzyć skuteczność reklam i docierać do osób, które szukają miejskich atrakcji."
         SKAdNetworkItems:
           - SKAdNetworkIdentifier: v9wttpbfk9.skadnetwork

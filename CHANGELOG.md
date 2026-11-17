@@ -17,6 +17,7 @@ All notable changes to PanPeryskop. Format based on
 
 ### Changed
 
+- The Facebook SDK for iOS is now 19.0.1. Screen layout sampling is off.
 - The Worker accepts `city` and `story` as event kinds. The app already sent
   both, and the whitelist had drifted. A test now compares the two lists.
 

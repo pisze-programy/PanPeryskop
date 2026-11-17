@@ -30,6 +30,8 @@
 	</array>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>FBSDKAutoLogProductImprovementEnabled</key>
+	<false/>
 	<key>FacebookAppID</key>
 	<string>1316364160498615</string>
 	<key>FacebookClientToken</key>

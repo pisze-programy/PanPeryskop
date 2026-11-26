@@ -42,6 +42,11 @@ test('parseEventimRow: full mapping (title, time, venue+address, geo, price, lin
   assert.equal(c.link, row().merchant_deep_link);
   assert.equal(c.affiliateLink, row().aw_deep_link);
   assert.deepEqual(c.times, ['22:00']);
+  assert.deepEqual(c.showtimeBooking, [{ time: '22:00', kind: 'link', params: { url: row().aw_deep_link } }]);
+});
+
+test('parseEventimRow: showtimeBooking falls back to merchant_deep_link when aw_deep_link is absent', () => {
+  const [c] = parseEventimRow(row({ aw_deep_link: '' }), DAY, DAY_MS);
   assert.deepEqual(c.showtimeBooking, [{ time: '22:00', kind: 'link', params: { url: row().merchant_deep_link } }]);
 });
 

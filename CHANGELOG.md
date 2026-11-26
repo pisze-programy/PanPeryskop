@@ -4,7 +4,7 @@ All notable changes to PanPeryskop. Format based on
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/); versions follow
 [SemVer](https://semver.org/).
 
-## [Unreleased]
+## [1.3.4] — build 118, 2026-11-26
 
 ### Added
 
@@ -14,12 +14,43 @@ All notable changes to PanPeryskop. Format based on
   it falls back to the city that owns the airport we fly into, and then to the
   home page with the same dates. The price is "od 20 zł/dzień", with a data file
   that overrides it per city, as the car banner does.
+- Onboarding and sign-in analytics in Google Analytics for Firebase. The app now
+  records the onboarding screen, sign-in start, cancel, error, and returning
+  sign-in.
+- Apple Smart App Banner and App Store campaign link parameters on
+  `panperyskop.app`. The language switch keeps `utm_*` and `fbclid` query
+  parameters.
 
 ### Changed
 
-- The Facebook SDK for iOS is now 19.0.1. Screen layout sampling is off.
+- The Facebook SDK for iOS is now 19.0.1. Screen layout sampling and automatic
+  metadata collection are off.
 - The Worker accepts `city` and `story` as event kinds. The app already sent
   both, and the whitelist had drifted. A test now compares the two lists.
+- The Conversions API payload sends `madid` when tracking is allowed, sends
+  `application_tracking_enabled`, and passes the token in the `Authorization`
+  header. Conversion API errors go to Sentry.
+
+### Fixed
+
+- Meta Ads SDK setup and attribution. Updated `FacebookClientToken`, aligned
+  standard event and parameter names with SKAdNetwork rules, moved auto-log
+  configuration after SDK init, deferred `CompleteRegistration` until after the
+  tracking prompt, guarded and retried the ATT prompt until the app is active,
+  and forwarded deep links and universal links to the SDK.
+- Outbound booking conversion delivery. The app now flushes Meta SDK checkout
+  events immediately and holds a background task for the `/meta/checkout`
+  request. Removed disk-space API reads from `extinfo` and aligned `extinfo`
+  fields with the SDK.
+- Affiliate and partner classification. Classified `kupbilecik.pl`,
+  `tradedoubler.com`, `awin1.com`, cinema hosts, and luggage hosts as commerce;
+  excluded Google Search, photo credits, restaurant sites, and social links;
+  kept Awin attribution on Eventim showtime links.
+- Google Analytics screen and content coverage. Fixed duplicate sheet screen
+  views, added missing sheet and swipe tracking, split local and European views,
+  and stopped automatic Firebase screen reports.
+- Permanent `/r/*` banner links now survive token pruning, and `panperyskop.app`
+  routes accept query strings cleanly.
 
 ## [1.3.2] — build 109, 2026-09-29
 

@@ -26,6 +26,7 @@ struct ClusterSheet: View {
     @State private var mapPicker: MapPickerRequest?
     @State private var pageWidth: CGFloat = defaultPageWidth
     @State private var scrollTopToken = 0
+    @State private var lastTrackedContentId: String?
 
     private static let defaultPageWidth: CGFloat = 400
     private static let warmupDelayMilliseconds = 600
@@ -40,6 +41,34 @@ struct ClusterSheet: View {
             switch self {
             case .event(let event): return "event:\(event.id)"
             case .city(let city): return "city:\(city.id)"
+            }
+        }
+
+        var screenName: String {
+            switch self {
+            case .event: return "event"
+            case .city: return "city"
+            }
+        }
+
+        var contentKind: ContentKind {
+            switch self {
+            case .event: return .event
+            case .city: return .city
+            }
+        }
+
+        var contentId: String {
+            switch self {
+            case .event(let event): return event.id
+            case .city(let city): return city.id
+            }
+        }
+
+        var contentName: String {
+            switch self {
+            case .event(let event): return event.title
+            case .city(let city): return city.displayName
             }
         }
     }
@@ -82,11 +111,33 @@ struct ClusterSheet: View {
         .sheet(item: $mapPicker) { request in
             MapAppPickerSheet(coordinate: request.coordinate, title: request.title)
         }
+        .onAppear {
+            trackActivePage(includeContent: false)
+        }
         .onChange(of: viewModel.selectedEventGroup?.contentId) { _, _ in
             activeIndex = 0
             expanded = nil
             detent = .medium
+            trackActivePage(includeContent: false)
         }
+        .onChange(of: activeIndex) { _, _ in
+            trackActivePage(includeContent: true)
+        }
+    }
+
+    private var currentPage: ClusterPage? {
+        let index = activeIndex ?? 0
+        return pages.indices.contains(index) ? pages[index] : pages.first
+    }
+
+    private func trackActivePage(includeContent: Bool) {
+        guard let page = currentPage else { return }
+        guard page.contentId != lastTrackedContentId else { return }
+        lastTrackedContentId = page.contentId
+        ProductAnalytics.screen(page.screenName)
+        guard includeContent else { return }
+        MetaSignals.content(kind: page.contentKind, id: page.contentId, name: page.contentName)
+        ProductAnalytics.contentOpened(kind: page.contentKind, id: page.contentId)
     }
 
     private var currentCoordinate: CLLocationCoordinate2D {
@@ -141,7 +192,6 @@ struct ClusterSheet: View {
                 scrollTopToken: scrollTopToken,
                 onTapHeader: { scrollTopToken += 1 }
             )
-            .trackScreen("city")
         }
     }
 
@@ -311,7 +361,6 @@ struct ClusterEventPage: View {
 
     private var heroDetails: some View {
         TripsEventDetail(event: event, onOpenURL: onOpenURL, onOpenMap: onOpenMap)
-            .trackScreen("event")
     }
 
     private var noAirportHint: some View {

@@ -4,7 +4,7 @@ private struct ScreenTracking: ViewModifier {
     let name: String
 
     func body(content: Content) -> some View {
-        content.task { ProductAnalytics.screen(name) }
+        content.onAppear { ProductAnalytics.screen(name) }
     }
 }
 

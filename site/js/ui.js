@@ -232,3 +232,30 @@ if (artwork && rowsRoot && window.matchMedia('(prefers-reduced-motion: no-prefer
   window.addEventListener('resize', onScroll, { passive: true });
   setRowShift();
 }
+
+function isAttributionKey(key) {
+  const lower = key.toLowerCase();
+  return lower.startsWith('utm_') || lower === 'fbclid';
+}
+
+function collectAttributionParams() {
+  const kept = new URLSearchParams();
+  for (const [key, value] of new URLSearchParams(window.location.search)) {
+    if (value && isAttributionKey(key)) kept.set(key, value);
+  }
+  return kept;
+}
+
+function applyAttributionToLink(link, params) {
+  const url = new URL(link.getAttribute('href') || '/', window.location.origin);
+  for (const [key, value] of params) url.searchParams.set(key, value);
+  link.setAttribute('href', `${url.pathname}${url.search}`);
+}
+
+function preserveAttributionOnLangLinks() {
+  const params = collectAttributionParams();
+  if (!params.toString()) return;
+  document.querySelectorAll('a[data-lang]').forEach((link) => applyAttributionToLink(link, params));
+}
+
+preserveAttributionOnLangLinks();

@@ -76,6 +76,7 @@ struct StaysSheet: View {
         .sheet(isPresented: $showSort) {
             StaysSortSheet(sort: $sort, anchor: $anchor, options: options, checkin: checkin, checkout: checkout)
         }
+        .trackScreen("stays")
     }
 
     private var header: some View {

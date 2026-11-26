@@ -1,11 +1,20 @@
+import AdSupport
 import FBSDKCoreKit
 import Foundation
 import UIKit
 
 @MainActor
 enum MetaCheckoutReport {
+    private static let maxFieldLength = 128
+    private static let zeroIDFA = "00000000-0000-0000-0000-000000000000"
+
     static func send(eventId: String, kind: ContentKind, id: String, label: String, trackingEnabled: Bool) {
-        Task { await post(eventId: eventId, kind: kind, id: id, label: label, trackingEnabled: trackingEnabled) }
+        let hold = BackgroundHold()
+        hold.begin()
+        Task {
+            defer { hold.end() }
+            await post(eventId: eventId, kind: kind, id: id, label: label, trackingEnabled: trackingEnabled)
+        }
     }
 
     private static func post(eventId: String, kind: ContentKind, id: String, label: String, trackingEnabled: Bool) async {
@@ -17,22 +26,53 @@ enum MetaCheckoutReport {
         request.httpBody = try? JSONEncoder().encode(Payload(
             eventId: eventId,
             kind: kind.rawValue,
-            contentId: id,
-            label: label,
+            contentId: clampedField(id),
+            label: clampedField(label),
             anonId: anonID,
+            madid: advertisingID(trackingEnabled: trackingEnabled),
             trackingEnabled: trackingEnabled ? 1 : 0,
             extinfo: extinfo
         ))
         _ = try? await URLSession.shared.data(for: request)
     }
 
+    private static func clampedField(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "unknown" }
+        return String(trimmed.prefix(maxFieldLength))
+    }
+
+    private static func advertisingID(trackingEnabled: Bool) -> String? {
+        guard trackingEnabled else { return nil }
+        let value = ASIdentifierManager.shared().advertisingIdentifier.uuidString
+        guard value != zeroIDFA else { return nil }
+        return value
+    }
+
     private static var anonID: String {
-        let sdk = AppEvents.shared.anonymousID ?? ""
-        return sdk.isEmpty ? InstallID.value : sdk
+        AppEvents.shared.anonymousID
     }
 
     private static var clientToken: String {
         Bundle.main.object(forInfoDictionaryKey: "FacebookClientToken") as? String ?? ""
+    }
+
+    @MainActor
+    private final class BackgroundHold {
+        private var identifier: UIBackgroundTaskIdentifier = .invalid
+
+        func begin() {
+            identifier = UIApplication.shared.beginBackgroundTask(withName: "MetaCheckoutReport") { [weak self] in
+                self?.end()
+            }
+        }
+
+        func end() {
+            guard identifier != .invalid else { return }
+            let current = identifier
+            identifier = .invalid
+            UIApplication.shared.endBackgroundTask(current)
+        }
     }
 
     private struct Payload: Encodable {
@@ -41,12 +81,14 @@ enum MetaCheckoutReport {
         let contentId: String
         let label: String
         let anonId: String
+        let madid: String?
         let trackingEnabled: Int
         let extinfo: [String]
 
         enum CodingKeys: String, CodingKey {
             case kind
             case label
+            case madid
             case extinfo
             case contentId = "content_id"
             case eventId = "event_id"
@@ -59,19 +101,19 @@ enum MetaCheckoutReport {
         [
             "i2",
             Bundle.main.bundleIdentifier ?? "",
-            Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "",
             Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "",
+            Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "",
             UIDevice.current.systemVersion,
             machine,
             Locale.current.identifier,
             TimeZone.current.abbreviation() ?? "",
             "",
-            String(Int(UIScreen.main.nativeBounds.width)),
-            String(Int(UIScreen.main.nativeBounds.height)),
-            String(Int(UIScreen.main.scale)),
+            String(Int(UIScreen.main.bounds.width)),
+            String(Int(UIScreen.main.bounds.height)),
+            String(format: "%.2f", UIScreen.main.scale),
             String(ProcessInfo.processInfo.processorCount),
-            gigabytes(totalSpace),
-            gigabytes(freeSpace),
+            "-1",
+            "-1",
             TimeZone.current.identifier
         ]
     }
@@ -83,22 +125,5 @@ enum MetaCheckoutReport {
             UnsafeRawPointer($0).assumingMemoryBound(to: CChar.self)
         }
         return String(cString: pointer)
-    }
-
-    private static var fileSystem: [FileAttributeKey: Any]? {
-        try? FileManager.default.attributesOfFileSystem(forPath: NSHomeDirectory())
-    }
-
-    private static var totalSpace: Int64? {
-        fileSystem?[.systemSize] as? Int64
-    }
-
-    private static var freeSpace: Int64? {
-        fileSystem?[.systemFreeSize] as? Int64
-    }
-
-    private static func gigabytes(_ bytes: Int64?) -> String {
-        guard let bytes else { return "" }
-        return String(Int(Double(bytes) / 1_073_741_824))
     }
 }

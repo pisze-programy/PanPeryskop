@@ -103,7 +103,7 @@ struct StoryInfoCard: View {
             }
             if let url = post.link_url.flatMap(URL.init) {
                 externalLinkButton(title: "Strona restauracji") {
-                    openUnrestrictedLink(url)
+                    openRestaurantLink(url)
                 }
             }
         }
@@ -227,6 +227,10 @@ struct StoryInfoCard: View {
 
     private func isGoogleHost(_ url: URL) -> Bool {
         url.host?.lowercased().contains("google.") == true
+    }
+
+    private func openRestaurantLink(_ url: URL) {
+        UIApplication.shared.open(url)
     }
 
     private func openExternally(_ url: URL) {

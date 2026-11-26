@@ -4,7 +4,7 @@ import FBSDKCoreKit
 
 final class MetaTaxonomyTests: XCTestCase {
     private let kinds: [ContentKind] = [
-        .city, .event, .place, .story, .flight, .bus, .stay, .banner, .car, .partner
+        .city, .event, .place, .story, .flight, .bus, .stay, .banner, .car, .luggage, .partner
     ]
 
     func testEveryParameterValueIsAStringOrANumber() {
@@ -36,7 +36,14 @@ final class MetaTaxonomyTests: XCTestCase {
 
         let content = MetaTaxonomy.parameters(kind: .city, id: "warszawa", name: "Warszawa", eventId: nil)
         XCTAssertNil(content[AppEvents.ParameterName("event_id")])
-        XCTAssertEqual(content[AppEvents.ParameterName("content_ids")] as? String, "warszawa")
+        XCTAssertEqual(content[.contentID] as? String, "warszawa")
+        XCTAssertEqual(content[.contentType] as? String, "city")
+    }
+
+    func testStandardEventNamesMatchSKAdNetworkRules() {
+        XCTAssertEqual(MetaTaxonomy.registration.rawValue, "fb_mobile_complete_registration")
+        XCTAssertEqual(MetaTaxonomy.contentView.rawValue, "fb_mobile_content_view")
+        XCTAssertEqual(MetaTaxonomy.checkout.rawValue, "fb_mobile_initiated_checkout")
     }
 
     func testCategorySplitsBookingFromReferral() {
@@ -48,7 +55,46 @@ final class MetaTaxonomyTests: XCTestCase {
     func testReferralTapsGetTheirOwnEventName() {
         XCTAssertEqual(MetaTaxonomy.eventName(for: .flight), MetaTaxonomy.checkout)
         XCTAssertEqual(MetaTaxonomy.eventName(for: .stay), MetaTaxonomy.checkout)
+        XCTAssertEqual(MetaTaxonomy.eventName(for: .luggage), MetaTaxonomy.checkout)
         XCTAssertEqual(MetaTaxonomy.eventName(for: .banner), MetaTaxonomy.referral)
         XCTAssertEqual(MetaTaxonomy.eventName(for: .partner), MetaTaxonomy.referral)
+    }
+
+    func testAffiliateAndTicketHostsClassifyAsEvent() {
+        let hosts = [
+            "kupbilecik.pl",
+            "clk.tradedoubler.com",
+            "www.awin1.com",
+            "helios.pl",
+            "www.cinema-city.pl",
+            "multikino.pl"
+        ]
+        for host in hosts {
+            XCTAssertEqual(MetaTaxonomy.kind(for: host), .event, "\(host) must classify as event")
+            XCTAssertEqual(MetaTaxonomy.eventName(for: MetaTaxonomy.kind(for: host) ?? .partner), MetaTaxonomy.checkout)
+        }
+    }
+
+    func testLuggageHostsClassifyAsLuggage() {
+        XCTAssertEqual(MetaTaxonomy.kind(for: "radicalstorage.com"), .luggage)
+        XCTAssertEqual(MetaTaxonomy.kind(for: "tp.media"), .luggage)
+    }
+
+    func testNonCommerceAndLocalizedGoogleHostsAreDenied() {
+        let urls = [
+            "https://www.google.pl/search?q=tickets",
+            "https://google.de/maps",
+            "https://unsplash.com/photos/123",
+            "https://www.instagram.com/restaurant",
+            "https://facebook.com/event",
+            "https://fb.me/e/123",
+            "https://www.meetup.com/warsaw",
+            "https://lu.ma/event",
+            "https://luma.com/event",
+            "https://mtp.pl/pl"
+        ]
+        for raw in urls {
+            XCTAssertNil(MetaTaxonomy.partner(for: URL(string: raw)!), "\(raw) must be denied")
+        }
     }
 }

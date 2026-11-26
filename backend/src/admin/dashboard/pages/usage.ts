@@ -15,21 +15,37 @@ const KIND_LABELS: Record<string, string> = {
   event: 'Wydarzenie',
   stay: 'Nocleg',
   banner: 'Baner',
+  car: 'Auto',
+  luggage: 'Bagaż',
 };
+
+const WARSAW_DAY = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Warsaw' });
+
+export function groupClicksByWarsawDay(timestamps: number[]): Array<{ label: string; value: number }> {
+  const counts = new Map<string, number>();
+  for (const ms of timestamps) {
+    const day = WARSAW_DAY.format(new Date(ms));
+    counts.set(day, (counts.get(day) ?? 0) + 1);
+  }
+  return [...counts.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([label, value]) => ({ label, value }));
+}
 
 pageRoutes.get('/usage', async (c) => {
   const db = c.env.DB;
   const days = 30;
   const since = Date.now() - days * CONFIG.time.dayMs;
 
-  const [total, last24, byKind, topHosts, byDay] = await Promise.all([
+  const [total, last24, byKind, topHosts, rawDays] = await Promise.all([
     db.prepare('SELECT COUNT(*) n FROM click_events').first<{ n: number }>(),
     db.prepare('SELECT COUNT(*) n FROM click_events WHERE created_at >= ?').bind(Date.now() - CONFIG.time.dayMs).first<{ n: number }>(),
     db.prepare('SELECT kind, COUNT(*) n FROM click_events WHERE created_at >= ? GROUP BY kind ORDER BY n DESC').bind(since).all<{ kind: string; n: number }>(),
     db.prepare('SELECT target_host, COUNT(*) n FROM click_events WHERE created_at >= ? GROUP BY target_host ORDER BY n DESC LIMIT 15').bind(since).all<{ target_host: string; n: number }>(),
-    db.prepare(`SELECT date(created_at/1000,'unixepoch','+2 hours') d, COUNT(*) n
-                FROM click_events WHERE created_at >= ? GROUP BY d ORDER BY d`).bind(since).all<{ d: string; n: number }>(),
+    db.prepare('SELECT created_at FROM click_events WHERE created_at >= ? ORDER BY created_at').bind(since).all<{ created_at: number }>(),
   ]);
+
+  const byDay = groupClicksByWarsawDay((rawDays.results ?? []).map((r) => r.created_at));
 
   const statRow = cards([
     { label: 'Kliknięcia · razem', value: total?.n ?? 0, icon: 'cursor-text' },
@@ -54,7 +70,7 @@ pageRoutes.get('/usage', async (c) => {
 
   const dayCard = card({
     header: cardHeader({ title: `Kliknięcia dziennie · ${days} dni` }),
-    body: bars((byDay.results ?? []).map((r) => ({ label: r.d, value: r.n }))) || '<div class="text-secondary">Brak danych.</div>',
+    body: bars(byDay) || '<div class="text-secondary">Brak danych.</div>',
   });
 
   const html = `

@@ -72,7 +72,10 @@ export interface SiteText {
 }
 
 const TEXTS = texts as Record<SiteLang, SiteText>;
-const APP_STORE = 'https://apps.apple.com/pl/app/pan-peryskop/id6803138750';
+const APP_STORE_ID = '6803138750';
+const APP_STORE = `https://apps.apple.com/pl/app/pan-peryskop/id${APP_STORE_ID}`;
+const DEFAULT_CAMPAIGN = 'web_site';
+export const SMART_APP_BANNER = `<meta name="apple-itunes-app" content="app-id=${APP_STORE_ID}" />`;
 const STORE_BADGE = '/assets/app-store-badge.svg';
 // Lazy so this module can be imported by webpage without a top-level cycle.
 function ogImage(): string {
@@ -109,9 +112,39 @@ export function stylesheetLinks(): string {
 }
 
 
-function langSwitch(lang: SiteLang): string {
+function isAttributionKey(key: string): boolean {
+  const lower = key.toLowerCase();
+  return lower.startsWith('utm_') || lower === 'fbclid';
+}
+
+export function extractAttributionQuery(query: Record<string, string | undefined>): string {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    if (!value || !isAttributionKey(key)) continue;
+    params.set(key, value.slice(0, 128));
+  }
+  return params.toString();
+}
+
+function campaignToken(attributionQuery: string): string {
+  if (!attributionQuery) return DEFAULT_CAMPAIGN;
+  const raw = new URLSearchParams(attributionQuery).get('utm_campaign') ?? '';
+  const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40);
+  return cleaned || DEFAULT_CAMPAIGN;
+}
+
+export function appStoreHref(attributionQuery = ''): string {
+  const params = new URLSearchParams({ ct: campaignToken(attributionQuery), mt: '8' });
+  return `${APP_STORE}?${params.toString()}`;
+}
+
+function withQuery(path: string, query: string): string {
+  return query ? `${path}?${query}` : path;
+}
+
+function langSwitch(lang: SiteLang, attributionQuery = ''): string {
   return SITE_LANGS
-    .map((code) => `<a href="${siteText(code).path}" data-lang="${code}"${code === lang ? ' aria-current="page"' : ''}>${code.toUpperCase()}</a>`)
+    .map((code) => `<a href="${escapeHtml(withQuery(siteText(code).path, attributionQuery))}" data-lang="${code}"${code === lang ? ' aria-current="page"' : ''}>${code.toUpperCase()}</a>`)
     .join('<span> / </span>');
 }
 
@@ -130,8 +163,9 @@ export function siteNav(lang: SiteLang): string {
     </header>`;
 }
 
-export function siteFooter(lang: SiteLang): string {
+export function siteFooter(lang: SiteLang, attributionQuery = ''): string {
   const t = siteText(lang);
+  const storeHref = appStoreHref(attributionQuery);
   const footLabel = (href: string) => t.footLinks.find((link) => link.href === href)?.label ?? href;
   const links = t.footLinks.map((link) => `<a href="${escapeHtml(link.href)}">${escapeHtml(link.label)}</a>`).join('\n        ');
   const airports = ORIGIN_PAGES
@@ -153,18 +187,19 @@ export function siteFooter(lang: SiteLang): string {
     </div>
     <div class="foot-marks">
       <span><img src="/icon.png" alt="" width="26" height="26" /> ${escapeHtml(t.footApp)}</span>
-      <a href="${escapeHtml(APP_STORE)}" rel="noopener">${APPLE_ICON} ${escapeHtml(t.footStore)}</a>
+      <a href="${escapeHtml(storeHref)}" rel="noopener">${APPLE_ICON} ${escapeHtml(t.footStore)}</a>
     </div>
     <div class="foot-meta">
       <span>${escapeHtml(t.footRights)}</span>
       <span><a href="/sitemap.xml">${escapeHtml(t.footSitemap)}</a> · <a href="/llms.txt">${escapeHtml(t.footAi)}</a> · <a href="/privacy">${escapeHtml(footLabel('/privacy'))}</a> · <a href="/terms">${escapeHtml(footLabel('/terms'))}</a></span>
-      <span class="lang" aria-label="${escapeHtml(t.languageLabel)}">${langSwitch(lang)}</span>
+      <span class="lang" aria-label="${escapeHtml(t.languageLabel)}">${langSwitch(lang, attributionQuery)}</span>
     </div>
   </footer>`;
 }
 
-export function renderSite(lang: SiteLang): string {
+export function renderSite(lang: SiteLang, attributionQuery = ''): string {
   const t = siteText(lang);
+  const storeHref = appStoreHref(attributionQuery);
   const url = `${PUBLIC_BASE}${t.path === '/' ? '/' : t.path}`;
   const schema = JSON.stringify({
     '@context': 'https://schema.org',
@@ -238,6 +273,7 @@ export function renderSite(lang: SiteLang): string {
 <meta charset="utf-8" />
 <meta name="msvalidate.01" content="B960379F0FB764066126C93E7C5D4086" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+${SMART_APP_BANNER}
 <title>${escapeHtml(t.title)}</title>
 <meta name="description" content="${escapeHtml(t.description)}" />
 <link rel="canonical" href="${escapeHtml(url)}" />
@@ -275,7 +311,7 @@ ${stylesheetLinks()}
       <div class="hero-inner">
         <h1>${escapeHtml(t.heroTitle)}</h1>
         <p class="lead">${leadLines(t.heroLead)}</p>
-        <a class="store-badge" href="${escapeHtml(APP_STORE)}" rel="noopener"><img src="${STORE_BADGE}" alt="${escapeHtml(t.download)}" width="120" height="40" /></a>
+        <a class="store-badge" href="${escapeHtml(storeHref)}" rel="noopener"><img src="${STORE_BADGE}" alt="${escapeHtml(t.download)}" width="120" height="40" /></a>
       </div>
       <div class="hero-media" id="hero-media" data-examples='${escapeHtml(JSON.stringify(t.examples))}'>
         <form class="hero-control" aria-label="${escapeHtml(t.heroLead)}">
@@ -317,7 +353,7 @@ ${stylesheetLinks()}
         <div class="upcoming-head">
           <p class="label">${escapeHtml(t.upcomingLabel)}</p>
           <h2 id="plans-heading">${escapeHtml(t.upcomingTitle)}</h2>
-          <a class="store-badge" href="${escapeHtml(APP_STORE)}" rel="noopener"><img src="${STORE_BADGE}" alt="${escapeHtml(t.download)}" width="120" height="40" /></a>
+          <a class="store-badge" href="${escapeHtml(storeHref)}" rel="noopener"><img src="${STORE_BADGE}" alt="${escapeHtml(t.download)}" width="120" height="40" /></a>
         </div>
         <ul class="plans-list">
 ${plansList}
@@ -331,7 +367,7 @@ ${faq}
     </section>
   </main>
 
-  ${siteFooter(lang)}
+  ${siteFooter(lang, attributionQuery)}
 </div>
 
 <div class="sheet" id="menu-sheet" role="dialog" aria-modal="true" aria-label="${escapeHtml(t.menu)}" hidden>
@@ -340,7 +376,7 @@ ${faq}
     <button class="btn btn-quiet" id="menu-close">${escapeHtml(t.close)}</button>
   </div>
   ${sheetLinks}
-  <div class="lang" aria-label="${escapeHtml(t.languageLabel)}" style="margin-top:26px">${langSwitch(lang)}</div>
+  <div class="lang" aria-label="${escapeHtml(t.languageLabel)}" style="margin-top:26px">${langSwitch(lang, attributionQuery)}</div>
 </div>
 
 <script defer src="/js/ui.js"></script>

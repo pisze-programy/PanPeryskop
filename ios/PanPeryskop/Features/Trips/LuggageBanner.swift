@@ -60,7 +60,12 @@ struct LuggageBanner: View {
     }
 
     private var place: String {
-        context.city ?? context.iata ?? "unknown"
+        nonEmpty(context.city) ?? nonEmpty(context.iata) ?? "unknown"
+    }
+
+    private func nonEmpty(_ value: String?) -> String? {
+        let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     private func load() async {

@@ -39,6 +39,7 @@ struct AppleSignInButton: UIViewRepresentable {
         init(parent: AppleSignInButton) { self.parent = parent }
 
         @objc func handleTap() {
+            Task { @MainActor in ProductAnalytics.authStarted() }
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("-FakeAppleSignIn") {
                 parent.onSuccess(AppleSignInResult(

@@ -1,9 +1,5 @@
+import { captureException, captureMessage, isInitialized } from '@sentry/cloudflare';
 import { CONFIG } from '../config/index';
-
-// Meta Conversions API for app events. The app posts one report per outbound
-// partner click; the Worker forwards it with the real request IP. The app logs
-// the same click through the Facebook SDK with the same event_id, so Meta
-// removes the double count and keeps one conversion.
 
 const REFERRAL_KINDS = new Set(['banner', 'partner']);
 
@@ -15,43 +11,51 @@ export interface CheckoutReport {
   anonId: string;
   trackingEnabled: number;
   extinfo: string[];
+  madid?: string;
 }
 
-/** Pure payload builder (unit-testable). Meta requires action_source, event_id,
- *  advertiser_tracking_enabled and extinfo for an app event. A referral tap is
- *  not a checkout: it gets its own event name, so an optimised campaign never
- *  buys a banner tap. */
+function buildUserData(report: CheckoutReport, ip: string, userAgent: string): Record<string, string> {
+  const userData: Record<string, string> = {
+    anon_id: report.anonId,
+    client_ip_address: ip,
+    client_user_agent: userAgent,
+  };
+  if (report.trackingEnabled === 1 && report.madid) userData.madid = report.madid;
+  return userData;
+}
+
 export function buildCheckoutEvent(
   report: CheckoutReport,
   ip: string,
   userAgent: string,
   now: number
 ): Record<string, unknown> {
+  const isReferral = REFERRAL_KINDS.has(report.kind);
   return {
-    event_name: REFERRAL_KINDS.has(report.kind) ? 'PartnerReferral' : 'InitiateCheckout',
+    event_name: isReferral ? 'PartnerReferral' : 'InitiateCheckout',
     event_time: Math.floor(now / 1000),
     event_id: report.eventId,
     action_source: 'app',
-    user_data: {
-      anon_id: report.anonId,
-      client_ip_address: ip,
-      client_user_agent: userAgent,
-    },
+    user_data: buildUserData(report, ip, userAgent),
     app_data: {
       advertiser_tracking_enabled: report.trackingEnabled,
+      application_tracking_enabled: 1,
       extinfo: report.extinfo,
     },
     custom_data: {
       content_type: report.kind,
       content_ids: [report.contentId],
       content_name: report.label,
-      content_category: REFERRAL_KINDS.has(report.kind) ? 'referral' : 'booking',
+      content_category: isReferral ? 'referral' : 'booking',
     },
   };
 }
 
-/** Fire-and-forget. A failure here never throws to the caller, and the Worker
- *  logs it instead. The access token stays out of every log line. */
+function reportMetaMessage(message: string): void {
+  console.error(message);
+  if (isInitialized()) captureMessage(message, { level: 'error', tags: { area: 'analytics/meta' } });
+}
+
 export async function sendCheckout(
   env: Env,
   report: CheckoutReport,
@@ -60,18 +64,25 @@ export async function sendCheckout(
 ): Promise<void> {
   const dataset = env.META_DATASET_ID;
   const token = env.META_CAPI_TOKEN;
-  if (!dataset || !token) return;
+  if (!dataset || !token) {
+    reportMetaMessage('meta send skipped: missing META_DATASET_ID or META_CAPI_TOKEN');
+    return;
+  }
   const { version, timeoutMs } = CONFIG.analytics.meta;
-  const url = `https://graph.facebook.com/${version}/${dataset}/events?access_token=${token}`;
+  const url = `https://graph.facebook.com/${version}/${dataset}/events`;
   try {
     const res = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
       body: JSON.stringify({ data: [buildCheckoutEvent(report, ip, userAgent, Date.now())] }),
       signal: AbortSignal.timeout(timeoutMs),
     });
-    if (!res.ok) console.error(`meta send rejected: ${res.status} ${await res.text()}`);
+    if (!res.ok) reportMetaMessage(`meta send rejected: ${res.status} ${(await res.text()).slice(0, 300)}`);
   } catch (e) {
     console.error(`meta send failed: ${(e as Error).message}`);
+    if (isInitialized()) captureException(e, { tags: { area: 'analytics/meta' } });
   }
 }

@@ -53,7 +53,7 @@ app.use(
     // Access-Control-Allow-Origin for the addon's moz-extension:// origin.
     origin: '*',
     allowMethods: ['GET', 'POST', 'PATCH', 'OPTIONS'],
-    allowHeaders: ['Authorization', 'Content-Type'],
+    allowHeaders: ['Authorization', 'Content-Type', 'x-pp-client'],
     maxAge: 86_400,
   })
 );
@@ -206,6 +206,13 @@ app.post('/admin/content/indexnow', async (c) => {
   }
   return c.json({ submitted, total: urlList.length });
 });
+
+function passthroughPages(req: Request): Promise<Response> | Response {
+  if (new URL(req.url).hostname === 'panperyskop.app') return fetch(req);
+  return new Response('404 Not Found', { status: 404 });
+}
+
+app.notFound((c) => passthroughPages(c.req.raw));
 
 export default withSentry<Env, SeedQueueMessage>(
   (env) => sentryOptions(env),

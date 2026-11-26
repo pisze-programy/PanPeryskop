@@ -148,6 +148,12 @@ class AuthManager: ObservableObject {
         try? keychain.set(resp.session_token, key: sessionTokenKey)
         justRegistered = resp.is_new
         isAuthenticated = true
+        trackReturningLogin(isNew: resp.is_new)
+    }
+
+    private func trackReturningLogin(isNew: Bool) {
+        guard !isNew else { return }
+        ProductAnalytics.loggedIn()
     }
 
     func refreshMe() async {

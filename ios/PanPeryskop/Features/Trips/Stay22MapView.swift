@@ -71,14 +71,12 @@ struct Stay22MapView: UIViewRepresentable {
             }
             guard isWidgetPage(url) else {
                 decisionHandler(.cancel)
-                openExternally(url)
+                openExternally(url, navigationType: navigationAction.navigationType)
                 return
             }
             decisionHandler(.allow)
         }
 
-        /// Every new window is an outbound link (hotel card, Allez). It leaves
-        /// the app, so the map never loses the embed page.
         func webView(
             _ webView: WKWebView,
             createWebViewWith configuration: WKWebViewConfiguration,
@@ -86,7 +84,7 @@ struct Stay22MapView: UIViewRepresentable {
             windowFeatures: WKWindowFeatures
         ) -> WKWebView? {
             if let url = navigationAction.request.url {
-                openExternally(url)
+                openExternally(url, navigationType: navigationAction.navigationType)
             }
             return nil
         }
@@ -99,8 +97,6 @@ struct Stay22MapView: UIViewRepresentable {
             report(error)
         }
 
-        /// The system kills the web content process under memory pressure (the
-        /// full sheet opens a second map). Reload instead of showing a blank map.
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
             webView.reload()
         }
@@ -110,19 +106,39 @@ struct Stay22MapView: UIViewRepresentable {
             onFailure()
         }
 
+        private func isWebURL(_ url: URL) -> Bool {
+            let scheme = url.scheme?.lowercased()
+            return scheme == "http" || scheme == "https"
+        }
+
+        private func isAllezURL(_ url: URL) -> Bool {
+            url.path.lowercased().contains("/allez")
+        }
+
         private func isWidgetPage(_ url: URL) -> Bool {
-            guard url.scheme == "http" || url.scheme == "https" else { return false }
-            guard url.path.lowercased().contains("/allez") == false else { return false }
+            guard isWebURL(url), !isAllezURL(url) else { return false }
             guard let host = url.host?.lowercased() else { return false }
             return host == "stay22.com" || host.hasSuffix(".stay22.com")
         }
 
-        private func openExternally(_ url: URL) {
-            DispatchQueue.main.async {
-                MetaSignals.checkout(kind: .stay, id: url.host ?? "stay22", name: "Stay22")
-                ProductAnalytics.bookingTapped(kind: .stay, id: url.host ?? "stay22")
+        private func shouldTrackCheckout(_ url: URL, navigationType: WKNavigationType) -> Bool {
+            navigationType == .linkActivated || isAllezURL(url)
+        }
+
+        private func openExternally(_ url: URL, navigationType: WKNavigationType) {
+            guard isWebURL(url) else { return }
+            let track = shouldTrackCheckout(url, navigationType: navigationType)
+            Task { @MainActor in
+                trackCheckout(url, enabled: track)
                 UIApplication.shared.open(url)
             }
+        }
+
+        private func trackCheckout(_ url: URL, enabled: Bool) {
+            guard enabled else { return }
+            let id = url.host ?? "stay22"
+            MetaSignals.checkout(kind: .stay, id: id, name: "Stay22")
+            ProductAnalytics.bookingTapped(kind: .stay, id: id)
         }
     }
 }

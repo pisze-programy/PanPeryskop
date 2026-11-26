@@ -31,6 +31,7 @@ struct CityBreakListView: View {
                 applyCountrySelection(updatedIds)
             }
         }
+        .trackScreen("city_break_list")
     }
 
     private var taskKey: String {

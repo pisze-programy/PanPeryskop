@@ -172,6 +172,7 @@ final class StoryViewModel {
 
     private func completeNavigation(to newIndex: Int, direction: CGFloat) {
         displayIndex = newIndex
+        trackStoryOpened(posts[newIndex])
         slideOffset = direction * slideWidth * Self.slideFraction
         progressFraction = 0
         photoTimer?.cancel()
@@ -180,6 +181,12 @@ final class StoryViewModel {
         withAnimation(.easeInOut(duration: Self.flipDuration)) {
             slideOffset = 0
         }
+    }
+
+    private func trackStoryOpened(_ post: Post) {
+        let name = post.eventInfo.title.isEmpty ? post.id : post.eventInfo.title
+        MetaSignals.content(kind: .story, id: post.id, name: name)
+        ProductAnalytics.contentOpened(kind: .story, id: post.id)
     }
 
     func goNext() {

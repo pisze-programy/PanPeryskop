@@ -1,3 +1,4 @@
+import AppTrackingTransparency
 import SwiftUI
 
 struct ContentView: View {
@@ -8,6 +9,7 @@ struct ContentView: View {
     @StateObject private var mapViewModel = MapViewModel()
     @StateObject private var tripsViewModel = TripsViewModel()
     @State private var router = AppRouter()
+    @State private var isRequestingConsent = false
     @ObservedObject private var catalogueStore = CatalogueStore.shared
 
     var body: some View {
@@ -23,8 +25,7 @@ struct ContentView: View {
             await handleInitialTask()
         }
         .task {
-            await MetaSignals.beganAfterConsent()
-            ProductAnalytics.trackingAnswered()
+            await requestTrackingConsent()
         }
         .onChange(of: pendingStoryId) { _, newId in
             handlePendingStoryChange(newId)
@@ -44,14 +45,12 @@ struct ContentView: View {
             ToastManager.shared.show("Dostępna aktualizacja aplikacji", seconds: 3)
         }
         .onChange(of: scenePhase) { _, phase in
-            guard phase == .active else { return }
-            Task { await catalogueStore.refresh() }
+            handleScenePhaseChange(phase)
         }
         .sheet(item: $tripsViewModel.selectedEventGroup, onDismiss: {
             tripsViewModel.clearSelectionPublic()
         }) { _ in
             ClusterSheet(viewModel: tripsViewModel)
-                .trackScreen("cluster")
         }
         .onChange(of: tripsViewModel.selectedEventGroup?.contentId) { _, _ in
             handleSelectedEventGroupChange()
@@ -73,7 +72,7 @@ struct ContentView: View {
         .environmentObject(authManager)
         .opacity(router.activeTab == .map ? 1 : 0)
         .allowsHitTesting(router.activeTab == .map)
-        .trackScreen("map")
+        .trackScreen(mapScreenName)
     }
 
     @ViewBuilder
@@ -88,7 +87,7 @@ struct ContentView: View {
                 isShowingSublist: $bindableRouter.isShowingCityBreakSublist,
                 popToRootToken: router.listNavigationResetToken
             )
-            .trackScreen("events_list")
+            .trackScreen(eventsListScreenName)
         }
     }
 
@@ -203,22 +202,64 @@ struct ContentView: View {
         await router.openStory(id: storyId, map: mapViewModel)
     }
 
+    private func handleScenePhaseChange(_ phase: ScenePhase) {
+        guard phase == .active else { return }
+        Task { await catalogueStore.refresh() }
+        Task { await retryConsentIfNeeded() }
+    }
+
+    private func retryConsentIfNeeded() async {
+        guard TrackingConsent.status == .notDetermined else { return }
+        await requestTrackingConsent()
+    }
+
+    private func requestTrackingConsent() async {
+        guard !isRequestingConsent else { return }
+        isRequestingConsent = true
+        defer { isRequestingConsent = false }
+        await MetaSignals.beganAfterConsent()
+        ProductAnalytics.trackingAnswered()
+    }
+
     private func handlePendingStoryChange(_ newId: String?) {
         guard let newId else { return }
         pendingStoryId = nil
         Task { await router.openStory(id: newId, map: mapViewModel) }
     }
 
+    private var categoryScreenSuffix: String {
+        router.category == .trips ? "europe" : "local"
+    }
+
+    private var mapScreenName: String {
+        "map_\(categoryScreenSuffix)"
+    }
+
+    private var eventsListScreenName: String {
+        "events_list_\(categoryScreenSuffix)"
+    }
+
     private func handleActiveTabChange(_ newTab: AppTab) {
         guard newTab == .map else { return }
-        ProductAnalytics.screen("map")
+        ProductAnalytics.screen(mapScreenName)
     }
 
     private func handleCategoryChange(_ newCategory: MapCategory) {
         tripsViewModel.clearSelectionPublic()
+        trackCurrentCategoryScreen(newCategory)
         guard newCategory == .trips else { return }
         tripsViewModel.syncCity(mapViewModel.selectedCity)
         tripsViewModel.loadCitiesIfNeeded()
+    }
+
+    private func trackCurrentCategoryScreen(_ category: MapCategory) {
+        let suffix = category == .trips ? "europe" : "local"
+        if router.activeTab == .map {
+            ProductAnalytics.screen("map_\(suffix)")
+            return
+        }
+        guard router.activeTab == .list, !router.isShowingCityBreakSublist else { return }
+        ProductAnalytics.screen("events_list_\(suffix)")
     }
 
     private func handleSelectedEventGroupChange() {
@@ -226,8 +267,9 @@ struct ContentView: View {
             tripsViewModel.clearSelectionPublic()
             return
         }
+        let kind: ContentKind = group.events.isEmpty ? .city : .event
         let name = group.events.first?.title ?? group.cities.first?.displayName ?? group.contentId
-        MetaSignals.content(kind: .event, id: group.contentId, name: name)
-        ProductAnalytics.contentOpened(kind: .event, id: group.contentId)
+        MetaSignals.content(kind: kind, id: group.contentId, name: name)
+        ProductAnalytics.contentOpened(kind: kind, id: group.contentId)
     }
 }

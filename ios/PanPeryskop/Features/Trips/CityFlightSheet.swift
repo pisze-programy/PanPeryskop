@@ -69,6 +69,7 @@ struct CityFlightSheet: View {
         }
         .task(id: outboundLoadKey) { await loadOutbound() }
         .task(id: returningLoadKey) { await loadReturning() }
+        .trackScreen("city_flights")
     }
     private var options: [FlightOption] {
         let wanted = Set(city.airports)

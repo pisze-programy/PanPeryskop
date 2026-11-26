@@ -141,7 +141,7 @@ export function parseEventimRow(row: AwinRow, day: string, dayStartMs: number): 
     price,
     tags: tag ? [tag] : undefined,
     times: [time],
-    showtimeBooking: [{ time, kind: 'link' as const, params: { url: link } }],
+    showtimeBooking: [{ time, kind: 'link' as const, params: { url: aff || link } }],
   }];
 }
 

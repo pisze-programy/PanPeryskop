@@ -1,10 +1,14 @@
+import AppTrackingTransparency
 import Foundation
 
 @MainActor
 enum MetaSignals {
-    static func beganAfterConsent() async {
-        await TrackingConsent.request()
+    @discardableResult
+    static func beganAfterConsent() async -> ATTrackingManager.AuthorizationStatus {
+        let status = await TrackingConsent.request()
+        guard status != .notDetermined else { return status }
         MetaEvents.startAfterConsent()
+        return status
     }
 
     static func registered() {

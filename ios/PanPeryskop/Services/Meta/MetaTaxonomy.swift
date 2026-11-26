@@ -1,9 +1,9 @@
 import FBSDKCoreKit
 
 enum MetaTaxonomy {
-    static let registration = AppEvents.Name("CompleteRegistration")
-    static let contentView = AppEvents.Name("ViewContent")
-    static let checkout = AppEvents.Name("InitiateCheckout")
+    static let registration = AppEvents.Name.completedRegistration
+    static let contentView = AppEvents.Name.viewedContent
+    static let checkout = AppEvents.Name.initiatedCheckout
     static let referral = AppEvents.Name("PartnerReferral")
 
     static func eventName(for kind: ContentKind) -> AppEvents.Name {
@@ -13,8 +13,8 @@ enum MetaTaxonomy {
     static func parameters(kind: ContentKind, id: String, name: String, eventId: String?) -> [AppEvents.ParameterName: Any] {
         // The SDK drops any parameter that is not a string or a number. An array kills the event.
         var out: [AppEvents.ParameterName: Any] = [
-            AppEvents.ParameterName("content_type"): kind.rawValue,
-            AppEvents.ParameterName("content_ids"): id,
+            .contentType: kind.rawValue,
+            .contentID: id,
             AppEvents.ParameterName("content_name"): name,
             AppEvents.ParameterName("content_category"): category(for: kind)
         ]
@@ -42,25 +42,33 @@ enum MetaTaxonomy {
     }
 
     private static func isDenied(_ host: String) -> Bool {
-        deniedHosts.contains { host == $0 || host.hasSuffix("." + $0) }
+        isGoogleHost(host) || deniedHosts.contains { host == $0 || host.hasSuffix("." + $0) }
+    }
+
+    private static func isGoogleHost(_ host: String) -> Bool {
+        host.hasPrefix("google.") || host.contains(".google.")
     }
 
     private static let referralKinds: Set<ContentKind> = [.banner, .partner]
 
     private static let deniedHosts = [
-        // Our own pages and the shortlink namespace. A banner logs at its own tap.
         "panperyskop.app",
-        // Map and search links are not commerce.
         "google.com",
         "maps.apple.com",
-        // A live-score page, not a partner.
-        "espn.com"
+        "espn.com",
+        "unsplash.com",
+        "instagram.com",
+        "facebook.com",
+        "fb.me",
+        "meetup.com",
+        "lu.ma",
+        "luma.com",
+        "mtp.pl"
     ]
 
     private static let partnerHosts: [(suffix: String, kind: ContentKind)] = [
         ("ryanair.com", .flight),
         ("wizzair.com", .flight),
-        ("kupbilecik.pl", .flight),
         ("flixbus.com", .bus),
         ("flixbus.pl", .bus),
         ("stay22.com", .stay),
@@ -68,6 +76,12 @@ enum MetaTaxonomy {
         ("airbnb.com", .stay),
         ("viator.com", .place),
         ("getyourguide.com", .place),
+        ("kupbilecik.pl", .event),
+        ("tradedoubler.com", .event),
+        ("awin1.com", .event),
+        ("helios.pl", .event),
+        ("cinema-city.pl", .event),
+        ("multikino.pl", .event),
         ("eventim.pl", .event),
         ("ebilet.pl", .event),
         ("goingapp.pl", .event),
@@ -75,6 +89,8 @@ enum MetaTaxonomy {
         ("ticketmaster.pl", .event),
         ("ra.co", .event),
         ("qeeq.pl", .car),
-        ("qeeq.com", .car)
+        ("qeeq.com", .car),
+        ("radicalstorage.com", .luggage),
+        ("tp.media", .luggage)
     ]
 }

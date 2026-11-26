@@ -10,7 +10,7 @@ import {
 } from './citybreak';
 import { mintRedirect } from '../analytics/redirect';
 import { HUB_CSS, ORIGIN_CSS, SITE_CSS } from './pageStyles';
-import { siteFooter, siteNav, siteOfficial, stylesheetLinks, siteText } from './sitePage';
+import { SMART_APP_BANNER, siteFooter, siteNav, siteOfficial, stylesheetLinks, siteText } from './sitePage';
 
 export interface OriginPage {
   id: string;
@@ -1003,10 +1003,8 @@ function renderCarCard(place: Place | undefined): string {
       </a>`;
 }
 
-const APP_STORE_URL = 'https://apps.apple.com/pl/app/pan-peryskop/id6803138750';
-
 function generatedHeadLinks(): string {
-  return stylesheetLinks();
+  return `${SMART_APP_BANNER}\n${stylesheetLinks()}`;
 }
 
 function generatedOfficial(lang: 'pl' | 'en'): string {

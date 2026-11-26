@@ -1,3 +1,4 @@
+import AuthenticationServices
 import SwiftUI
 
 struct OnboardingView: View {
@@ -17,6 +18,7 @@ struct OnboardingView: View {
             OnboardingGradient()
             content
         }
+        .trackScreen("onboarding")
     }
 
     private var background: some View {
@@ -86,13 +88,23 @@ struct OnboardingView: View {
                     Task { await handleAppleLogin(result) }
                 },
                 onError: { error in
-                    errorMessage = error.localizedDescription
+                    handleAppleSignInError(error)
                 },
                 style: .white
             )
             .frame(height: Self.buttonHeight)
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
+    }
+
+    private func handleAppleSignInError(_ error: Error) {
+        if (error as? ASAuthorizationError)?.code == .canceled {
+            ProductAnalytics.authCancelled()
+            errorMessage = nil
+            return
+        }
+        ProductAnalytics.authFailed(reason: Self.appleErrorReason(error))
+        errorMessage = error.localizedDescription
     }
 
     private func handleAppleLogin(_ result: AppleSignInResult) async {
@@ -102,7 +114,21 @@ struct OnboardingView: View {
         do {
             try await authManager.loginWithApple(result)
         } catch {
+            ProductAnalytics.authFailed(reason: Self.serverErrorReason(error))
             errorMessage = Self.loginErrorMessage(for: error)
+        }
+    }
+
+    private static func appleErrorReason(_ error: Error) -> String {
+        guard let authError = error as? ASAuthorizationError else { return "apple_unknown" }
+        return "apple_\(authError.code.rawValue)"
+    }
+
+    private static func serverErrorReason(_ error: Error) -> String {
+        guard let authError = error as? AuthError else { return "network" }
+        switch authError {
+        case .banned: return "banned"
+        case .server(let statusCode, _): return "server_\(statusCode)"
         }
     }
 

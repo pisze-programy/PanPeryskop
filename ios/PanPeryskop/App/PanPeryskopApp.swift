@@ -1,4 +1,6 @@
+import FBSDKCoreKit
 import SwiftUI
+import UIKit
 
 @main
 struct PanPeryskopApp: App {
@@ -24,6 +26,7 @@ struct PanPeryskopApp: App {
                     debugBar
                 }
                 .onOpenURL(perform: handleOpenURL)
+                .onContinueUserActivity(NSUserActivityTypeBrowsingWeb, perform: handleUserActivity)
                 .onChange(of: authManager.isAuthenticated) { _, isAuthenticated in
                     handleAuthChange(isAuthenticated)
                 }
@@ -49,8 +52,18 @@ struct PanPeryskopApp: App {
     }
 
     private func handleOpenURL(_ url: URL) {
+        ApplicationDelegate.shared.application(
+            UIApplication.shared,
+            open: url,
+            sourceApplication: nil,
+            annotation: nil
+        )
         guard let id = DeepLink.storyId(from: url) else { return }
         pendingStoryId = id
+    }
+
+    private func handleUserActivity(_ userActivity: NSUserActivity) {
+        ApplicationDelegate.shared.application(UIApplication.shared, continue: userActivity)
     }
 
     private func handleAuthChange(_ isAuthenticated: Bool) {

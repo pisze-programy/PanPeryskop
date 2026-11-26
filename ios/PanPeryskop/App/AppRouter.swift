@@ -39,10 +39,18 @@ final class AppRouter {
     }
 
     private func present(_ posts: [Post]) async {
+        trackStoryOpened(posts.first)
         storyPosts = posts
         selectedStoryIndex = 0
         NotificationCenter.default.post(name: .scrollToPost, object: posts.first)
         try? await Task.sleep(nanoseconds: 700_000_000)
         showStoryViewer = true
+    }
+
+    private func trackStoryOpened(_ post: Post?) {
+        guard let post else { return }
+        let name = post.eventInfo.title.isEmpty ? post.id : post.eventInfo.title
+        MetaSignals.content(kind: .story, id: post.id, name: name)
+        ProductAnalytics.contentOpened(kind: .story, id: post.id)
     }
 }

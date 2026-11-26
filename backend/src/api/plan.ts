@@ -3,7 +3,7 @@ import {
   ORIGIN_PAGES, PUBLIC_BASE, originById, originBySlug, originData, originPage, renderJson,
 } from '../travel/webpage';
 import { coverageReport, docEntries, llmsTxt, originJsonKey, putOriginJson, readStoredPageMeta } from '../travel/content';
-import { renderSite } from '../travel/sitePage';
+import { extractAttributionQuery, renderSite } from '../travel/sitePage';
 
 export const planRoutes = new Hono<{ Bindings: Env }>();
 export const contentRoutes = new Hono<{ Bindings: Env }>();
@@ -34,14 +34,19 @@ function robotsTxt(): string {
   return `User-agent: *\nDisallow: /r/\nAllow: /\n\nUser-agent: Googlebot\nDisallow: /r/\nAllow: /\n\nUser-agent: Bingbot\nDisallow: /r/\nAllow: /\n\nUser-agent: OAI-SearchBot\nDisallow: /r/\nAllow: /\n\nUser-agent: PerplexityBot\nDisallow: /r/\nAllow: /\n\nSitemap: ${PUBLIC_BASE}/sitemap.xml\n`;
 }
 
-contentRoutes.get('/', (c) => c.html(renderSite('pl')));
-contentRoutes.get('/pl', (c) => c.html(renderSite('pl')));
-contentRoutes.get('/pl/*', (c) => c.html(renderSite('pl')));
-contentRoutes.get('/en', (c) => c.html(renderSite('en')));
-contentRoutes.get('/en/*', (c) => c.html(renderSite('en')));
-contentRoutes.get('/index.html', (c) => c.redirect('/', 301));
-contentRoutes.get('/index.en', (c) => c.redirect('/en', 301));
-contentRoutes.get('/index.en.html', (c) => c.redirect('/en', 301));
+function redirectWithAttribution(path: string, query: Record<string, string | undefined>): string {
+  const kept = extractAttributionQuery(query);
+  return kept ? `${path}?${kept}` : path;
+}
+
+contentRoutes.get('/', (c) => c.html(renderSite('pl', extractAttributionQuery(c.req.query()))));
+contentRoutes.get('/pl', (c) => c.html(renderSite('pl', extractAttributionQuery(c.req.query()))));
+contentRoutes.get('/pl/*', (c) => c.html(renderSite('pl', extractAttributionQuery(c.req.query()))));
+contentRoutes.get('/en', (c) => c.html(renderSite('en', extractAttributionQuery(c.req.query()))));
+contentRoutes.get('/en/*', (c) => c.html(renderSite('en', extractAttributionQuery(c.req.query()))));
+contentRoutes.get('/index.html', (c) => c.redirect(redirectWithAttribution('/', c.req.query()), 301));
+contentRoutes.get('/index.en', (c) => c.redirect(redirectWithAttribution('/en', c.req.query()), 301));
+contentRoutes.get('/index.en.html', (c) => c.redirect(redirectWithAttribution('/en', c.req.query()), 301));
 
 contentRoutes.get('/sitemap.xml', async (c) => {
   const { body, etag } = await sitemapXml(c.env);
@@ -105,15 +110,19 @@ for (const origin of ORIGIN_PAGES) {
   });
 }
 
-contentRoutes.get('/:originSlug/:suffix', async (c) => {
-  const slug = `${c.req.param('originSlug')}/${c.req.param('suffix')}`;
+contentRoutes.get('/:originSlug/:suffix', async (c, next) => {
+  const originSlug = c.req.param('originSlug');
+  if (!originSlug.startsWith('tanie-loty')) return next();
+  const slug = `${originSlug}/${c.req.param('suffix')}`;
   const stored = await serveStored(c, slug);
   if (!stored) return c.notFound();
   return stored;
 });
 
-contentRoutes.get("/:slug", async (c) => {
-  const stored = await serveStored(c, c.req.param('slug'));
+contentRoutes.get('/:slug', async (c, next) => {
+  const slug = c.req.param('slug');
+  if (!slug.startsWith('tanie-loty')) return next();
+  const stored = await serveStored(c, slug);
   if (!stored) return c.notFound();
   return stored;
 });

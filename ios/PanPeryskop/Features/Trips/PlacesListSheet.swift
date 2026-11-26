@@ -28,6 +28,12 @@ struct PlacesListSheet: View {
             )
             .presentationDetents([.medium, .large])
         }
-        .task { ProductAnalytics.placesOpened(kind: kind.rawValue, day: eventDay) }
+        .task { trackOpened() }
+    }
+
+    private func trackOpened() {
+        let id = eventDay.isEmpty ? kind.rawValue : "\(kind.rawValue):\(eventDay)"
+        MetaSignals.content(kind: .place, id: id, name: kind.label)
+        ProductAnalytics.placesOpened(kind: kind.rawValue, day: eventDay)
     }
 }

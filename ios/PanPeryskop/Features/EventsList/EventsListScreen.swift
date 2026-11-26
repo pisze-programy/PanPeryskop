@@ -147,6 +147,7 @@ struct EventsListScreen: View {
 
     private func handleSelectPost(_ post: Post, showtime: String?) {
         guard let target = post.externalLinkTarget(selectedShowtime: showtime) else { return }
+        ProductAnalytics.contentOpened(kind: .event, id: post.id)
         switch target {
         case .inApp(let url, let allowAnyHost):
             browserTarget = BrowserTarget(url: url, allowAnyHost: allowAnyHost)

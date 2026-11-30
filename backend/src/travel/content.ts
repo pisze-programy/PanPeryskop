@@ -1,34 +1,50 @@
 import {
   ORIGIN_PAGES, PUBLIC_BASE, dealSlug, destinationSlug, groupPlaces, monthOptions, monthParts,
   originData, renderConnectionsPage, renderDealPage, renderDestinationPage,
-  renderIndexPage, renderJson, renderMonthPage, renderPage, type OriginPage,
+  renderIndexPage, renderJson, renderMonthPage, renderPage,
+  type FeaturedDeal, type OriginData, type OriginPage, type Place,
 } from './webpage';
 import { foldCity } from './airports';
 import { submitIndexNow } from './indexnow';
 
 const PAGE_TTL_MS = 24 * 3_600_000;
+const R2_PUT_CONCURRENCY = 6;
+const DOC_BATCH_CAP = 50;
 export const TEMPLATE_VERSION = 2;
 
 export function pageKey(slug: string): string {
   return `plan/${slug}.html`;
 }
 
-function contentHash(html: string): string {
+export function semanticHash(html: string): string {
+  // Strip daily footer stamp so identical offers keep a stable content hash.
+  const normalized = html.replace(/Wygenerowano \d{4}-\d{2}-\d{2}/g, 'Wygenerowano');
   let h = 2166136261;
-  for (let i = 0; i < html.length; i++) {
-    h ^= html.charCodeAt(i);
+  for (let i = 0; i < normalized.length; i++) {
+    h ^= normalized.charCodeAt(i);
     h = Math.imul(h, 16777619);
   }
   return (h >>> 0).toString(16);
 }
 
-async function putHtml(env: Env, slug: string, html: string): Promise<{ bytes: number; hash: string }> {
-  const hash = contentHash(html);
-  await env.MEDIA.put(pageKey(slug), html, {
+interface RenderedPage {
+  slug: string;
+  originId: string;
+  kind: string;
+  html: string;
+  hash: string;
+  bytes: number;
+}
+
+function makePage(slug: string, originId: string, kind: string, html: string): RenderedPage {
+  return { slug, originId, kind, html, hash: semanticHash(html), bytes: html.length };
+}
+
+async function putHtml(env: Env, page: RenderedPage): Promise<void> {
+  await env.MEDIA.put(pageKey(page.slug), page.html, {
     httpMetadata: { contentType: 'text/html; charset=utf-8' },
-    customMetadata: { v: String(Date.now()), h: hash, tv: String(TEMPLATE_VERSION) },
+    customMetadata: { v: String(Date.now()), h: page.hash, tv: String(TEMPLATE_VERSION) },
   });
-  return { bytes: html.length, hash };
 }
 
 export async function putOriginJson(env: Env, originId: string, json: string): Promise<void> {
@@ -42,38 +58,156 @@ export function originJsonKey(originId: string): string {
   return `plan/json/${originId}.json`;
 }
 
-async function upsertDoc(env: Env, slug: string, originId: string, kind: string, bytes: number, hash: string): Promise<void> {
-  await env.DB
-    .prepare(
-      `INSERT INTO content_docs (slug, origin_id, kind, bytes, hash, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT(slug) DO UPDATE SET origin_id = excluded.origin_id, kind = excluded.kind,
-         bytes = excluded.bytes,
-         updated_at = CASE WHEN content_docs.hash = excluded.hash THEN content_docs.updated_at ELSE excluded.updated_at END,
-         hash = excluded.hash`,
-    )
-    .bind(slug, originId, kind, bytes, hash, Date.now())
-    .run();
+async function batchUpsertDocs(env: Env, pages: RenderedPage[]): Promise<void> {
+  if (pages.length === 0) return;
+  const now = Date.now();
+  const stmts = pages.map((page) =>
+    env.DB
+      .prepare(
+        `INSERT INTO content_docs (slug, origin_id, kind, bytes, hash, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(slug) DO UPDATE SET origin_id = excluded.origin_id, kind = excluded.kind,
+           bytes = excluded.bytes,
+           updated_at = CASE WHEN content_docs.hash = excluded.hash THEN content_docs.updated_at ELSE excluded.updated_at END,
+           hash = excluded.hash`,
+      )
+      .bind(page.slug, page.originId, page.kind, page.bytes, page.hash, now),
+  );
+  for (let i = 0; i < stmts.length; i += DOC_BATCH_CAP) {
+    await env.DB.batch(stmts.slice(i, i + DOC_BATCH_CAP));
+  }
+}
+
+async function putPagesInParallel(env: Env, pages: RenderedPage[]): Promise<void> {
+  for (let i = 0; i < pages.length; i += R2_PUT_CONCURRENCY) {
+    await Promise.all(pages.slice(i, i + R2_PUT_CONCURRENCY).map((page) => putHtml(env, page)));
+  }
 }
 
 async function markOriginDone(env: Env, origin: OriginPage): Promise<void> {
   const now = Date.now();
   await env.DB
     .prepare(
-      `INSERT INTO content_pages (origin_id, slug, generated_at, updated_at)
-       VALUES (?, ?, ?, ?)
+      `INSERT INTO content_pages (origin_id, slug, generated_at, updated_at, template_version)
+       VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(origin_id) DO UPDATE SET slug = excluded.slug,
-         generated_at = excluded.generated_at, updated_at = excluded.updated_at`,
+         generated_at = excluded.generated_at,
+         updated_at = excluded.updated_at,
+         template_version = excluded.template_version`,
     )
-    .bind(origin.id, origin.slug, now, now)
+    .bind(origin.id, origin.slug, now, now, TEMPLATE_VERSION)
     .run();
 }
 
-async function originDoneAt(env: Env): Promise<Map<string, number>> {
+interface OriginState {
+  updatedAt: number;
+  templateVersion: number;
+}
+
+async function originStates(env: Env): Promise<Map<string, OriginState>> {
   const { results } = await env.DB
-    .prepare('SELECT origin_id, updated_at FROM content_pages')
-    .all<{ origin_id: string; updated_at: number }>();
-  return new Map((results ?? []).map((row) => [row.origin_id, row.updated_at]));
+    .prepare('SELECT origin_id, updated_at, template_version FROM content_pages')
+    .all<{ origin_id: string; updated_at: number; template_version: number | null }>();
+  return new Map(
+    (results ?? []).map((row) => [
+      row.origin_id,
+      { updatedAt: row.updated_at, templateVersion: Number(row.template_version ?? 0) },
+    ]),
+  );
+}
+
+async function singleOriginState(env: Env, originId: string): Promise<OriginState | null> {
+  const row = await env.DB
+    .prepare('SELECT updated_at, template_version FROM content_pages WHERE origin_id = ?')
+    .bind(originId)
+    .first<{ updated_at: number; template_version: number | null }>();
+  if (!row) return null;
+  return { updatedAt: row.updated_at, templateVersion: Number(row.template_version ?? 0) };
+}
+
+function collectMonthKeys(places: Place[]): string[] {
+  return [...new Set(places.flatMap((place) => place.options.map((option) => option.start.slice(0, 7))))];
+}
+
+function renderDealPagesForMonth(
+  origin: OriginPage,
+  places: Place[],
+  dealByCity: Map<string, FeaturedDeal>,
+  monthKey: string,
+  generatedAt: string,
+): RenderedPage[] {
+  return places
+    .filter((place) => monthOptions(place, monthKey).length > 0)
+    .map((place) => {
+      const slug = dealSlug(origin, place, monthKey);
+      const html = renderDealPage(origin, place, dealByCity.get(foldCity(place.city)), monthKey, generatedAt);
+      return makePage(slug, origin.id, 'deal', html);
+    });
+}
+
+function renderDestinationPages(
+  origin: OriginPage,
+  places: Place[],
+  dealByCity: Map<string, FeaturedDeal>,
+  generatedAt: string,
+): RenderedPage[] {
+  return places.map((place) => {
+    const slug = destinationSlug(origin, place);
+    const deal = dealByCity.get(foldCity(place.city));
+    const html = renderDestinationPage(origin, place, deal, places, generatedAt);
+    return makePage(slug, origin.id, 'destination', html);
+  });
+}
+
+function renderMonthPages(
+  origin: OriginPage,
+  places: Place[],
+  featured: FeaturedDeal[],
+  dealByCity: Map<string, FeaturedDeal>,
+  monthKey: string,
+  generatedAt: string,
+): RenderedPage[] {
+  const monthSlugPath = `${origin.slug}/${monthParts(monthKey).slug}`;
+  const monthHtml = renderMonthPage(origin, places, featured, monthKey, generatedAt);
+  return [
+    makePage(monthSlugPath, origin.id, 'month', monthHtml),
+    ...renderDealPagesForMonth(origin, places, dealByCity, monthKey, generatedAt),
+  ];
+}
+
+function renderConnectionsDoc(
+  origin: OriginPage,
+  places: Place[],
+  extraDestSlugs: string[],
+  generatedAt: string,
+): RenderedPage {
+  const connSlug = `${origin.slug}/polaczenia`;
+  const allDestSlugs = new Set([
+    ...extraDestSlugs,
+    ...places.map((place) => destinationSlug(origin, place)),
+  ]);
+  const extra = [...allDestSlugs].map((slug) => ({ slug, label: labelFromSlug(origin, slug) }));
+  return makePage(connSlug, origin.id, 'connections', renderConnectionsPage(origin, places, generatedAt, extra));
+}
+
+function collectBundlePages(
+  origin: OriginPage,
+  data: OriginData,
+  places: Place[],
+  extraDestSlugs: string[],
+): { pages: RenderedPage[]; originBytes: number } {
+  const dealByCity = new Map(data.featured.map((deal) => [foldCity(deal.offer.city), deal]));
+  const indexPage = makePage('tanie-loty', 'index', 'index', renderIndexPage(data.generatedAt));
+  const originPageDoc = makePage(origin.slug, origin.id, 'origin', renderPage(data));
+  const destPages = renderDestinationPages(origin, places, dealByCity, data.generatedAt);
+  const monthPages = collectMonthKeys(places).flatMap((key) =>
+    renderMonthPages(origin, places, data.featured, dealByCity, key, data.generatedAt),
+  );
+  const connPage = renderConnectionsDoc(origin, places, extraDestSlugs, data.generatedAt);
+  return {
+    pages: [indexPage, originPageDoc, ...destPages, ...monthPages, connPage],
+    originBytes: originPageDoc.bytes,
+  };
 }
 
 export interface BundleResult {
@@ -82,65 +216,49 @@ export interface BundleResult {
   destinations: number;
 }
 
-export async function storeOriginBundle(env: Env, origin: OriginPage): Promise<BundleResult> {
+export async function writeOriginBundle(
+  env: Env,
+  origin: OriginPage,
+  data: OriginData,
+  forceWrite = false,
+): Promise<BundleResult> {
+  const places = groupPlaces(data.sections);
+  const [before, indexHash, state, existingDestSlugs] = await Promise.all([
+    docHashes(env, origin.id),
+    singleDocHash(env, 'tanie-loty'),
+    singleOriginState(env, origin.id),
+    destinationDocs(env, origin.id),
+  ]);
+  if (indexHash !== null) before.set('tanie-loty', indexHash);
+
+  const mustWrite = forceWrite || !state || state.templateVersion !== TEMPLATE_VERSION;
+  const { pages, originBytes } = collectBundlePages(origin, data, places, existingDestSlugs);
+  const changed = pages.filter((page) => (before.get(page.slug) ?? '') !== page.hash);
+  const toWrite = mustWrite ? pages : changed;
+
+  await putPagesInParallel(env, toWrite);
+  if (toWrite.length > 0) await putOriginJson(env, origin.id, renderJson(data));
+  await batchUpsertDocs(env, toWrite);
+  await markOriginDone(env, origin);
+
+  const changedUrls = changed.map((page) => `${PUBLIC_BASE}/${page.slug}`);
+  await submitIndexNow(changedUrls);
+
+  return { origin: origin.slug, originBytes, destinations: places.length };
+}
+
+export async function storeOriginBundle(env: Env, origin: OriginPage, forceWrite = false): Promise<BundleResult> {
   const data = await originData(env, origin.id, true);
   if (!data) throw new Error(`content: no data for ${origin.id}`);
-  const places = groupPlaces(data.sections);
-  const urls: string[] = [];
-  const before = await docHashes(env, origin.id);
+  return writeOriginBundle(env, origin, data, forceWrite);
+}
 
-  const index = await putHtml(env, 'tanie-loty', renderIndexPage(data.generatedAt));
-  await upsertDoc(env, 'tanie-loty', 'index', 'index', index.bytes, index.hash);
-  urls.push(`${PUBLIC_BASE}/tanie-loty`);
-
-  const originPut = await putHtml(env, origin.slug, renderPage(data));
-  await upsertDoc(env, origin.slug, origin.id, 'origin', originPut.bytes, originPut.hash);
-  urls.push(`${PUBLIC_BASE}/${origin.slug}`);
-  await putOriginJson(env, origin.id, renderJson(data));
-
-  const dealByCity = new Map(data.featured.map((deal) => [foldCity(deal.offer.city), deal]));
-  let destinations = 0;
-  for (const place of places) {
-    const slug = destinationSlug(origin, place);
-    const deal = dealByCity.get(foldCity(place.city));
-    const put = await putHtml(env, slug, renderDestinationPage(origin, place, deal, places, data.generatedAt));
-    await upsertDoc(env, slug, origin.id, 'destination', put.bytes, put.hash);
-    urls.push(`${PUBLIC_BASE}/${slug}`);
-    destinations += 1;
-  }
-
-  const months = new Set<string>();
-  for (const place of places) for (const option of place.options) months.add(option.start.slice(0, 7));
-  for (const key of months) {
-    const monthSlugPath = `${origin.slug}/${monthParts(key).slug}`;
-    const monthPut = await putHtml(env, monthSlugPath, renderMonthPage(origin, places, data.featured, key, data.generatedAt));
-    await upsertDoc(env, monthSlugPath, origin.id, 'month', monthPut.bytes, monthPut.hash);
-    urls.push(`${PUBLIC_BASE}/${monthSlugPath}`);
-    for (const place of places) {
-      if (monthOptions(place, key).length === 0) continue;
-      const slug = dealSlug(origin, place, key);
-      const put = await putHtml(env, slug, renderDealPage(origin, place, dealByCity.get(foldCity(place.city)), key, data.generatedAt));
-      await upsertDoc(env, slug, origin.id, 'deal', put.bytes, put.hash);
-      urls.push(`${PUBLIC_BASE}/${slug}`);
-    }
-  }
-
-  const connSlug = `${origin.slug}/polaczenia`;
-  const allDestSlugs = await destinationDocs(env, origin.id);
-  const extra = allDestSlugs.map((slug) => ({ slug, label: labelFromSlug(origin, slug) }));
-  const connPut = await putHtml(env, connSlug, renderConnectionsPage(origin, places, data.generatedAt, extra));
-  await upsertDoc(env, connSlug, origin.id, 'connections', connPut.bytes, connPut.hash);
-  urls.push(`${PUBLIC_BASE}/${connSlug}`);
-
-  await markOriginDone(env, origin);
-  const after = await docHashes(env, origin.id);
-  const changed = urls.filter((url) => {
-    const slug = url.slice(PUBLIC_BASE.length + 1);
-    return (before.get(slug) ?? '') !== (after.get(slug) ?? '');
-  });
-  await submitIndexNow(changed);
-
-  return { origin: origin.slug, originBytes: originPut.bytes, destinations };
+async function singleDocHash(env: Env, slug: string): Promise<string | null> {
+  const row = await env.DB
+    .prepare('SELECT hash FROM content_docs WHERE slug = ?')
+    .bind(slug)
+    .first<{ hash: string | null }>();
+  return row?.hash ?? null;
 }
 
 async function docHashes(env: Env, originId: string): Promise<Map<string, string>> {
@@ -151,10 +269,9 @@ async function docHashes(env: Env, originId: string): Promise<Map<string, string
   return new Map((results ?? []).map((row) => [row.slug, row.hash ?? '']));
 }
 
-/** Every destination doc for the origin, so the connections page links them all. */
 async function destinationDocs(env: Env, originId: string): Promise<string[]> {
   const { results } = await env.DB
-    .prepare("SELECT slug FROM content_docs WHERE origin_id = ? AND kind = 'destination'")
+    .prepare("SELECT slug FROM content_docs WHERE origin_id = ? AND kind = 'destination' ORDER BY slug")
     .bind(originId)
     .all<{ slug: string }>();
   return (results ?? []).map((row) => row.slug);
@@ -181,19 +298,21 @@ export async function docs(env: Env): Promise<ContentDoc[]> {
   return results ?? [];
 }
 
+function isOriginStale(state: OriginState | undefined, now: number): boolean {
+  if (!state) return true;
+  if (state.templateVersion !== TEMPLATE_VERSION) return true;
+  return now - state.updatedAt >= PAGE_TTL_MS;
+}
+
 export async function buildNextStale(env: Env): Promise<OriginPage | null> {
-  const done = await originDoneAt(env);
-  const stale: OriginPage[] = [];
-  for (const origin of ORIGIN_PAGES) {
-    const stored = await env.MEDIA.head(pageKey(origin.slug));
-    const version = stored?.customMetadata?.tv;
-    const aged = Date.now() - (done.get(origin.id) ?? 0) >= PAGE_TTL_MS;
-    if (version !== String(TEMPLATE_VERSION) || aged) stale.push(origin);
-  }
-  stale.sort((a, b) => (done.get(a.id) ?? 0) - (done.get(b.id) ?? 0));
+  const states = await originStates(env);
+  const now = Date.now();
+  const stale = ORIGIN_PAGES.filter((origin) => isOriginStale(states.get(origin.id), now));
+  stale.sort((a, b) => (states.get(a.id)?.updatedAt ?? 0) - (states.get(b.id)?.updatedAt ?? 0));
   const next = stale[0];
   if (!next) return null;
-  await storeOriginBundle(env, next);
+  const forceWrite = (states.get(next.id)?.templateVersion ?? 0) !== TEMPLATE_VERSION;
+  await storeOriginBundle(env, next, forceWrite);
   return next;
 }
 
@@ -308,4 +427,3 @@ ${sample.join('\n')}
 - Zasięg i liczniki: ${PUBLIC_BASE}/coverage.json
 `;
 }
-

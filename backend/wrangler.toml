@@ -34,7 +34,7 @@ enabled = true
 # 02:00 daily seed; 04:00 daily audit cleanup (4-day retention); hourly liveness
 # watchdog (marks batches stuck in created/fetching/ingesting as failed).
 [triggers]
-crons = [ "0 2 * * *", "0 4 * * *", "0 * * * *", "0 3 * * 1", "*/15 * * * *" ]
+crons = [ "0 2 * * *", "0 4 * * *", "0 * * * *", "0 3 * * 1", "*/30 * * * *" ]
 
 # Queue wake-ups for the v2 seed pipeline. The queue is NOT the state: seed_units
 # (D1) is the durable work-list. A { type:'unit' } message drains the pending

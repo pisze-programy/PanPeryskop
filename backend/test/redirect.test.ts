@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mintRedirect, pruneRedirectTokens, redirectRoutes, shouldRecordClick } from '../src/analytics/redirect';
+import { createRedirectSigner, mintRedirect, pruneRedirectTokens, redirectRoutes, shouldRecordClick, signRedirect } from '../src/analytics/redirect';
 import { groupClicksByWarsawDay } from '../src/admin/dashboard/pages/usage';
 
 interface RedirectRow {
@@ -14,8 +14,9 @@ interface RedirectRow {
   hits: number;
 }
 
-function makeDb(rows: RedirectRow[], failInsert = false): D1Database {
+function makeDb(rows: RedirectRow[], failInsert = false): D1Database & { _rows: RedirectRow[]; _clicks: { token: string; kind: string; host: string }[] } {
   const store = [...rows];
+  const clicks: { token: string; kind: string; host: string }[] = [];
   return {
     prepare(sql: string) {
       let args: unknown[] = [];
@@ -46,25 +47,21 @@ function makeDb(rows: RedirectRow[], failInsert = false): D1Database {
             });
             return { meta: { changes: 1 } };
           }
-          if (sql === 'DELETE FROM redirect_tokens WHERE expires_at < ?') {
+          if (sql.includes('DELETE FROM redirect_tokens') && sql.includes('expires_at < ?')) {
             const cutoff = Number(args[0]);
-            const before = store.length;
-            for (let i = store.length - 1; i >= 0; i--) {
-              if (store[i].expires_at < cutoff) store.splice(i, 1);
-            }
-            return { meta: { changes: before - store.length } };
-          }
-          if (sql.includes('DELETE FROM redirect_tokens WHERE hits = 0')) {
-            const createdCutoff = Number(args[0]);
-            const ttl = Number(args[1]);
-            const before = store.length;
-            for (let i = store.length - 1; i >= 0; i--) {
-              const row = store[i];
-              if (row.hits === 0 && row.created_at < createdCutoff && row.expires_at <= row.created_at + ttl) {
+            const limit = Number(args[1] ?? store.length);
+            let removed = 0;
+            for (let i = store.length - 1; i >= 0 && removed < limit; i--) {
+              if (store[i].expires_at < cutoff) {
                 store.splice(i, 1);
+                removed += 1;
               }
             }
-            return { meta: { changes: before - store.length } };
+            return { meta: { changes: removed } };
+          }
+          if (sql.startsWith('INSERT INTO click_events')) {
+            clicks.push({ token: String(args[1]), kind: String(args[2]), host: String(args[3]) });
+            return { meta: { changes: 1 } };
           }
           return { meta: { changes: 0 } };
         },
@@ -72,7 +69,8 @@ function makeDb(rows: RedirectRow[], failInsert = false): D1Database {
       return stmt;
     },
     _rows: store,
-  } as unknown as D1Database & { _rows: RedirectRow[] };
+    _clicks: clicks,
+  } as unknown as D1Database & { _rows: RedirectRow[]; _clicks: { token: string; kind: string; host: string }[] };
 }
 
 test('pruneRedirectTokens: permanent 0-hit banner rows survive while expired/temporary rows are pruned', async () => {
@@ -146,4 +144,148 @@ test('groupClicksByWarsawDay: handles CET winter and CEST summer midnight bounda
     { label: '2026-01-16', value: 1 },
     { label: '2026-07-16', value: 1 },
   ]);
+});
+
+test('signRedirect & GET /r/s: deterministic HMAC redirect verifies, records click, rejects tampering/expiry', async () => {
+  const db = makeDb([]);
+  const waitPromises: Promise<unknown>[] = [];
+  const ctx = {
+    waitUntil: (p: Promise<unknown>) => { waitPromises.push(p); },
+    passThroughOnException: () => {},
+  } as unknown as ExecutionContext;
+  const env = {
+    DB: db,
+    REDIRECT_BASE: 'https://panperyskop.app',
+    REDIRECT_SIGNING_SECRET: 'test-hmac-secret-key',
+  } as unknown as Env;
+
+  const target = 'https://www.ryanair.com/pl/pl/trip/flights/select?originIata=POZ&destinationIata=BVA';
+  const futureExp = Math.floor(Date.now() / 1000) + 3600;
+  const signer = await createRedirectSigner(env);
+  assert.ok(signer);
+  const url1 = await signer!.sign('flight', target, futureExp);
+  const url2 = await signRedirect(env, 'flight', target, futureExp);
+  assert.equal(url1, url2);
+  assert.ok(url1.startsWith('https://panperyskop.app/r/s?'));
+  assert.equal(db._rows.length, 0);
+
+  const parsed = new URL(url1);
+  const res = await redirectRoutes.request(
+    parsed.pathname + parsed.search,
+    { method: 'GET', headers: { 'user-agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0)' } },
+    env,
+    ctx,
+  );
+  assert.equal(res.status, 302);
+  assert.equal(res.headers.get('location'), target);
+  await Promise.all(waitPromises);
+  assert.equal(db._clicks.length, 1);
+  assert.equal(db._clicks[0].kind, 'flight');
+  assert.equal(db._clicks[0].host, 'www.ryanair.com');
+  assert.ok(db._clicks[0].token.startsWith('s:'));
+
+  const botRes = await redirectRoutes.request(
+    parsed.pathname + parsed.search,
+    { method: 'GET', headers: { 'user-agent': 'Googlebot/2.1' } },
+    env,
+    ctx,
+  );
+  assert.equal(botRes.status, 302);
+  assert.equal(db._clicks.length, 1);
+
+  const tampered = new URL(url1);
+  tampered.searchParams.set('u', 'https://www.ryanair.com/pl/pl/other');
+  const badSig = await redirectRoutes.request(tampered.pathname + tampered.search, { method: 'GET' }, env, ctx);
+  assert.equal(badSig.status, 404);
+
+  const expiredUrl = await signRedirect(env, 'flight', target, Math.floor(Date.now() / 1000) - 60);
+  const expiredParsed = new URL(expiredUrl);
+  const expRes = await redirectRoutes.request(expiredParsed.pathname + expiredParsed.search, { method: 'GET' }, env, ctx);
+  assert.equal(expRes.status, 404);
+
+  const untrusted = 'https://evil.example/phish';
+  assert.equal(await signRedirect(env, 'flight', untrusted, futureExp), untrusted);
+});
+
+test('GET /r/s: supports zero-downtime key rotation and ADMIN_COOKIE_SECRET fallback', async () => {
+  const db = makeDb([]);
+  const ctx = {
+    waitUntil: () => {},
+    passThroughOnException: () => {},
+  } as unknown as ExecutionContext;
+  const target = 'https://www.ryanair.com/pl/pl/trip/flights/select?originIata=POZ&destinationIata=BVA';
+  const futureExp = Math.floor(Date.now() / 1000) + 3600;
+  const base = 'https://panperyskop.app';
+
+  const cookieEnv = { DB: db, REDIRECT_BASE: base, ADMIN_COOKIE_SECRET: 'legacy-cookie-secret' } as unknown as Env;
+  const oldKeyEnv = { DB: db, REDIRECT_BASE: base, REDIRECT_SIGNING_SECRET: 'old-key' } as unknown as Env;
+  const newKeyEnv = { DB: db, REDIRECT_BASE: base, REDIRECT_SIGNING_SECRET: 'new-key' } as unknown as Env;
+  const unknownEnv = { DB: db, REDIRECT_BASE: base, REDIRECT_SIGNING_SECRET: 'unknown-key' } as unknown as Env;
+  const rotatedEnv = {
+    DB: db,
+    REDIRECT_BASE: base,
+    REDIRECT_SIGNING_SECRET: 'new-key, old-key',
+    ADMIN_COOKIE_SECRET: 'legacy-cookie-secret',
+  } as unknown as Env;
+
+  const legacyUrl = new URL(await signRedirect(cookieEnv, 'flight', target, futureExp));
+  const oldKeyUrl = new URL(await signRedirect(oldKeyEnv, 'flight', target, futureExp));
+  const newKeyUrl = new URL(await signRedirect(newKeyEnv, 'flight', target, futureExp));
+  const rotatedSignedUrl = await signRedirect(rotatedEnv, 'flight', target, futureExp);
+  const unknownUrl = new URL(await signRedirect(unknownEnv, 'flight', target, futureExp));
+
+  assert.equal(rotatedSignedUrl, newKeyUrl.toString());
+
+  const newRes = await redirectRoutes.request(newKeyUrl.pathname + newKeyUrl.search, { method: 'GET' }, rotatedEnv, ctx);
+  assert.equal(newRes.status, 302);
+  assert.equal(newRes.headers.get('location'), target);
+
+  const oldRes = await redirectRoutes.request(oldKeyUrl.pathname + oldKeyUrl.search, { method: 'GET' }, rotatedEnv, ctx);
+  assert.equal(oldRes.status, 302);
+  assert.equal(oldRes.headers.get('location'), target);
+
+  const legacyRes = await redirectRoutes.request(legacyUrl.pathname + legacyUrl.search, { method: 'GET' }, rotatedEnv, ctx);
+  assert.equal(legacyRes.status, 302);
+  assert.equal(legacyRes.headers.get('location'), target);
+
+  const badRes = await redirectRoutes.request(unknownUrl.pathname + unknownUrl.search, { method: 'GET' }, rotatedEnv, ctx);
+  assert.equal(badRes.status, 404);
+});
+
+test('HEAD /r/s returns 302 with 0 clicks and rejects non-digit expiry params', async () => {
+  const db = makeDb([]);
+  let waitCalls = 0;
+  const ctx = {
+    waitUntil: () => { waitCalls += 1; },
+    passThroughOnException: () => {},
+  } as unknown as ExecutionContext;
+  const env = {
+    DB: db,
+    REDIRECT_BASE: 'https://panperyskop.app',
+    REDIRECT_SIGNING_SECRET: 'test-hmac-secret-key',
+  } as unknown as Env;
+  const target = 'https://www.ryanair.com/pl/pl/trip/flights/select?originIata=POZ&destinationIata=BVA';
+  const futureExp = 10_000_000_000;
+
+  const signed = new URL(await signRedirect(env, 'flight', target, futureExp));
+  const headRes = await redirectRoutes.request(
+    signed.pathname + signed.search,
+    { method: 'HEAD', headers: { 'user-agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0)' } },
+    env,
+    ctx,
+  );
+  assert.equal(headRes.status, 302);
+  assert.equal(headRes.headers.get('location'), target);
+  assert.equal(waitCalls, 0);
+  assert.equal(db._clicks.length, 0);
+
+  const decimalExp = new URL(signed.toString());
+  decimalExp.searchParams.set('e', '123.5');
+  const decimalRes = await redirectRoutes.request(decimalExp.pathname + decimalExp.search, { method: 'GET' }, env, ctx);
+  assert.equal(decimalRes.status, 404);
+
+  const sciExp = new URL(signed.toString());
+  sciExp.searchParams.set('e', '1e10');
+  const sciRes = await redirectRoutes.request(sciExp.pathname + sciExp.search, { method: 'GET' }, env, ctx);
+  assert.equal(sciRes.status, 404);
 });

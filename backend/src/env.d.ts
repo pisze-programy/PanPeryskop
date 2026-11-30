@@ -58,6 +58,7 @@ interface Env {
   ANALYTICS_SALT?: string;
   // Base URL for minted shortlinks (defaults to the production API host).
   REDIRECT_BASE?: string;
+  REDIRECT_SIGNING_SECRET?: string;
   // Meta Conversions API (app events). The dataset id is a var; the access token
   // is a secret (wrangler secret put META_CAPI_TOKEN). Without both, the Worker
   // skips the send.

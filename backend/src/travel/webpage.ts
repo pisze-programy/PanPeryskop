@@ -8,7 +8,7 @@ import {
   fetchCityHotels, fetchCityImage,
   type Attraction, type CityPhoto, type EventOffer, type HotelOffer, type Point,
 } from './citybreak';
-import { mintRedirect } from '../analytics/redirect';
+import { createRedirectSigner, type RedirectKind, type RedirectSigner } from '../analytics/redirect';
 import { HUB_CSS, ORIGIN_CSS, SITE_CSS } from './pageStyles';
 import { SMART_APP_BANNER, siteFooter, siteNav, siteOfficial, stylesheetLinks, siteText } from './sitePage';
 
@@ -139,8 +139,25 @@ export interface WindowSection {
 interface RouteFares {
   destination: Destination;
   carrier: 'ryanair' | 'wizzair';
-  out: FlightCell[];
-  back: FlightCell[];
+  outMin: Map<string, number>;
+  backMin: Map<string, number>;
+}
+
+function minPriceByDate(cells: FlightCell[]): Map<string, number> {
+  const best = new Map<string, number>();
+  for (const cell of cells) {
+    if (cell.price === null) continue;
+    const prev = best.get(cell.date);
+    if (prev === undefined || cell.price < prev) best.set(cell.date, cell.price);
+  }
+  return best;
+}
+
+function routeMinPrice(fare: RouteFares, start: string, end: string): number | null {
+  const legOut = fare.outMin.get(start);
+  const legBack = fare.backMin.get(end);
+  if (legOut === undefined || legBack === undefined) return null;
+  return Math.round((legOut + legBack) * 100) / 100;
 }
 
 function carrierBookingUrl(carrier: string, origin: string, dest: string, out: string, back: string): string {
@@ -187,7 +204,7 @@ async function routeFares(
       // A provider outage must not fail the whole page; other routes still render.
     }
   }
-  return { destination, carrier, out, back };
+  return { destination, carrier, outMin: minPriceByDate(out), backMin: minPriceByDate(back) };
 }
 
 interface DraftOffer {
@@ -199,11 +216,46 @@ interface DraftOffer {
   price: number;
 }
 
+const OFFER_LINK_GRACE_SEC = 14 * 86_400;
+
+function offerExpirySec(endDay: string): number {
+  const parsed = Date.parse(`${endDay}T00:00:00Z`);
+  if (!Number.isFinite(parsed)) return Math.floor(Date.now() / 1000) + OFFER_LINK_GRACE_SEC;
+  return Math.floor(parsed / 1000) + OFFER_LINK_GRACE_SEC;
+}
+
+async function signOfferLink(
+  signer: RedirectSigner | null,
+  kind: RedirectKind,
+  target: string,
+  expSec: number,
+): Promise<string> {
+  if (!signer) return target;
+  return signer.sign(kind, target, expSec);
+}
+
 async function toOffer(
-  env: Env, origin: OriginPage, draft: DraftOffer, window: WeekendWindow, start: string, end: string,
+  env: Env,
+  signer: RedirectSigner | null,
+  origin: OriginPage,
+  draft: DraftOffer,
+  window: WeekendWindow,
+  start: string,
+  end: string,
 ): Promise<Offer> {
   const aid = env.STAY22_AID ?? '';
   const photo = cityForAirport(draft.city, draft.lat, draft.lng, draft.iata);
+  const expSec = offerExpirySec(end);
+  const stayTarget = staysWidgetUrl(aid, {
+    lat: draft.lat, lng: draft.lng,
+    checkin: start, checkout: end,
+    theme: 'light', view: 'full', adults: 2,
+  });
+  const [flightUrl, stayUrl, carUrl] = await Promise.all([
+    signOfferLink(signer, 'flight', carrierBookingUrl(draft.carrier, origin.iata, draft.iata, start, end), expSec),
+    signOfferLink(signer, 'stay', stayTarget, expSec),
+    signOfferLink(signer, 'car', carRentalUrl(draft.iata, start, end), expSec),
+  ]);
   return {
     city: photo?.name ?? draft.city,
     cityPl: photo?.namePl ?? null,
@@ -223,13 +275,9 @@ async function toOffer(
     cityNearby: photo?.nearby ?? [],
     cityLat: photo?.lat ?? null,
     cityLng: photo?.lng ?? null,
-    flightUrl: await mintRedirect(env, 'flight', carrierBookingUrl(draft.carrier, origin.iata, draft.iata, start, end)),
-    stayUrl: await mintRedirect(env, 'stay', staysWidgetUrl(aid, {
-      lat: draft.lat, lng: draft.lng,
-      checkin: start, checkout: end,
-      theme: 'light', view: 'full', adults: 2,
-    })),
-    carUrl: await mintRedirect(env, 'car', carRentalUrl(draft.iata, start, end)),
+    flightUrl,
+    stayUrl,
+    carUrl,
     hotel: null,
   };
 }
@@ -237,7 +285,7 @@ async function toOffer(
 function pickCheapestPerCity(fares: RouteFares[], start: string, end: string): DraftOffer[] {
   const byCity = new Map<string, DraftOffer>();
   for (const fare of fares) {
-    const price = routePrice(fare.out, fare.back, start, end);
+    const price = routeMinPrice(fare, start, end);
     if (price === null || price > PRICE_CAP) continue;
     const key = foldCity(fare.destination.city);
     const current = byCity.get(key);
@@ -254,26 +302,39 @@ function pickCheapestPerCity(fares: RouteFares[], start: string, end: string): D
   return [...byCity.values()].sort((a, b) => a.price - b.price).slice(0, PER_WINDOW);
 }
 
+async function buildWindowGroups(
+  env: Env,
+  signer: RedirectSigner | null,
+  origin: OriginPage,
+  fares: RouteFares[],
+  fridays: string[],
+  window: WeekendWindow,
+): Promise<{ start: string; end: string; offers: Offer[] }[]> {
+  const groups: { start: string; end: string; offers: Offer[] }[] = [];
+  for (const friday of fridays) {
+    const start = addDaysWarsaw(friday, window.startOffset);
+    const end = addDaysWarsaw(friday, window.endOffset);
+    const drafts = pickCheapestPerCity(fares, start, end);
+    const offers = await Promise.all(drafts.map((draft) => toOffer(env, signer, origin, draft, window, start, end)));
+    groups.push({ start, end, offers });
+  }
+  return groups;
+}
+
 async function buildOffers(env: Env, origin: OriginPage): Promise<WindowSection[]> {
   const today = todayWarsaw();
   const months = windowMonths(today);
   const destinations = destinationsFrom(origin.iata).slice(0, MAX_ROUTES);
-  const jobs: { destination: Destination; carrier: 'ryanair' | 'wizzair' }[] = [];
-  for (const destination of destinations) {
-    for (const carrier of destination.providers) jobs.push({ destination, carrier });
-  }
+  const jobs = destinations.flatMap((destination) =>
+    [...destination.providers].map((carrier) => ({ destination, carrier })),
+  );
   const fares = await mapLimit(jobs, FETCH_CONCURRENCY, (job) =>
     routeFares(env.DB, origin.iata, job.destination, job.carrier, months));
+  const signer = await createRedirectSigner(env);
+  const fridays = weekendAnchors(today, WEEKENDS);
   const sections: WindowSection[] = [];
   for (const window of WEEKEND_WINDOWS) {
-    const groups: { start: string; end: string; offers: Offer[] }[] = [];
-    for (const friday of weekendAnchors(today, WEEKENDS)) {
-      const start = addDaysWarsaw(friday, window.startOffset);
-      const end = addDaysWarsaw(friday, window.endOffset);
-      const drafts = pickCheapestPerCity(fares, start, end);
-      const offers = await Promise.all(drafts.map((draft) => toOffer(env, origin, draft, window, start, end)));
-      groups.push({ start, end, offers });
-    }
+    const groups = await buildWindowGroups(env, signer, origin, fares, fridays, window);
     sections.push({ window, groups });
   }
   return sections;

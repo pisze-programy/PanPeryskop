@@ -4,7 +4,7 @@ import { isPlaceKind, type TravelPlace } from '../travel/places';
 import { airportForCity } from '../travel/airports';
 import { fetchRyanairMonth, fetchRyanairWindow, fetchWizzairMonth, fetchWizzairWindow, readFlightCache, writeFlightCache } from '../travel/flightsApi';
 import { busBookingUrl, fetchBusDay, resolveBusCity } from '../travel/flixbus';
-import { mintRedirect } from '../analytics/redirect';
+import { signRedirect } from '../analytics/redirect';
 import { haversineKm, reachableEvents, type ReachableEvent, type TravelEventRow } from '../travel/reachability';
 import { buildCatalogue } from '../travel/catalogue';
 import { cityBreakForDay } from '../travel/cities';
@@ -353,7 +353,7 @@ travelRoutes.get('/bus/flixbus', async (c) => {
     const [from, to] = await Promise.all([resolveBusCity(c.env.DB, params.fromCity), resolveBusCity(c.env.DB, params.toCity)]);
     if (!from || !to) return c.json({ offers: [], from, to, available: false });
     const offers = await fetchBusDay(c.env.DB, from.id, to.id, params.eventDay);
-    const bookUrl = await mintRedirect(c.env, 'bus', busBookingUrl(from.id, to.id, params.eventDay));
+    const bookUrl = await signRedirect(c.env, 'bus', busBookingUrl(from.id, to.id, params.eventDay));
     return c.json({ offers, from, to, bookUrl, available: offers.length > 0 });
   } catch (e) {
     await alertFlightFailure(c.env, 'flixbus', (e as Error).message);
@@ -365,7 +365,7 @@ travelRoutes.get('/car-link', async (c) => {
   const q = c.req.query();
   const iata = (q.iata ?? '').toUpperCase();
   if (!/^[A-Z]{3}$/.test(iata)) return c.json({ error: 'iata required' }, 400);
-  const url = await mintRedirect(c.env, 'car', carRentalUrl(iata, q.from, q.to));
+  const url = await signRedirect(c.env, 'car', carRentalUrl(iata, q.from, q.to));
   return c.json({ url, price: carRentalPrice(iata) });
 });
 
@@ -378,7 +378,7 @@ travelRoutes.get('/luggage-link', async (c) => {
   const to = isDay(q.to) ? q.to : undefined;
   const order = q.prefer === 'airport' ? [airportCity, cityId] : [cityId, airportCity];
   const chosen = order.find((id) => id !== null && id !== '' && luggageSlug(id)) ?? null;
-  const url = await mintRedirect(c.env, 'luggage', luggageUrl(chosen, from, to));
+  const url = await signRedirect(c.env, 'luggage', luggageUrl(chosen, from, to));
   return c.json({ url, price: luggagePrice(chosen ?? cityId ?? '') });
 });
 

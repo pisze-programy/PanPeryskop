@@ -28,6 +28,40 @@ const DEAD_INDEXES = ['idx_seed_raw_hash', 'idx_seed_raw_venue'];
 const INTERNAL_DROP_TABLES = ['_cf_KV', '_cf_METADATA'];
 const POST_CHILD_TABLES = ['views', 'likes', 'dislikes', 'shares', 'reports'];
 const POST_LOCK_COLUMNS = ['geo_locked', 'tags_locked', 'time_locked', 'sold_out_locked'];
+const SEED_USER_ID = 'u-seed';
+const SEED_DEVICE_ID = 'panperyskop-seed';
+const PERMANENT_BANNER_TOKENS = ['airalo', 'airhelp', 'revolut', 'saily'];
+const PERMANENT_BANNER_EXPIRES_MS = 4102444800000;
+const MANUAL_POST_EXTERNAL_PREFIXES = ['facebook-', 'mtp-', 'restaurant-'];
+
+const FRESH_SEED_WIPE_TABLES = [
+  'seed_raw',
+  'reconciliation_failures',
+  'seed_units',
+  'seed_candidates',
+  'seed_scopes',
+  'seed_batches',
+  'seed_runs',
+  'seed_days',
+  'seed_venue_cache',
+  'seed_cadence',
+  'seed_digest_incomplete',
+  'viator_products',
+  'viator_city_cache',
+  'viator_destinations',
+  'flight_cache',
+  'stay_cache',
+  'image_cache',
+  'mk_session',
+  'travel_events',
+  'route_days',
+  'content_pages',
+  'content_docs',
+  'click_events',
+  'auth_events',
+  'client_errors',
+  'admin_login_attempts',
+];
 
 const POLISH_MONTHS = [
   'styczen',
@@ -127,6 +161,7 @@ const TABLE_PRIORITY = [
   'seed_cadence',
   'travel_cities',
   'city_season',
+  'city_hotel_stats',
   'route_days',
   'viator_destinations',
   'venues',
@@ -498,11 +533,19 @@ function deletePostChildRows(db, childTable) {
   db.exec(`DELETE FROM ${quoteIdent(childTable)} WHERE post_id IN (SELECT id FROM _prune_posts)`);
 }
 
+function deletePrunedPostsAndChildren(db) {
+  for (const childTable of POST_CHILD_TABLES) {
+    deletePostChildRows(db, childTable);
+  }
+  db.exec('DELETE FROM posts WHERE id IN (SELECT id FROM _prune_posts)');
+  db.exec('DROP TABLE temp._prune_posts');
+}
+
 function pruneExpiredPosts(db, cutoffDay) {
   if (!tableExists(db, 'posts')) return;
   if (!columnExists(db, 'posts', 'event_date')) return;
   const lockPredicate = buildPostLockPredicate(db);
-  const foodGuard = columnExists(db, 'posts', 'category') ? "AND category != 'food'" : '';
+  const foodGuard = columnExists(db, 'posts', 'category') ? "AND COALESCE(category, '') != 'food'" : '';
   db.exec('DROP TABLE IF EXISTS temp._prune_posts');
   db.exec('CREATE TEMP TABLE _prune_posts (id TEXT PRIMARY KEY)');
   db.prepare(
@@ -510,11 +553,73 @@ function pruneExpiredPosts(db, cutoffDay) {
      SELECT id FROM posts
      WHERE event_date IS NOT NULL AND event_date != '' AND event_date < ? ${foodGuard} ${lockPredicate}`,
   ).run(cutoffDay);
-  for (const childTable of POST_CHILD_TABLES) {
-    deletePostChildRows(db, childTable);
+  deletePrunedPostsAndChildren(db);
+}
+
+function buildSeedUserPredicate(db) {
+  if (columnExists(db, 'users', 'device_id')) {
+    return `(user_id = '${SEED_USER_ID}' OR user_id IN (SELECT id FROM users WHERE device_id = '${SEED_DEVICE_ID}'))`;
   }
-  db.exec('DELETE FROM posts WHERE id IN (SELECT id FROM _prune_posts)');
-  db.exec('DROP TABLE temp._prune_posts');
+  return `user_id = '${SEED_USER_ID}'`;
+}
+
+function buildManualSourceGuard(db) {
+  if (!columnExists(db, 'posts', 'external_id')) return '';
+  return MANUAL_POST_EXTERNAL_PREFIXES
+    .map((prefix) => `AND COALESCE(external_id, '') NOT LIKE '${prefix}%'`)
+    .join(' ');
+}
+
+function pruneFreshSeedPosts(db) {
+  if (!tableExists(db, 'posts')) return;
+  const seedUserPredicate = buildSeedUserPredicate(db);
+  const lockPredicate = buildPostLockPredicate(db);
+  const foodGuard = columnExists(db, 'posts', 'category') ? "AND COALESCE(category, '') != 'food'" : '';
+  const manualGuard = buildManualSourceGuard(db);
+  db.exec('DROP TABLE IF EXISTS temp._prune_posts');
+  db.exec('CREATE TEMP TABLE _prune_posts (id TEXT PRIMARY KEY)');
+  db.exec(
+    `INSERT INTO _prune_posts (id)
+     SELECT id FROM posts
+     WHERE ${seedUserPredicate} ${foodGuard} ${lockPredicate} ${manualGuard}`,
+  );
+  deletePrunedPostsAndChildren(db);
+}
+
+function pruneRedirectTokensFreshSeed(db) {
+  if (!tableExists(db, 'redirect_tokens')) return;
+  if (!columnExists(db, 'redirect_tokens', 'token')) return;
+  const tokenPlaceholders = PERMANENT_BANNER_TOKENS.map(() => '?').join(',');
+  const expiryGuard = columnExists(db, 'redirect_tokens', 'expires_at')
+    ? `AND expires_at < ${PERMANENT_BANNER_EXPIRES_MS}`
+    : '';
+  db.prepare(
+    `DELETE FROM redirect_tokens WHERE token NOT IN (${tokenPlaceholders}) ${expiryGuard}`,
+  ).run(...PERMANENT_BANNER_TOKENS);
+}
+
+function buildVenueStubPredicate(db) {
+  const parts = ['lat IS NULL', 'lng IS NULL'];
+  if (columnExists(db, 'venues', 'hit_count')) parts.push('COALESCE(hit_count, 0) = 0');
+  if (columnExists(db, 'venues', 'geo_locked')) parts.push('COALESCE(geo_locked, 0) = 0');
+  return parts.join(' AND ');
+}
+
+function pruneFreshSeedVenues(db) {
+  if (!tableExists(db, 'venues')) return;
+  if (!columnExists(db, 'venues', 'lat') || !columnExists(db, 'venues', 'lng')) return;
+  db.exec(`DELETE FROM venues WHERE ${buildVenueStubPredicate(db)}`);
+}
+
+function wipeTableIfExists(db, tableName) {
+  if (!tableExists(db, tableName)) return;
+  db.exec(`DELETE FROM ${quoteIdent(tableName)}`);
+}
+
+function wipeFreshSeedTables(db) {
+  for (const tableName of FRESH_SEED_WIPE_TABLES) {
+    wipeTableIfExists(db, tableName);
+  }
 }
 
 function deleteSeedRaw(db, cutoffMs, cutoffDay) {
@@ -760,7 +865,35 @@ function loadInputIntoDb(db, inputPath, inputSql) {
   loadSqlFile(db, inputPath);
 }
 
+function pruneDefaultMode(db, nowMs, cutoffDay) {
+  pruneRedirectTokens(db, nowMs);
+  pruneExpiredPosts(db, cutoffDay);
+  pruneSeedTables(db, nowMs);
+  pruneCacheTable(db, 'flight_cache', nowMs);
+  pruneCacheTable(db, 'stay_cache', nowMs);
+  pruneCacheTable(db, 'image_cache', nowMs);
+  pruneViatorTables(db, nowMs);
+  pruneTelemetryAndHistory(db, nowMs);
+}
+
+function pruneFreshSeedMode(db) {
+  pruneRedirectTokensFreshSeed(db);
+  pruneFreshSeedPosts(db);
+  pruneFreshSeedVenues(db);
+  wipeFreshSeedTables(db);
+}
+
+function pruneDatabaseRows(db, freshSeed, nowMs, cutoffDay) {
+  if (freshSeed) {
+    pruneFreshSeedMode(db);
+    return;
+  }
+  pruneDefaultMode(db, nowMs, cutoffDay);
+}
+
 export function shrinkSqliteDump(options) {
+  const freshSeed = Boolean(options.freshSeed);
+  const mode = freshSeed ? 'fresh-seed' : 'default';
   const keepDays = options.keepDays ?? DEFAULT_KEEP_DAYS;
   const nowMs = options.nowMs ?? Date.now();
   const dbPath = resolveWorkDbPath(options.workDbPath);
@@ -777,14 +910,7 @@ export function shrinkSqliteDump(options) {
 
     const beforeCounts = collectRowCounts(db);
 
-    pruneRedirectTokens(db, nowMs);
-    pruneExpiredPosts(db, cutoffDay);
-    pruneSeedTables(db, nowMs);
-    pruneCacheTable(db, 'flight_cache', nowMs);
-    pruneCacheTable(db, 'stay_cache', nowMs);
-    pruneCacheTable(db, 'image_cache', nowMs);
-    pruneViatorTables(db, nowMs);
-    pruneTelemetryAndHistory(db, nowMs);
+    pruneDatabaseRows(db, freshSeed, nowMs, cutoffDay);
 
     const { droppedTables, droppedIndexes } = dropDeadSchemaObjects(db);
     const applied0083 = applyLightweight0083(db);
@@ -800,6 +926,7 @@ export function shrinkSqliteDump(options) {
     const sizeAfterVacuumBytes = fs.statSync(dbPath).size;
 
     return {
+      mode,
       dbPath,
       beforeCounts,
       afterCounts,
@@ -1318,6 +1445,7 @@ function writeDailyFiles(outDir, dailyChunks) {
 }
 
 export function shrinkDumpToDir(options) {
+  const freshSeed = Boolean(options.freshSeed);
   const keepDays = options.keepDays ?? DEFAULT_KEEP_DAYS;
   const maxWritesPerDay = options.maxWritesPerDay ?? DEFAULT_MAX_WRITES_PER_DAY;
   const maxStatementBytes = options.maxStatementBytes ?? DEFAULT_MAX_STATEMENT_BYTES;
@@ -1325,6 +1453,7 @@ export function shrinkDumpToDir(options) {
   const shrunk = shrinkSqliteDump({
     inputPath: options.inputPath,
     inputSql: options.inputSql,
+    freshSeed,
     keepDays,
     nowMs,
   });
@@ -1338,6 +1467,7 @@ export function shrinkDumpToDir(options) {
     const dailyFiles = writeDailyFiles(options.outDir, dailyChunks);
 
     const report = {
+      mode: shrunk.mode,
       generatedAt: new Date(nowMs).toISOString(),
       inputPath: options.inputPath ?? null,
       keepDays,
@@ -1412,6 +1542,10 @@ function applyCliFlag(parsed, argv, index) {
     parsed.nowMs = parsePositiveInt(flag, readNextArg(argv, index, flag));
     return 2;
   }
+  if (flag === '--fresh-seed') {
+    parsed.freshSeed = true;
+    return 1;
+  }
   if (flag === '--help' || flag === '-h') {
     parsed.help = true;
     return 1;
@@ -1423,6 +1557,7 @@ function parseCliArgs(argv) {
   const parsed = {
     inputPath: '',
     outDir: '',
+    freshSeed: false,
     keepDays: DEFAULT_KEEP_DAYS,
     maxWritesPerDay: DEFAULT_MAX_WRITES_PER_DAY,
     maxStatementBytes: DEFAULT_MAX_STATEMENT_BYTES,
@@ -1438,7 +1573,7 @@ function parseCliArgs(argv) {
 
 function printUsage() {
   console.log(
-    'Usage: node backend/scripts/shrink-d1-dump.mjs --input <backup.sql> --out-dir <dir> [--keep-days 7] [--max-writes-per-day 75000]',
+    'Usage: node backend/scripts/shrink-d1-dump.mjs --input <backup.sql> --out-dir <dir> [--fresh-seed] [--keep-days 7] [--max-writes-per-day 75000]',
   );
 }
 
@@ -1456,7 +1591,7 @@ function runCli(argv) {
   const beforeMb = (report.sqliteBytes.beforeVacuum / 1e6).toFixed(2);
   const afterMb = (report.sqliteBytes.afterVacuum / 1e6).toFixed(2);
   console.log(
-    `Shrunk SQLite ${beforeMb} MB -> ${afterMb} MB | est writes: ${report.totalEstimatedWrites} | daily files: ${report.dailyFiles.length}`,
+    `Shrunk SQLite (${report.mode}) ${beforeMb} MB -> ${afterMb} MB | est writes: ${report.totalEstimatedWrites} | daily files: ${report.dailyFiles.length}`,
   );
 }
 

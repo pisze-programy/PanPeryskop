@@ -7,6 +7,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 interface ShrinkResult {
+  mode: 'default' | 'fresh-seed';
   dbPath: string;
   beforeCounts: Record<string, number>;
   afterCounts: Record<string, number>;
@@ -40,6 +41,7 @@ interface DailyChunk {
 }
 
 interface ShrinkReport {
+  mode: 'default' | 'fresh-seed';
   sqliteBytes: { beforeVacuum: number; afterVacuum: number };
   droppedTables: string[];
   droppedIndexes: string[];
@@ -54,10 +56,24 @@ interface ShrinkReport {
 
 interface ShrinkModule {
   estimateRowWrites: (rowCount: number, indexCount: number) => number;
-  shrinkSqliteDump: (options: { inputPath?: string; inputSql?: string; workDbPath?: string; keepDays?: number; nowMs?: number }) => ShrinkResult;
+  shrinkSqliteDump: (options: {
+    inputPath?: string;
+    inputSql?: string;
+    workDbPath?: string;
+    freshSeed?: boolean;
+    keepDays?: number;
+    nowMs?: number;
+  }) => ShrinkResult;
   exportCleanSql: (dbOrPath: string | DatabaseSync, options?: { maxStatementBytes?: number; maxRowsPerInsert?: number }) => ExportResult;
   splitForFreeTier: (source: string | DatabaseSync | ExportResult, options?: { maxWritesPerDay?: number; maxStatementBytes?: number }) => DailyChunk[];
-  shrinkDumpToDir: (options: { inputPath: string; outDir: string; keepDays?: number; maxWritesPerDay?: number; nowMs?: number }) => ShrinkReport;
+  shrinkDumpToDir: (options: {
+    inputPath: string;
+    outDir: string;
+    freshSeed?: boolean;
+    keepDays?: number;
+    maxWritesPerDay?: number;
+    nowMs?: number;
+  }) => ShrinkReport;
 }
 
 const DAY_MS = 86_400_000;
@@ -459,6 +475,7 @@ test('CLI shrink-d1-dump.mjs writes clean-all.sql, daily chunks, and report.json
     assert.ok(fs.existsSync(path.join(outDir, 'report.json')));
 
     const diskReport = JSON.parse(fs.readFileSync(path.join(outDir, 'report.json'), 'utf8')) as ShrinkReport;
+    assert.equal(diskReport.mode, 'default');
     assert.equal(diskReport.foreignKeyViolations, 0);
     assert.ok(diskReport.dailyFiles.length >= 2);
     verifyDailyFilesOnDisk(outDir, diskReport.dailyFiles, 300);
@@ -466,6 +483,280 @@ test('CLI shrink-d1-dump.mjs writes clean-all.sql, daily chunks, and report.json
     assert.equal(diskReport.tables.posts.before, 18);
     assert.equal(diskReport.tables.posts.after, 15);
     assert.ok(diskReport.sqliteBytes.afterVacuum > 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+const FRESH_SEED_WIPED_TABLES = [
+  'seed_raw',
+  'seed_units',
+  'seed_batches',
+  'seed_runs',
+  'seed_days',
+  'seed_cadence',
+  'seed_digest_incomplete',
+  'reconciliation_failures',
+  'flight_cache',
+  'stay_cache',
+  'viator_city_cache',
+  'viator_products',
+  'viator_destinations',
+  'image_cache',
+  'mk_session',
+  'travel_events',
+  'route_days',
+  'content_pages',
+  'content_docs',
+  'click_events',
+  'auth_events',
+  'client_errors',
+  'admin_login_attempts',
+];
+
+function seedFreshSeedUsersAndStaticTables(db: DatabaseSync): void {
+  db.prepare(
+    `INSERT INTO users (id, device_id, session_token, role, created_at) VALUES
+      ('u-seed', 'legacy-seed-dev', 'tok-seed-1', 'user', ?),
+      ('seed_prod_nanoid', 'panperyskop-seed', 'tok-seed-2', 'user', ?)`,
+  ).run(NOW_MS - 30 * DAY_MS, NOW_MS - 30 * DAY_MS);
+
+  db.prepare("INSERT INTO banned_devices (device_id, reason, banned_at) VALUES ('dev-banned', 'abuse', ?)").run(NOW_MS);
+  db.prepare("INSERT INTO admin_tags (id, label, created_at) VALUES ('tag_custom', 'Custom', ?)").run(NOW_MS);
+  db.prepare("INSERT INTO tag_order (tag_id, position) VALUES ('muzyka', 1), ('tag_custom', 2)").run();
+  db.prepare(
+    "INSERT INTO event_blacklist (id, pattern, active, created_at) VALUES ('bl_custom', 'bad organizer', 1, ?)",
+  ).run(NOW_MS);
+
+  db.prepare(
+    `INSERT INTO venues (id, name, aliases, lat, lng, city, sources, hit_count, first_seen, last_seen, created_at) VALUES
+      ('v_geo', 'Klub Tama', '[]', 52.4032, 16.9222, 'poznan', '{}', 0, ?, ?, ?),
+      ('v_hits', 'Pending Club', '[]', NULL, NULL, 'warszawa', '{}', 3, ?, ?, ?),
+      ('v_stub', 'Empty Stub', '[]', NULL, NULL, 'krakow', '{}', 0, ?, ?, ?)`,
+  ).run(NOW_MS, NOW_MS, NOW_MS, NOW_MS, NOW_MS, NOW_MS, NOW_MS, NOW_MS, NOW_MS);
+
+  db.prepare(
+    `INSERT INTO travel_cities (id, name, name_pl, country, country_code, lat, lng, band_rank, cost_usd, population, airports, image_url, image_large_url, nearby, next, similar, facts, updated_at)
+     VALUES ('rome', 'Rome', 'Rzym', 'Italy', 'IT', 41.9, 12.5, 1, 90, 2800000, '["FCO"]', 'https://img/1', 'https://img/2', '[]', '[]', '[]', '{}', ?)`,
+  ).run(NOW_MS);
+  db.prepare(
+    "INSERT INTO city_season (city_id, month, nights, idx, temp_c, precip_mm, sun, weather) VALUES ('rome', 5, 1000, 1.2, 22.5, 40.0, 9.0, 0)",
+  ).run();
+}
+
+function seedFreshSeedRegeneratableTables(db: DatabaseSync): void {
+  db.prepare("INSERT INTO seed_cadence (key, value) VALUES ('last_seed_day', '2026-11-30')").run();
+  db.prepare("INSERT INTO mk_session (id, token, exp) VALUES (1, 'jwt-tok', ?)").run(NOW_MS + DAY_MS);
+  db.prepare(
+    "INSERT INTO viator_destinations (destination_id, name, type, updated_at) VALUES (511, 'Rome', 'CITY', ?)",
+  ).run(NOW_MS);
+  db.prepare(
+    "INSERT INTO route_days (origin, dest, carrier, horizon_start, horizon_days, mask, fetched_at) VALUES ('WAW', 'FCO', 'FR', ?, 90, '1111111', ?)",
+  ).run(NOW_MS, NOW_MS);
+}
+
+function seedFreshSeedPostsAndChildren(db: DatabaseSync): void {
+  const insertPost = db.prepare(
+    `INSERT INTO posts (id, user_id, type, lat, lng, description, status, created_at, category, event_date, external_id, geo_locked, tags_locked, time_locked, sold_out_locked)
+     VALUES (?, ?, 'photo', 52.23, 21.01, ?, 'approved', ?, ?, ?, ?, ?, 0, 0, 0)`,
+  );
+
+  insertPost.run('p_user_live', 'u_active', 'User photo', NOW_MS, 'live', null, null, 0);
+  insertPost.run('p_user_ev', 'u_other', 'User event', NOW_MS, 'events', '2026-12-10', null, 0);
+  insertPost.run('p_fb', 'seed_prod_nanoid', 'Facebook party', NOW_MS, 'events', '2026-12-05', 'facebook-1001', 0);
+  insertPost.run('p_mtp', 'u-seed', 'MTP fair', NOW_MS, 'events', '2026-12-06', 'mtp-pyrkon-2026-12-06', 0);
+  insertPost.run('p_locked_legacy', 'u-seed', 'Locked cinema', NOW_MS, 'events', '2026-11-10', 'multikino-lock-1', 1);
+  insertPost.run('p_locked_prod', 'seed_prod_nanoid', 'Locked concert', NOW_MS, 'events', '2026-12-02', 'going-lock-2', 1);
+  insertPost.run('p_food_michelin', 'seed_prod_nanoid', 'Muga', NOW_MS, 'food', null, 'restaurant-muga', 0);
+
+  const autoSources = [
+    ['p_auto_helios', 'u-seed', 'helios-1', '2026-12-02'],
+    ['p_auto_mk', 'seed_prod_nanoid', 'multikino-1', '2026-12-03'],
+    ['p_auto_cc', 'seed_prod_nanoid', 'cinemacity-1', '2026-11-01'],
+    ['p_auto_kup', 'u-seed', 'kupbilecik-1', '2026-12-04'],
+    ['p_auto_ev', 'seed_prod_nanoid', 'eventim-1', '2026-12-05'],
+    ['p_auto_eb', 'seed_prod_nanoid', 'ebilet-1', '2026-12-06'],
+    ['p_auto_go', 'seed_prod_nanoid', 'going-1', '2026-12-07'],
+    ['p_auto_luma', 'u-seed', 'luma-1', '2026-12-08'],
+    ['p_auto_mu', 'seed_prod_nanoid', 'meetup-1', '2026-12-09'],
+    ['p_auto_tm', 'seed_prod_nanoid', 'ticketmaster-1', '2026-12-10'],
+    ['p_auto_ra', 'seed_prod_nanoid', 'ra-1', '2026-12-11'],
+    ['p_auto_mp', 'seed_prod_nanoid', 'maratonypolskie-1', '2026-12-12'],
+  ];
+  for (const [id, userId, extId, day] of autoSources) {
+    insertPost.run(id, userId, `Auto ${extId}`, NOW_MS, 'events', day, extId, 0);
+  }
+
+  db.prepare("INSERT INTO views (user_id, post_id, created_at) VALUES ('u_other','p_fb',?),('u_other','p_auto_go',?)").run(NOW_MS, NOW_MS);
+  db.prepare("INSERT INTO likes (user_id, post_id, created_at) VALUES ('u_other','p_mtp',?),('u_other','p_auto_helios',?)").run(NOW_MS, NOW_MS);
+  db.prepare("INSERT INTO dislikes (user_id, post_id, created_at) VALUES ('u_other','p_locked_prod',?),('u_other','p_auto_mk',?)").run(NOW_MS, NOW_MS);
+  db.prepare("INSERT INTO shares (post_id, user_id, created_at) VALUES ('p_food_michelin','u_other',?),('p_auto_kup','u_other',?)").run(NOW_MS, NOW_MS);
+  db.prepare(
+    "INSERT INTO reports (id, post_id, reporter_user_id, reason, status, created_at) VALUES ('rep_keep','p_user_live','u_other','spam','open',?),('rep_drop','p_auto_ra','u_other','spam','open',?)",
+  ).run(NOW_MS, NOW_MS);
+}
+
+function buildFreshSeedDumpSql(mod: ShrinkModule): { dumpSql: string; migrationCount: number; blacklistCount: number } {
+  const db = new DatabaseSync(':memory:');
+  try {
+    const files = applyMigrationsUpTo0082(db);
+    seedUsersAndRedirects(db);
+    seedPipelineTables(db);
+    seedCachesTelemetryAndDeadTables(db, '{"big":"stay"}');
+    seedFreshSeedUsersAndStaticTables(db);
+    seedFreshSeedRegeneratableTables(db);
+    seedFreshSeedPostsAndChildren(db);
+
+    const blacklistCount = countRows(db, 'event_blacklist');
+    const raw = mod.exportCleanSql(db, { maxStatementBytes: 500_000 });
+    const dumpSql = ['PRAGMA defer_foreign_keys=TRUE;', 'BEGIN TRANSACTION;', raw.sql, 'COMMIT;'].join('\n');
+    return { dumpSql, migrationCount: files.length, blacklistCount };
+  } finally {
+    db.close();
+  }
+}
+
+function assertAllWipedTablesEmpty(db: DatabaseSync): void {
+  for (const table of FRESH_SEED_WIPED_TABLES) {
+    assert.equal(hasTable(db, table), true, `expected wiped table ${table} schema to remain`);
+    assert.equal(countRows(db, table), 0, `expected wiped table ${table} to have 0 rows`);
+  }
+}
+
+function assertFreshSeedDbState(db: DatabaseSync, migrationCount: number, blacklistCount: number): void {
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+  assert.equal(countRows(db, 'users'), 4);
+  assert.equal(countRows(db, 'banned_devices'), 1);
+  assert.equal(countRows(db, 'event_blacklist'), blacklistCount);
+  assert.equal(countRows(db, 'admin_tags'), 1);
+  assert.equal(countRows(db, 'tag_order'), 2);
+  assert.equal(countRows(db, 'travel_cities'), 1);
+  assert.equal(countRows(db, 'city_season'), 1);
+  assert.equal(countRows(db, 'd1_migrations'), migrationCount + 3);
+
+  const tokens = db
+    .prepare('SELECT token FROM redirect_tokens ORDER BY token')
+    .all()
+    .map((r) => String(r.token));
+  assert.deepEqual(tokens, ['airalo', 'airhelp', 'revolut', 'saily']);
+
+  const keptPosts = db
+    .prepare('SELECT id FROM posts ORDER BY id')
+    .all()
+    .map((r) => String(r.id));
+  assert.deepEqual(keptPosts, [
+    'p_fb',
+    'p_food_michelin',
+    'p_locked_legacy',
+    'p_locked_prod',
+    'p_mtp',
+    'p_user_ev',
+    'p_user_live',
+  ]);
+
+  assert.equal(countRows(db, 'views'), 1);
+  assert.equal(countRows(db, 'likes'), 1);
+  assert.equal(countRows(db, 'dislikes'), 1);
+  assert.equal(countRows(db, 'shares'), 1);
+  assert.equal(countRows(db, 'reports'), 1);
+
+  const keptVenues = db
+    .prepare('SELECT id FROM venues ORDER BY id')
+    .all()
+    .map((r) => String(r.id));
+  assert.deepEqual(keptVenues, ['v_geo', 'v_hits']);
+
+  assertAllWipedTablesEmpty(db);
+  assert.equal(hasTable(db, 'grid_cells'), false);
+  assert.equal(hasTable(db, 'media_requests'), false);
+  assert.equal(hasTable(db, 'seed_digest'), false);
+  assert.equal(hasTable(db, 'seed_digest_done'), false);
+  assert.equal(hasIndex(db, 'idx_posts_approved_events_day_geo'), true);
+  assert.equal(hasIndex(db, 'idx_travel_events_start'), true);
+}
+
+function reloadSqlAndAssertFreshSeed(sql: string, migrationCount: number, blacklistCount: number): void {
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec('PRAGMA foreign_keys = ON;');
+    db.exec(sql);
+    assertFreshSeedDbState(db, migrationCount, blacklistCount);
+  } finally {
+    db.close();
+  }
+}
+
+test('CLI --fresh-seed mode keeps only non-recreatable data and reloads into 1 daily file cleanly', async () => {
+  const mod = await loadShrinkModule();
+  const scriptPath = path.join(import.meta.dirname, '..', 'scripts', 'shrink-d1-dump.mjs');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pp-shrink-fresh-'));
+  const inputPath = path.join(tmpDir, 'backup.sql');
+  const outDir = path.join(tmpDir, 'out');
+  try {
+    const { dumpSql, migrationCount, blacklistCount } = buildFreshSeedDumpSql(mod);
+    fs.writeFileSync(inputPath, dumpSql, 'utf8');
+
+    const stdout = execFileSync(
+      process.execPath,
+      [scriptPath, '--fresh-seed', '--input', inputPath, '--out-dir', outDir, '--now-ms', String(NOW_MS)],
+      { encoding: 'utf8' },
+    );
+    assert.match(stdout, /Shrunk SQLite \(fresh-seed\)/);
+
+    const report = JSON.parse(fs.readFileSync(path.join(outDir, 'report.json'), 'utf8')) as ShrinkReport;
+    assert.equal(report.mode, 'fresh-seed');
+    assert.equal(report.foreignKeyViolations, 0);
+    assert.equal(report.dailyFiles.length, 1);
+    assert.equal(report.dailyFiles[0].filename, 'free-day-01.sql');
+    assert.equal(report.tables.posts.before, 19);
+    assert.equal(report.tables.posts.after, 7);
+    assert.equal(report.tables.venues.before, 3);
+    assert.equal(report.tables.venues.after, 2);
+    assert.equal(report.tables.redirect_tokens.after, 4);
+    assert.equal(report.applied0083.length, 8);
+    assert.equal(report.applied0084.length, 2);
+    assert.equal(report.applied0085.length, 4);
+
+    reloadSqlAndAssertFreshSeed(fs.readFileSync(path.join(outDir, 'clean-all.sql'), 'utf8'), migrationCount, blacklistCount);
+    reloadSqlAndAssertFreshSeed(fs.readFileSync(path.join(outDir, 'free-day-01.sql'), 'utf8'), migrationCount, blacklistCount);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('fresh-seed mode preserves legacy city_hotel_stats and geo_locked venues while wiping legacy seed tables', async () => {
+  const mod = await loadShrinkModule();
+  const legacySql = `
+    CREATE TABLE seed_batches (id TEXT PRIMARY KEY);
+    CREATE TABLE seed_candidates (id TEXT PRIMARY KEY, batch_id TEXT NOT NULL REFERENCES seed_batches(id));
+    CREATE TABLE seed_scopes (id TEXT PRIMARY KEY, batch_id TEXT NOT NULL REFERENCES seed_batches(id));
+    CREATE TABLE seed_venue_cache (id TEXT PRIMARY KEY);
+    CREATE TABLE city_hotel_stats (city_id TEXT PRIMARY KEY, p33 REAL NOT NULL);
+    CREATE TABLE venues (id TEXT PRIMARY KEY, lat REAL, lng REAL, hit_count INTEGER DEFAULT 0, geo_locked INTEGER DEFAULT 0);
+    INSERT INTO seed_batches VALUES ('b1');
+    INSERT INTO seed_candidates VALUES ('c1', 'b1');
+    INSERT INTO seed_scopes VALUES ('s1', 'b1');
+    INSERT INTO seed_venue_cache VALUES ('vc1');
+    INSERT INTO city_hotel_stats VALUES ('rome', 85.5);
+    INSERT INTO venues VALUES ('v_locked_null', NULL, NULL, 0, 1);
+    INSERT INTO venues VALUES ('v_unlocked_null', NULL, NULL, 0, 0);
+  `;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pp-shrink-legacy-'));
+  try {
+    const shrunk = mod.shrinkSqliteDump({
+      inputSql: legacySql,
+      workDbPath: path.join(tmpDir, 'legacy.sqlite'),
+      freshSeed: true,
+      nowMs: NOW_MS,
+    });
+    assert.equal(shrunk.mode, 'fresh-seed');
+    assert.equal(shrunk.foreignKeyViolations, 0);
+    assert.equal(shrunk.afterCounts.seed_batches, 0);
+    assert.equal(shrunk.afterCounts.seed_candidates, 0);
+    assert.equal(shrunk.afterCounts.seed_scopes, 0);
+    assert.equal(shrunk.afterCounts.seed_venue_cache, 0);
+    assert.equal(shrunk.afterCounts.city_hotel_stats, 1);
+    assert.equal(shrunk.afterCounts.venues, 1);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

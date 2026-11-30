@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ingestWinnerRow, RawWinnerRow } from '../src/seed/pipeline/queue/ingest';
+import { ingestWinnerRow, ingestWinnerBatch, RawWinnerRow } from '../src/seed/pipeline/queue/ingest';
 import { fallbackSeedGeo } from '../src/seed/core/geo';
+import { VenueSession } from '../src/seed/venues/venueStore';
 import type { SeedProvider } from '../src/seed/core/types';
 
 const DAY = '2026-09-08';
@@ -27,6 +28,9 @@ class MockIngestDB {
   posts = new Map<string, MockPost>(); // key: external_id
   raws = new Map<string, { status: string; post_id: string | null; reason: string | null; attempts: number }>();
   rules: { id: string; pattern: string | null; venue: string | null; partner_id: string | null; partner_name: string | null; active: number }[] = [];
+  failVenueIds = new Set<string>();
+  failBatch = false;
+  batchSizes: number[] = [];
 
   prepare(sql: string) {
     const db = this;
@@ -42,8 +46,7 @@ class MockIngestDB {
         return {
           async first<T>(): Promise<T | null> {
             if (sql.includes('FROM venues WHERE id = ?')) {
-              const v = db.venues.get(String(args[0]));
-              return (v ? { lat: v.lat, lng: v.lng } : null) as T;
+              return db.lookupVenueFirst(String(args[0])) as T;
             }
             if (sql.includes('FROM posts WHERE external_id=?')) {
               const p = db.posts.get(String(args[0]));
@@ -55,14 +58,17 @@ class MockIngestDB {
             if (sql.includes('FROM event_blacklist')) {
               return { results: db.rules as T[] };
             }
+            if (sql.includes('FROM posts WHERE external_id IN')) {
+              const ids = new Set(args.map(String));
+              const hits = [...db.posts.values()]
+                .filter((p) => ids.has(p.external_id))
+                .map((p) => ({ id: p.id, external_id: p.external_id, media_key: p.media_key, thumb_key: p.thumb_key }));
+              return { results: hits as T[] };
+            }
             throw new Error(`unexpected all(): ${sql.slice(0, 80)}`);
           },
           async run(): Promise<{ meta: { changes: number } }> {
             if (sql.includes('INSERT INTO posts (')) {
-              // doSavePost bind order: postId, userId, type, lat, lng, description,
-              // status, mediaKey, thumbKey, externalMediaUrl, externalThumbUrl,
-              // createdAt, cellId, sponsored, category, linkUrl, sourceUrl, externalId,
-              // soldOut, eventDate, showtimes, booking, tags, partnerId, partnerName, price.
               const [id, , , lat, lng, description, status, mediaKey, thumbKey, extMedia, extThumb, , , , , linkUrl, , externalId, , , showtimes, booking, , partnerId, partnerName, price] = args as [
                 string, string, string, number, number, string, string, string | null, string | null,
                 string | null, string | null, number, string, number, string, string | null, string | null, string,
@@ -77,43 +83,11 @@ class MockIngestDB {
               return { meta: { changes: 1 } };
             }
             if (sql.includes('UPDATE posts')) {
-              // bind: type,lat,lng,description,mediaKey,thumbKey,extMedia,extThumb,
-              // sponsored,category,linkUrl,createdAt,externalId,status,soldOut,eventDate,
-              // showtimes,booking,tags,partnerId,partnerName,price,sourceUrl,postId
-              const postId = String(args[args.length - 1]);
-              const p = [...db.posts.values()].find((x) => x.id === postId);
-              if (!p) return { meta: { changes: 0 } };
-              const [, lat, lng, description, mediaKey, thumbKey, extMedia, extThumb] = args as
-                [string, number, number, string, string | null, string | null, string | null, string | null];
-              p.lat = lat; p.lng = lng; p.description = description;
-              // media_key is COALESCE(new, existing) — never cleared.
-              if (mediaKey !== null) p.media_key = mediaKey;
-              if (thumbKey !== null) p.thumb_key = thumbKey;
-              p.external_media_url = extMedia; p.external_thumb_url = extThumb;
-              p.link_url = args[10] as string | null;
-              p.status = args[13] as string;
-              p.showtimes = args[16] as string | null;
-              p.showtime_booking = args[17] as string | null;
-              p.price_pln = args[21] as number | null;
-              return { meta: { changes: 1 } };
+              return db.applyPostUpdate(args);
             }
             if (sql.includes('INSERT INTO grid_cells')) return { meta: { changes: 1 } };
             if (sql.includes('UPDATE seed_raw SET')) {
-              const id = String(args[args.length - 1]);
-              // Upsert-track: the real row exists (reconcile wrote it); create the
-              // tracker lazily so status transitions stay assertable.
-              if (!db.raws.has(id)) db.raws.set(id, { status: 'winner', post_id: null, reason: null, attempts: 0 });
-              const r = db.raws.get(id)!;
-              if (sql.includes("status='ingesting'")) {
-                // Atomic claim: only 'winner' rows move; a lost claim is changes=0.
-                if (sql.includes("AND status='winner'") && r.status !== 'winner') return { meta: { changes: 0 } };
-                r.status = 'ingesting';
-                r.attempts += 1;
-              }
-              if (sql.includes("status='duplicate'")) { r.status = 'duplicate'; r.reason = String(args[0]); }
-              if (sql.includes("status='done'")) { r.status = 'done'; r.post_id = String(args[0]); }
-              if (sql.includes("status='error'")) { r.status = 'error'; r.reason = String(args[0]); }
-              return { meta: { changes: 1 } };
+              return db.applySeedRawUpdate(sql, args);
             }
             throw new Error(`unexpected run(): ${sql.slice(0, 80)}`);
           },
@@ -122,11 +96,79 @@ class MockIngestDB {
     };
   }
 
-  async batch(_stmts: unknown[]): Promise<unknown[]> {
-    return [];
+  private lookupVenueFirst(id: string): { lat: number | null; lng: number | null } | null {
+    if (this.failVenueIds.has(id)) throw new Error(`venue lookup failed for ${id}`);
+    const v = this.venues.get(id);
+    return v ? { lat: v.lat, lng: v.lng } : null;
   }
 
-  // Track seed_raw rows so status transitions are assertable.
+  private applyPostUpdate(args: (string | number | null | boolean)[]): { meta: { changes: number } } {
+    const postId = String(args[args.length - 1]);
+    const p = [...this.posts.values()].find((x) => x.id === postId);
+    if (!p) return { meta: { changes: 0 } };
+    const [, lat, lng, description, mediaKey, thumbKey, extMedia, extThumb] = args as
+      [string, number, number, string, string | null, string | null, string | null, string | null];
+    p.lat = lat;
+    p.lng = lng;
+    p.description = description;
+    p.media_key = mediaKey ?? p.media_key;
+    p.thumb_key = thumbKey ?? p.thumb_key;
+    p.external_media_url = extMedia;
+    p.external_thumb_url = extThumb;
+    p.link_url = args[10] as string | null;
+    p.status = args[13] as string;
+    p.showtimes = args[16] as string | null;
+    p.showtime_booking = args[17] as string | null;
+    p.price_pln = args[21] as number | null;
+    return { meta: { changes: 1 } };
+  }
+
+  private applySeedRawUpdate(sql: string, args: (string | number | null | boolean)[]): { meta: { changes: number } } {
+    const id = String(args[args.length - 1]);
+    if (!this.raws.has(id)) this.raws.set(id, { status: 'winner', post_id: null, reason: null, attempts: 0 });
+    const r = this.raws.get(id)!;
+    if (sql.includes("AND status='winner'") && r.status !== 'winner') return { meta: { changes: 0 } };
+    if (sql.includes("status='ingesting'")) {
+      r.status = 'ingesting';
+      r.attempts += 1;
+      return { meta: { changes: 1 } };
+    }
+    if (sql.includes("status='duplicate'")) {
+      r.status = 'duplicate';
+      r.reason = String(args[0]);
+      return { meta: { changes: 1 } };
+    }
+    if (sql.includes("status='done'")) {
+      r.status = 'done';
+      r.post_id = String(args[0]);
+      return { meta: { changes: 1 } };
+    }
+    if (sql.includes("status='error'")) {
+      r.status = 'error';
+      r.reason = String(args[0]);
+      this.applyErrorAttempts(sql, r);
+      return { meta: { changes: 1 } };
+    }
+    return { meta: { changes: 1 } };
+  }
+
+  private applyErrorAttempts(sql: string, r: { attempts: number }): void {
+    if (sql.includes('attempts=attempts+1')) {
+      r.attempts += 1;
+      return;
+    }
+    const fixed = /attempts=(\d+)/.exec(sql);
+    if (fixed) r.attempts = Number(fixed[1]);
+  }
+
+  async batch(stmts: Array<{ run: () => Promise<unknown> }>): Promise<unknown[]> {
+    this.batchSizes.push(stmts.length);
+    if (this.failBatch) throw new Error('D1 batch conflict');
+    const out: unknown[] = [];
+    for (const s of stmts) out.push(await s.run());
+    return out;
+  }
+
   trackRaw(id: string) {
     if (!this.raws.has(id)) this.raws.set(id, { status: 'winner', post_id: null, reason: null, attempts: 0 });
   }
@@ -278,4 +320,155 @@ test('ingest: existing post reuses media, updates in place', async () => {
   assert.equal(post.media_key, 'posts/oldpost/media.webp');
   assert.ok(post.description.includes('Scena Relax'), 'content refreshed');
   assert.equal(post.showtimes, '["16:00","19:00"]');
+});
+
+function hotlinkProvider(id: string, resolveLink?: SeedProvider['resolveLink']): SeedProvider {
+  return {
+    id,
+    transport: 'fetch',
+    fetchCandidates: async () => [],
+    fetchBytes: async () => WEBP,
+    scopes: ['pl'],
+    fetchScope: async () => [],
+    resolveLink,
+  } as unknown as SeedProvider;
+}
+
+test('ingestWinnerBatch: fast-path runs resolveLink for going/ebilet and batches D1 writes', async () => {
+  const db = new MockIngestDB();
+  db.venues.set('scenarelax', { lat: 52.23, lng: 21.01 });
+  let resolveCalls = 0;
+  const going = hotlinkProvider('going', async (_ctx, cand) => {
+    resolveCalls += 1;
+    return cand.affiliateLink || cand.link;
+  });
+  const ebilet = hotlinkProvider('ebilet', async () => {
+    throw new Error('resolveLink failed');
+  });
+
+  const rows = [
+    row({
+      id: 'raw-g1',
+      provider: 'going',
+      external_id: 'going-1-20260908',
+      link_url: 'https://goingapp.pl/evt/1',
+      affiliate_link: 'https://clk.tradedoubler.com/going-1',
+    }),
+    row({
+      id: 'raw-e1',
+      provider: 'ebilet',
+      external_id: 'ebilet-1-20260908',
+      link_url: 'https://www.ebilet.pl/evt/1',
+      affiliate_link: 'https://clk.tradedoubler.com/ebilet-1',
+    }),
+  ];
+  const session = new VenueSession(db as unknown as D1Database);
+  const res = await ingestWinnerBatch(envOf(db, []), [going, ebilet], 'u1', DAY, rows, [], session);
+
+  assert.deepEqual(res, { ingested: 2, processed: 2 });
+  assert.equal(resolveCalls, 1);
+  assert.deepEqual(db.batchSizes, [4]);
+  assert.equal(db.posts.get('going-1-20260908')?.link_url, 'https://clk.tradedoubler.com/going-1');
+  assert.equal(db.posts.get('ebilet-1-20260908')?.link_url, 'https://www.ebilet.pl/evt/1');
+  assert.equal(db.raws.get('raw-g1')?.status, 'done');
+  assert.equal(db.raws.get('raw-g1')?.attempts, 0);
+});
+
+test('ingestWinnerBatch: per-row prep error increments attempts without aborting siblings', async () => {
+  const db = new MockIngestDB();
+  db.venues.set('scenarelax', { lat: 52.23, lng: 21.01 });
+  db.failVenueIds.add('brokenvenue');
+  const ebilet = hotlinkProvider('ebilet', async (_ctx, cand) => cand.affiliateLink || cand.link);
+
+  const rows = [
+    row({ id: 'raw1', external_id: 'ebilet-1-20260908', canonical_venue_id: 'scenarelax' }),
+    row({ id: 'raw2', external_id: 'ebilet-2-20260908', canonical_venue_id: 'brokenvenue' }),
+    row({ id: 'raw3', external_id: 'ebilet-3-20260908', canonical_venue_id: 'scenarelax' }),
+  ];
+  const session = new VenueSession(db as unknown as D1Database);
+  const res = await ingestWinnerBatch(envOf(db, []), [ebilet], 'u1', DAY, rows, [], session);
+
+  assert.deepEqual(res, { ingested: 2, processed: 3 });
+  assert.equal(db.raws.get('raw1')?.status, 'done');
+  assert.equal(db.raws.get('raw3')?.status, 'done');
+  assert.equal(db.raws.get('raw2')?.status, 'error');
+  assert.equal(db.raws.get('raw2')?.attempts, 1);
+  assert.ok(db.raws.get('raw2')?.reason?.includes('brokenvenue'));
+});
+
+test('ingestWinnerBatch: unknown provider marks terminal attempts so sweepStuckRaw never reopens', async () => {
+  const db = new MockIngestDB();
+  const rows = [row({ id: 'raw-u', provider: 'retired-source', external_id: 'retired-1-20260908' })];
+  const session = new VenueSession(db as unknown as D1Database);
+  const res = await ingestWinnerBatch(envOf(db, []), [], 'u1', DAY, rows, [], session);
+
+  assert.deepEqual(res, { ingested: 0, processed: 1 });
+  assert.equal(db.raws.get('raw-u')?.status, 'error');
+  assert.equal(db.raws.get('raw-u')?.attempts, 5);
+});
+
+test('ingestWinnerBatch: skipped rows are not counted as ingested in fast or slow paths', async () => {
+  const db = new MockIngestDB();
+  db.venues.set('scenarelax', { lat: 52.23, lng: 21.01 });
+  db.raws.set('fast-claimed', { status: 'ingesting', post_id: null, reason: null, attempts: 1 });
+  db.raws.set('slow-claimed', { status: 'ingesting', post_id: null, reason: null, attempts: 1 });
+
+  const ebilet = hotlinkProvider('ebilet');
+  const nonHotlink = hotlinkProvider('custom-r2');
+  const rows = [
+    row({ id: 'fast-ok', provider: 'ebilet', external_id: 'ebilet-ok-20260908' }),
+    row({ id: 'fast-claimed', provider: 'ebilet', external_id: 'ebilet-claimed-20260908' }),
+    row({ id: 'slow-claimed', provider: 'custom-r2', external_id: 'custom-claimed-20260908' }),
+  ];
+  const session = new VenueSession(db as unknown as D1Database);
+  const res = await ingestWinnerBatch(envOf(db, []), [ebilet, nonHotlink], 'u1', DAY, rows, [], session);
+
+  assert.deepEqual(res, { ingested: 1, processed: 3 });
+  assert.equal(db.raws.get('fast-ok')?.status, 'done');
+  assert.equal(db.raws.get('fast-claimed')?.status, 'ingesting');
+  assert.equal(db.raws.get('slow-claimed')?.status, 'ingesting');
+});
+
+test('ingestWinnerBatch: batch failure falls back row-by-row without double-counting skipped rows', async () => {
+  const db = new MockIngestDB();
+  db.venues.set('scenarelax', { lat: 52.23, lng: 21.01 });
+  db.failBatch = true;
+  db.raws.set('raw-claimed', { status: 'ingesting', post_id: null, reason: null, attempts: 1 });
+
+  const ebilet = hotlinkProvider('ebilet', async (_ctx, cand) => cand.affiliateLink || cand.link);
+  const rows = [
+    row({
+      id: 'raw-ok',
+      external_id: 'ebilet-ok-20260908',
+      affiliate_link: 'https://clk.tradedoubler.com/fallback',
+    }),
+    row({ id: 'raw-claimed', external_id: 'ebilet-claimed-20260908' }),
+  ];
+  const session = new VenueSession(db as unknown as D1Database);
+  const res = await ingestWinnerBatch(envOf(db, []), [ebilet], 'u1', DAY, rows, [], session);
+
+  assert.deepEqual(res, { ingested: 1, processed: 2 });
+  assert.equal(db.posts.get('ebilet-ok-20260908')?.link_url, 'https://clk.tradedoubler.com/fallback');
+  assert.equal(db.raws.get('raw-ok')?.status, 'done');
+  assert.equal(db.raws.get('raw-claimed')?.status, 'ingesting');
+});
+
+test('ingestWinnerBatch: flushes hotlink chunks incrementally every 25 rows', async () => {
+  const db = new MockIngestDB();
+  db.venues.set('scenarelax', { lat: 52.23, lng: 21.01 });
+  let batchesBeforeRow26 = -1;
+  const ebilet = hotlinkProvider('ebilet', async (_ctx, cand) => {
+    if (cand.externalId === 'ebilet-25-20260908') batchesBeforeRow26 = db.batchSizes.length;
+    return cand.link;
+  });
+
+  const rows = Array.from({ length: 26 }, (_, i) =>
+    row({ id: `raw-${i}`, external_id: `ebilet-${i}-20260908` }),
+  );
+  const session = new VenueSession(db as unknown as D1Database);
+  const res = await ingestWinnerBatch(envOf(db, []), [ebilet], 'u1', DAY, rows, [], session);
+
+  assert.deepEqual(res, { ingested: 26, processed: 26 });
+  assert.equal(batchesBeforeRow26, 1);
+  assert.deepEqual(db.batchSizes, [50, 2]);
 });

@@ -52,6 +52,11 @@ class FakeFinalizeDB {
       },
     };
   }
+  async batch(stmts: Array<{ run: () => Promise<unknown> }>): Promise<unknown[]> {
+    const out: unknown[] = [];
+    for (const s of stmts) out.push(await s.run());
+    return out;
+  }
 }
 
 test('finalize: ingests in chunks, re-enqueues while winners remain, stops at 0', async () => {

@@ -6,7 +6,7 @@
 //                     cached back into the store.
 //   3. fallback     — the caller-provided point (city-center / bbox middle).
 //                     ALWAYS the last resort, identical for all providers.
-import { resolveVenueGeo, upsertVenue } from '../venues/venueStore';
+import { resolveVenueGeo, upsertVenue, type VenueSession } from '../venues/venueStore';
 import { diacriticFold } from './match';
 import { CITIES } from '../../admin/cities';
 
@@ -26,8 +26,8 @@ export interface ResolveGeoOptions {
   name: string;
   address?: string;
   city?: string;
-  /** D1 venues store (Worker path). Prefer over `store` when present. */
   db?: D1Database;
+  venueSession?: VenueSession;
   /** Injected cache (local/VPS runner path). */
   store?: GeoStore;
   /** City-center / bbox middle — returned when cache + Nominatim both miss. */
@@ -123,21 +123,22 @@ export async function resolveGeo(opts: ResolveGeoOptions): Promise<GeoPoint | nu
   // Nothing to resolve — straight to the fallback (never hit the store/geocoder).
   if (!name && !opts.address) return opts.fallback ? fallbackPoint(opts.fallback) : null;
 
-  // 1. Cache.
   if (opts.db) {
-    const hit = await resolveVenueGeo(opts.db, name || opts.address!, opts.city);
+    const hit = await resolveVenueGeo(opts.db, name || opts.address!, opts.city, opts.venueSession);
     if (hit) return { lat: hit.lat, lng: hit.lng, address: '' };
   } else if (opts.store) {
     const hit = await opts.store.get(name || opts.address!, opts.city);
     if (hit) return hit;
   }
 
-  // 2. Nominatim (candidates, each paced at 1 req/s; cache the first hit).
   for (const q of geoQueryCandidates(name, opts.address || '', opts.city || '')) {
     const geo = await nominatim(q);
     if (geo) {
-      if (opts.db && name) await upsertVenue(opts.db, { name, lat: geo.lat, lng: geo.lng, city: opts.city || null, provider: opts.provider });
-      else if (opts.store) await opts.store.set(name || opts.address!, opts.city || null, geo);
+      if (opts.db && name) {
+        await upsertVenue(opts.db, { name, lat: geo.lat, lng: geo.lng, city: opts.city || null, provider: opts.provider }, opts.venueSession);
+      } else if (opts.store) {
+        await opts.store.set(name || opts.address!, opts.city || null, geo);
+      }
       return geo;
     }
   }

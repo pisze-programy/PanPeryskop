@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { dice, venueSimilarity, matchVenueGeo, VENUE_MATCH_THRESHOLD } from '../src/seed/venues/venueMatch';
-import { upsertVenue, resolveVenueGeo, venueKey } from '../src/seed/venues/venueStore';
+import { upsertVenue, resolveVenueGeo, venueKey, VenueSession } from '../src/seed/venues/venueStore';
 
 test('venueMatch: trigram matches Kinoteatr variants, avoids false positives', () => {
   assert.ok(venueSimilarity('Kino Teatr Apollo', 'Kinoteatr Apollo') > 0.8);
@@ -283,4 +283,95 @@ test('venueStore: the identical name may refine the pin (and only the identical 
   await upsertVenue(db, { name: 'sala koncertowa fryderyk', lat: 52.2505, lng: 21.0105, city: 'warszawa', provider: 'kupbilecik', ref: '7' });
   const row = db._venues.find((r) => r.name === 'Sala Koncertowa Fryderyk')!;
   assert.ok(Math.abs(row.lat - 52.2505) < 1e-9, `same name refines, got ${row.lat}`);
+});
+
+test('VenueSession: loads city pool once across multiple venues and skips unchanged updates', async () => {
+  const { VenueSession } = await import('../src/seed/venues/venueStore');
+  let citySelects = 0;
+  let updates = 0;
+  const store: MockVenue[] = [
+    {
+      id: 'klubtama', name: 'Klub Tama', aliases: '[]', lat: 52.4064, lng: 16.9252,
+      city: 'poznan', sources: '{"going":"1"}', hit_count: 1, first_seen: 1, last_seen: 1, created_at: 1,
+    },
+  ];
+  const db = {
+    prepare(sql: string) {
+      return {
+        bind(...args: unknown[]) {
+          return {
+            async all() {
+              if (sql.includes('WHERE city = ?')) {
+                citySelects += 1;
+                return { results: store.filter((r) => r.city === args[0]) };
+              }
+              if (sql.includes('WHERE city IS NULL')) {
+                return { results: store.filter((r) => r.city === null) };
+              }
+              return { results: [...store] };
+            },
+            async run() {
+              if (sql.startsWith('UPDATE venues')) updates += 1;
+              if (sql.startsWith('INSERT INTO venues')) {
+                store.push({
+                  id: String(args[0]), name: String(args[1]), aliases: '[]',
+                  lat: Number(args[2]), lng: Number(args[3]), city: args[4] as string | null,
+                  sources: String(args[5]), hit_count: 1, first_seen: 1, last_seen: 1, created_at: 1,
+                });
+              }
+              return { meta: { changes: 1 } };
+            },
+          };
+        },
+      };
+    },
+  } as unknown as D1Database;
+
+  const session = new VenueSession(db);
+  await upsertVenue(db, { name: 'Klub Tama', lat: 52.4064, lng: 16.9252, city: 'Poznań', provider: 'going', ref: '1' }, session);
+  await upsertVenue(db, { name: 'Klub 2progi', lat: 52.41, lng: 16.92, city: 'Poznań', provider: 'going', ref: '2' }, session);
+  await upsertVenue(db, { name: 'Klub 2progi', lat: 52.41, lng: 16.92, city: 'Poznań', provider: 'going', ref: '2' }, session);
+
+  assert.equal(citySelects, 1);
+  assert.equal(updates, 0);
+});
+
+test('VenueSession: rememberVenue removes stale citylessPool entry when venue gains a city', async () => {
+  const db = mockDb();
+  await upsertVenue(db, { name: 'Klub Niebo', lat: 52.2415, lng: 21.0196, city: null, provider: 'ebilet' });
+
+  const session = new VenueSession(db);
+  const initialCityless = await session.loadCitylessPool();
+  assert.equal(initialCityless.some((r) => r.id === 'klubniebo'), true);
+  await session.cityPool('warszawa');
+
+  await upsertVenue(
+    db,
+    { name: 'Klub Niebo', lat: 52.2415, lng: 21.0196, city: 'Warszawa', provider: 'going', ref: '1' },
+    session,
+  );
+
+  const afterCityless = await session.loadCitylessPool();
+  assert.equal(afterCityless.some((r) => r.id === 'klubniebo'), false);
+  const warszawaRows = await session.cityPool('warszawa');
+  assert.equal(warszawaRows.some((r) => r.id === 'klubniebo' && r.city === 'warszawa'), true);
+  assert.equal(await resolveVenueGeo(db, 'Klub Niebo', 'krakow', session), null);
+});
+
+test('venueStore: whitespace-only and punctuation-only city normalizes to null', async () => {
+  const db = mockDb();
+  await upsertVenue(db, { name: 'Klub Pusty', lat: 52.25, lng: 21.01, city: '   ', provider: 'going' });
+  await upsertVenue(db, { name: 'Klub Kreska', lat: 52.26, lng: 21.02, city: '---', provider: 'going' });
+
+  const emptyRow = db._venues.find((r) => r.id === 'klubpusty');
+  const punctRow = db._venues.find((r) => r.id === 'klubkreska');
+  assert.equal(emptyRow?.city, null);
+  assert.equal(punctRow?.city, null);
+
+  const direct = await resolveVenueGeo(db, 'Klub Pusty', '   ');
+  assert.deepEqual(direct, { lat: 52.25, lng: 21.01, id: 'klubpusty' });
+
+  const session = new VenueSession(db);
+  const viaSession = await resolveVenueGeo(db, 'Klub Kreska', '---', session);
+  assert.deepEqual(viaSession, { lat: 52.26, lng: 21.02, id: 'klubkreska' });
 });

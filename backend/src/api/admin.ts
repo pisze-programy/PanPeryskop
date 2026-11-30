@@ -5,6 +5,7 @@ import { todayWarsaw, addDaysWarsaw } from '../seed/core/dates';
 import { CANONICAL_TAG_SET } from '../seed/core/tags';
 import { claimUnit, completeUnit, countOpenUnitsForDay, failUnit, unitDayStatus, unitWindowDays } from '../seed/pipeline/queue/units';
 import { writeRawRows } from '../seed/pipeline/queue/raw';
+import { VenueSession } from '../seed/venues/venueStore';
 import { warsawDateOf } from '../seed/core/dates';
 import { SeedCandidate } from '../seed/core/types';
 import { parseCandidate, isProviderId } from '../seed/core/candidate';
@@ -401,9 +402,44 @@ adminRoutes.post('/seed/units/claim', async (c) => {
   return c.json({ unit });
 });
 
-// Stage fetched candidates for a claimed unit into seed_raw (the VPS has no D1
-// binding). Candidates are grouped by their Warsaw event day; the batch is capped
-// at the D1 statement cap. Only the claim owner (token) may write.
+// Matches the VPS consumer RAW_BATCH chunk size.
+export const RAW_HTTP_BATCH_CAP = 300;
+
+function addToDayGroup(groups: Map<string, SeedCandidate[]>, day: string, cand: SeedCandidate): void {
+  const arr = groups.get(day);
+  if (arr) {
+    arr.push(cand);
+    return;
+  }
+  groups.set(day, [cand]);
+}
+
+function classifyParsedCandidate(
+  r: ReturnType<typeof parseCandidate>,
+  unitDay: string,
+  allowed: Set<string>,
+  groups: Map<string, SeedCandidate[]>,
+): number {
+  if (!r.ok) return 0;
+  const day = r.cand.startMs > 0 ? warsawDateOf(r.cand.startMs) : unitDay;
+  if (!allowed.has(day)) return 1;
+  addToDayGroup(groups, day, r.cand);
+  return 0;
+}
+
+function groupCandidatesByDay(
+  parsed: ReturnType<typeof parseCandidate>[],
+  unitDay: string,
+  allowed: Set<string>,
+): { groups: Map<string, SeedCandidate[]>; outOfWindow: number } {
+  const groups = new Map<string, SeedCandidate[]>();
+  let outOfWindow = 0;
+  for (const r of parsed) {
+    outOfWindow += classifyParsedCandidate(r, unitDay, allowed, groups);
+  }
+  return { groups, outOfWindow };
+}
+
 adminRoutes.post('/seed/units/:id/raw', async (c) => {
   if (!unitAuth(c)) return c.json({ error: 'Forbidden' }, 403);
   const unitId = c.req.param('id');
@@ -411,7 +447,9 @@ adminRoutes.post('/seed/units/:id/raw', async (c) => {
     .catch(() => ({} as { token?: unknown; candidates?: unknown }));
   if (typeof body.token !== 'string' || !body.token) return c.json({ error: 'token required' }, 400);
   if (!Array.isArray(body.candidates)) return c.json({ error: 'candidates[] required' }, 400);
-  if (body.candidates.length > CONFIG.queue.d1BatchCap) return c.json({ error: `too many candidates (max ${CONFIG.queue.d1BatchCap})` }, 400);
+  if (body.candidates.length > RAW_HTTP_BATCH_CAP) {
+    return c.json({ error: `too many candidates (max ${RAW_HTTP_BATCH_CAP})` }, 400);
+  }
 
   const unit = await c.env.DB
     .prepare('SELECT id, day, kind, batch_id, provider, status, claimed_by FROM seed_units WHERE id=?')
@@ -420,32 +458,23 @@ adminRoutes.post('/seed/units/:id/raw', async (c) => {
   if (!unit) return c.json({ error: 'unit not found' }, 404);
   if (unit.status !== 'claimed' || unit.claimed_by !== body.token) return c.json({ error: 'unit not claimed by this token' }, 409);
 
-  // Validate each candidate; a malformed hit is rejected with a reason (returned),
-  // never silently dropped. Missing title/image/link/date is NOT a reject — it is
-  // carried as a pending reason and the post is created PENDING.
   const source = unit.provider;
   if (!isProviderId(source)) return c.json({ error: `unknown provider ${source}` }, 400);
   const needsImage = SEED_PROVIDERS.find((p) => p.id === source)?.needsImage !== false;
   const parsed = body.candidates.map((v, i) => parseCandidate(v, source, i, needsImage));
   const rejected = parsed.flatMap((r) => (r.ok ? [] : [r.reason]));
 
-  // Keep only the unit's window days (window providers return extra days). A
-  // candidate with no date is filed under the unit's day as PENDING.
   const allowed = new Set(unitWindowDays({ day: unit.day, kind: unit.kind === 'window' ? 'window' : 'day' }));
-  const groups = new Map<string, SeedCandidate[]>();
-  let outOfWindow = 0;
-  for (const r of parsed) {
-    if (!r.ok) continue;
-    const cand = r.cand;
-    const day = cand.startMs > 0 ? warsawDateOf(cand.startMs) : unit.day;
-    if (!allowed.has(day)) { outOfWindow += 1; continue; }
-    const arr = groups.get(day);
-    if (arr) arr.push(cand);
-    else groups.set(day, [cand]);
-  }
+  const { groups, outOfWindow } = groupCandidatesByDay(parsed, unit.day, allowed);
+  const venueSession = new VenueSession(c.env.DB);
   let rowsWritten = 0;
   for (const [day, candidates] of groups) {
-    rowsWritten += await writeRawRows(c.env.DB, { day, batchId: unit.batch_id, unitId, provider: unit.provider, candidates }, CONFIG.queue.d1BatchCap);
+    rowsWritten += await writeRawRows(
+      c.env.DB,
+      { day, batchId: unit.batch_id, unitId, provider: unit.provider, candidates },
+      CONFIG.queue.d1BatchCap,
+      venueSession,
+    );
   }
   if (rejected.length) console.warn(`seed unit ${unitId}: rejected ${rejected.length} candidate(s): ${rejected.slice(0, 5).join('; ')}${rejected.length > 5 ? ' …' : ''}`);
   if (outOfWindow) console.warn(`seed unit ${unitId}: dropped ${outOfWindow} out-of-window candidate(s)`);

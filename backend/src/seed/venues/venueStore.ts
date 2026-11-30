@@ -1,7 +1,3 @@
-// Persistent venue geo store shared by all seed providers. Each provider upserts
-// locations it discovers (kupbilecik venue pages, going) and resolves venue geo
-// by fuzzy name matching (venueMatch.ts). Aliases track the
-// different spellings providers use for the same place.
 import { venueSimilarity, flat } from './venueMatch';
 
 export interface VenueRow {
@@ -22,182 +18,400 @@ export interface VenueInput {
   lng: number;
   city?: string | null;
   provider?: string;
-  ref?: string;         // provider-specific reference (e.g. kupbilecik obiekt id)
+  ref?: string;
 }
 
 const MATCH_THRESHOLD = 0.55;
+const COORD_EPSILON = 1e-5;
 
-// venue_key for a name: flattened lowercase alphanumeric.
 export function venueKey(name: string): string {
   return flat(name);
 }
 
-/** Write a venue by its explicit id, ignoring the fuzzy pool. A pinned venue
- *  must keep its fixed position, never matched or overwritten by another row. */
+function normalizeCity(city: string | null | undefined): string | null {
+  return venueKey(city || '') || null;
+}
+
+export interface ResolvedVenueEntry {
+  id: string | null;
+  hasGeo: boolean;
+}
+
+export class VenueSession {
+  private cityPools = new Map<string, VenueRow[]>();
+  private citylessPool: VenueRow[] | null = null;
+  private allPool: VenueRow[] | null = null;
+  private geoById = new Map<string, { lat: number; lng: number } | null>();
+  private canonicalStubs = new Map<string, string>();
+  private pinnedIds = new Set<string>();
+  readonly resolvedCache = new Map<string, ResolvedVenueEntry>();
+
+  constructor(private db: D1Database) {}
+
+  hasPinned(id: string): boolean {
+    return this.pinnedIds.has(id);
+  }
+
+  markPinned(id: string): void {
+    this.pinnedIds.add(id);
+  }
+
+  getCanonicalStub(cacheKey: string): string | undefined {
+    return this.canonicalStubs.get(cacheKey);
+  }
+
+  setCanonicalStub(cacheKey: string, id: string): void {
+    this.canonicalStubs.set(cacheKey, id);
+  }
+
+  async cityPool(cityNorm: string): Promise<VenueRow[]> {
+    const hit = this.cityPools.get(cityNorm);
+    if (hit) return hit;
+    const { results } = await this.db
+      .prepare('SELECT * FROM venues WHERE city = ? AND lat IS NOT NULL AND lng IS NOT NULL')
+      .bind(cityNorm)
+      .all<VenueRow>();
+    const rows = results || [];
+    this.cityPools.set(cityNorm, rows);
+    this.indexGeoRows(rows);
+    return rows;
+  }
+
+  async loadCitylessPool(): Promise<VenueRow[]> {
+    if (this.citylessPool !== null) return this.citylessPool;
+    const { results } = await this.db
+      .prepare('SELECT * FROM venues WHERE city IS NULL AND lat IS NOT NULL AND lng IS NOT NULL')
+      .bind()
+      .all<VenueRow>();
+    const rows = (results || []).filter((r) => r.city === null);
+    this.citylessPool = rows;
+    this.indexGeoRows(rows);
+    return rows;
+  }
+
+  async loadAllPool(): Promise<VenueRow[]> {
+    if (this.allPool !== null) return this.allPool;
+    const { results } = await this.db
+      .prepare('SELECT * FROM venues WHERE lat IS NOT NULL AND lng IS NOT NULL')
+      .bind()
+      .all<VenueRow>();
+    const rows = results || [];
+    this.allPool = rows;
+    this.indexGeoRows(rows);
+    return rows;
+  }
+
+  async upsertPool(cityNorm: string | null): Promise<VenueRow[]> {
+    if (!cityNorm) return this.loadAllPool();
+    const [cityRows, citylessRows] = await Promise.all([this.cityPool(cityNorm), this.loadCitylessPool()]);
+    return [...cityRows, ...citylessRows];
+  }
+
+  async resolvePool(cityNorm: string | null): Promise<VenueRow[]> {
+    if (!cityNorm) return this.loadAllPool();
+    return this.cityPool(cityNorm);
+  }
+
+  async lookupGeoById(id: string): Promise<{ lat: number; lng: number } | null> {
+    if (this.geoById.has(id)) return this.geoById.get(id) ?? null;
+    const hit = await this.db
+      .prepare('SELECT lat, lng FROM venues WHERE id = ?')
+      .bind(id)
+      .first<{ lat: number | null; lng: number | null }>();
+    const coords = typeof hit?.lat === 'number' && typeof hit?.lng === 'number'
+      ? { lat: hit.lat, lng: hit.lng }
+      : null;
+    this.geoById.set(id, coords);
+    return coords;
+  }
+
+  rememberVenue(row: VenueRow): void {
+    this.geoById.set(row.id, { lat: row.lat, lng: row.lng });
+    this.syncCityPools(row);
+    if (this.allPool !== null) upsertInPool(this.allPool, row);
+  }
+
+  private syncCityPools(row: VenueRow): void {
+    if (row.city) {
+      this.rememberCityRow(row.city, row);
+      return;
+    }
+    if (this.citylessPool !== null) upsertInPool(this.citylessPool, row);
+  }
+
+  private rememberCityRow(city: string, row: VenueRow): void {
+    const pool = this.cityPools.get(city);
+    if (pool) upsertInPool(pool, row);
+    if (this.citylessPool !== null) removeFromPool(this.citylessPool, row.id);
+  }
+
+  private indexGeoRow(r: VenueRow): void {
+    if (typeof r.lat !== 'number' || typeof r.lng !== 'number') return;
+    this.geoById.set(r.id, { lat: r.lat, lng: r.lng });
+  }
+
+  private indexGeoRows(rows: VenueRow[]): void {
+    for (const r of rows) this.indexGeoRow(r);
+  }
+}
+
+function upsertInPool(pool: VenueRow[], row: VenueRow): void {
+  const idx = pool.findIndex((existing) => existing.id === row.id);
+  if (idx >= 0) {
+    pool[idx] = row;
+    return;
+  }
+  pool.push(row);
+}
+
+function removeFromPool(pool: VenueRow[], id: string): void {
+  const idx = pool.findIndex((existing) => existing.id === id);
+  if (idx >= 0) pool.splice(idx, 1);
+}
+
 export async function pinVenue(
   db: D1Database,
   v: { id: string; name: string; lat: number; lng: number; city: string | null },
+  session?: VenueSession,
 ): Promise<void> {
+  if (session?.hasPinned(v.id)) return;
   const now = Date.now();
-  await db.prepare(
-    `INSERT INTO venues (id, name, aliases, lat, lng, city, sources, hit_count, first_seen, last_seen, created_at)
-     VALUES (?, ?, '[]', ?, ?, ?, '{}', 1, ?, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET name=excluded.name, lat=excluded.lat, lng=excluded.lng,
-       city=excluded.city, last_seen=excluded.last_seen, hit_count=hit_count+1`,
-  ).bind(v.id, v.name, v.lat, v.lng, venueKey(v.city || '') || null, now, now, now).run();
+  const cityNorm = normalizeCity(v.city);
+  await db
+    .prepare(
+      `INSERT INTO venues (id, name, aliases, lat, lng, city, sources, hit_count, first_seen, last_seen, created_at)
+       VALUES (?, ?, '[]', ?, ?, ?, '{}', 1, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET name=excluded.name, lat=excluded.lat, lng=excluded.lng,
+         city=excluded.city, last_seen=excluded.last_seen, hit_count=hit_count+1`,
+    )
+    .bind(v.id, v.name, v.lat, v.lng, cityNorm, now, now, now)
+    .run();
+  if (!session) return;
+  session.markPinned(v.id);
+  session.rememberVenue({
+    id: v.id, name: v.name, aliases: '[]', lat: v.lat, lng: v.lng,
+    city: cityNorm, sources: '{}', hit_count: 1, last_seen: now,
+  });
 }
 
-// Upsert a venue by fuzzy-matching against existing rows. Returns the venue id
-// (existing match or newly created). Adds provider alias/ref + refreshes geo.
-export async function upsertVenue(db: D1Database, v: VenueInput): Promise<string | null> {
+function bestRowScore(name: string, row: VenueRow): number {
+  let best = 0;
+  const names = [row.name, ...safeJSON<string[]>(row.aliases, [])];
+  for (const n of names) {
+    best = Math.max(best, venueSimilarity(name, n));
+  }
+  return best;
+}
+
+function matchesCity(row: VenueRow, cityNorm: string | null): boolean {
+  const rowCity = normalizeCity(row.city);
+  return !cityNorm || !rowCity || rowCity === cityNorm;
+}
+
+function pickHigherScore(
+  current: { row: VenueRow | null; score: number },
+  candidate: VenueRow,
+  name: string,
+): { row: VenueRow | null; score: number } {
+  const score = bestRowScore(name, candidate);
+  if (score <= current.score) return current;
+  return { row: candidate, score };
+}
+
+function findBestCandidate(name: string, rows: VenueRow[], cityNorm: string | null): VenueRow | null {
+  const eligible = rows.filter((r) => matchesCity(r, cityNorm));
+  const exactId = venueKey(name);
+  const exact = eligible.find((r) => r.id === exactId);
+  if (exact) return exact;
+  return bestVenueMatch(name, eligible);
+}
+
+function mergeMatchedVenue(best: VenueRow, v: VenueInput, now: number): { changed: boolean; next: VenueRow } {
+  const aliases = safeJSON<string[]>(best.aliases, []);
+  const sameName = flat(v.name) === flat(best.name);
+  const nextLat = sameName ? v.lat : best.lat;
+  const nextLng = sameName ? v.lng : best.lng;
+  const coordsChanged = Math.abs(nextLat - best.lat) > COORD_EPSILON || Math.abs(nextLng - best.lng) > COORD_EPSILON;
+  const needsAlias = !sameName && !aliases.some((a) => flat(a) === flat(v.name));
+  if (needsAlias) aliases.push(v.name);
+
+  const prevSources = safeJSON<Record<string, string>>(best.sources, {});
+  const sourceAdded = Boolean(v.provider && v.ref && prevSources[v.provider] !== v.ref);
+  const nextSources = sourceAdded ? { ...prevSources, [v.provider!]: v.ref! } : prevSources;
+
+  const prevCity = normalizeCity(best.city);
+  const nextCity = prevCity ?? normalizeCity(v.city);
+  const cityChanged = nextCity !== prevCity;
+
+  const changed = coordsChanged || needsAlias || sourceAdded || cityChanged;
+  return {
+    changed,
+    next: {
+      ...best,
+      lat: nextLat,
+      lng: nextLng,
+      aliases: JSON.stringify(aliases),
+      sources: JSON.stringify(nextSources),
+      city: nextCity,
+      hit_count: best.hit_count + 1,
+      last_seen: now,
+    },
+  };
+}
+
+async function updateMatchedVenue(
+  db: D1Database,
+  best: VenueRow,
+  v: VenueInput,
+  now: number,
+  session?: VenueSession,
+): Promise<string> {
+  const { changed, next } = mergeMatchedVenue(best, v, now);
+  if (!changed) return best.id;
+  await db
+    .prepare('UPDATE venues SET lat=?, lng=?, aliases=?, sources=?, city=?, hit_count=hit_count+1, last_seen=? WHERE id=?')
+    .bind(next.lat, next.lng, next.aliases, next.sources, next.city, now, best.id)
+    .run();
+  session?.rememberVenue(next);
+  return best.id;
+}
+
+export async function upsertVenue(db: D1Database, v: VenueInput, session?: VenueSession): Promise<string | null> {
   if (!v.name || typeof v.lat !== 'number' || typeof v.lng !== 'number') return null;
   const now = Date.now();
-  const rows = await loadUpsertPool(db, v.city);
+  const cityNorm = normalizeCity(v.city);
+  const rows = session ? await session.upsertPool(cityNorm) : await loadUpsertPool(db, cityNorm);
+  const best = findBestCandidate(v.name, rows, cityNorm);
+  if (best) return updateMatchedVenue(db, best, v, now, session);
 
-  let best: VenueRow | null = null;
-  let bestScore = 0;
-  const cityNorm = v.city ? venueKey(v.city) : null;
-  for (const r of rows) {
-    // Match only within the same city — "Tama" in Warszawa is a different venue
-    // than "Tama" in Poznań. Rows without a city are still candidates (provider
-    // didn't know the city), but a same-city match is preferred.
-    if (cityNorm && r.city && venueKey(r.city) !== cityNorm) continue;
-    const names = [r.name, ...safeJSON<string[]>(r.aliases, [])];
-    for (const n of names) {
-      const s = venueSimilarity(v.name, n);
-      if (s > bestScore) { bestScore = s; best = r; }
-    }
-  }
-
-  if (best && bestScore >= MATCH_THRESHOLD) {
-    // Same venue only when the name is the SAME. A different name adds its alias
-    // and keeps the coordinates: a fuzzy match must never move an existing pin
-    // (a bare "Poznań" alias dragged Multikino Stary Browar to Cytadela).
-    const aliases = safeJSON<string[]>(best.aliases, []);
-    const canonical = flat(best.name);
-    const sameName = flat(v.name) === canonical;
-    if (!sameName && !aliases.some((a) => flat(a) === flat(v.name))) {
-      aliases.push(v.name);
-    }
-    const sources = { ...safeJSON<Record<string, string>>(best.sources, {}), ...(v.provider && v.ref ? { [v.provider]: v.ref } : {}) };
-    const city = venueKey(best.city || v.city || '') || null;
-    await db.prepare(
-      `UPDATE venues SET lat=?, lng=?, aliases=?, sources=?, city=?, hit_count=hit_count+1, last_seen=? WHERE id=?`
-    ).bind(sameName ? v.lat : best.lat, sameName ? v.lng : best.lng, JSON.stringify(aliases), JSON.stringify(sources), city, now, best.id).run();
-    return best.id;
-  }
-
-  // New venue.
   const id = venueKey(v.name);
-  const sources = v.provider && v.ref ? { [v.provider]: v.ref } : {};
-  await db.prepare(
-    `INSERT INTO venues (id, name, aliases, lat, lng, city, sources, hit_count, first_seen, last_seen, created_at)
-     VALUES (?, ?, '[]', ?, ?, ?, ?, 1, ?, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET lat=excluded.lat, lng=excluded.lng, city=excluded.city, last_seen=excluded.last_seen, hit_count=hit_count+1`
-    ).bind(id, v.name, v.lat, v.lng, venueKey(v.city || '') || null, JSON.stringify(sources), now, now, now).run();
+  const sources = JSON.stringify(v.provider && v.ref ? { [v.provider]: v.ref } : {});
+  await db
+    .prepare(
+      `INSERT INTO venues (id, name, aliases, lat, lng, city, sources, hit_count, first_seen, last_seen, created_at)
+       VALUES (?, ?, '[]', ?, ?, ?, ?, 1, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET lat=excluded.lat, lng=excluded.lng, city=excluded.city, last_seen=excluded.last_seen, hit_count=hit_count+1`,
+    )
+    .bind(id, v.name, v.lat, v.lng, cityNorm, sources, now, now, now)
+    .run();
+  session?.rememberVenue({
+    id, name: v.name, aliases: '[]', lat: v.lat, lng: v.lng,
+    city: cityNorm, sources, hit_count: 1, last_seen: now,
+  });
   return id;
 }
 
-// Resolve geo for a venue name by fuzzy match, scoped to the SAME city only
-// ("Tama" in Warszawa is not "Tama" in Poznań). City-less rows are NEVER matched
-// when a city is known — a generic name like "Amfiteatr" must not resolve to a
-// same-named venue in a different city. EXCEPTION: a city-less row whose flattened
-// name matches the candidate EXACTLY (venueKey equality) is unambiguous
-// (e.g. "Katedra Marii Magdaleny"), so it resolves despite the missing city —
-// otherwise a geo'd venue with an unknown city silently drops every candidate.
-// Returns {lat, lng, id} or null.
-// NOTE: rows without coordinates (stubs stamped by the Phase-1 sink, see
-// ensureCanonicalVenue) are excluded everywhere here — geo resolution must never
-// return null coordinates.
+async function resolveExactCityless(db: D1Database, name: string, session?: VenueSession): Promise<VenueRow | null> {
+  const key = venueKey(name);
+  if (session) {
+    const pool = await session.loadCitylessPool();
+    const hit = pool.find((r) => r.id === key);
+    return hit ? bestVenueMatch(name, [hit]) : null;
+  }
+  const cityless = await db
+    .prepare('SELECT * FROM venues WHERE city IS NULL AND id = ? AND lat IS NOT NULL AND lng IS NOT NULL')
+    .bind(key)
+    .first<VenueRow>();
+  return cityless ? bestVenueMatch(name, [cityless]) : null;
+}
+
 export async function resolveVenueGeo(
-  db: D1Database, name: string, city?: string | null
+  db: D1Database,
+  name: string,
+  city?: string | null,
+  session?: VenueSession,
 ): Promise<{ lat: number; lng: number; id: string } | null> {
   if (!name) return null;
-  const rows = await loadVenuePool(db, city);
+  const cityNorm = normalizeCity(city);
+  const rows = session ? await session.resolvePool(cityNorm) : await loadVenuePool(db, cityNorm);
   let match = bestVenueMatch(name, rows);
-  if (!match && city) {
-    const cityless = await db.prepare('SELECT * FROM venues WHERE city IS NULL AND id = ? AND lat IS NOT NULL AND lng IS NOT NULL')
-      .bind(venueKey(name)).first<VenueRow>();
-    if (cityless) match = bestVenueMatch(name, [cityless]);
+  if (!match && cityNorm) {
+    match = await resolveExactCityless(db, name, session);
   }
   if (!match) return null;
-  await db.prepare('UPDATE venues SET hit_count=hit_count+1, last_seen=? WHERE id=?').bind(Date.now(), match.id).run();
   return { lat: match.lat, lng: match.lng, id: match.id };
 }
 
-// Load the candidate venue rows. With a known city ONLY exact same-city rows are
-// candidates — city-less rows are ambiguous ("Amfiteatr" could be any city's).
-// An upsert that carries its own coordinates loosens this (see loadUpsertPool):
-// a row without a city must not hide the venue it names, because the name and the
-// coordinates together decide the match. Coordinate-less stubs stay excluded.
-async function loadVenuePool(db: D1Database, city?: string | null): Promise<VenueRow[]> {
-  if (city) {
-    const { results } = await db.prepare('SELECT * FROM venues WHERE city = ? AND lat IS NOT NULL AND lng IS NOT NULL')
-      .bind(venueKey(city)).all<VenueRow>();
+async function loadVenuePool(db: D1Database, cityNorm: string | null): Promise<VenueRow[]> {
+  if (cityNorm) {
+    const { results } = await db
+      .prepare('SELECT * FROM venues WHERE city = ? AND lat IS NOT NULL AND lng IS NOT NULL')
+      .bind(cityNorm)
+      .all<VenueRow>();
     return results || [];
   }
-  const { results } = await db.prepare('SELECT * FROM venues WHERE lat IS NOT NULL AND lng IS NOT NULL').all<VenueRow>();
+  const { results } = await db
+    .prepare('SELECT * FROM venues WHERE lat IS NOT NULL AND lng IS NOT NULL')
+    .all<VenueRow>();
   return results || [];
 }
 
-/** The upsert pool: same-city rows plus city-less rows. A provider that did not
- *  know the city must not hide its venue from one that does — "NIEBO" and
- *  "Klub Niebo" are one club, though only one of the two rows carries a city. */
-async function loadUpsertPool(db: D1Database, city?: string | null): Promise<VenueRow[]> {
-  if (!city) return loadVenuePool(db, null);
-  const { results } = await db.prepare(
-    'SELECT * FROM venues WHERE (city = ? OR city IS NULL) AND lat IS NOT NULL AND lng IS NOT NULL'
-  ).bind(venueKey(city)).all<VenueRow>();
+async function loadUpsertPool(db: D1Database, cityNorm: string | null): Promise<VenueRow[]> {
+  if (!cityNorm) return loadVenuePool(db, null);
+  const { results } = await db
+    .prepare('SELECT * FROM venues WHERE (city = ? OR city IS NULL) AND lat IS NOT NULL AND lng IS NOT NULL')
+    .bind(cityNorm)
+    .all<VenueRow>();
   return results || [];
 }
 
-// Best fuzzy match for a name across the given rows (name + aliases).
 function bestVenueMatch(name: string, rows: VenueRow[]): VenueRow | null {
-  let best: VenueRow | null = null;
-  let bestScore = 0;
+  let best: { row: VenueRow | null; score: number } = { row: null, score: 0 };
   for (const r of rows) {
-    const names = [r.name, ...safeJSON<string[]>(r.aliases, [])];
-    for (const n of names) {
-      const s = venueSimilarity(name, n);
-      if (s > bestScore) { bestScore = s; best = r; }
-    }
+    best = pickHigherScore(best, r, name);
   }
-  return best && bestScore >= MATCH_THRESHOLD ? best : null;
+  return best.row && best.score >= MATCH_THRESHOLD ? best.row : null;
 }
 
-// All venues (optionally filtered by city) for in-memory fuzzy matching (matchVenueGeo).
-// Coordinate-less stubs (see ensureCanonicalVenue) are excluded — callers use this
-// for geo, and geo must never be null.
 export async function listVenues(db: D1Database, city?: string | null): Promise<{ name: string; geo: { lat: number; lng: number }; city: string | null }[]> {
-  const { results } = city
-    ? await db.prepare('SELECT name, lat, lng, city FROM venues WHERE city = ? AND lat IS NOT NULL AND lng IS NOT NULL').bind(venueKey(city)).all<{ name: string; lat: number; lng: number; city: string | null }>()
+  const cityNorm = normalizeCity(city);
+  const { results } = cityNorm
+    ? await db.prepare('SELECT name, lat, lng, city FROM venues WHERE city = ? AND lat IS NOT NULL AND lng IS NOT NULL').bind(cityNorm).all<{ name: string; lat: number; lng: number; city: string | null }>()
     : await db.prepare('SELECT name, lat, lng, city FROM venues WHERE lat IS NOT NULL AND lng IS NOT NULL').all<{ name: string; lat: number; lng: number; city: string | null }>();
   return (results || []).map((r) => ({ name: r.name, geo: { lat: r.lat, lng: r.lng }, city: r.city }));
 }
 
-/** Stamp a canonical venue id for a (name, city) pair, creating a coordinate-less
- *  stub row when unknown. Deterministic on purpose: exact venueKey match (plus city
- *  compatibility) or a city-suffixed key — NO fuzzy merging here, so two different
- *  places can never collapse into one id. A later geo'd visit fills coordinates via
- *  the existing upsertVenue path. Returns null only when there is no name at all. */
-export async function ensureCanonicalVenue(db: D1Database, name: string, city?: string | null): Promise<string | null> {
+export async function ensureCanonicalVenue(
+  db: D1Database,
+  name: string,
+  city?: string | null,
+  session?: VenueSession,
+): Promise<string | null> {
   const clean = (name || '').trim();
   if (!clean) return null;
-  const now = Date.now();
   const key = venueKey(clean);
-  const cityNorm = venueKey(city || '') || null;
-  const existing = await db.prepare('SELECT id, city FROM venues WHERE id = ?').bind(key)
+  const cityNorm = normalizeCity(city);
+  const stubKey = `${key}|${cityNorm ?? ''}`;
+  const cached = session?.getCanonicalStub(stubKey);
+  if (cached) return cached;
+
+  const existing = await db
+    .prepare('SELECT id, city FROM venues WHERE id = ?')
+    .bind(key)
     .first<{ id: string; city: string | null }>();
-  if (existing && (!existing.city || !cityNorm || existing.city === cityNorm)) return existing.id;
+  if (existing && (!existing.city || !cityNorm || existing.city === cityNorm)) {
+    session?.setCanonicalStub(stubKey, existing.id);
+    return existing.id;
+  }
+
+  const now = Date.now();
   const id = existing ? `${key}@${cityNorm}` : key;
-  await db.prepare(
-    `INSERT OR IGNORE INTO venues (id, name, aliases, lat, lng, city, sources, hit_count, first_seen, last_seen, created_at)
-     VALUES (?, ?, '[]', NULL, NULL, ?, '{}', 0, ?, ?, ?)`
-  ).bind(id, clean, cityNorm, now, now, now).run();
+  await db
+    .prepare(
+      `INSERT OR IGNORE INTO venues (id, name, aliases, lat, lng, city, sources, hit_count, first_seen, last_seen, created_at)
+       VALUES (?, ?, '[]', NULL, NULL, ?, '{}', 0, ?, ?, ?)`,
+    )
+    .bind(id, clean, cityNorm, now, now, now)
+    .run();
+  session?.setCanonicalStub(stubKey, id);
   return id;
 }
 
 function safeJSON<T>(s: string | null | undefined, fallback: T): T {
   if (!s) return fallback;
-  try { return JSON.parse(s) as T; } catch { return fallback; }
+  try {
+    return JSON.parse(s) as T;
+  } catch {
+    return fallback;
+  }
 }

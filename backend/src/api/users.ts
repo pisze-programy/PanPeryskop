@@ -61,9 +61,9 @@ export async function deleteUserAccount(
   const deviceId = user.device_id;
 
   const { results: posts } = await db
-    .prepare('SELECT id, media_key, thumb_key, grid_cell_id FROM posts WHERE user_id = ?')
+    .prepare('SELECT id, media_key, thumb_key FROM posts WHERE user_id = ?')
     .bind(userId)
-    .all<{ id: string; media_key: string | null; thumb_key: string | null; grid_cell_id: string | null }>();
+    .all<{ id: string; media_key: string | null; thumb_key: string | null }>();
 
   // Engagement + auxiliary rows (child tables first).
   await db.prepare('DELETE FROM likes WHERE user_id = ?').bind(userId).run();
@@ -80,12 +80,6 @@ export async function deleteUserAccount(
   await db.prepare('DELETE FROM views WHERE post_id IN (SELECT id FROM posts WHERE user_id = ?)').bind(userId).run();
   await db.prepare('DELETE FROM shares WHERE post_id IN (SELECT id FROM posts WHERE user_id = ?)').bind(userId).run();
 
-  // Grid heat down, then posts.
-  for (const post of posts) {
-    if (post.grid_cell_id) {
-      await db.prepare('UPDATE grid_cells SET heat = MAX(0, heat - 1) WHERE id = ?').bind(post.grid_cell_id).run();
-    }
-  }
   await db.prepare('DELETE FROM posts WHERE user_id = ?').bind(userId).run();
 
   // R2 media (best-effort).

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { writeRawRows } from '../src/seed/pipeline/queue/raw';
-import { resolveVenueGeo } from '../src/seed/venues/venueStore';
+import { resolveVenueGeo, VenueSession } from '../src/seed/venues/venueStore';
 import type { SeedCandidate } from '../src/seed/core/types';
 
 interface VenueRow {
@@ -244,4 +244,84 @@ test('sink: a later geo visit heals a stub left by a geo-less candidate', async 
     db.raw.get('2026-09-08|ebilet|ebilet-2-20260908')!.canonical_venue_id,
     'scenarelax',
   );
+});
+
+test('sink: cinema candidates stage directly as winner unless cancelled', async () => {
+  const db = new MockRawDB() as unknown as D1Database & MockRawDB;
+  db.raw.clear();
+  const basePrepare = db.prepare.bind(db);
+  (db as unknown as { prepare: (sql: string) => unknown }).prepare = (sql: string) => {
+    const inner = basePrepare(sql);
+    if (!sql.includes('INSERT INTO seed_raw')) return inner;
+    return {
+      bind(...args: (string | number | null)[]) {
+        const res = inner.bind(...args);
+        return {
+          ...res,
+          async run() {
+            const out = await res.run();
+            const key = `${args[1]}|${args[4]}|${args[5]}`;
+            const row = db.raw.get(key);
+            if (row) row.status = String(args[29]);
+            return out;
+          },
+        };
+      },
+    };
+  };
+
+  await writeRawRows(
+    db,
+    {
+      day: '2026-09-08',
+      batchId: 'b1',
+      unitId: 'u1',
+      provider: 'helios',
+      candidates: [
+        cand({ source: 'helios', externalId: 'helios-1-20260908', title: 'Diuna 2', lat: 52.4, lng: 16.9 }),
+        cand({ source: 'helios', externalId: 'helios-2-20260908', title: 'ODWOŁANY pokaz', lat: 52.4, lng: 16.9 }),
+      ],
+    },
+    90,
+  );
+
+  assert.equal(db.raw.get('2026-09-08|helios|helios-1-20260908')?.status, 'winner');
+  assert.equal(db.raw.get('2026-09-08|helios|helios-2-20260908')?.status, 'raw');
+});
+
+test('sink: shared VenueSession heals a stub when a geo candidate follows a geo-less one', async () => {
+  const db = new MockRawDB() as unknown as D1Database & MockRawDB;
+  const session = new VenueSession(db);
+
+  await writeRawRows(db, { ...INPUT, day: '2026-09-08', candidates: [cand()] }, 90, session);
+  assert.equal(db.venues.get('scenarelax')?.lat, null);
+  assert.deepEqual(session.resolvedCache.get('scenarelax|warszawa'), { id: 'scenarelax', hasGeo: false });
+
+  await writeRawRows(
+    db,
+    { ...INPUT, day: '2026-09-09', candidates: [cand({ externalId: 'ebilet-2-20260909', lat: 52.23, lng: 21.01 })] },
+    90,
+    session,
+  );
+  assert.equal(db.venues.get('scenarelax')?.lat, 52.23);
+  assert.equal(db.venues.get('scenarelax')?.lng, 21.01);
+  assert.deepEqual(session.resolvedCache.get('scenarelax|warszawa'), { id: 'scenarelax', hasGeo: true });
+});
+
+test('sink: same-batch geo candidate heals an earlier geo-less stub', async () => {
+  const db = new MockRawDB() as unknown as D1Database & MockRawDB;
+  await writeRawRows(
+    db,
+    {
+      ...INPUT,
+      candidates: [
+        cand({ externalId: 'ebilet-1-20260908', lat: null, lng: null }),
+        cand({ externalId: 'ebilet-2-20260908', lat: 52.23, lng: 21.01 }),
+      ],
+    },
+    90,
+  );
+  assert.equal(db.venues.get('scenarelax')?.lat, 52.23);
+  assert.equal(db.venues.get('scenarelax')?.lng, 21.01);
+  assert.equal(db.venues.size, 1);
 });

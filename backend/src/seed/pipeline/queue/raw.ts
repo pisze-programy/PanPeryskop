@@ -1,18 +1,11 @@
-// Phase-1 sink: normalized provider candidates → seed_raw rows.
-// One row per (day, provider, external_id); re-runs upsert by that key so a
-// re-seed refreshes content instead of duplicating it. The row id stays stable
-// across re-runs (it is never part of the UPDATE SET) so later phases can gate
-// on it. Venue aliasing happens here: every row gets a canonical_venue_id,
-// creating a coordinate-less stub when the venue is unknown (geo is filled
-// later when a geo'd provider visits the row — see venueStore.ts).
-// Shadow mode: nothing calls this in production yet (steps 6-7 will).
 import { nanoid } from 'nanoid';
-import { SeedCandidate } from '../../core/types';
-import { linkKey, titleTokens } from '../../core/match';
+import { ProviderId, SeedCandidate } from '../../core/types';
+import { isCinemaSource, linkKey, titleTokens } from '../../core/match';
+import { isCancelled } from '../../core/filters';
 import { showtimesJson, showtimeBookingJson, tagsJson } from '../../core/eventFormat';
 import { presentUrl } from '../../../core/media';
 import { toWarsawIso } from '../../core/dates';
-import { ensureCanonicalVenue, pinVenue, upsertVenue, venueKey } from '../../venues/venueStore';
+import { ensureCanonicalVenue, pinVenue, upsertVenue, venueKey, VenueSession } from '../../venues/venueStore';
 import { pinnedVenue } from '../../venues/pinned';
 import { now } from './state';
 
@@ -30,30 +23,21 @@ async function contentHash(s: string): Promise<string> {
 }
 
 function startMin(startMs: number): number {
-  // 00:00 is the explicit "unknown hour" marker (UNKNOWN_TIME in core/constants):
-  // an event with a known day but no time is accepted and shown all-day.
-  const hm = toWarsawIso(startMs).slice(11, 16); // "HH:MM"
+  const hm = toWarsawIso(startMs).slice(11, 16);
   const [h, m] = hm.split(':').map(Number);
   return h * 60 + m;
 }
 
-/** Stable hash input: rotating URL query params (going Cloudinary `?_a=`) and
- *  array order must NOT change the hash, or every re-seed would look "changed"
- *  and reset terminal rows. */
 function stripQuery(u: string | null | undefined): string {
   if (!u) return '';
   return u.split('#')[0].split('?')[0];
 }
 
-// Round to ~1 m so tiny geocoder jitter never counts as a content change.
 function roundCoord(v: number | null): number | null {
   return v === null ? null : Math.round(v * 1e5) / 1e5;
 }
 
 export function normHashInput(c: SeedCandidate): string {
-  // Explicit absent→null/[] normalization ONLY (never a substituted value):
-  // undefined is not JSON-serializable, so it must collapse to null/[] for a
-  // stable hash. null and 0 stay DISTINCT.
   const partner = c.partnerId === undefined ? null : c.partnerId;
   const times = c.times === undefined ? [] : c.times;
   const bookings = c.showtimeBooking === undefined ? [] : c.showtimeBooking;
@@ -79,39 +63,75 @@ export function normHashInput(c: SeedCandidate): string {
   });
 }
 
-/** Write (upsert) normalized rows. Returns the number of rows written. */
-export async function writeRawRows(db: D1Database, input: RawWriteInput, chunkSize: number): Promise<number> {
+function initialRawStatus(provider: string, title: string): 'raw' | 'winner' {
+  // Cinema sources never merge across providers; skip the raw->winner reconcile pass unless cancelled.
+  if (isCinemaSource(provider as ProviderId) && !isCancelled(title)) return 'winner';
+  return 'raw';
+}
+
+async function upsertOrStubVenue(
+  db: D1Database,
+  provider: string,
+  c: SeedCandidate,
+  session: VenueSession,
+  hasCoords: boolean,
+): Promise<{ id: string | null; hasGeo: boolean }> {
+  if (!hasCoords) {
+    const id = await ensureCanonicalVenue(db, c.venue, c.city, session);
+    return { id, hasGeo: false };
+  }
+  const city = c.city === '' ? null : c.city;
+  const upserted = await upsertVenue(
+    db,
+    { name: c.venue, lat: c.lat as number, lng: c.lng as number, city, provider, ref: c.geoRef ?? undefined },
+    session,
+  );
+  if (upserted !== null) return { id: upserted, hasGeo: true };
+  const stubId = await ensureCanonicalVenue(db, c.venue, c.city, session);
+  return { id: stubId, hasGeo: false };
+}
+
+async function resolveCandidateVenue(
+  db: D1Database,
+  provider: string,
+  c: SeedCandidate,
+  session: VenueSession,
+): Promise<string | null> {
+  if (c.venueId !== undefined && c.venueId !== '') return c.venueId;
+  const pinned = pinnedVenue(c.venue, c.city);
+  if (pinned) {
+    await pinVenue(db, pinned, session);
+    return pinned.id;
+  }
+  const key = `${venueKey(c.venue)}|${venueKey(c.city)}`;
+  const hasCoords = typeof c.lat === 'number' && typeof c.lng === 'number';
+  const cached = session.resolvedCache.get(key);
+  if (cached && (!hasCoords || cached.hasGeo)) return cached.id;
+  const resolved = await upsertOrStubVenue(db, provider, c, session, hasCoords);
+  session.resolvedCache.set(key, resolved);
+  return resolved.id;
+}
+
+function countBatchChanges(res: D1Result<unknown>[]): number {
+  let total = 0;
+  for (const r of res) total += Number(r.meta?.changes ?? 0);
+  return total;
+}
+
+export async function writeRawRows(
+  db: D1Database,
+  input: RawWriteInput,
+  chunkSize: number,
+  session?: VenueSession,
+): Promise<number> {
   const t = now();
+  const venueSession = session ?? new VenueSession(db);
   const stmts: D1PreparedStatement[] = [];
 
-  // Resolve each distinct venue ONCE per payload (cinema scopes share one venue,
-  // so this turns N lookups into 1).
-  const venueCache = new Map<string, string | null>();
-  const resolveVenue = async (c: SeedCandidate): Promise<string | null> => {
-    if (c.venueId !== undefined && c.venueId !== '') return c.venueId;
-    const pinned = pinnedVenue(c.venue, c.city);
-    if (pinned) {
-      await pinVenue(db, pinned);
-      return pinned.id;
-    }
-    const key = `${venueKey(c.venue)}|${venueKey(c.city)}`;
-    if (venueCache.has(key)) return venueCache.get(key)!;
-    const lat = typeof c.lat === 'number' ? c.lat : null;
-    const lng = typeof c.lng === 'number' ? c.lng : null;
-    const city = c.city === '' ? null : c.city;
-    // Places WITH coordinates go through the shared upsert first (cheap fuzzy
-    // reuse + geo cache); places WITHOUT get a stub id (geo resolved later).
-    const id = lat !== null && lng !== null
-      ? (await upsertVenue(db, { name: c.venue, lat, lng, city, provider: input.provider, ref: c.geoRef === null || c.geoRef === undefined ? undefined : c.geoRef })
-        ?? await ensureCanonicalVenue(db, c.venue, c.city))
-      : await ensureCanonicalVenue(db, c.venue, c.city);
-    venueCache.set(key, id);
-    return id;
-  };
-
   for (const c of input.candidates) {
-    const canonicalVenue = await resolveVenue(c);
+    const canonicalVenue = await resolveCandidateVenue(db, input.provider, c, venueSession);
     const hash = await contentHash(normHashInput(c));
+    const status = initialRawStatus(input.provider, c.title);
     stmts.push(
       db.prepare(
         `INSERT INTO seed_raw
@@ -119,8 +139,9 @@ export async function writeRawRows(db: D1Database, input: RawWriteInput, chunkSi
            canonical_venue_id, lat, lng, start_min, showtimes, showtime_booking, tags, price_pln, media_url, thumb_url,
            link_url, booking_key, affiliate_link, partner_id, partner_name, is_sold_out, content_hash,
            pending_reason, meta, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'raw', ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(day, provider, external_id) DO UPDATE SET
+           batch_id=excluded.batch_id, unit_id=excluded.unit_id,
            title=excluded.title, title_tokens=excluded.title_tokens, raw_venue=excluded.raw_venue,
            city=excluded.city, canonical_venue_id=excluded.canonical_venue_id, lat=excluded.lat, lng=excluded.lng,
            start_min=excluded.start_min,
@@ -131,7 +152,7 @@ export async function writeRawRows(db: D1Database, input: RawWriteInput, chunkSi
            meta=excluded.meta,
            is_sold_out=excluded.is_sold_out, content_hash=excluded.content_hash,
            pending_reason=excluded.pending_reason,
-           status=CASE WHEN seed_raw.content_hash <> excluded.content_hash THEN 'raw' ELSE seed_raw.status END,
+           status=CASE WHEN seed_raw.content_hash <> excluded.content_hash THEN excluded.status ELSE seed_raw.status END,
            reason=CASE WHEN seed_raw.content_hash <> excluded.content_hash THEN NULL ELSE seed_raw.reason END,
            updated_at=excluded.updated_at
          WHERE excluded.content_hash <> seed_raw.content_hash`,
@@ -153,14 +174,16 @@ export async function writeRawRows(db: D1Database, input: RawWriteInput, chunkSi
         c.isSoldOut ? 1 : 0, hash,
         c.pendingReason === undefined || c.pendingReason === null ? null : c.pendingReason,
         c.meta === undefined ? null : c.meta,
+        status,
         t, t,
       ),
     );
   }
-  let n = 0;
+
+  let written = 0;
   for (let i = 0; i < stmts.length; i += chunkSize) {
     const res = await db.batch(stmts.slice(i, i + chunkSize));
-    for (const r of res) n += r.meta.changes;
+    written += countBatchChanges(res);
   }
-  return n;
+  return written;
 }

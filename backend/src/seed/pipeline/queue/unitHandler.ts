@@ -8,6 +8,7 @@ import { SeedContext, SeedCandidate } from '../../core/types';
 import { warsawMidnightMs, warsawDateOf, eventCreatedAtMs, eventDayEndMs, addDaysWarsaw } from '../../core/dates';
 import { ClaimedUnit, claimUnit, completeUnit, countOpenUnitsForDay, failUnit, unitWindowDays } from './units';
 import { writeRawRows } from './raw';
+import { VenueSession } from '../../venues/venueStore';
 import { parseCandidate } from '../../core/candidate';
 
 // Bound the work per invocation (CF CPU). If more remain, one extra wake-up is
@@ -74,9 +75,15 @@ async function runUnit(env: Env, unit: ClaimedUnit): Promise<void> {
     console.log(`unit ${unit.provider}/${unit.slice}: rejected=${rejected} outOfWindow=${outOfWindow}`);
   }
 
+  const venueSession = new VenueSession(env.DB);
   let rowsWritten = 0;
   for (const [eventDay, cands] of byDay) {
-    rowsWritten += await writeRawRows(env.DB, { day: eventDay, batchId: unit.batch_id, unitId: unit.id, provider: unit.provider, candidates: cands }, CONFIG.queue.d1BatchCap);
+    rowsWritten += await writeRawRows(
+      env.DB,
+      { day: eventDay, batchId: unit.batch_id, unitId: unit.id, provider: unit.provider, candidates: cands },
+      CONFIG.queue.d1BatchCap,
+      venueSession,
+    );
   }
 
   const ok = await completeUnit(env.DB, unit.id, unit.token, rowsWritten);

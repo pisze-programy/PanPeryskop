@@ -21,7 +21,8 @@ import { priorityOf } from './providers/registry';
 import { now, getOrCreateSeedUser } from './pipeline/queue/state';
 import { countOpenUnitsForDay, MAX_UNIT_ATTEMPTS } from './pipeline/queue/units';
 import { isCancelled } from './core/filters';
-import { ingestWinnerRow, RawWinnerRow } from './pipeline/queue/ingest';
+import { ingestWinnerBatch, RawWinnerRow } from './pipeline/queue/ingest';
+import { VenueSession } from './venues/venueStore';
 import { loadBlacklistRules } from './core/blacklist';
 import { SEED_PROVIDERS } from './providers';
 import { addDaysWarsaw, warsawDateOf } from './core/dates';
@@ -429,29 +430,13 @@ export async function ingestWinnersForDay(env: Env, day: string, limit = 200): P
   if (rows.length === 0) return { ingested: 0, processed: 0, remaining: 0 };
   const user = await getOrCreateSeedUser(env.DB);
   const blacklistRules = await loadBlacklistRules(env.DB as D1Database).catch(() => []);
-  let n = 0;
-  let processed = 0;
-  for (const row of rows) {
-    const provider = SEED_PROVIDERS.find((p) => p.id === row.provider);
-    if (!provider) {
-      await env.DB.prepare(`UPDATE seed_raw SET status='error', reason=?, updated_at=? WHERE id=?`)
-        .bind(`unknown provider ${row.provider}`, now(), row.id).run();
-      processed += 1;
-      continue;
-    }
-    try {
-      await ingestWinnerRow(env, provider, user.id, day, row, blacklistRules);
-      n += 1;
-    } catch (e) {
-      console.error(`ingest ${row.provider}/${row.external_id} failed: ${(e as Error).message}`);
-    }
-    processed += 1;
-  }
+  const venueSession = new VenueSession(env.DB);
+  const { ingested, processed } = await ingestWinnerBatch(env, SEED_PROVIDERS, user.id, day, rows, blacklistRules, venueSession);
   const rem = await env.DB
     .prepare(`SELECT COUNT(*) AS n FROM seed_raw WHERE day=? AND status='winner'`)
     .bind(day)
     .first<{ n: number }>();
-  return { ingested: n, processed, remaining: rem?.n ?? 0 };
+  return { ingested, processed, remaining: rem?.n ?? 0 };
 }
 
 /** Reconcile `day` once every fetch unit that can write to it is terminal AND

@@ -5,6 +5,90 @@ import { warsawDateOf } from '../seed/core/dates';
 
 export const postsRoutes = new Hono<{ Bindings: Env }>();
 
+export interface SavePostInput {
+  userId: string;
+  postId: string;
+  type: string;
+  lat: number;
+  lng: number;
+  description: string;
+  mediaKey: string | null;
+  thumbKey: string | null;
+  createdAt: number;
+  isSponsored: boolean;
+  linkUrl: string | null;
+  externalId: string | null;
+  isUpdate: boolean;
+  isSoldOut?: boolean;
+  showtimes?: string | null;
+  showtimeBooking?: string | null;
+  tags?: string | null;
+  status?: string;
+  partnerId?: string | null;
+  partnerName?: string | null;
+  price?: number | null;
+  sourceUrl?: string | null;
+  externalMediaUrl?: string | null;
+  externalThumbUrl?: string | null;
+  meta?: string | null;
+}
+
+export function prepareSavePostStmt(db: D1Database, input: SavePostInput): D1PreparedStatement {
+  const sponsored = input.isSponsored ? 1 : 0;
+  const soldOut = input.isSoldOut ? 1 : 0;
+  const category = CATEGORY_EVENTS;
+  const eventDate = warsawDateOf(input.createdAt);
+  const status = input.status ?? STATUS_APPROVED;
+  const showtimes = input.showtimes ?? null;
+  const showtimeBooking = input.showtimeBooking ?? null;
+  const tags = input.tags ?? null;
+  const partnerId = input.partnerId ?? null;
+  const partnerName = input.partnerName ?? null;
+  const price = input.price ?? null;
+  const sourceUrl = input.sourceUrl ?? null;
+  const externalMediaUrl = input.externalMediaUrl ?? null;
+  const externalThumbUrl = input.externalThumbUrl ?? null;
+  const meta = input.meta ?? null;
+
+  if (input.isUpdate) {
+    return db
+      .prepare(
+        `UPDATE posts
+         SET type = ?, lat = CASE WHEN geo_locked = 1 THEN lat ELSE ? END,
+             lng = CASE WHEN geo_locked = 1 THEN lng ELSE ? END,
+             description = CASE WHEN geo_locked = 1 OR time_locked = 1 THEN description ELSE ? END,
+             media_key = COALESCE(?, media_key), thumb_key = COALESCE(?, thumb_key),
+             external_media_url = ?, external_thumb_url = ?,
+             is_sponsored = ?, category = ?, link_url = ?, created_at = ?, external_id = ?,
+             status = CASE WHEN status = '${STATUS_REJECTED}' THEN status ELSE ? END,
+             is_sold_out = CASE WHEN sold_out_locked = 1 THEN is_sold_out ELSE ? END,
+             event_date = ?, showtimes = CASE WHEN time_locked = 1 THEN showtimes ELSE ? END,
+             showtime_booking = CASE WHEN time_locked = 1 THEN showtime_booking ELSE ? END,
+             tags = CASE WHEN tags_locked = 1 THEN tags ELSE ? END,
+             partner_id = ?, partner_name = ?, price_pln = ?, source_url = ?, meta = ?
+         WHERE id = ?`,
+      )
+      .bind(
+        input.type, input.lat, input.lng, input.description, input.mediaKey, input.thumbKey,
+        externalMediaUrl, externalThumbUrl, sponsored, category, input.linkUrl, input.createdAt,
+        input.externalId, status, soldOut, eventDate, showtimes, showtimeBooking, tags,
+        partnerId, partnerName, price, sourceUrl, meta, input.postId,
+      );
+  }
+
+  const cellId = gridCellId(input.lat, input.lng);
+  return db
+    .prepare(
+      `INSERT INTO posts (id, user_id, type, lat, lng, description, status, media_key, thumb_key, external_media_url, external_thumb_url, created_at, grid_cell_id, is_sponsored, category, link_url, source_url, external_id, is_sold_out, event_date, showtimes, showtime_booking, tags, partner_id, partner_name, price_pln, meta)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(
+      input.postId, input.userId, input.type, input.lat, input.lng, input.description, status,
+      input.mediaKey, input.thumbKey, externalMediaUrl, externalThumbUrl, input.createdAt, cellId,
+      sponsored, category, input.linkUrl, sourceUrl, input.externalId, soldOut, eventDate,
+      showtimes, showtimeBooking, tags, partnerId, partnerName, price, meta,
+    );
+}
 
 export async function doSavePost(
   env: Env,
@@ -32,50 +116,37 @@ export async function doSavePost(
   sourceUrl: string | null = null,
   externalMediaUrl: string | null = null,
   externalThumbUrl: string | null = null,
-  meta: string | null = null
+  meta: string | null = null,
 ) {
-  const db = env.DB;
-  const sponsored = isSponsored ? 1 : 0;
   const soldOut = isSoldOut ? 1 : 0;
-  const category = CATEGORY_EVENTS;
   const eventDate = warsawDateOf(createdAt);
-
-  if (isUpdate) {
-    await db
-      .prepare(
-        `UPDATE posts
-         SET type = ?, lat = CASE WHEN geo_locked = 1 THEN lat ELSE ? END,
-             lng = CASE WHEN geo_locked = 1 THEN lng ELSE ? END,
-             description = CASE WHEN geo_locked = 1 OR time_locked = 1 THEN description ELSE ? END,
-             media_key = COALESCE(?, media_key), thumb_key = COALESCE(?, thumb_key),
-             external_media_url = ?, external_thumb_url = ?,
-             is_sponsored = ?, category = ?, link_url = ?, created_at = ?, external_id = ?,
-             status = CASE WHEN status = '${STATUS_REJECTED}' THEN status ELSE ? END,
-             is_sold_out = CASE WHEN sold_out_locked = 1 THEN is_sold_out ELSE ? END,
-             event_date = ?, showtimes = CASE WHEN time_locked = 1 THEN showtimes ELSE ? END,
-             showtime_booking = CASE WHEN time_locked = 1 THEN showtime_booking ELSE ? END,
-             tags = CASE WHEN tags_locked = 1 THEN tags ELSE ? END,
-             partner_id = ?, partner_name = ?, price_pln = ?, source_url = ?, meta = ?
-         WHERE id = ?`
-      )
-      .bind(type, lat, lng, description, mediaKey, thumbKey, externalMediaUrl, externalThumbUrl, sponsored, category, linkUrl, createdAt, externalId, status, soldOut, eventDate, showtimes, showtimeBooking, tags, partnerId, partnerName, price, sourceUrl, meta, postId)
-      .run();
-  } else {
-    const cellId = gridCellId(lat, lng);
-    await db
-      .prepare(
-        `INSERT INTO posts (id, user_id, type, lat, lng, description, status, media_key, thumb_key, external_media_url, external_thumb_url, created_at, grid_cell_id, is_sponsored, category, link_url, source_url, external_id, is_sold_out, event_date, showtimes, showtime_booking, tags, partner_id, partner_name, price_pln, meta)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .bind(postId, user.id, type, lat, lng, description, status, mediaKey, thumbKey, externalMediaUrl, externalThumbUrl, createdAt, cellId, sponsored, category, linkUrl, sourceUrl, externalId, soldOut, eventDate, showtimes, showtimeBooking, tags, partnerId, partnerName, price, meta)
-      .run();
-    await db
-      .prepare(
-        'INSERT INTO grid_cells (id, lat, lng, heat) VALUES (?, ?, ?, 1) ON CONFLICT(id) DO UPDATE SET heat = heat + 1'
-      )
-      .bind(cellId, lat, lng)
-      .run();
-  }
+  await prepareSavePostStmt(env.DB, {
+    userId: user.id,
+    postId,
+    type,
+    lat,
+    lng,
+    description,
+    mediaKey,
+    thumbKey,
+    createdAt,
+    isSponsored,
+    linkUrl,
+    externalId,
+    isUpdate,
+    isSoldOut,
+    showtimes,
+    showtimeBooking,
+    tags,
+    status,
+    partnerId,
+    partnerName,
+    price,
+    sourceUrl,
+    externalMediaUrl,
+    externalThumbUrl,
+    meta,
+  }).run();
 
   return {
     id: postId,
@@ -90,7 +161,7 @@ export async function doSavePost(
     external_thumb_url: externalThumbUrl,
     created_at: createdAt,
     is_sponsored: isSponsored,
-    category,
+    category: CATEGORY_EVENTS,
     link_url: linkUrl,
     source_url: sourceUrl,
     external_id: externalId,
@@ -113,7 +184,7 @@ postsRoutes.get('/:id', async (c) => {
        FROM posts p
        JOIN users u ON p.user_id = u.id
        WHERE p.id = ? AND p.status = '${STATUS_APPROVED}'
-       AND (p.created_at >= ? OR p.category = '${CATEGORY_FOOD}')`
+       AND (p.created_at >= ? OR p.category = '${CATEGORY_FOOD}')`,
     )
     .bind(c.req.param('id'), now - TTL_MS)
     .first<PostRow & { author_name: string; author_avatar_key: string | null }>();

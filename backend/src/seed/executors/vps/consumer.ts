@@ -33,7 +33,7 @@ const ENV_FILE = join(REPO_DIR, 'admin', 'vps', '.env');
 const IDLE_FAST_MS = 10_000;
 const IDLE_SLOW_MS = 30_000;
 const IDLE_SLOW_AFTER_MS = 5 * 60_000;
-const RAW_BATCH = CONFIG.queue.d1BatchCap;
+const RAW_BATCH = 300;
 
 const SOURCES: Partial<Record<ProviderId, ScopeSource>> = {
   [goingSource.source]: goingSource,

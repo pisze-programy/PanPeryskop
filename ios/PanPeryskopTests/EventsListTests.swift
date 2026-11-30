@@ -353,6 +353,180 @@ final class EventsListTests: XCTestCase {
         XCTAssertFalse(listVM.hasMore)
     }
 
+    func testLocalLoadMoreDeduplicatesSynchronousBurst() async throws {
+        let recorder = RequestRecorder()
+        let dayZeroMs = dayRangeStartMs(offset: 0) + 36_000_000
+        let dayFiveMs = dayRangeStartMs(offset: 5) + 36_000_000
+        let pageOne = try encodeFeedPageJSON(
+            [makePostDict(id: "b1", description: "Koncert 1: 19:00, Klub", createdAtMs: dayZeroMs, tags: ["muzyka"])],
+            nextCursor: "cur-burst-2",
+            hasMore: true
+        )
+        let pageTwo = try encodeFeedPageJSON(
+            [makePostDict(id: "b2", description: "Koncert 2: 20:00, Klub", createdAtMs: dayFiveMs, tags: ["muzyka"])],
+            nextCursor: nil,
+            hasMore: false
+        )
+        let emptyMeta = Data(#"{"days":[],"total":0,"counts":[]}"#.utf8)
+        registerVerifyStub { request in
+            Self.routeBurstStub(
+                request: request,
+                recorder: recorder,
+                pageOne: pageOne,
+                pageTwo: pageTwo,
+                emptyMeta: emptyMeta
+            )
+        }
+        let vm = LocalEventsListViewModel()
+        let city = CatalogueStore.shared.defaultCity
+        vm.loadIfNeeded(city: city, tags: nil, startDayOffset: 0)
+        XCTAssertTrue(vm.isInitialLoading)
+        vm.loadIfNeeded(city: city, tags: nil, startDayOffset: 0)
+        await waitUntil { !vm.isInitialLoading && vm.hasMore }
+        XCTAssertEqual(recorder.count(for: "/stories"), 1)
+        vm.loadMore(city: city, tags: nil, startDayOffset: 0)
+        XCTAssertTrue(vm.isLoadingMore)
+        vm.loadMore(city: city, tags: nil, startDayOffset: 0)
+        vm.loadMore(city: city, tags: nil, startDayOffset: 0)
+        await waitUntil { !vm.isLoadingMore && !vm.hasMore }
+        XCTAssertEqual(recorder.count(for: "/stories"), 2)
+        XCTAssertEqual(recorder.cursors(for: "/stories"), ["cur-burst-2"])
+        XCTAssertEqual(vm.sections.count, 2)
+    }
+
+    func testLocalLoadMoreFailureLatchesUntilRetryLoadMore() async throws {
+        let recorder = RequestRecorder()
+        let failureSwitch = FailureSwitch(shouldFail: true)
+        let dayZeroMs = dayRangeStartMs(offset: 0) + 36_000_000
+        let dayEightMs = dayRangeStartMs(offset: 8) + 36_000_000
+        let pageOne = try encodeFeedPageJSON(
+            [makePostDict(id: "f1", description: "Start: 18:00, Klub", createdAtMs: dayZeroMs, tags: ["muzyka"])],
+            nextCursor: "cur-retry-2",
+            hasMore: true
+        )
+        let pageTwo = try encodeFeedPageJSON(
+            [makePostDict(id: "f2", description: "Recovered: 20:00, Klub", createdAtMs: dayEightMs, tags: ["muzyka"])],
+            nextCursor: nil,
+            hasMore: false
+        )
+        let emptyMeta = Data(#"{"days":[],"total":0,"counts":[]}"#.utf8)
+        registerVerifyStub { request in
+            Self.routeRetryLoadMoreStub(
+                request: request,
+                recorder: recorder,
+                failureSwitch: failureSwitch,
+                pageOne: pageOne,
+                pageTwo: pageTwo,
+                emptyMeta: emptyMeta
+            )
+        }
+        let vm = LocalEventsListViewModel()
+        let city = CatalogueStore.shared.defaultCity
+        vm.loadIfNeeded(city: city, tags: nil, startDayOffset: 0)
+        await waitUntil { !vm.isInitialLoading && vm.hasMore }
+        vm.loadMore(city: city, tags: nil, startDayOffset: 0)
+        XCTAssertTrue(vm.isLoadingMore)
+        await waitUntil(attempts: 120) { !vm.isLoadingMore }
+        XCTAssertTrue(vm.hasLoadMoreFailed)
+        XCTAssertTrue(vm.hasMore)
+        let cursorAttemptsBeforeBlocked = recorder.cursors(for: "/stories").count
+        vm.loadMore(city: city, tags: nil, startDayOffset: 0)
+        vm.loadMore(city: city, tags: nil, startDayOffset: 0)
+        XCTAssertFalse(vm.isLoadingMore)
+        try? await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(recorder.cursors(for: "/stories").count, cursorAttemptsBeforeBlocked)
+        failureSwitch.setShouldFail(false)
+        vm.retryLoadMore(city: city, tags: nil, startDayOffset: 0)
+        XCTAssertFalse(vm.hasLoadMoreFailed)
+        XCTAssertTrue(vm.isLoadingMore)
+        await waitUntil { !vm.isLoadingMore && !vm.hasMore }
+        XCTAssertFalse(vm.hasLoadMoreFailed)
+        XCTAssertEqual(vm.sections.count, 2)
+    }
+
+    func testEuropaLoadMoreSetsLoadingSynchronouslyAndDeduplicatesBurst() async throws {
+        clearPrefs(Self.tripsPrefsKeys)
+        let recorder = RequestRecorder()
+        let page1Events = makeSyntheticTravelEvents(prefix: "eb1", count: 12, startDayOffset: 3)
+        let page2Events = makeSyntheticTravelEvents(prefix: "eb2", count: 10, startDayOffset: 20)
+        let page3Events = makeSyntheticTravelEvents(prefix: "eb3", count: 8, startDayOffset: 180)
+        let emptyIntermediate = try encodeEventsPageJSON([], nextCursor: "cur-1", hasMore: true)
+        let batch1PartA = try encodeEventsPageJSON(page1Events, nextCursor: "cur-2", hasMore: true)
+        let batch1PartB = try encodeEventsPageJSON(page2Events, nextCursor: "cur-3", hasMore: true)
+        let batch2Tail = try encodeEventsPageJSON(page3Events, nextCursor: nil, hasMore: false)
+        registerVerifyStub { request in
+            Self.routeSparseEuropaStub(
+                request: request,
+                recorder: recorder,
+                emptyIntermediate: emptyIntermediate,
+                batch1PartA: batch1PartA,
+                batch1PartB: batch1PartB,
+                batch2Tail: batch2Tail
+            )
+        }
+        let tripsVM = TripsViewModel()
+        let listVM = EuropaEventsListViewModel()
+        await listVM.loadIfNeeded(using: tripsVM, language: "pl")
+        XCTAssertEqual(recorder.count(for: "/travel/events"), 3)
+        XCTAssertTrue(listVM.hasMore)
+        listVM.loadMoreIfNeeded(using: tripsVM, language: "pl")
+        XCTAssertTrue(listVM.isLoadingMore)
+        listVM.loadMoreIfNeeded(using: tripsVM, language: "pl")
+        listVM.loadMoreIfNeeded(using: tripsVM, language: "pl")
+        await waitUntil { !listVM.isLoadingMore && !listVM.hasMore }
+        XCTAssertEqual(recorder.count(for: "/travel/events"), 4)
+        XCTAssertEqual(recorder.cursors(for: "/travel/events").last, "cur-3")
+    }
+
+    func testLocalFutureStartOffsetPreservesFull365DayCalendarCounts() async throws {
+        let recorder = RequestRecorder()
+        let todayIso = dayIsoString(offset: 0)
+        let tomorrowIso = dayIsoString(offset: 1)
+        let futureIso = dayIsoString(offset: 200)
+        let offset197Iso = dayIsoString(offset: 197)
+        let horizonEndIso = dayIsoString(offset: LocalEventsListViewModel.maxDayOffset)
+        let futureMs = dayRangeStartMs(offset: 200) + 36_000_000
+        let feedPayload = try encodeFeedPageJSON(
+            [makePostDict(id: "fut-1", description: "Festiwal 2027: 19:00, Park", createdAtMs: futureMs, tags: ["muzyka"])],
+            nextCursor: nil,
+            hasMore: false
+        )
+        let allCalendarDays: [(String, Int)] = [
+            (todayIso, 5),
+            (tomorrowIso, 3),
+            (futureIso, 2),
+        ]
+        registerVerifyStub { request in
+            Self.routeCalendarRangeStub(
+                request: request,
+                recorder: recorder,
+                feedPayload: feedPayload,
+                allCalendarDays: allCalendarDays
+            )
+        }
+        let city = CatalogueStore.shared.defaultCity
+        let vm = LocalEventsListViewModel()
+        vm.loadIfNeeded(city: city, tags: nil, startDayOffset: 0)
+        await waitUntil { !vm.isInitialLoading && vm.availableDayCounts[todayIso] == 5 }
+        XCTAssertEqual(vm.availableDayCounts.count, 3)
+        XCTAssertEqual(recorder.count(for: "/stories/calendar"), 1)
+        vm.loadIfNeeded(city: city, tags: nil, startDayOffset: 197)
+        await waitUntil { !vm.isInitialLoading && !vm.isLoadingMore }
+        XCTAssertEqual(vm.availableDayCounts[todayIso], 5)
+        XCTAssertEqual(vm.availableDayCounts[tomorrowIso], 3)
+        XCTAssertEqual(vm.availableDayCounts[futureIso], 2)
+        XCTAssertEqual(recorder.count(for: "/stories/calendar"), 1)
+        let freshVM = LocalEventsListViewModel()
+        freshVM.loadIfNeeded(city: city, tags: nil, startDayOffset: 197)
+        await waitUntil { !freshVM.isInitialLoading && freshVM.availableDayCounts[todayIso] == 5 }
+        XCTAssertEqual(recorder.fromDays(for: "/stories/calendar").last, todayIso)
+        XCTAssertEqual(recorder.toDays(for: "/stories/calendar").last, horizonEndIso)
+        XCTAssertEqual(recorder.fromDays(for: "/stories").last, offset197Iso)
+        XCTAssertEqual(freshVM.availableDayCounts[todayIso], 5)
+        XCTAssertEqual(freshVM.availableDayCounts[tomorrowIso], 3)
+        XCTAssertEqual(freshVM.availableDayCounts[futureIso], 2)
+    }
+
     func testLocalEventsListViewStickyFilterAndFullWidthMultiShowtimeCards() async throws {
         clearPrefs(Self.mapPrefsKeys)
         let day0 = dayIsoString(offset: 0)
@@ -882,6 +1056,96 @@ final class EventsListTests: XCTestCase {
         HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
     }
 
+    private nonisolated static func errorResponse(for request: URLRequest) -> HTTPURLResponse {
+        HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+    }
+
+    private nonisolated static func routeBurstStub(
+        request: URLRequest,
+        recorder: RequestRecorder,
+        pageOne: Data,
+        pageTwo: Data,
+        emptyMeta: Data
+    ) -> (HTTPURLResponse, Data) {
+        let path = request.url?.path ?? ""
+        recorder.record(
+            path: path,
+            fromDay: queryParam("from", in: request),
+            toDay: queryParam("to", in: request),
+            cursor: queryParam("cursor", in: request),
+            tags: queryParam("tags", in: request)
+        )
+        guard path == "/stories" else { return (okResponse(for: request), emptyMeta) }
+        if queryParam("cursor", in: request) == "cur-burst-2" {
+            return (okResponse(for: request), pageTwo)
+        }
+        return (okResponse(for: request), pageOne)
+    }
+
+    private nonisolated static func routeRetryLoadMoreStub(
+        request: URLRequest,
+        recorder: RequestRecorder,
+        failureSwitch: FailureSwitch,
+        pageOne: Data,
+        pageTwo: Data,
+        emptyMeta: Data
+    ) -> (HTTPURLResponse, Data) {
+        let path = request.url?.path ?? ""
+        let cursor = queryParam("cursor", in: request)
+        recorder.record(
+            path: path,
+            fromDay: queryParam("from", in: request),
+            toDay: queryParam("to", in: request),
+            cursor: cursor,
+            tags: queryParam("tags", in: request)
+        )
+        guard path == "/stories" else { return (okResponse(for: request), emptyMeta) }
+        guard cursor == "cur-retry-2" else { return (okResponse(for: request), pageOne) }
+        if failureSwitch.shouldFail {
+            return (errorResponse(for: request), Data(#"{"error":"failed"}"#.utf8))
+        }
+        return (okResponse(for: request), pageTwo)
+    }
+
+    private nonisolated static func routeCalendarRangeStub(
+        request: URLRequest,
+        recorder: RequestRecorder,
+        feedPayload: Data,
+        allCalendarDays: [(String, Int)]
+    ) -> (HTTPURLResponse, Data) {
+        let path = request.url?.path ?? ""
+        let fromDay = queryParam("from", in: request)
+        let toDay = queryParam("to", in: request)
+        recorder.record(
+            path: path,
+            fromDay: fromDay,
+            toDay: toDay,
+            cursor: queryParam("cursor", in: request),
+            tags: queryParam("tags", in: request)
+        )
+        if path == "/stories/calendar" {
+            return (okResponse(for: request), filteredCalendarJSON(allCalendarDays, fromDay: fromDay, toDay: toDay))
+        }
+        if path == "/stories/tag-counts" {
+            return (okResponse(for: request), Data(#"{"total":1,"counts":[{"tag":"muzyka","count":1}]}"#.utf8))
+        }
+        return (okResponse(for: request), feedPayload)
+    }
+
+    private nonisolated static func filteredCalendarJSON(
+        _ days: [(String, Int)],
+        fromDay: String?,
+        toDay: String?
+    ) -> Data {
+        let matching = days.filter { day, _ in
+            let afterFrom = fromDay.map { day >= $0 } ?? true
+            let beforeTo = toDay.map { day <= $0 } ?? true
+            return afterFrom && beforeTo
+        }
+        let items = matching.map { #"{"day":"\#($0.0)","count":\#($0.1)}"# }.joined(separator: ",")
+        return Data(#"{"days":[\#(items)]}"#.utf8)
+    }
+
     private nonisolated static func routeLocalStub(
         request: URLRequest,
         tagsPayload: Data,
@@ -1265,6 +1529,27 @@ final class EventsListTests: XCTestCase {
             femaleFriendly: nil,
             overall: overall
         )
+    }
+}
+
+private final class FailureSwitch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag: Bool
+
+    init(shouldFail: Bool) {
+        self.flag = shouldFail
+    }
+
+    var shouldFail: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return flag
+    }
+
+    func setShouldFail(_ next: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        flag = next
     }
 }
 

@@ -100,8 +100,8 @@ struct DayListSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
-        .onChange(of: availableDayCounts) { _, updated in
-            refreshGroups(counts: updated)
+        .onChange(of: availableDayCounts) { oldCounts, updated in
+            refreshGroups(oldCounts: oldCounts, counts: updated)
         }
     }
 
@@ -177,8 +177,7 @@ struct DayListSheet: View {
         }
     }
 
-    private func refreshGroups(counts: [String: Int]?) {
-        let hadFilter = !availableGroups.isEmpty
+    private func refreshGroups(oldCounts: [String: Int]?, counts: [String: Int]?) {
         allGroups = Self.buildGroups(
             offsets: offsets,
             availableDayCounts: counts,
@@ -193,9 +192,14 @@ struct DayListSheet: View {
             onlyAvailable: true,
             now: referenceDate
         )
-        if !hadFilter, !(counts ?? [:]).isEmpty {
+        if Self.shouldAutoEnableOnlyAvailable(oldCounts: oldCounts, newCounts: counts) {
             onlyAvailable = true
         }
+    }
+
+    static func shouldAutoEnableOnlyAvailable(oldCounts: [String: Int]?, newCounts: [String: Int]?) -> Bool {
+        let hadFilter = !(oldCounts ?? [:]).isEmpty
+        return !hadFilter && !(newCounts ?? [:]).isEmpty
     }
 
     static func buildGroups(

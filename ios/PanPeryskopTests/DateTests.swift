@@ -86,5 +86,9 @@ final class DateTests: XCTestCase {
         XCTAssertEqual(filtered.flatMap(\.days).map(\.isoDay), ["2026-11-30", "2026-12-05", "2027-01-15"])
         XCTAssertEqual(filtered.last?.chipTitle, "Sty 2027")
         XCTAssertEqual(filtered.last?.days.first?.eventCount, 12)
+        XCTAssertTrue(DayListSheet.shouldAutoEnableOnlyAvailable(oldCounts: nil, newCounts: counts))
+        XCTAssertTrue(DayListSheet.shouldAutoEnableOnlyAvailable(oldCounts: [:], newCounts: counts))
+        XCTAssertFalse(DayListSheet.shouldAutoEnableOnlyAvailable(oldCounts: counts, newCounts: ["2026-12-05": 9]))
+        XCTAssertFalse(DayListSheet.shouldAutoEnableOnlyAvailable(oldCounts: nil, newCounts: [:]))
     }
 }

@@ -21,7 +21,7 @@ enum AppConstants {
 
     static let localEventsHorizonDays = 365
     static let travelHorizonDays = 365
-    static let flightScheduleWindowMonths = 11
+    static let flightScheduleWindowMonths = 12
     static let unpublishedScheduleHintDays = 150
     static let busScheduleHorizonDays = 90
 

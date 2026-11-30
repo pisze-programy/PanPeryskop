@@ -140,7 +140,7 @@ struct LocalEventsListView: View {
             }
             .padding(.horizontal, Theme.Spacing.l)
             .padding(.top, Theme.Spacing.xl)
-        } else if listViewModel.sections.isEmpty && !listViewModel.isLoadingMore {
+        } else if listViewModel.sections.isEmpty && !listViewModel.hasMore && !listViewModel.isLoadingMore {
             EmptyState(
                 icon: "calendar",
                 title: "Brak nadchodzących wydarzeń",
@@ -201,6 +201,15 @@ struct LocalEventsListView: View {
             ProgressView()
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, Theme.Spacing.l)
+        } else if listViewModel.hasLoadMoreFailed {
+            ErrorState(message: "Nie udało się pobrać kolejnych wydarzeń") {
+                listViewModel.retryLoadMore(
+                    city: mapViewModel.selectedCity,
+                    tags: mapViewModel.selectedTagsParam,
+                    startDayOffset: mapViewModel.selectedDayOffset
+                )
+            }
+            .padding(.horizontal, Theme.Spacing.l)
         } else if listViewModel.hasMore {
             Color.clear
                 .frame(height: 1)

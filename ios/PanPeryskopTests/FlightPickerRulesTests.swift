@@ -143,7 +143,7 @@ final class FlightPickerRulesTests: XCTestCase {
             FlightPickerRules.openingMonth(now: lateFutureAnchor),
             FlightPickerRules.monthStart(date("2027-06-01"))
         )
-        XCTAssertEqual(AppConstants.flightScheduleWindowMonths, 11)
+        XCTAssertEqual(AppConstants.flightScheduleWindowMonths, 12)
         XCTAssertEqual(AppConstants.travelHorizonDays, 365)
     }
 }

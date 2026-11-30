@@ -8,6 +8,7 @@ final class LocalEventsListViewModel: ObservableObject {
     @Published private(set) var isInitialLoading = false
     @Published private(set) var isLoadingMore = false
     @Published private(set) var hasMore = false
+    @Published private(set) var hasLoadMoreFailed = false
     @Published private(set) var errorMessage: String?
 
     nonisolated static let restaurantTagId = "restauracje"
@@ -57,10 +58,17 @@ final class LocalEventsListViewModel: ObservableObject {
     private var currentToDay = ""
     private var currentReferenceDate = Date()
     private var filterTagIds: Set<String>?
+    private var loadedCalendarCityId: String?
+    private var loadedCalendarTagsParam: String?
+    private var loadedCalendarDay = ""
+    private var hasLoadedCalendarScope = false
     private var hasLoadedScope = false
     private var generation = 0
+    private var calendarGeneration = 0
+    private var tagCountsGeneration = 0
     private var activeTask: Task<Void, Never>?
-    private var metadataTask: Task<Void, Never>?
+    private var calendarTask: Task<Void, Never>?
+    private var tagCountsTask: Task<Void, Never>?
 
     func loadIfNeeded(
         city: City,
@@ -109,16 +117,12 @@ final class LocalEventsListViewModel: ObservableObject {
         let nextFilter = Self.effectiveFilterTagIds(tags, visibleTags: visibleTags)
         let nextTagsParam = Self.serverTagsParam(from: nextFilter)
         filterTagIds = nextFilter
-        activeTask?.cancel()
-        let task = Task<Void, Never> { [weak self] in
-            await self?.performInitialLoad(
-                city: city,
-                startOffset: start,
-                tagsParam: nextTagsParam,
-                preserveSections: true
-            )
-        }
-        activeTask = task
+        let task = beginInitialLoad(
+            city: city,
+            startOffset: start,
+            tagsParam: nextTagsParam,
+            preserveSections: true
+        )
         await task.value
     }
 
@@ -128,7 +132,7 @@ final class LocalEventsListViewModel: ObservableObject {
         tags: String?,
         startDayOffset: Int = 0
     ) {
-        guard hasMore, !isInitialLoading, !isLoadingMore else { return }
+        guard hasMore, !isInitialLoading, !isLoadingMore, !hasLoadMoreFailed else { return }
         loadMore(city: city, tags: tags, startDayOffset: startDayOffset)
     }
 
@@ -139,11 +143,15 @@ final class LocalEventsListViewModel: ObservableObject {
               hasMore,
               let cursor = nextCursor,
               !isInitialLoading,
-              !isLoadingMore else { return }
+              !isLoadingMore,
+              !hasLoadMoreFailed else { return }
+        generation += 1
         let token = generation
         let fromDay = currentFromDay
         let toDay = currentToDay
         let tagsParam = currentTagsParam
+        activeTask?.cancel()
+        isLoadingMore = true
         activeTask = Task { [weak self] in
             await self?.performLoadMore(
                 cityId: city.id,
@@ -154,6 +162,11 @@ final class LocalEventsListViewModel: ObservableObject {
                 token: token
             )
         }
+    }
+
+    func retryLoadMore(city: City, tags: String?, startDayOffset: Int = 0) {
+        hasLoadMoreFailed = false
+        loadMore(city: city, tags: tags, startDayOffset: startDayOffset)
     }
 
     private func isSameScopeActiveOrLoaded(cityId: String, startOffset: Int, tagsParam: String?) -> Bool {
@@ -170,49 +183,78 @@ final class LocalEventsListViewModel: ObservableObject {
         tagsParam: String?,
         preserveSections: Bool
     ) {
-        activeTask?.cancel()
-        activeTask = Task { [weak self] in
-            await self?.performInitialLoad(
-                city: city,
-                startOffset: startOffset,
-                tagsParam: tagsParam,
-                preserveSections: preserveSections
-            )
-        }
+        _ = beginInitialLoad(
+            city: city,
+            startOffset: startOffset,
+            tagsParam: tagsParam,
+            preserveSections: preserveSections
+        )
     }
 
-    private func performInitialLoad(
+    private func beginInitialLoad(
         city: City,
         startOffset: Int,
         tagsParam: String?,
         preserveSections: Bool
-    ) async {
+    ) -> Task<Void, Never> {
+        activeTask?.cancel()
         generation += 1
         let token = generation
         let referenceDate = Date()
         let fromDay = Self.dayString(offset: startOffset, from: referenceDate)
+        let calendarFromDay = Self.dayString(offset: 0, from: referenceDate)
         let toDay = Self.dayString(offset: Self.maxDayOffset, from: referenceDate)
-        let scopeChanged = currentCity?.id != city.id || currentStartOffset != startOffset
+        let tagScopeChanged = currentCity?.id != city.id
+            || currentStartOffset != startOffset
+            || currentFromDay != fromDay
+        let calendarScopeChanged = loadedCalendarCityId != city.id
+            || loadedCalendarTagsParam != tagsParam
+            || loadedCalendarDay != calendarFromDay
         prepareInitialState(
             city: city,
             startOffset: startOffset,
             tagsParam: tagsParam,
             fromDay: fromDay,
             toDay: toDay,
+            calendarFromDay: calendarFromDay,
             referenceDate: referenceDate,
-            scopeChanged: scopeChanged,
+            tagScopeChanged: tagScopeChanged,
+            calendarScopeChanged: calendarScopeChanged,
             preserveSections: preserveSections
         )
-        startMetadataLoad(
+        startMetadataLoads(
             cityId: city.id,
             fromDay: fromDay,
+            calendarFromDay: calendarFromDay,
             toDay: toDay,
             tagsParam: tagsParam,
-            includeTagCounts: scopeChanged || serverTagCounts.isEmpty,
-            token: token
+            reloadCalendar: calendarScopeChanged || preserveSections || (!hasLoadedCalendarScope && calendarTask == nil),
+            reloadTagCounts: tagScopeChanged || preserveSections || (serverTagCounts.isEmpty && tagCountsTask == nil)
         )
+        let task = Task<Void, Never> { [weak self] in
+            await self?.fetchAndApplyInitialBatch(
+                cityId: city.id,
+                fromDay: fromDay,
+                toDay: toDay,
+                tagsParam: tagsParam,
+                preserveSections: preserveSections,
+                token: token
+            )
+        }
+        activeTask = task
+        return task
+    }
+
+    private func fetchAndApplyInitialBatch(
+        cityId: String,
+        fromDay: String,
+        toDay: String,
+        tagsParam: String?,
+        preserveSections: Bool,
+        token: Int
+    ) async {
         let result = await Self.fetchPageBatch(
-            cityId: city.id,
+            cityId: cityId,
             fromDay: fromDay,
             toDay: toDay,
             tagsParam: tagsParam,
@@ -228,8 +270,10 @@ final class LocalEventsListViewModel: ObservableObject {
         tagsParam: String?,
         fromDay: String,
         toDay: String,
+        calendarFromDay: String,
         referenceDate: Date,
-        scopeChanged: Bool,
+        tagScopeChanged: Bool,
+        calendarScopeChanged: Bool,
         preserveSections: Bool
     ) {
         currentCity = city
@@ -241,19 +285,45 @@ final class LocalEventsListViewModel: ObservableObject {
         nextCursor = nil
         hasLoadedScope = false
         hasMore = false
+        hasLoadMoreFailed = false
         errorMessage = nil
-        if scopeChanged {
-            serverTagCounts = [:]
-            tagCounts = [:]
-            availableDayCounts = [:]
-        }
-        if !preserveSections {
-            loadedPostsByDay = [:]
-            seenPostIds = []
-            sections = []
-        }
+        resetTagCountsIfNeeded(tagScopeChanged)
+        resetCalendarIfNeeded(
+            changed: calendarScopeChanged,
+            cityId: city.id,
+            tagsParam: tagsParam,
+            calendarFromDay: calendarFromDay
+        )
+        resetSectionsIfNeeded(preserveSections: preserveSections)
         isInitialLoading = sections.isEmpty
         isLoadingMore = !sections.isEmpty
+    }
+
+    private func resetTagCountsIfNeeded(_ changed: Bool) {
+        guard changed else { return }
+        serverTagCounts = [:]
+        tagCounts = [:]
+    }
+
+    private func resetCalendarIfNeeded(
+        changed: Bool,
+        cityId: String,
+        tagsParam: String?,
+        calendarFromDay: String
+    ) {
+        guard changed else { return }
+        loadedCalendarCityId = cityId
+        loadedCalendarTagsParam = tagsParam
+        loadedCalendarDay = calendarFromDay
+        hasLoadedCalendarScope = false
+        availableDayCounts = [:]
+    }
+
+    private func resetSectionsIfNeeded(preserveSections: Bool) {
+        guard !preserveSections else { return }
+        loadedPostsByDay = [:]
+        seenPostIds = []
+        sections = []
     }
 
     private func applyInitialBatch(_ result: BatchFetchResult, preserveSections: Bool) {
@@ -288,7 +358,6 @@ final class LocalEventsListViewModel: ObservableObject {
         cursor: String,
         token: Int
     ) async {
-        isLoadingMore = true
         let result = await Self.fetchPageBatch(
             cityId: cityId,
             fromDay: fromDay,
@@ -298,7 +367,12 @@ final class LocalEventsListViewModel: ObservableObject {
         )
         guard !Task.isCancelled, token == generation else { return }
         isLoadingMore = false
-        guard !result.failed else { return }
+        if result.failed {
+            nextCursor = result.nextCursor ?? nextCursor
+            hasLoadMoreFailed = true
+            return
+        }
+        hasLoadMoreFailed = false
         appendPosts(result.posts)
         nextCursor = result.nextCursor
         hasMore = result.hasMore && result.nextCursor != nil
@@ -306,34 +380,63 @@ final class LocalEventsListViewModel: ObservableObject {
         rebuildTagCounts()
     }
 
-    private func startMetadataLoad(
+    private func startMetadataLoads(
+        cityId: String,
+        fromDay: String,
+        calendarFromDay: String,
+        toDay: String,
+        tagsParam: String?,
+        reloadCalendar: Bool,
+        reloadTagCounts: Bool
+    ) {
+        if reloadCalendar {
+            startCalendarLoad(
+                cityId: cityId,
+                fromDay: calendarFromDay,
+                toDay: toDay,
+                tagsParam: tagsParam
+            )
+        }
+        if reloadTagCounts {
+            startTagCountsLoad(cityId: cityId, fromDay: fromDay, toDay: toDay)
+        }
+    }
+
+    private func startCalendarLoad(
         cityId: String,
         fromDay: String,
         toDay: String,
-        tagsParam: String?,
-        includeTagCounts: Bool,
-        token: Int
+        tagsParam: String?
     ) {
-        metadataTask?.cancel()
-        metadataTask = Task { [weak self] in
-            async let daysTask = Self.fetchAvailableDays(
+        calendarGeneration += 1
+        let calToken = calendarGeneration
+        calendarTask?.cancel()
+        calendarTask = Task { [weak self] in
+            let days = await Self.fetchAvailableDays(
                 cityId: cityId,
                 fromDay: fromDay,
                 toDay: toDay,
                 tagsParam: tagsParam
             )
-            async let countsTask = includeTagCounts
-                ? Self.fetchRangeTagCounts(cityId: cityId, fromDay: fromDay, toDay: toDay)
-                : nil
-            let (days, counts) = await (daysTask, countsTask)
-            guard !Task.isCancelled, let self, token == self.generation else { return }
-            if let days {
-                self.availableDayCounts = days
-            }
-            if let counts, !counts.isEmpty {
-                self.serverTagCounts = counts
-                self.rebuildTagCounts()
-            }
+            guard !Task.isCancelled, let self, calToken == self.calendarGeneration else { return }
+            self.calendarTask = nil
+            guard let days else { return }
+            self.availableDayCounts = days
+            self.hasLoadedCalendarScope = true
+        }
+    }
+
+    private func startTagCountsLoad(cityId: String, fromDay: String, toDay: String) {
+        tagCountsGeneration += 1
+        let countsToken = tagCountsGeneration
+        tagCountsTask?.cancel()
+        tagCountsTask = Task { [weak self] in
+            let counts = await Self.fetchRangeTagCounts(cityId: cityId, fromDay: fromDay, toDay: toDay)
+            guard !Task.isCancelled, let self, countsToken == self.tagCountsGeneration else { return }
+            self.tagCountsTask = nil
+            guard let counts, !counts.isEmpty else { return }
+            self.serverTagCounts = counts
+            self.rebuildTagCounts()
         }
     }
 

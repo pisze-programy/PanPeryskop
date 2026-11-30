@@ -110,16 +110,13 @@ final class EuropaEventsListViewModel: ObservableObject {
         }
         let originKey = Self.originKey(from: tripsViewModel)
         let startOffset = Self.clampedStartOffset(from: tripsViewModel)
-        loadTask?.cancel()
-        loadTask = Task { [weak self] in
-            await self?.performInitialLoad(
-                using: tripsViewModel,
-                originKey: originKey,
-                startOffset: startOffset,
-                tagsParam: nextTagsParam,
-                preserveScreen: false
-            )
-        }
+        startInitialLoad(
+            using: tripsViewModel,
+            originKey: originKey,
+            startOffset: startOffset,
+            tagsParam: nextTagsParam,
+            preserveScreen: false
+        )
     }
 
     func loadMoreIfNeeded(using tripsViewModel: TripsViewModel, language: String = "pl") {
@@ -149,16 +146,13 @@ final class EuropaEventsListViewModel: ObservableObject {
         let originKey = Self.originKey(from: tripsViewModel)
         let startOffset = Self.clampedStartOffset(from: tripsViewModel)
         let tagsParam = Self.serverTagsParam(from: Self.selectedEventTags(from: tripsViewModel))
-        loadTask?.cancel()
-        loadTask = Task { [weak self] in
-            await self?.performInitialLoad(
-                using: tripsViewModel,
-                originKey: originKey,
-                startOffset: startOffset,
-                tagsParam: tagsParam,
-                preserveScreen: false
-            )
-        }
+        startInitialLoad(
+            using: tripsViewModel,
+            originKey: originKey,
+            startOffset: startOffset,
+            tagsParam: tagsParam,
+            preserveScreen: false
+        )
     }
 
     private func rebuildSectionsIfLanguageChanged(_ changed: Bool) {
@@ -189,13 +183,15 @@ final class EuropaEventsListViewModel: ObservableObject {
         )
     }
 
-    private func performInitialLoad(
+    @discardableResult
+    private func startInitialLoad(
         using tripsViewModel: TripsViewModel,
         originKey: String,
         startOffset: Int,
         tagsParam: String?,
         preserveScreen: Bool
-    ) async {
+    ) -> Task<Void, Never> {
+        loadTask?.cancel()
         generation += 1
         let token = generation
         let referenceDate = Date()
@@ -210,6 +206,50 @@ final class EuropaEventsListViewModel: ObservableObject {
             referenceDate: referenceDate,
             preserveScreen: preserveScreen
         )
+        let task = Task<Void, Never> { [weak self] in
+            await self?.executeInitialLoad(
+                fromMs: fromMs,
+                toMs: toMs,
+                origins: origins,
+                tagsParam: tagsParam,
+                preserveScreen: preserveScreen,
+                token: token
+            )
+        }
+        loadTask = task
+        return task
+    }
+
+    private func performInitialLoad(
+        using tripsViewModel: TripsViewModel,
+        originKey: String,
+        startOffset: Int,
+        tagsParam: String?,
+        preserveScreen: Bool
+    ) async {
+        loadTask?.cancel()
+        let task = startInitialLoad(
+            using: tripsViewModel,
+            originKey: originKey,
+            startOffset: startOffset,
+            tagsParam: tagsParam,
+            preserveScreen: preserveScreen
+        )
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private func executeInitialLoad(
+        fromMs: Int64,
+        toMs: Int64,
+        origins: [String],
+        tagsParam: String?,
+        preserveScreen: Bool,
+        token: Int
+    ) async {
         let result = await Self.fetchBatch(
             from: fromMs,
             to: toMs,
@@ -218,7 +258,12 @@ final class EuropaEventsListViewModel: ObservableObject {
             startCursor: nil,
             existingIds: []
         )
-        guard generation == token, !Task.isCancelled else { return }
+        guard generation == token else { return }
+        if Task.isCancelled {
+            isInitialLoading = false
+            isLoadingMore = false
+            return
+        }
         applyInitialBatch(result, preserveScreen: preserveScreen)
     }
 
@@ -279,6 +324,7 @@ final class EuropaEventsListViewModel: ObservableObject {
     }
 
     private func startLoadMore(cursor: String, using tripsViewModel: TripsViewModel) {
+        generation += 1
         let token = generation
         let fromMs = currentFromMs
         let toMs = currentToMs
@@ -286,6 +332,8 @@ final class EuropaEventsListViewModel: ObservableObject {
         let tagsParam = loadedTagsParam
         let knownIds = seenEventIds
         loadTask?.cancel()
+        isLoadingMore = true
+        hasFailed = false
         loadTask = Task { [weak self] in
             await self?.performLoadMore(
                 fromMs: fromMs,
@@ -308,8 +356,6 @@ final class EuropaEventsListViewModel: ObservableObject {
         knownIds: Set<String>,
         token: Int
     ) async {
-        isLoadingMore = true
-        hasFailed = false
         let result = await Self.fetchBatch(
             from: fromMs,
             to: toMs,
@@ -318,7 +364,11 @@ final class EuropaEventsListViewModel: ObservableObject {
             startCursor: cursor,
             existingIds: knownIds
         )
-        guard generation == token, !Task.isCancelled else { return }
+        guard generation == token else { return }
+        if Task.isCancelled {
+            isLoadingMore = false
+            return
+        }
         isLoadingMore = false
         appendEvents(result.events)
         nextCursor = result.nextCursor

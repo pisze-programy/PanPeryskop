@@ -10,14 +10,17 @@
 //   node backend/dist/travel.mjs --provider=espn
 //   node backend/dist/travel.mjs --provider=worldsmarathons --backfill --force
 import { readFileSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runTravelProvider, TravelSource } from '../../../../src/travel/run';
+import type { TravelManifest } from '../../../../src/travel/store';
 import { ESPN_SOURCE } from '../../../../src/travel/espn';
 import { syncEspnCrests } from '../../../../src/travel/espnCrests';
 import { WORLDSMARATHONS_SOURCE } from '../../../../src/travel/worldsmarathons';
 import { checkpointGeoStore, loadCp, saveCp } from './runtime';
 import { runRouteDaysJob } from './routeDaysJob';
+
+export const TRAVEL_INGEST_CHUNK = 500;
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -66,6 +69,41 @@ async function missingMetaDays(base: string, secret: string, provider: string): 
   if (!res.ok) return [];
   const body = (await res.json().catch(() => null)) as { days?: unknown } | null;
   return Array.isArray(body?.days) ? body.days.filter((d): d is string => typeof d === 'string') : [];
+}
+
+async function postTravelChunk(
+  base: string,
+  secret: string,
+  chunkManifest: TravelManifest,
+): Promise<void> {
+  const res = await fetch(`${base}/admin/travel/ingest`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${secret}` },
+    body: JSON.stringify(chunkManifest),
+  });
+  if (!res.ok) throw new Error(`ingest ${res.status}: ${(await res.text()).slice(0, 300)}`);
+}
+
+export async function postTravelManifestChunked(
+  base: string,
+  secret: string,
+  manifest: TravelManifest,
+  chunkSize = TRAVEL_INGEST_CHUNK,
+  sender: (base: string, secret: string, chunk: TravelManifest) => Promise<void> = postTravelChunk,
+): Promise<number> {
+  let chunks = 0;
+  for (let i = 0; i < manifest.events.length; i += chunkSize) {
+    const events = manifest.events.slice(i, i + chunkSize);
+    await sender(base, secret, { ...manifest, events });
+    chunks += 1;
+  }
+  return chunks;
+}
+
+function isMainModule(metaUrl: string): boolean {
+  const arg = process.argv[1];
+  if (!arg) return false;
+  return resolve(arg) === resolve(fileURLToPath(metaUrl));
 }
 
 async function main(): Promise<void> {
@@ -117,13 +155,8 @@ async function main(): Promise<void> {
   }
 
   if (manifest.events.length > 0) {
-    const res = await fetch(`${base}/admin/travel/ingest`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${secret}` },
-      body: JSON.stringify(manifest),
-    });
-    if (!res.ok) throw new Error(`ingest ${res.status}: ${(await res.text()).slice(0, 300)}`);
-    log(provider, `ingested ${manifest.events.length} events`);
+    const chunks = await postTravelManifestChunked(base, secret, manifest);
+    log(provider, `ingested ${manifest.events.length} events in ${chunks} chunk(s)`);
   }
 
   cp.target = runType;
@@ -135,7 +168,9 @@ async function main(): Promise<void> {
   log(provider, `done (${Object.keys(cp.scopes ?? {}).length} total days covered)`);
 }
 
-main().catch((e) => {
-  console.error(`[travel] FAILED: ${(e as Error).message}`);
-  process.exit(1);
-});
+if (isMainModule(import.meta.url)) {
+  main().catch((e) => {
+    console.error(`[travel] FAILED: ${(e as Error).message}`);
+    process.exit(1);
+  });
+}

@@ -5,6 +5,7 @@ import { postsRoutes } from './api/posts';
 import { storiesRoutes } from './api/stories';
 import { actionsRoutes } from './api/actions';
 import { adminRoutes } from './api/admin';
+import { vpsAdminRoutes } from './api/vpsAdmin';
 import { facebookSeedRoutes } from './api/facebookSeed';
 import { dashboardRoutes } from './admin/dashboard';
 import { usersRoutes } from './api/users';
@@ -52,6 +53,7 @@ app.route('/stories', storiesRoutes);
 app.route('/actions', actionsRoutes);
 app.route('/admin', adminRoutes);
 app.route('/admin', facebookSeedRoutes);
+app.route('/admin', vpsAdminRoutes);
 
 async function tokenMatches(a: string | undefined, b: string | undefined): Promise<boolean> {
   if (!a || !b) return false;

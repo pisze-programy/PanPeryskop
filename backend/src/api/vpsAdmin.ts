@@ -1,0 +1,788 @@
+import { Hono } from 'hono';
+import { nanoid } from 'nanoid';
+import {
+  MAX_EXTERNAL_ID_LEN,
+  POST_TYPE_PHOTO,
+  STATUS_APPROVED,
+  STATUS_PENDING,
+  STATUS_REJECTED,
+} from '../core/models';
+import { CONFIG } from '../config/index';
+import { addDaysWarsaw, todayWarsaw } from '../seed/core/dates';
+import { getOrCreateSeedUser } from '../seed/pipeline/queue/state';
+import { ORIGIN_PAGES, type OriginPage } from '../travel/webpage';
+import { pageKey, putOriginJson, TEMPLATE_VERSION } from '../travel/content';
+import { prepareSavePostStmt } from './posts';
+
+export const vpsAdminRoutes = new Hono<{ Bindings: Env }>();
+
+export const CONTENT_UPLOAD_MAX_PAGES = 15;
+export const VIATOR_DEST_MAX_ITEMS = 500;
+export const VPS_POSTS_UPSERT_MAX = 40;
+export const VPS_REPORT_MAX_FAILURES = 50;
+
+const VIATOR_BATCH_CAP = 90;
+const PAGE_TTL_MS = 24 * 3_600_000;
+const CONTENT_EVENTS_LIMIT = 5000;
+const MAX_EVENTS_WINDOW_MS = 370 * 86_400_000;
+const ISO_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const ORIGIN_ID_RE = /^[a-z0-9_-]{1,64}$/i;
+const VALID_BATCH_STATUSES = new Set(['created', 'fetching', 'fetch_done', 'ingesting', 'done', 'failed']);
+const VALID_RUN_TYPES = new Set(['cron', 'manual']);
+
+interface AuthContext {
+  env: Env;
+  req: { header: (name: string) => string | undefined };
+}
+
+interface ContentPageRow {
+  origin_id: string;
+  slug: string;
+  generated_at: number;
+  updated_at: number;
+  template_version: number;
+}
+
+interface ContentDocRow {
+  slug: string;
+  kind: string;
+  hash: string;
+}
+
+interface UploadPageInput {
+  slug: string;
+  originId: string;
+  kind: string;
+  html: string;
+  hash: string;
+  bytes: number;
+}
+
+interface ViatorDestinationInput {
+  destination_id: number;
+  name: string;
+  type: string;
+  parent_id: number | null;
+  iata_codes: string | null;
+  lat: number | null;
+  lng: number | null;
+  currency: string | null;
+  time_zone: string | null;
+}
+
+export interface VpsPostPayload {
+  externalId: string;
+  type?: string;
+  lat: number;
+  lng: number;
+  description: string;
+  createdAt: number;
+  isSponsored?: boolean;
+  linkUrl: string | null;
+  isSoldOut?: boolean;
+  showtimes?: string | null;
+  showtimeBooking?: string | null;
+  tags?: string | null;
+  status?: string;
+  partnerId?: string | null;
+  partnerName?: string | null;
+  price?: number | null;
+  sourceUrl?: string | null;
+  externalMediaUrl?: string | null;
+  externalThumbUrl?: string | null;
+  mediaKey?: string | null;
+  thumbKey?: string | null;
+  meta?: string | null;
+}
+
+export interface VpsRejectInput {
+  externalId: string;
+  reason: string;
+}
+
+export interface FailureInput {
+  id?: string;
+  day: string;
+  provider: string;
+  externalId: string;
+  title?: string | null;
+  reason: string;
+  snapshot?: string | Record<string, unknown>;
+}
+
+interface ExistingPostRow {
+  id: string;
+  external_id: string;
+  media_key: string | null;
+  thumb_key: string | null;
+}
+
+function bearerToken(c: AuthContext): string | undefined {
+  const raw = c.req.header('Authorization');
+  if (!raw || !raw.startsWith('Bearer ')) return undefined;
+  return raw.slice(7);
+}
+
+async function tokenMatches(a: string | undefined, b: string | undefined): Promise<boolean> {
+  if (!a || !b) return false;
+  const enc = new TextEncoder();
+  const [da, db] = await Promise.all([
+    crypto.subtle.digest('SHA-256', enc.encode(a)),
+    crypto.subtle.digest('SHA-256', enc.encode(b)),
+  ]);
+  const ba = new Uint8Array(da);
+  const bb = new Uint8Array(db);
+  let diff = 0;
+  for (let i = 0; i < ba.length; i++) {
+    diff |= ba[i] ^ bb[i];
+  }
+  return diff === 0;
+}
+
+async function hasAdminAuth(c: AuthContext): Promise<boolean> {
+  return tokenMatches(bearerToken(c), c.env.ADMIN_SECRET);
+}
+
+async function hasSeedAuth(c: AuthContext): Promise<boolean> {
+  const token = bearerToken(c);
+  if (await tokenMatches(token, c.env.SEED_VPS_TOKEN)) return true;
+  return tokenMatches(token, c.env.ADMIN_SECRET);
+}
+
+function parseAllStrict<T>(raw: unknown, parseOne: (item: unknown) => T | null): T[] | null {
+  if (!Array.isArray(raw)) return null;
+  const parsed = raw.map(parseOne);
+  if (parsed.some((item) => item === null)) return null;
+  return parsed as T[];
+}
+
+function isStaleOrigin(row: ContentPageRow | undefined, nowMs: number): boolean {
+  if (!row) return true;
+  if (Number(row.template_version ?? 0) !== TEMPLATE_VERSION) return true;
+  return nowMs - row.updated_at >= PAGE_TTL_MS;
+}
+
+function pickNextStaleOrigin(rows: ContentPageRow[], nowMs: number): OriginPage | null {
+  const byId = new Map(rows.map((r) => [r.origin_id, r]));
+  const stale = ORIGIN_PAGES.filter((o) => isStaleOrigin(byId.get(o.id), nowMs));
+  stale.sort((a, b) => (byId.get(a.id)?.updated_at ?? 0) - (byId.get(b.id)?.updated_at ?? 0));
+  return stale[0] ?? null;
+}
+
+async function loadOriginDocMetadata(db: D1Database, originId: string): Promise<{
+  hashes: Record<string, string>;
+  indexHash: string | null;
+  destinations: string[];
+}> {
+  const [docsRes, indexRow] = await Promise.all([
+    db.prepare('SELECT slug, kind, hash FROM content_docs WHERE origin_id = ?').bind(originId).all<ContentDocRow>(),
+    db.prepare("SELECT hash FROM content_docs WHERE slug = 'tanie-loty'").first<{ hash: string | null }>(),
+  ]);
+  const rows = docsRes.results ?? [];
+  const hashes = Object.fromEntries(rows.map((row) => [row.slug, row.hash ?? '']));
+  const destinations = rows.filter((row) => row.kind === 'destination').map((row) => row.slug).sort();
+  return { hashes, indexHash: indexRow?.hash ?? null, destinations };
+}
+
+function normalizePageRow(row: ContentPageRow | null): ContentPageRow | null {
+  if (!row) return null;
+  return {
+    origin_id: row.origin_id,
+    slug: row.slug,
+    generated_at: Number(row.generated_at),
+    updated_at: Number(row.updated_at),
+    template_version: Number(row.template_version ?? 0),
+  };
+}
+
+async function readSpecificOriginState(db: D1Database, originId: string): Promise<Record<string, unknown>> {
+  const [stateRow, meta] = await Promise.all([
+    db
+      .prepare('SELECT origin_id, slug, generated_at, updated_at, template_version FROM content_pages WHERE origin_id = ?')
+      .bind(originId)
+      .first<ContentPageRow>(),
+    loadOriginDocMetadata(db, originId),
+  ]);
+  return {
+    originId,
+    state: normalizePageRow(stateRow),
+    hashes: meta.hashes,
+    indexHash: meta.indexHash,
+    destinations: meta.destinations,
+    templateVersion: TEMPLATE_VERSION,
+  };
+}
+
+async function readNextStaleOriginState(db: D1Database): Promise<Record<string, unknown>> {
+  const { results } = await db
+    .prepare('SELECT origin_id, slug, generated_at, updated_at, template_version FROM content_pages')
+    .all<ContentPageRow>();
+  const rows = (results ?? []).map((r) => normalizePageRow(r)!);
+  const next = pickNextStaleOrigin(rows, Date.now());
+  if (!next) {
+    return {
+      originId: null,
+      state: null,
+      hashes: {},
+      indexHash: null,
+      destinations: [],
+      templateVersion: TEMPLATE_VERSION,
+    };
+  }
+  const state = rows.find((r) => r.origin_id === next.id) ?? null;
+  const meta = await loadOriginDocMetadata(db, next.id);
+  return {
+    originId: next.id,
+    state,
+    hashes: meta.hashes,
+    indexHash: meta.indexHash,
+    destinations: meta.destinations,
+    templateVersion: TEMPLATE_VERSION,
+  };
+}
+
+vpsAdminRoutes.get('/content/state', async (c) => {
+  if (!(await hasAdminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
+  const rawOrigin = c.req.query('origin')?.trim() ?? '';
+  if (rawOrigin === '') return c.json(await readNextStaleOriginState(c.env.DB));
+  if (!ORIGIN_ID_RE.test(rawOrigin)) return c.json({ error: 'Invalid origin' }, 400);
+  return c.json(await readSpecificOriginState(c.env.DB, rawOrigin));
+});
+
+vpsAdminRoutes.get('/content/events', async (c) => {
+  if (!(await hasAdminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
+  const from = c.req.query('from')?.trim() || todayWarsaw();
+  const to = c.req.query('to')?.trim() || addDaysWarsaw(from, 110);
+  if (!ISO_DAY_RE.test(from) || !ISO_DAY_RE.test(to)) {
+    return c.json({ error: 'from and to must be YYYY-MM-DD' }, 400);
+  }
+  const fromMs = Date.parse(`${from}T00:00:00Z`);
+  const toMs = Date.parse(`${to}T23:59:59Z`);
+  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs < fromMs || toMs - fromMs > MAX_EVENTS_WINDOW_MS) {
+    return c.json({ error: 'Invalid date window' }, 400);
+  }
+  const { results } = await c.env.DB
+    .prepare(
+      `SELECT provider, external_id, title, lat, lng, city, country, start_ms, tag, link, meta
+         FROM travel_events
+        WHERE start_ms >= ? AND start_ms <= ?
+        ORDER BY start_ms
+        LIMIT ?`,
+    )
+    .bind(fromMs, toMs, CONTENT_EVENTS_LIMIT)
+    .all();
+  return c.json({ from, to, events: results ?? [] });
+});
+
+function parseUploadPage(raw: unknown): UploadPageInput | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  if (typeof o.slug !== 'string' || !o.slug || o.slug.includes('..') || o.slug.startsWith('/')) return null;
+  if (typeof o.originId !== 'string' || !o.originId) return null;
+  if (typeof o.kind !== 'string' || !o.kind) return null;
+  if (typeof o.html !== 'string') return null;
+  if (typeof o.hash !== 'string' || !o.hash) return null;
+  const bytes = typeof o.bytes === 'number' && Number.isFinite(o.bytes) && o.bytes >= 0
+    ? Math.floor(o.bytes)
+    : o.html.length;
+  return { slug: o.slug, originId: o.originId, kind: o.kind, html: o.html, hash: o.hash, bytes };
+}
+
+function prepareContentDocStmt(db: D1Database, page: UploadPageInput, nowMs: number): D1PreparedStatement {
+  return db
+    .prepare(
+      `INSERT INTO content_docs (slug, origin_id, kind, bytes, hash, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(slug) DO UPDATE SET
+         origin_id = excluded.origin_id,
+         kind = excluded.kind,
+         bytes = excluded.bytes,
+         updated_at = CASE WHEN content_docs.hash = excluded.hash THEN content_docs.updated_at ELSE excluded.updated_at END,
+         hash = excluded.hash`,
+    )
+    .bind(page.slug, page.originId, page.kind, page.bytes, page.hash, nowMs);
+}
+
+vpsAdminRoutes.post('/content/upload', async (c) => {
+  if (!(await hasAdminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
+  const body = await c.req.json<{ pages?: unknown }>().catch(() => null);
+  if (!body || !Array.isArray(body.pages)) return c.json({ error: 'pages[] required' }, 400);
+  if (body.pages.length === 0) return c.json({ error: 'pages[] must not be empty' }, 400);
+  if (body.pages.length > CONTENT_UPLOAD_MAX_PAGES) {
+    return c.json({ error: `max ${CONTENT_UPLOAD_MAX_PAGES} pages per request` }, 400);
+  }
+  const pages = parseAllStrict(body.pages, parseUploadPage);
+  if (!pages) return c.json({ error: 'Invalid page item' }, 400);
+
+  const nowMs = Date.now();
+  await Promise.all(
+    pages.map((page) =>
+      c.env.MEDIA.put(pageKey(page.slug), page.html, {
+        httpMetadata: { contentType: 'text/html; charset=utf-8' },
+        customMetadata: { v: String(nowMs), h: page.hash, tv: String(TEMPLATE_VERSION) },
+      }),
+    ),
+  );
+  await c.env.DB.batch(pages.map((page) => prepareContentDocStmt(c.env.DB, page, nowMs)));
+  return c.json({ ok: true, uploaded: pages.length });
+});
+
+vpsAdminRoutes.post('/content/finish', async (c) => {
+  if (!(await hasAdminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
+  const body = await c.req
+    .json<{ originId?: unknown; slug?: unknown; json?: unknown; templateVersion?: unknown }>()
+    .catch(() => null);
+  if (!body || typeof body.originId !== 'string' || !ORIGIN_ID_RE.test(body.originId)) {
+    return c.json({ error: 'Invalid originId' }, 400);
+  }
+  if (typeof body.slug !== 'string' || !body.slug || body.slug.includes('..')) {
+    return c.json({ error: 'Invalid slug' }, 400);
+  }
+  const templateVersion = typeof body.templateVersion === 'number' && Number.isFinite(body.templateVersion)
+    ? Math.max(0, Math.floor(body.templateVersion))
+    : TEMPLATE_VERSION;
+  const json = typeof body.json === 'string' && body.json.length > 0 ? body.json : null;
+  if (json) await putOriginJson(c.env, body.originId, json);
+
+  const nowMs = Date.now();
+  await c.env.DB
+    .prepare(
+      `INSERT INTO content_pages (origin_id, slug, generated_at, updated_at, template_version)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(origin_id) DO UPDATE SET
+         slug = excluded.slug,
+         generated_at = excluded.generated_at,
+         updated_at = excluded.updated_at,
+         template_version = excluded.template_version`,
+    )
+    .bind(body.originId, body.slug, nowMs, nowMs, templateVersion)
+    .run();
+  return c.json({ ok: true, originId: body.originId, slug: body.slug, wroteJson: json !== null });
+});
+
+function parseFiniteInt(v: unknown): number | null {
+  const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN;
+  return Number.isInteger(n) ? n : null;
+}
+
+function parseFiniteNum(v: unknown): number | null {
+  return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+
+function normalizeIataCodes(iataCodes: unknown, iata: unknown): string | null {
+  if (Array.isArray(iataCodes)) {
+    const clean = iataCodes.filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
+    return clean.length > 0 ? JSON.stringify(clean) : null;
+  }
+  if (typeof iataCodes === 'string' && iataCodes.trim().length > 0) return iataCodes.trim();
+  if (Array.isArray(iata)) {
+    const clean = iata.filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
+    return clean.length > 0 ? JSON.stringify(clean) : null;
+  }
+  if (typeof iata !== 'string' || iata.trim().length === 0) return null;
+  const trimmed = iata.trim();
+  return trimmed.startsWith('[') ? trimmed : JSON.stringify([trimmed]);
+}
+
+function parseViatorItem(raw: unknown): ViatorDestinationInput | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  const destinationId = parseFiniteInt(o.destination_id);
+  const name = typeof o.name === 'string' ? o.name.trim() : '';
+  if (destinationId === null || !name) return null;
+  const iataCodes = normalizeIataCodes(o.iata_codes, o.iata);
+  const type = typeof o.type === 'string' ? o.type : iataCodes ? 'CITY' : '';
+  return {
+    destination_id: destinationId,
+    name,
+    type,
+    parent_id: parseFiniteInt(o.parent_id),
+    iata_codes: iataCodes,
+    lat: parseFiniteNum(o.lat),
+    lng: parseFiniteNum(o.lng),
+    currency: typeof o.currency === 'string' && o.currency ? o.currency : null,
+    time_zone: typeof o.time_zone === 'string' && o.time_zone ? o.time_zone : null,
+  };
+}
+
+function prepareViatorStmt(db: D1Database, d: ViatorDestinationInput, ts: number): D1PreparedStatement {
+  return db
+    .prepare(
+      `INSERT INTO viator_destinations
+         (destination_id, name, type, parent_id, iata_codes, lat, lng, currency, time_zone, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+       ON CONFLICT(destination_id) DO UPDATE SET
+         name = excluded.name, type = excluded.type, parent_id = excluded.parent_id,
+         iata_codes = excluded.iata_codes, lat = excluded.lat, lng = excluded.lng,
+         currency = excluded.currency, time_zone = excluded.time_zone, updated_at = excluded.updated_at`,
+    )
+    .bind(d.destination_id, d.name, d.type, d.parent_id, d.iata_codes, d.lat, d.lng, d.currency, d.time_zone, ts);
+}
+
+async function runStatementChunks(db: D1Database, stmts: D1PreparedStatement[], chunkSize: number): Promise<void> {
+  for (let i = 0; i < stmts.length; i += chunkSize) {
+    await db.batch(stmts.slice(i, i + chunkSize));
+  }
+}
+
+async function pruneViatorByIds(db: D1Database, validIds: number[]): Promise<number> {
+  if (validIds.length === 0) return 0;
+  if (validIds.length <= VIATOR_BATCH_CAP) {
+    const ph = validIds.map(() => '?').join(',');
+    const res = await db
+      .prepare(`DELETE FROM viator_destinations WHERE destination_id NOT IN (${ph})`)
+      .bind(...validIds)
+      .run();
+    return Number(res.meta?.changes ?? 0);
+  }
+  const keep = new Set(validIds);
+  const { results } = await db.prepare('SELECT destination_id FROM viator_destinations').all<{ destination_id: number }>();
+  const stale = (results ?? []).map((r) => r.destination_id).filter((id) => !keep.has(id));
+  if (stale.length === 0) return 0;
+  const stmts: D1PreparedStatement[] = [];
+  for (let i = 0; i < stale.length; i += VIATOR_BATCH_CAP) {
+    const chunk = stale.slice(i, i + VIATOR_BATCH_CAP);
+    const ph = chunk.map(() => '?').join(',');
+    stmts.push(db.prepare(`DELETE FROM viator_destinations WHERE destination_id IN (${ph})`).bind(...chunk));
+  }
+  await db.batch(stmts);
+  return stale.length;
+}
+
+function parseValidIdList(raw: unknown): number[] | null {
+  if (!Array.isArray(raw)) return null;
+  return raw.map(parseFiniteInt).filter((id): id is number => id !== null);
+}
+
+async function pruneViatorIfRequested(
+  db: D1Database,
+  pruneMissing: unknown,
+  rawValidIds: unknown,
+  syncTs: number,
+): Promise<number> {
+  if (pruneMissing !== true) return 0;
+  const validIds = parseValidIdList(rawValidIds);
+  if (validIds !== null) return pruneViatorByIds(db, validIds);
+  const res = await db.prepare('DELETE FROM viator_destinations WHERE updated_at < ?').bind(syncTs).run();
+  return Number(res.meta?.changes ?? 0);
+}
+
+vpsAdminRoutes.post('/travel/viator/destinations', async (c) => {
+  if (!(await hasAdminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
+  const body = await c.req
+    .json<{ items?: unknown; pruneMissing?: unknown; validIds?: unknown; syncTs?: unknown }>()
+    .catch(() => null);
+  if (!body || !Array.isArray(body.items)) return c.json({ error: 'items[] required' }, 400);
+  if (body.items.length > VIATOR_DEST_MAX_ITEMS) {
+    return c.json({ error: `max ${VIATOR_DEST_MAX_ITEMS} items per request` }, 400);
+  }
+  const items = parseAllStrict(body.items, parseViatorItem);
+  if (!items) return c.json({ error: 'Invalid destination item' }, 400);
+
+  const syncTs = typeof body.syncTs === 'number' && Number.isFinite(body.syncTs) ? Math.floor(body.syncTs) : Date.now();
+  const stmts = items.map((item) => prepareViatorStmt(c.env.DB, item, syncTs));
+  await runStatementChunks(c.env.DB, stmts, VIATOR_BATCH_CAP);
+  const pruned = await pruneViatorIfRequested(c.env.DB, body.pruneMissing, body.validIds, syncTs);
+  return c.json({ ok: true, upserted: items.length, pruned });
+});
+
+vpsAdminRoutes.get('/seed/blacklist/active', async (c) => {
+  if (!(await hasSeedAuth(c))) return c.json({ error: 'Forbidden' }, 403);
+  const { results } = await c.env.DB
+    .prepare('SELECT id, pattern, venue, partner_id, partner_name, sources, match_mode FROM event_blacklist WHERE active = 1')
+    .all();
+  return c.json({ rules: results ?? [] });
+});
+
+function optNullableString(v: unknown): string | null {
+  return typeof v === 'string' && v.length > 0 ? v : null;
+}
+
+function parsePostStatus(v: unknown): string {
+  return v === STATUS_PENDING ? STATUS_PENDING : STATUS_APPROVED;
+}
+
+function parseVpsPost(raw: unknown): VpsPostPayload | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  const externalId = typeof o.externalId === 'string' ? o.externalId.trim() : '';
+  if (!externalId || externalId.length > MAX_EXTERNAL_ID_LEN) return null;
+  const lat = parseFiniteNum(o.lat);
+  const lng = parseFiniteNum(o.lng);
+  const createdAt = parseFiniteNum(o.createdAt);
+  if (lat === null || lng === null || createdAt === null) return null;
+  if (typeof o.description !== 'string' || o.description.length === 0) return null;
+  return {
+    externalId,
+    type: typeof o.type === 'string' && o.type ? o.type : POST_TYPE_PHOTO,
+    lat,
+    lng,
+    description: o.description,
+    createdAt: Math.floor(createdAt),
+    isSponsored: o.isSponsored !== false,
+    linkUrl: optNullableString(o.linkUrl),
+    isSoldOut: o.isSoldOut === true,
+    showtimes: optNullableString(o.showtimes),
+    showtimeBooking: optNullableString(o.showtimeBooking),
+    tags: optNullableString(o.tags),
+    status: parsePostStatus(o.status),
+    partnerId: optNullableString(o.partnerId),
+    partnerName: optNullableString(o.partnerName),
+    price: parseFiniteNum(o.price),
+    sourceUrl: optNullableString(o.sourceUrl),
+    externalMediaUrl: optNullableString(o.externalMediaUrl),
+    externalThumbUrl: optNullableString(o.externalThumbUrl),
+    mediaKey: optNullableString(o.mediaKey),
+    thumbKey: optNullableString(o.thumbKey),
+    meta: optNullableString(o.meta),
+  };
+}
+
+function dedupePostsByExternalId(raw: unknown): VpsPostPayload[] | null {
+  const parsed = parseAllStrict(raw, parseVpsPost);
+  if (!parsed) return null;
+  return [...new Map(parsed.map((item) => [item.externalId, item])).values()];
+}
+
+function parseRejectInput(raw: unknown): VpsRejectInput | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  const externalId = typeof o.externalId === 'string' ? o.externalId.trim() : '';
+  const reason = typeof o.reason === 'string' ? o.reason.trim() : '';
+  if (!externalId || externalId.length > MAX_EXTERNAL_ID_LEN) return null;
+  return { externalId, reason: reason || 'higher-priority provider wins dedupe' };
+}
+
+function parseRejectInputs(raw: unknown): VpsRejectInput[] | null {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw) || raw.length > VPS_POSTS_UPSERT_MAX) return null;
+  return parseAllStrict(raw, parseRejectInput);
+}
+
+async function prefetchSeedAndExisting(
+  db: D1Database,
+  externalIds: string[],
+): Promise<{ userId: string; existingByExt: Map<string, ExistingPostRow> }> {
+  if (externalIds.length === 0) {
+    const user = await getOrCreateSeedUser(db);
+    return { userId: user.id, existingByExt: new Map() };
+  }
+  const userStmt = db.prepare('SELECT id FROM users WHERE device_id = ?').bind(CONFIG.seed.deviceId);
+  const ph = externalIds.map(() => '?').join(',');
+  const postsStmt = db
+    .prepare(`SELECT id, external_id, media_key, thumb_key FROM posts WHERE external_id IN (${ph})`)
+    .bind(...externalIds);
+  // Batch user and post lookup into one D1 subrequest to stay within two queries total.
+  const [userRes, postsRes] = await db.batch([userStmt, postsStmt]);
+  const userRow = (userRes.results?.[0] ?? null) as { id: string } | null;
+  const userId = userRow ? userRow.id : (await getOrCreateSeedUser(db)).id;
+  const rows = (postsRes.results ?? []) as ExistingPostRow[];
+  return { userId, existingByExt: new Map(rows.map((r) => [r.external_id, r])) };
+}
+
+function buildUpsertStatement(
+  db: D1Database,
+  userId: string,
+  post: VpsPostPayload,
+  existing: ExistingPostRow | undefined,
+): { stmt: D1PreparedStatement; isUpdate: boolean } {
+  const isUpdate = existing !== undefined;
+  const stmt = prepareSavePostStmt(db, {
+    userId,
+    postId: existing ? existing.id : nanoid(24),
+    type: post.type ?? POST_TYPE_PHOTO,
+    lat: post.lat,
+    lng: post.lng,
+    description: post.description,
+    mediaKey: post.mediaKey ?? existing?.media_key ?? null,
+    thumbKey: post.thumbKey ?? existing?.thumb_key ?? null,
+    createdAt: post.createdAt,
+    isSponsored: post.isSponsored !== false,
+    linkUrl: post.linkUrl,
+    externalId: post.externalId,
+    isUpdate,
+    isSoldOut: post.isSoldOut === true,
+    showtimes: post.showtimes ?? null,
+    showtimeBooking: post.showtimeBooking ?? null,
+    tags: post.tags ?? null,
+    status: post.status ?? STATUS_APPROVED,
+    partnerId: post.partnerId ?? null,
+    partnerName: post.partnerName ?? null,
+    price: post.price ?? null,
+    sourceUrl: post.sourceUrl ?? null,
+    externalMediaUrl: post.externalMediaUrl ?? null,
+    externalThumbUrl: post.externalThumbUrl ?? null,
+    meta: post.meta ?? null,
+  });
+  return { stmt, isUpdate };
+}
+
+function buildRejectStmt(db: D1Database, item: VpsRejectInput): D1PreparedStatement {
+  return db
+    .prepare(
+      `UPDATE posts
+          SET status = '${STATUS_REJECTED}', rejection_reason = ?
+        WHERE external_id = ?
+          AND status <> '${STATUS_REJECTED}'
+          AND geo_locked = 0 AND tags_locked = 0 AND time_locked = 0 AND sold_out_locked = 0`,
+    )
+    .bind(item.reason, item.externalId);
+}
+
+vpsAdminRoutes.post('/seed/posts/upsert', async (c) => {
+  if (!(await hasSeedAuth(c))) return c.json({ error: 'Forbidden' }, 403);
+  const body = await c.req.json<{ posts?: unknown; rejects?: unknown }>().catch(() => null);
+  if (!body || !Array.isArray(body.posts)) return c.json({ error: 'posts[] required' }, 400);
+  if (body.posts.length > VPS_POSTS_UPSERT_MAX) {
+    return c.json({ error: `max ${VPS_POSTS_UPSERT_MAX} posts per request` }, 400);
+  }
+  const posts = dedupePostsByExternalId(body.posts);
+  const rejects = parseRejectInputs(body.rejects);
+  if (!posts || !rejects) return c.json({ error: 'Invalid post payload' }, 400);
+  if (posts.length === 0 && rejects.length === 0) {
+    return c.json({ ok: true, inserted: 0, updated: 0, rejected: 0, total: 0 });
+  }
+
+  const { userId, existingByExt } = await prefetchSeedAndExisting(
+    c.env.DB,
+    posts.map((p) => p.externalId),
+  );
+  const built = posts.map((post) => buildUpsertStatement(c.env.DB, userId, post, existingByExt.get(post.externalId)));
+  const rejectStmts = rejects.map((item) => buildRejectStmt(c.env.DB, item));
+  const results = await c.env.DB.batch([...built.map((b) => b.stmt), ...rejectStmts]);
+
+  const updated = built.filter((b) => b.isUpdate).length;
+  const inserted = built.length - updated;
+  const rejectResults = results.slice(built.length);
+  const rejected = rejectResults.reduce((sum, r) => sum + Number(r.meta?.changes ?? 0), 0);
+  return c.json({ ok: true, inserted, updated, rejected, total: posts.length });
+});
+
+function parseNonNegInt(v: unknown): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return 0;
+  return Math.max(0, Math.floor(v));
+}
+
+function parseFailureItem(raw: unknown): FailureInput | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  const day = typeof o.day === 'string' && ISO_DAY_RE.test(o.day) ? o.day : '';
+  const provider = typeof o.provider === 'string' ? o.provider.trim() : '';
+  const externalId = typeof o.externalId === 'string' ? o.externalId.trim() : '';
+  const reason = typeof o.reason === 'string' ? o.reason.trim() : '';
+  if (!day || !provider || !externalId || !reason) return null;
+  const id = typeof o.id === 'string' && o.id.trim() ? o.id.trim() : `${day}:${provider}:${externalId}`;
+  const snapshot = typeof o.snapshot === 'string'
+    ? o.snapshot
+    : o.snapshot && typeof o.snapshot === 'object'
+      ? JSON.stringify(o.snapshot)
+      : '{}';
+  return {
+    id,
+    day,
+    provider,
+    externalId,
+    title: typeof o.title === 'string' ? o.title : null,
+    reason,
+    snapshot,
+  };
+}
+
+function parseFailureList(raw: unknown): FailureInput[] | null {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw) || raw.length > VPS_REPORT_MAX_FAILURES) return null;
+  return parseAllStrict(raw, parseFailureItem);
+}
+
+function prepareFailureStmt(db: D1Database, batchId: string, f: FailureInput, nowMs: number): D1PreparedStatement {
+  return db
+    .prepare(
+      `INSERT OR IGNORE INTO reconciliation_failures
+         (id, day, batch_id, provider, external_id, title, reason, snapshot, reviewed, retry_flag, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?)`,
+    )
+    .bind(f.id, f.day, batchId, f.provider, f.externalId, f.title ?? null, f.reason, f.snapshot ?? '{}', nowMs);
+}
+
+vpsAdminRoutes.post('/seed/report', async (c) => {
+  if (!(await hasSeedAuth(c))) return c.json({ error: 'Forbidden' }, 403);
+  const body = await c.req
+    .json<{
+      batchId?: unknown;
+      day?: unknown;
+      runType?: unknown;
+      status?: unknown;
+      providersTotal?: unknown;
+      providersDone?: unknown;
+      scopesTotal?: unknown;
+      scopesDone?: unknown;
+      reason?: unknown;
+      failures?: unknown;
+      markCadenceDay?: unknown;
+    }>()
+    .catch(() => null);
+  if (!body || typeof body.batchId !== 'string' || !body.batchId.trim()) {
+    return c.json({ error: 'batchId required' }, 400);
+  }
+  if (typeof body.day !== 'string' || !ISO_DAY_RE.test(body.day)) {
+    return c.json({ error: 'day=YYYY-MM-DD required' }, 400);
+  }
+  const runType = typeof body.runType === 'string' && VALID_RUN_TYPES.has(body.runType) ? body.runType : 'cron';
+  const status = typeof body.status === 'string' && VALID_BATCH_STATUSES.has(body.status) ? body.status : 'done';
+  const failures = parseFailureList(body.failures);
+  if (!failures) return c.json({ error: `Invalid failures (max ${VPS_REPORT_MAX_FAILURES})` }, 400);
+  const markCadenceDay = typeof body.markCadenceDay === 'string' && ISO_DAY_RE.test(body.markCadenceDay)
+    ? body.markCadenceDay
+    : null;
+  if (body.markCadenceDay !== undefined && markCadenceDay === null) {
+    return c.json({ error: 'markCadenceDay must be YYYY-MM-DD' }, 400);
+  }
+
+  const nowMs = Date.now();
+  const batchId = body.batchId.trim();
+  const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : null;
+  const stmts: D1PreparedStatement[] = [
+    c.env.DB
+      .prepare(
+        `INSERT INTO seed_batches
+           (id, day, run_type, status, providers_total, providers_done, scopes_total, scopes_done, reason, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           status = excluded.status,
+           providers_total = excluded.providers_total,
+           providers_done = excluded.providers_done,
+           scopes_total = excluded.scopes_total,
+           scopes_done = excluded.scopes_done,
+           reason = excluded.reason,
+           updated_at = excluded.updated_at`,
+      )
+      .bind(
+        batchId,
+        body.day,
+        runType,
+        status,
+        parseNonNegInt(body.providersTotal),
+        parseNonNegInt(body.providersDone),
+        parseNonNegInt(body.scopesTotal),
+        parseNonNegInt(body.scopesDone),
+        reason,
+        nowMs,
+        nowMs,
+      ),
+    ...failures.map((f) => prepareFailureStmt(c.env.DB, batchId, f, nowMs)),
+  ];
+  if (markCadenceDay) {
+    stmts.push(
+      c.env.DB
+        .prepare("INSERT INTO seed_cadence (key, value) VALUES ('last_seed_day', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+        .bind(markCadenceDay),
+    );
+  }
+  await c.env.DB.batch(stmts);
+  return c.json({
+    ok: true,
+    batchId,
+    failuresRecorded: failures.length,
+    cadenceMarked: markCadenceDay !== null,
+  });
+});

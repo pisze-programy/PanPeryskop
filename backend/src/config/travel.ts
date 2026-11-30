@@ -27,7 +27,7 @@ export const travel = {
       // Largest iOS crest (46pt) at @3x scale.
       pixelSize: 138,
       maxBytes: 200_000,
-      uploadBatchSize: 15,
+      uploadBatchSize: 10,
       downloadConcurrency: 2,
       timeoutMs: 15_000,
       europeanLeagueSlugs: [

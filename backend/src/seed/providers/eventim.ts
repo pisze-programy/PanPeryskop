@@ -10,13 +10,14 @@
 // publisher id. The queue ingest swaps to aw_deep_link via resolveLink (like ebilet).
 import { SeedProvider, SeedContext, SeedCandidate, ProviderId } from '../core/types';
 import { aggregateDayCandidates } from '../core/aggregate';
+import { warsawMidnightMs } from '../core/dates';
 import { parseFeedJson } from '../core/fetchOnce';
 import { resolveGeo } from '../core/geo';
 
 const FEED_KEY = 'seed/awin-eventim.json';
+const ISO_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
-/** Slim Awin feed row — exactly the 14 columns the warm downloads. */
-interface AwinRow {
+export interface AwinRow {
   aw_product_id?: string;
   aw_deep_link?: string;
   aw_image_url?: string;
@@ -143,6 +144,46 @@ export function parseEventimRow(row: AwinRow, day: string, dayStartMs: number): 
     times: [time],
     showtimeBooking: [{ time, kind: 'link' as const, params: { url: aff || link } }],
   }];
+}
+
+function cachedDayStart(cache: Map<string, number>, day: string): number {
+  const hit = cache.get(day);
+  if (hit !== undefined) return hit;
+  const ms = warsawMidnightMs(day);
+  cache.set(day, ms);
+  return ms;
+}
+
+function appendEventimDayRow(
+  row: AwinRow,
+  fromDay: string,
+  toDay: string,
+  dayStarts: Map<string, number>,
+  byDay: Map<string, SeedCandidate[]>,
+): void {
+  const date = (row['Tickets:event_date'] || '').trim();
+  if (!ISO_DAY_RE.test(date) || date < fromDay || date > toDay) return;
+  const parsed = parseEventimRow(row, date, cachedDayStart(dayStarts, date));
+  if (parsed.length === 0) return;
+  const list = byDay.get(date);
+  if (list) {
+    list.push(...parsed);
+    return;
+  }
+  byDay.set(date, parsed);
+}
+
+export function parseEventimRowsInRange(
+  rows: AwinRow[],
+  fromDay: string,
+  toDay: string,
+): Map<string, SeedCandidate[]> {
+  const dayStarts = new Map<string, number>();
+  const byDay = new Map<string, SeedCandidate[]>();
+  for (const row of rows) appendEventimDayRow(row, fromDay, toDay, dayStarts, byDay);
+  const aggregated = new Map<string, SeedCandidate[]>();
+  for (const [day, list] of byDay) aggregated.set(day, aggregateDayCandidates(list));
+  return aggregated;
 }
 
 /** Candidates for one target day from the warmed R2 feed. The feed body is

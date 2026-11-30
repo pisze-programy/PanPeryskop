@@ -17,6 +17,7 @@ interface Env {
   CLOUDINARY_SIG?: string;
   // VPS-built TradeDoubler slug→click map handed to the going provider at run time.
   GOING_TD_MAP?: Record<string, string>;
+  GOING_PLACE_STORE?: import('./seed/providers/going').GoingPlaceStore;
   // getyourguide Partner API access token (X-ACCESS-TOKEN header).
   GETYOURGUIDE_TOKEN?: string;
   // ebilet TradeDoubler feed token (productsUnlimited.json?token=...).

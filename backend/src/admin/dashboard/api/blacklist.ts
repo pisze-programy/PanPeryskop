@@ -2,24 +2,24 @@ import { Hono } from 'hono';
 import { nanoid } from 'nanoid';
 import { api } from '../common';
 import {
-  blacklistMatch, ruleFromRow, ruleSources, type BlacklistRule,
+  matchPreparedBlacklist,
+  prepareBlacklistCand,
+  prepareBlacklistRule,
+  ruleFromRow,
+  ruleSources,
+  type BlacklistRule,
+  type PreparedBlacklistCand,
 } from '../../../seed/core/blacklist';
 import { ProviderId } from '../../../seed/core/types';
 import { parseEventDescription } from '../../../seed/core/eventFormat';
 import { CATEGORY_EVENTS, STATUS_APPROVED, STATUS_PENDING } from '../../../core/models';
-import { todayWarsaw } from '../../../seed/core/dates';
+import { addDaysWarsaw, todayWarsaw } from '../../../seed/core/dates';
 
 const apiRoutes = new Hono<{ Bindings: Env }>();
 
 const PROVIDER_IDS: ReadonlySet<string> = new Set(Object.values(ProviderId));
-
-interface PostCand {
-  id: string;
-  title: string;
-  venue: string;
-  partnerId: string | null;
-  source: string;
-}
+const BLACKLIST_WINDOW_DAYS = 30;
+const BLACKLIST_SCAN_LIMIT = 3_000;
 
 interface MatchRuleInput {
   pattern: string;
@@ -29,37 +29,40 @@ interface MatchRuleInput {
   matchMode?: string;
 }
 
-function candFromPost(r: { description: string | null; partner_id?: string | null; external_id?: string | null }): PostCand {
+function candFromPost(r: { description: string | null; partner_id?: string | null; external_id?: string | null }): PreparedBlacklistCand {
   const desc = r.description || '';
   const parsed = parseEventDescription(desc);
-  return {
-    id: '',
+  return prepareBlacklistCand({
     title: parsed ? parsed.title : desc.trim(),
     venue: parsed ? (parsed.loc.split(',')[0] || '').trim() : '',
     partnerId: r.partner_id || null,
     source: ((r.external_id || '').split('-')[0] || '').trim(),
-  };
+  });
 }
 
-async function loadActivePostCandidates(db: D1Database): Promise<PostCand[]> {
+async function loadActivePostCandidates(db: D1Database): Promise<PreparedBlacklistCand[]> {
   const today = todayWarsaw();
+  const maxDay = addDaysWarsaw(today, BLACKLIST_WINDOW_DAYS);
+  // Bound fuzzy blacklist scan so 40k future catalog posts stay inside Worker 10 ms CPU.
   const { results } = await db
     .prepare(
       `SELECT description, partner_id, external_id FROM posts
        WHERE category = '${CATEGORY_EVENTS}'
          AND status IN ('${STATUS_APPROVED}', '${STATUS_PENDING}')
-         AND event_date >= ?`,
+         AND event_date >= ? AND event_date <= ?
+       LIMIT ${BLACKLIST_SCAN_LIMIT}`,
     )
-    .bind(today)
+    .bind(today, maxDay)
     .all<{ description: string | null; partner_id: string | null; external_id: string | null }>();
   return (results ?? []).map(candFromPost);
 }
 
 function countRuleMatches(
-  cands: PostCand[],
+  cands: PreparedBlacklistCand[],
   rule: MatchRuleInput,
 ): { total: number; bySource: Record<string, number> } {
-  const matched = cands.filter((cand) => blacklistMatch(rule, cand));
+  const compiled = prepareBlacklistRule(rule);
+  const matched = cands.filter((cand) => matchPreparedBlacklist(compiled, cand));
   const bySource: Record<string, number> = {};
   for (const cand of matched) {
     const key = cand.source || '(brak)';

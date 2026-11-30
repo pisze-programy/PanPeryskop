@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
@@ -17,30 +17,36 @@ import { parseCandidate } from '../../core/candidate';
 import { addDaysWarsaw, eventCreatedAtMs, eventDayEndMs, todayWarsaw, warsawDateOf, warsawMidnightMs } from '../../core/dates';
 import { buildDescription, metaJson, showtimeBookingJson, showtimesJson, tagsJson } from '../../core/eventFormat';
 import { configureNominatimPace, fallbackSeedGeo, resolveGeo } from '../../core/geo';
+import { goingLandingParts } from '../../core/goingTd';
+import { isCinemaSource } from '../../core/match';
 import { installNetStats, netSnapshot, setNetSource } from '../../core/netStats';
 import { ProviderId, type SeedCandidate, type SeedContext, type SeedProvider, type ShowtimeBooking } from '../../core/types';
 import { writeRawRows } from '../../pipeline/queue/raw';
 import { SEED_PROVIDERS } from '../../providers';
-import { fetchEbiletFeed, parseEbiletProduct } from '../../providers/ebilet';
-import { parseEventimRow } from '../../providers/eventim';
-import { fetchKupCatalog, parseKupEvent, scanKupEvents } from '../../providers/kupbilecik';
-import { maratonypolskieProvider } from '../../providers/maratonypolskie';
-import { residentadvisorProvider } from '../../providers/residentadvisor';
-import { ticketmasterProvider } from '../../providers/ticketmaster';
+import { fetchEbiletFeed, parseEbiletProduct, parseEbiletProductsInRange } from '../../providers/ebilet';
+import { parseEventimRowsInRange } from '../../providers/eventim';
+import { fetchKupCatalog, parseKupEvent, scanKupEvents, type KupEvent } from '../../providers/kupbilecik';
+import { fetchMpRange } from '../../providers/maratonypolskie';
+import { fetchResidentadvisorWindow } from '../../providers/residentadvisor';
+import { fetchTicketmasterWindow } from '../../providers/ticketmaster';
 import { reconcileDay } from '../../reconcile';
 import { VenueSession } from '../../venues/venueStore';
 import {
   clearLocalRawPushed,
+  createLocalGoingPlaceStore,
+  createLocalMpDetailCache,
   DEFAULT_VPS_STATE_DIR,
   getLocalMeta,
   loadVpsEnv,
   markLocalRawPushed,
+  markLocalRawSeen,
   openLocalDb,
+  recordCleanCatalogSweep,
   setLocalMeta,
   type LocalDbHandle,
 } from './localDb';
 import { cinemacitySource } from './runners/cinemacity';
-import { goingSource } from './runners/going';
+import { goingSource, readGoingTdMap, refreshGoingTdCache } from './runners/going';
 import { heliosSource } from './runners/helios';
 import { lumaSource } from './runners/luma';
 import { meetupSource } from './runners/meetup';
@@ -65,8 +71,10 @@ const AWIN_COLUMNS =
   'Tickets%3Amin_price,Tickets%3Amax_price,merchant_category,custom_1';
 const EBILET_LAST_UPDATED_URL = 'https://api.tradedoubler.com/1.0/productsUnlimited/lastUpdated.json;fid=94944';
 const RAW_WRITE_BATCH = 50;
+const KUP_STREAM_CHUNK = 500;
 const NOMINATIM_VPS_PACE_MS = 1_500;
 const REPORT_FAILURES_CAP = 50;
+const ISO_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 export type SeedMode = 'proxy' | 'direct' | 'reconcile';
 
@@ -162,8 +170,35 @@ function argValue(argv: string[], name: string): string | null {
   return hit ? hit.slice(prefix.length) : null;
 }
 
+export interface DayBounds {
+  fromDay: string;
+  toDay: string;
+}
+
+export interface SeenRawKey {
+  day: string;
+  externalId: string;
+}
+
 function seedWindowDays(today: string): string[] {
   return Array.from({ length: CONFIG.seed.window.refillAhead + 1 }, (_, i) => addDaysWarsaw(today, i));
+}
+
+export function catalogWindowBounds(today: string): DayBounds {
+  return { fromDay: today, toDay: addDaysWarsaw(today, CONFIG.seed.catalogHorizonDays) };
+}
+
+export function providerHorizonBounds(provider: ProviderId, today: string): { days: string[]; bounds: DayBounds } {
+  if (isCinemaSource(provider)) {
+    const days = seedWindowDays(today);
+    return { days, bounds: { fromDay: days[0], toDay: days[days.length - 1] } };
+  }
+  const bounds = catalogWindowBounds(today);
+  return { days: [bounds.fromDay, bounds.toDay], bounds };
+}
+
+function isDayWithinBounds(day: string, bounds: DayBounds): boolean {
+  return ISO_DAY_RE.test(day) && day >= bounds.fromDay && day <= bounds.toDay;
 }
 
 function parseJsonArray<T>(raw: string | null | undefined): T[] {
@@ -189,30 +224,42 @@ function addCandidateToDayMap(map: Map<string, SeedCandidate[]>, day: string, ca
   map.set(day, [cand]);
 }
 
+function classifyRawCandidate(
+  raw: SeedCandidate,
+  idx: number,
+  provider: ProviderId,
+  needsImage: boolean,
+  fallbackDay: string,
+  bounds: DayBounds,
+  byDay: Map<string, SeedCandidate[]>,
+  seen: SeenRawKey[],
+): 'ok' | 'rejected' | 'out' {
+  const res = parseCandidate(raw, provider, idx, needsImage);
+  if (!res.ok) return 'rejected';
+  const day = res.cand.startMs > 0 ? warsawDateOf(res.cand.startMs) : fallbackDay;
+  if (!isDayWithinBounds(day, bounds)) return 'out';
+  addCandidateToDayMap(byDay, day, res.cand);
+  seen.push({ day, externalId: res.cand.externalId });
+  return 'ok';
+}
+
 function groupValidatedByDay(
   rawList: SeedCandidate[],
   provider: ProviderId,
   fallbackDay: string,
-  allowed: Set<string>,
-): { byDay: Map<string, SeedCandidate[]>; rejected: number; outOfWindow: number } {
+  bounds: DayBounds,
+): { byDay: Map<string, SeedCandidate[]>; seen: SeenRawKey[]; rejected: number; outOfWindow: number } {
   const byDay = new Map<string, SeedCandidate[]>();
+  const seen: SeenRawKey[] = [];
   const needsImage = needsImageFor(provider);
   let rejected = 0;
   let outOfWindow = 0;
   rawList.forEach((raw, idx) => {
-    const res = parseCandidate(raw, provider, idx, needsImage);
-    if (!res.ok) {
-      rejected += 1;
-      return;
-    }
-    const day = res.cand.startMs > 0 ? warsawDateOf(res.cand.startMs) : fallbackDay;
-    if (!allowed.has(day)) {
-      outOfWindow += 1;
-      return;
-    }
-    addCandidateToDayMap(byDay, day, res.cand);
+    const outcome = classifyRawCandidate(raw, idx, provider, needsImage, fallbackDay, bounds, byDay, seen);
+    if (outcome === 'rejected') rejected += 1;
+    if (outcome === 'out') outOfWindow += 1;
   });
-  return { byDay, rejected, outOfWindow };
+  return { byDay, seen, rejected, outOfWindow };
 }
 
 async function stageCandidatesLocal(
@@ -223,14 +270,34 @@ async function stageCandidatesLocal(
   provider: ProviderId,
   candidates: SeedCandidate[],
   fallbackDay: string,
-  allowed: Set<string>,
-): Promise<number> {
-  const { byDay } = groupValidatedByDay(candidates, provider, fallbackDay, allowed);
+  bounds: DayBounds,
+): Promise<{ written: number; seen: SeenRawKey[] }> {
+  const { byDay, seen } = groupValidatedByDay(candidates, provider, fallbackDay, bounds);
   let written = 0;
   for (const [day, list] of byDay) {
     written += await writeRawRows(db, { day, batchId, unitId, provider, candidates: list }, RAW_WRITE_BATCH, venueSession);
   }
-  return written;
+  return { written, seen };
+}
+
+async function stageBucketedByDay(
+  handle: LocalDbHandle,
+  venueSession: VenueSession,
+  batchId: string,
+  sweepId: string,
+  provider: ProviderId,
+  byDay: Map<string, SeedCandidate[]>,
+  bounds: DayBounds,
+): Promise<{ written: number; seenCount: number }> {
+  let written = 0;
+  let seenCount = 0;
+  for (const [day, cands] of byDay) {
+    const res = await stageCandidatesLocal(handle.d1, venueSession, batchId, `${provider}:${day}`, provider, cands, day, bounds);
+    markLocalRawSeen(handle.sqlite, provider, sweepId, res.seen);
+    written += res.written;
+    seenCount += res.seen.length;
+  }
+  return { written, seenCount };
 }
 
 function parseRunStateJson(raw: string | null): SeedRunState | null {
@@ -310,16 +377,17 @@ async function runSingleProxyScope(
   src: ScopeSource,
   scope: string,
   ctx: ScopeCtx,
-  allowed: Set<string>,
+  bounds: DayBounds,
+  sweepId: string,
   state: SeedRunState,
-): Promise<boolean> {
+): Promise<{ ok: boolean; seen: number }> {
   if (!resourcesOk(`proxy:${src.source}/${scope}`)) {
     state.errors.push(`${src.source}/${scope}: resources tight`);
-    return false;
+    return { ok: false, seen: 0 };
   }
   try {
     const candidates = await fetchWithRetry(src, scope, ctx);
-    const written = await stageCandidatesLocal(
+    const res = await stageCandidatesLocal(
       handle.d1,
       venueSession,
       state.batchId,
@@ -327,16 +395,17 @@ async function runSingleProxyScope(
       src.source,
       candidates,
       ctx.days[0],
-      allowed,
+      bounds,
     );
-    log(`proxy ${src.source}/${scope}: fetched=${candidates.length} staged=${written}`);
+    markLocalRawSeen(handle.sqlite, src.source, sweepId, res.seen);
+    log(`proxy ${src.source}/${scope}: fetched=${candidates.length} staged=${res.written}`);
     state.scopesDone += 1;
-    return true;
+    return { ok: true, seen: res.seen.length };
   } catch (err) {
     const msg = `${src.source}/${scope}: ${(err as Error).message}`;
     console.error(`[seed-job] ${msg}`);
     state.errors.push(msg);
-    return false;
+    return { ok: false, seen: 0 };
   }
 }
 
@@ -344,43 +413,52 @@ async function runProxySource(
   handle: LocalDbHandle,
   venueSession: VenueSession,
   src: ScopeSource,
-  days: string[],
-  allowed: Set<string>,
+  today: string,
+  stateDir: string,
   state: SeedRunState,
 ): Promise<void> {
   setNetSource(src.source);
   const scopes = src.scopes();
+  const { days, bounds } = providerHorizonBounds(src.source, today);
+  const sweepId = `${state.batchId}:${nanoid(8)}`;
   state.providersTotal += 1;
   state.scopesTotal += scopes.length;
   const ctx: ScopeCtx = {
     days,
-    windowStart: warsawMidnightMs(days[0]),
-    windowEnd: eventDayEndMs(days[days.length - 1]),
-    cp: { target: days[0], completed: false, completedAt: 0, scopes: {}, geo: {} },
+    windowStart: warsawMidnightMs(bounds.fromDay),
+    windowEnd: eventDayEndMs(bounds.toDay),
+    cp: { target: bounds.fromDay, completed: false, completedAt: 0, scopes: {}, geo: {} },
+    goingPlaceStore: createLocalGoingPlaceStore(handle.sqlite),
+    stateDir,
   };
   let failed = 0;
+  let totalSeen = 0;
   for (const scope of scopes) {
-    const ok = await runSingleProxyScope(handle, venueSession, src, scope, ctx, allowed, state);
-    failed += ok ? 0 : 1;
+    const res = await runSingleProxyScope(handle, venueSession, src, scope, ctx, bounds, sweepId, state);
+    failed += res.ok ? 0 : 1;
+    totalSeen += res.seen;
   }
   if (failed === 0) state.providersDone += 1;
+  if (failed === 0 && !isCinemaSource(src.source) && totalSeen > 0) {
+    const sweep = recordCleanCatalogSweep(handle.sqlite, src.source, sweepId, bounds.fromDay, bounds.toDay);
+    log(`proxy ${src.source} sweep: seen=${totalSeen} missed=${sweep.missed} removed=${sweep.removed}`);
+  }
   gcNow(`proxy:${src.source}`);
 }
 
 async function runProxyMode(
   handle: LocalDbHandle,
+  stateDir: string,
   today: string,
   providerFilter: string | null,
   state: SeedRunState,
 ): Promise<void> {
   mkdirSync(SEED_DIR, { recursive: true });
   installNetStats();
-  const days = seedWindowDays(today);
-  const allowed = new Set(days);
   const venueSession = new VenueSession(handle.d1);
   const sources = providerFilter ? PROXY_SOURCES.filter((s) => s.source === providerFilter) : PROXY_SOURCES;
   for (const src of sources) {
-    await runProxySource(handle, venueSession, src, days, allowed, state);
+    await runProxySource(handle, venueSession, src, today, stateDir, state);
   }
   logLoad('net', JSON.stringify(netSnapshot()));
   log(`proxy mode done: scopes=${state.scopesDone}/${state.scopesTotal} errors=${state.errors.length}`);
@@ -554,35 +632,60 @@ async function loadEbiletProductsDirect(
   return feed.products;
 }
 
+function appendKupChunkEvent(
+  ev: KupEvent,
+  dayStarts: Map<string, number>,
+  byDay: Map<string, SeedCandidate[]>,
+): void {
+  const day = String(ev.Date || '').slice(0, 10);
+  if (!ISO_DAY_RE.test(day)) return;
+  let dayStart = dayStarts.get(day);
+  if (dayStart === undefined) {
+    dayStart = warsawMidnightMs(day);
+    dayStarts.set(day, dayStart);
+  }
+  const parsed = parseKupEvent(ev, day, dayStart);
+  if (parsed.length === 0) return;
+  const list = byDay.get(day);
+  if (list) {
+    list.push(...parsed);
+    return;
+  }
+  byDay.set(day, parsed);
+}
+
+function parseKupChunkByDay(events: KupEvent[]): Map<string, SeedCandidate[]> {
+  const dayStarts = new Map<string, number>();
+  const byDay = new Map<string, SeedCandidate[]>();
+  for (const ev of events) appendKupChunkEvent(ev, dayStarts, byDay);
+  const aggregated = new Map<string, SeedCandidate[]>();
+  for (const [day, list] of byDay) aggregated.set(day, aggregateDayCandidates(list));
+  return aggregated;
+}
+
 async function runDirectKupbilecik(
   handle: LocalDbHandle,
   venueSession: VenueSession,
   env: Record<string, string>,
-  days: string[],
-  allowed: Set<string>,
+  bounds: DayBounds,
   batchId: string,
-): Promise<number> {
+  sweepId: string,
+): Promise<{ written: number; seenCount: number }> {
   const token = env.KUPBILECIK_API_TOKEN;
   if (!token) throw new Error('KUPBILECIK_API_TOKEN missing');
-  const { byDay } = await scanKupEvents(await fetchKupCatalog(token), CONFIG.seed.window.refillAhead);
   let written = 0;
-  for (const day of days) {
-    const dayStart = warsawMidnightMs(day);
-    const rawEvents = byDay.get(day) ?? [];
-    const parsed = rawEvents.flatMap((ev) => parseKupEvent(ev, day, dayStart));
-    const cands = aggregateDayCandidates(parsed);
-    written += await stageCandidatesLocal(
-      handle.d1,
-      venueSession,
-      batchId,
-      `kupbilecik:${day}`,
-      ProviderId.KUPBILECIK,
-      cands,
-      day,
-      allowed,
-    );
-  }
-  return written;
+  let seenCount = 0;
+  await scanKupEvents(await fetchKupCatalog(token), CONFIG.seed.catalogHorizonDays, {
+    startDay: bounds.fromDay,
+    chunkSize: KUP_STREAM_CHUNK,
+    onChunk: async (chunkEvents) => {
+      const byDay = parseKupChunkByDay(chunkEvents);
+      const res = await stageBucketedByDay(handle, venueSession, batchId, sweepId, ProviderId.KUPBILECIK, byDay, bounds);
+      written += res.written;
+      seenCount += res.seenCount;
+    },
+  });
+  return { written, seenCount };
 }
 
 async function runDirectEventim(
@@ -590,31 +693,16 @@ async function runDirectEventim(
   venueSession: VenueSession,
   env: Record<string, string>,
   stateDir: string,
-  days: string[],
-  allowed: Set<string>,
+  bounds: DayBounds,
   batchId: string,
-): Promise<number> {
+  sweepId: string,
+): Promise<{ written: number; seenCount: number }> {
   const key = env.AWIN_FEED_KEY;
   if (!key) throw new Error('AWIN_FEED_KEY missing');
   const feedId = (env.AWIN_FEED_ID || DEFAULT_AWIN_FEED_ID).trim() || DEFAULT_AWIN_FEED_ID;
   const rows = await fetchAwinRowsDirect(handle, stateDir, key, feedId);
-  let written = 0;
-  for (const day of days) {
-    const dayStart = warsawMidnightMs(day);
-    const parsed = rows.flatMap((row) => parseEventimRow(row, day, dayStart));
-    const cands = aggregateDayCandidates(parsed);
-    written += await stageCandidatesLocal(
-      handle.d1,
-      venueSession,
-      batchId,
-      `eventim:${day}`,
-      ProviderId.EVENTIM,
-      cands,
-      day,
-      allowed,
-    );
-  }
-  return written;
+  const byDay = parseEventimRowsInRange(rows, bounds.fromDay, bounds.toDay);
+  return stageBucketedByDay(handle, venueSession, batchId, sweepId, ProviderId.EVENTIM, byDay, bounds);
 }
 
 async function runDirectEbilet(
@@ -622,30 +710,15 @@ async function runDirectEbilet(
   venueSession: VenueSession,
   env: Record<string, string>,
   stateDir: string,
-  days: string[],
-  allowed: Set<string>,
+  bounds: DayBounds,
   batchId: string,
-): Promise<number> {
+  sweepId: string,
+): Promise<{ written: number; seenCount: number }> {
   const token = env.EBILET_TD_TOKEN;
   if (!token) throw new Error('EBILET_TD_TOKEN missing');
   const products = await loadEbiletProductsDirect(handle, stateDir, token);
-  let written = 0;
-  for (const day of days) {
-    const dayStart = warsawMidnightMs(day);
-    const parsed = products.flatMap((p) => parseEbiletProduct(p, day, dayStart));
-    const cands = aggregateDayCandidates(parsed);
-    written += await stageCandidatesLocal(
-      handle.d1,
-      venueSession,
-      batchId,
-      `ebilet:${day}`,
-      ProviderId.EBILET,
-      cands,
-      day,
-      allowed,
-    );
-  }
-  return written;
+  const byDay = parseEbiletProductsInRange(products, bounds.fromDay, bounds.toDay);
+  return stageBucketedByDay(handle, venueSession, batchId, sweepId, ProviderId.EBILET, byDay, bounds);
 }
 
 function buildProviderSeedCtx(handle: LocalDbHandle, env: Record<string, string>, day: string): SeedContext {
@@ -665,44 +738,72 @@ function buildProviderSeedCtx(handle: LocalDbHandle, env: Record<string, string>
   };
 }
 
-async function runDirectWindowProvider(
+async function stageDirectCandidates(
+  handle: LocalDbHandle,
+  venueSession: VenueSession,
+  provider: ProviderId,
+  cands: SeedCandidate[],
+  bounds: DayBounds,
+  batchId: string,
+  sweepId: string,
+): Promise<{ written: number; seenCount: number }> {
+  const res = await stageCandidatesLocal(
+    handle.d1,
+    venueSession,
+    batchId,
+    `${provider}:window`,
+    provider,
+    cands,
+    bounds.fromDay,
+    bounds,
+  );
+  markLocalRawSeen(handle.sqlite, provider, sweepId, res.seen);
+  return { written: res.written, seenCount: res.seen.length };
+}
+
+async function runDirectTicketmaster(
   handle: LocalDbHandle,
   venueSession: VenueSession,
   env: Record<string, string>,
-  provider: SeedProvider,
-  days: string[],
-  allowed: Set<string>,
+  bounds: DayBounds,
   batchId: string,
-): Promise<number> {
-  const ctx = buildProviderSeedCtx(handle, env, days[0]);
-  const cands = await provider.fetchScope(ctx, provider.scopes[0]);
-  return stageCandidatesLocal(handle.d1, venueSession, batchId, `${provider.id}:window`, provider.id, cands, days[0], allowed);
+  sweepId: string,
+): Promise<{ written: number; seenCount: number }> {
+  const ctx = buildProviderSeedCtx(handle, env, bounds.fromDay);
+  const cands = await fetchTicketmasterWindow(ctx, { horizonDays: CONFIG.seed.catalogHorizonDays });
+  return stageDirectCandidates(handle, venueSession, ProviderId.TICKETMASTER, cands, bounds, batchId, sweepId);
+}
+
+async function runDirectResidentadvisor(
+  handle: LocalDbHandle,
+  venueSession: VenueSession,
+  env: Record<string, string>,
+  bounds: DayBounds,
+  batchId: string,
+  sweepId: string,
+): Promise<{ written: number; seenCount: number }> {
+  const ctx = buildProviderSeedCtx(handle, env, bounds.fromDay);
+  const cands = await fetchResidentadvisorWindow(ctx, { horizonDays: CONFIG.seed.catalogHorizonDays });
+  return stageDirectCandidates(handle, venueSession, ProviderId.RESIDENTADVISOR, cands, bounds, batchId, sweepId);
 }
 
 async function runDirectMaratony(
   handle: LocalDbHandle,
   venueSession: VenueSession,
   env: Record<string, string>,
-  days: string[],
-  allowed: Set<string>,
+  bounds: DayBounds,
   batchId: string,
-): Promise<number> {
-  let written = 0;
-  for (const day of days) {
-    const ctx = buildProviderSeedCtx(handle, env, day);
-    const cands = await maratonypolskieProvider.fetchScope(ctx, 'all');
-    written += await stageCandidatesLocal(
-      handle.d1,
-      venueSession,
-      batchId,
-      `maratonypolskie:${day}`,
-      ProviderId.MARATONYPOLSKIE,
-      cands,
-      day,
-      allowed,
-    );
-  }
-  return written;
+  sweepId: string,
+): Promise<{ written: number; seenCount: number }> {
+  const ctx = buildProviderSeedCtx(handle, env, bounds.fromDay);
+  const detailCache = createLocalMpDetailCache(handle.sqlite);
+  const cands = await fetchMpRange(ctx, {
+    fromDay: bounds.fromDay,
+    toDay: bounds.toDay,
+    detailCache,
+    venueSession,
+  });
+  return stageDirectCandidates(handle, venueSession, ProviderId.MARATONYPOLSKIE, cands, bounds, batchId, sweepId);
 }
 
 async function executeDirectProvider(
@@ -711,20 +812,31 @@ async function executeDirectProvider(
   venueSession: VenueSession,
   env: Record<string, string>,
   stateDir: string,
-  days: string[],
-  allowed: Set<string>,
+  bounds: DayBounds,
   batchId: string,
-): Promise<number> {
-  if (id === ProviderId.KUPBILECIK) return runDirectKupbilecik(handle, venueSession, env, days, allowed, batchId);
-  if (id === ProviderId.EVENTIM) return runDirectEventim(handle, venueSession, env, stateDir, days, allowed, batchId);
-  if (id === ProviderId.EBILET) return runDirectEbilet(handle, venueSession, env, stateDir, days, allowed, batchId);
-  if (id === ProviderId.TICKETMASTER) {
-    return runDirectWindowProvider(handle, venueSession, env, ticketmasterProvider, days, allowed, batchId);
+  sweepId: string,
+): Promise<{ written: number; seenCount: number }> {
+  if (id === ProviderId.KUPBILECIK) return runDirectKupbilecik(handle, venueSession, env, bounds, batchId, sweepId);
+  if (id === ProviderId.EVENTIM) return runDirectEventim(handle, venueSession, env, stateDir, bounds, batchId, sweepId);
+  if (id === ProviderId.EBILET) return runDirectEbilet(handle, venueSession, env, stateDir, bounds, batchId, sweepId);
+  if (id === ProviderId.TICKETMASTER) return runDirectTicketmaster(handle, venueSession, env, bounds, batchId, sweepId);
+  if (id === ProviderId.RESIDENTADVISOR) return runDirectResidentadvisor(handle, venueSession, env, bounds, batchId, sweepId);
+  return runDirectMaratony(handle, venueSession, env, bounds, batchId, sweepId);
+}
+
+function logDirectSweepResult(
+  handle: LocalDbHandle,
+  id: ProviderId,
+  sweepId: string,
+  bounds: DayBounds,
+  res: { written: number; seenCount: number },
+): void {
+  if (res.seenCount === 0) {
+    log(`direct ${id}: staged=${res.written} seen=0`);
+    return;
   }
-  if (id === ProviderId.RESIDENTADVISOR) {
-    return runDirectWindowProvider(handle, venueSession, env, residentadvisorProvider, days, allowed, batchId);
-  }
-  return runDirectMaratony(handle, venueSession, env, days, allowed, batchId);
+  const sweep = recordCleanCatalogSweep(handle.sqlite, id, sweepId, bounds.fromDay, bounds.toDay);
+  log(`direct ${id}: staged=${res.written} seen=${res.seenCount} missed=${sweep.missed} removed=${sweep.removed}`);
 }
 
 async function runOneDirectProvider(
@@ -733,23 +845,34 @@ async function runOneDirectProvider(
   venueSession: VenueSession,
   env: Record<string, string>,
   stateDir: string,
-  days: string[],
-  allowed: Set<string>,
+  bounds: DayBounds,
   state: SeedRunState,
 ): Promise<void> {
+  const sweepId = `${state.batchId}:${nanoid(8)}`;
   state.providersTotal += 1;
   state.scopesTotal += 1;
   try {
-    const written = await executeDirectProvider(id, handle, venueSession, env, stateDir, days, allowed, state.batchId);
+    const res = await executeDirectProvider(id, handle, venueSession, env, stateDir, bounds, state.batchId, sweepId);
     state.providersDone += 1;
     state.scopesDone += 1;
-    log(`direct ${id}: staged=${written}`);
+    logDirectSweepResult(handle, id, sweepId, bounds, res);
   } catch (err) {
     const msg = `${id}: ${(err as Error).message}`;
     console.error(`[seed-job] ${msg}`);
     state.errors.push(msg);
   }
   gcNow(`direct:${id}`);
+}
+
+async function refreshGoingTdDirect(env: Record<string, string>, stateDir: string): Promise<void> {
+  const token = env.EBILET_TD_TOKEN || env.GOING_TD_TOKEN || '';
+  if (!token) return;
+  try {
+    const res = await refreshGoingTdCache(token, stateDir);
+    log(`direct going-td: refreshed=${res.refreshed} products=${res.products} matched=${res.matched}`);
+  } catch (err) {
+    console.warn(`[seed-job] direct going-td failed (${(err as Error).message})`);
+  }
 }
 
 async function runDirectMode(
@@ -761,12 +884,14 @@ async function runDirectMode(
   state: SeedRunState,
 ): Promise<void> {
   configureNominatimPace(NOMINATIM_VPS_PACE_MS);
-  const days = seedWindowDays(today);
-  const allowed = new Set(days);
+  if (!providerFilter || providerFilter === ProviderId.GOING) {
+    await refreshGoingTdDirect(env, stateDir);
+  }
+  const bounds = catalogWindowBounds(today);
   const venueSession = new VenueSession(handle.d1);
   const ids = providerFilter ? DIRECT_PROVIDER_IDS.filter((id) => id === providerFilter) : DIRECT_PROVIDER_IDS;
   for (const id of ids) {
-    await runOneDirectProvider(id, handle, venueSession, env, stateDir, days, allowed, state);
+    await runOneDirectProvider(id, handle, venueSession, env, stateDir, bounds, state);
   }
   log(`direct mode done: providers=${state.providersDone}/${state.providersTotal} errors=${state.errors.length}`);
 }
@@ -831,6 +956,13 @@ async function resolveWinnerCoordsLocal(
   return { lat: 0, lng: 0, geoPending: true };
 }
 
+function fallbackGoingAffiliate(row: LocalRawWinnerRow, goingTdMap?: Record<string, string>): string | null {
+  if (row.affiliate_link) return row.affiliate_link;
+  if (row.provider !== ProviderId.GOING || !goingTdMap || !row.link_url) return null;
+  const parts = goingLandingParts(row.link_url);
+  return parts ? (goingTdMap[parts.key] ?? null) : null;
+}
+
 async function resolveLinkForWinner(
   provider: SeedProvider | undefined,
   handle: LocalDbHandle,
@@ -839,14 +971,16 @@ async function resolveLinkForWinner(
   lat: number,
   lng: number,
   dayStart: number,
+  affiliateLink: string | null,
 ): Promise<string> {
   const link = row.link_url ?? '';
-  if (!provider?.resolveLink) return row.affiliate_link || link;
+  if (!provider?.resolveLink) return affiliateLink || link;
   try {
     const ctx = buildProviderSeedCtx(handle, env, row.day);
-    return await provider.resolveLink(ctx, rowToCandidate(row, dayStart, lat, lng, link));
+    const enrichedRow = affiliateLink ? { ...row, affiliate_link: affiliateLink } : row;
+    return await provider.resolveLink(ctx, rowToCandidate(enrichedRow, dayStart, lat, lng, link));
   } catch {
-    return row.affiliate_link || link;
+    return affiliateLink || link;
   }
 }
 
@@ -856,12 +990,14 @@ export async function buildPostFromWinner(
   row: LocalRawWinnerRow,
   providerMap: Map<string, SeedProvider>,
   venueSession: VenueSession,
+  goingTdMap?: Record<string, string>,
 ): Promise<VpsPostPayload> {
   const dayStart = warsawMidnightMs(row.day);
   const { lat, lng, geoPending } = await resolveWinnerCoordsLocal(handle.d1, row, venueSession);
   const provider = providerMap.get(row.provider);
-  const linkUrl = await resolveLinkForWinner(provider, handle, env, row, lat, lng, dayStart);
-  const cand = rowToCandidate(row, dayStart, lat, lng, linkUrl);
+  const affiliateLink = fallbackGoingAffiliate(row, goingTdMap);
+  const linkUrl = await resolveLinkForWinner(provider, handle, env, row, lat, lng, dayStart, affiliateLink);
+  const cand = rowToCandidate(affiliateLink ? { ...row, affiliate_link: affiliateLink } : row, dayStart, lat, lng, linkUrl);
   const hasPendingReason = row.pending_reason !== null && row.pending_reason !== '';
   const status = hasPendingReason || geoPending || provider?.pendingByDefault ? STATUS_PENDING : STATUS_APPROVED;
   return {
@@ -881,11 +1017,16 @@ export async function buildPostFromWinner(
     partnerId: row.partner_id,
     partnerName: row.partner_name,
     price: row.price_pln,
-    sourceUrl: row.affiliate_link && row.link_url && linkUrl !== row.link_url ? row.link_url : null,
+    sourceUrl: affiliateLink && row.link_url && linkUrl !== row.link_url ? row.link_url : null,
     externalMediaUrl: presentUrl(row.media_url),
     externalThumbUrl: presentUrl(row.thumb_url),
     meta: metaJson(cand),
   };
+}
+
+export interface ReconcileDayOptions {
+  maxPushes?: number;
+  goingTdMap?: Record<string, string>;
 }
 
 async function processWinnerRow(
@@ -897,7 +1038,8 @@ async function processWinnerRow(
   venueSession: VenueSession,
   pushes: PreparedPostPush[],
   unchangedIds: { id: string; pushedHash: string }[],
-): Promise<void> {
+  opts: ReconcileDayOptions,
+): Promise<boolean> {
   const bl = findBlacklist(blacklistRules, {
     title: row.title,
     venue: row.raw_venue,
@@ -908,15 +1050,17 @@ async function processWinnerRow(
     handle.sqlite
       .prepare(`UPDATE local_raw SET status = 'duplicate', reason = ?, updated_at = ? WHERE id = ?`)
       .run(blacklistReason(bl), Date.now(), row.id);
-    return;
+    return false;
   }
-  const post = await buildPostFromWinner(handle, env, row, providerMap, venueSession);
+  if (opts.maxPushes !== undefined && pushes.length >= opts.maxPushes) return true;
+  const post = await buildPostFromWinner(handle, env, row, providerMap, venueSession, opts.goingTdMap);
   const hash = postPayloadHash(post);
   if (row.pushed_hash === hash) {
     unchangedIds.push({ id: row.id, pushedHash: hash });
-    return;
+    return false;
   }
   pushes.push({ rawId: row.id, hash, post });
+  return false;
 }
 
 export async function reconcileDayAndPreparePushes(
@@ -926,28 +1070,40 @@ export async function reconcileDayAndPreparePushes(
   batchId: string,
   blacklistRules: BlacklistRule[],
   venueSession: VenueSession,
-): Promise<{ pushes: PreparedPostPush[]; rejects: VpsRejectInput[]; displacedIds: string[]; unchanged: number }> {
+  opts: ReconcileDayOptions = {},
+): Promise<{
+  pushes: PreparedPostPush[];
+  rejects: VpsRejectInput[];
+  displacedIds: string[];
+  unchanged: number;
+  capped: boolean;
+}> {
   await reconcileDay(handle.d1, day, batchId);
 
   const winners = handle.sqlite
-    .prepare(`SELECT * FROM local_raw WHERE day = ? AND status = 'winner'`)
+    .prepare(`SELECT * FROM local_raw WHERE day = ? AND status = 'winner' ORDER BY id ASC`)
     .all(day) as unknown as LocalRawWinnerRow[];
   const providerMap = new Map<string, SeedProvider>(SEED_PROVIDERS.map((p) => [p.id, p]));
   const pushes: PreparedPostPush[] = [];
   const unchangedIds: { id: string; pushedHash: string }[] = [];
+  let capped = false;
   for (const row of winners) {
-    await processWinnerRow(handle, env, row, blacklistRules, providerMap, venueSession, pushes, unchangedIds);
+    const hitCap = await processWinnerRow(handle, env, row, blacklistRules, providerMap, venueSession, pushes, unchangedIds, opts);
+    capped = capped || hitCap;
   }
   markLocalRawPushed(handle.sqlite, unchangedIds);
 
   const displaced = handle.sqlite
-    .prepare(`SELECT id, external_id, reason FROM local_raw WHERE day = ? AND status = 'duplicate' AND pushed_hash IS NOT NULL`)
+    .prepare(
+      `SELECT id, external_id, reason FROM local_raw
+        WHERE day = ? AND status IN ('duplicate', 'removed') AND pushed_hash IS NOT NULL`,
+    )
     .all(day) as unknown as DisplacedRow[];
   const rejects: VpsRejectInput[] = displaced.map((r) => ({
     externalId: r.external_id,
     reason: r.reason || 'higher-priority provider wins dedupe',
   }));
-  return { pushes, rejects, displacedIds: displaced.map((r) => r.id), unchanged: unchangedIds.length };
+  return { pushes, rejects, displacedIds: displaced.map((r) => r.id), unchanged: unchangedIds.length, capped };
 }
 
 async function fetchActiveBlacklist(base: string, token: string): Promise<BlacklistRule[]> {
@@ -1078,51 +1234,111 @@ async function pushRejectsInBatches(
   return rejected;
 }
 
+function listPendingReconcileDays(handle: LocalDbHandle, today: string): string[] {
+  const rows = handle.sqlite
+    .prepare(
+      `SELECT DISTINCT day FROM local_raw
+        WHERE day >= ? AND status IN ('raw', 'winner')
+        ORDER BY day ASC`,
+    )
+    .all(today) as Array<{ day: string }>;
+  return rows.map((r) => r.day);
+}
+
+function listPendingRejects(handle: LocalDbHandle, today: string): { rejects: VpsRejectInput[]; displacedIds: string[] } {
+  const rows = handle.sqlite
+    .prepare(
+      `SELECT id, external_id, reason FROM local_raw
+        WHERE day >= ? AND status IN ('duplicate', 'removed') AND pushed_hash IS NOT NULL
+        ORDER BY day ASC`,
+    )
+    .all(today) as unknown as DisplacedRow[];
+  return {
+    rejects: rows.map((r) => ({
+      externalId: r.external_id,
+      reason: r.reason || 'higher-priority provider wins dedupe',
+    })),
+    displacedIds: rows.map((r) => r.id),
+  };
+}
+
+function countDeferredWinners(handle: LocalDbHandle, today: string): number {
+  const row = handle.sqlite
+    .prepare(`SELECT COUNT(*) AS n FROM local_raw WHERE day >= ? AND status IN ('raw', 'winner')`)
+    .get(today) as { n?: number } | undefined;
+  return Number(row?.n ?? 0);
+}
+
+export function parseMaxPushArg(argv: string[]): number {
+  const raw = argValue(argv, 'max-push');
+  if (raw === null) return CONFIG.seed.defaultMaxPush;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed <= 0) {
+    throw new Error(`--max-push must be a positive integer, got "${raw}"`);
+  }
+  return parsed;
+}
+
 async function runReconcileMode(
   handle: LocalDbHandle,
   env: Record<string, string>,
+  stateDir: string,
   base: string,
   token: string,
   today: string,
+  maxPush: number,
   state: SeedRunState,
 ): Promise<void> {
   configureNominatimPace(NOMINATIM_VPS_PACE_MS);
   const blacklistRules = await fetchActiveBlacklist(base, token);
   const venueSession = new VenueSession(handle.d1);
-  const days = seedWindowDays(today);
+  const goingTdMap = readGoingTdMap(stateDir);
+  const days = listPendingReconcileDays(handle, today);
 
   const allPushes: PreparedPostPush[] = [];
-  const allRejects: VpsRejectInput[] = [];
-  const allDisplacedIds: string[] = [];
   let unchanged = 0;
-  for (const day of days) {
-    const dayRes = await reconcileDayAndPreparePushes(handle, env, day, state.batchId, blacklistRules, venueSession);
+  let dayIdx = 0;
+  // Cap pushes per run so cold +365d backfills stay inside D1's 100k writes/day free tier.
+  while (dayIdx < days.length && allPushes.length < maxPush) {
+    const remaining = maxPush - allPushes.length;
+    const dayRes = await reconcileDayAndPreparePushes(handle, env, days[dayIdx], state.batchId, blacklistRules, venueSession, {
+      maxPushes: remaining,
+      goingTdMap,
+    });
     allPushes.push(...dayRes.pushes);
-    allRejects.push(...dayRes.rejects);
-    allDisplacedIds.push(...dayRes.displacedIds);
     unchanged += dayRes.unchanged;
+    dayIdx += 1;
   }
 
   const pushTotals = await pushPushesInBatches(handle, base, token, allPushes);
+  const { rejects: allRejects, displacedIds: allDisplacedIds } = listPendingRejects(handle, today);
   const rejected = await pushRejectsInBatches(handle, base, token, allRejects, allDisplacedIds);
+  const deferred = countDeferredWinners(handle, today);
   const failures = await loadBatchFailures(handle, state.batchId);
   await postSeedReport(base, token, state, failures, today);
   setLocalMeta(handle.sqlite, 'last_seed_day', today);
   log(
-    `reconcile done: inserted=${pushTotals.inserted} updated=${pushTotals.updated} unchanged=${unchanged} rejected=${rejected} failures=${failures.length}`,
+    `reconcile done: inserted=${pushTotals.inserted} updated=${pushTotals.updated} unchanged=${unchanged} rejected=${rejected} deferred=${deferred} failures=${failures.length}`,
   );
 }
 
 function parseMode(argv: string[]): SeedMode {
   const raw = argValue(argv, 'mode');
   if (raw === 'proxy' || raw === 'direct' || raw === 'reconcile') return raw;
-  throw new Error('usage: seed-job.mjs --mode=proxy|direct|reconcile [--force] [--day=YYYY-MM-DD]');
+  throw new Error('usage: seed-job.mjs --mode=proxy|direct|reconcile [--force] [--day=YYYY-MM-DD] [--max-push=5000]');
 }
 
-function isMainModule(metaUrl: string): boolean {
-  const arg = process.argv[1];
-  if (!arg) return false;
-  return resolve(arg) === resolve(fileURLToPath(metaUrl));
+function safeRealpath(target: string): string {
+  try {
+    return realpathSync(target);
+  } catch {
+    return resolve(target);
+  }
+}
+
+export function isMainModule(metaUrl: string, argv1 = process.argv[1]): boolean {
+  if (!argv1) return false;
+  return safeRealpath(argv1) === safeRealpath(fileURLToPath(metaUrl));
 }
 
 async function runModeWithHandle(
@@ -1137,6 +1353,7 @@ async function runModeWithHandle(
     force: boolean;
     today: string;
     providerFilter: string | null;
+    maxPush: number;
   },
 ): Promise<void> {
   if (!opts.force && !(await isSeedDayDue(handle, opts.base, opts.adminSecret, opts.today))) {
@@ -1144,9 +1361,11 @@ async function runModeWithHandle(
     return;
   }
   const state = loadRunState(handle, opts.today, opts.force);
-  if (opts.mode === 'proxy') await runProxyMode(handle, opts.today, opts.providerFilter, state);
+  if (opts.mode === 'proxy') await runProxyMode(handle, opts.stateDir, opts.today, opts.providerFilter, state);
   if (opts.mode === 'direct') await runDirectMode(handle, opts.env, opts.stateDir, opts.today, opts.providerFilter, state);
-  if (opts.mode === 'reconcile') await runReconcileMode(handle, opts.env, opts.base, opts.token, opts.today, state);
+  if (opts.mode === 'reconcile') {
+    await runReconcileMode(handle, opts.env, opts.stateDir, opts.base, opts.token, opts.today, opts.maxPush, state);
+  }
   saveRunState(handle, state);
 }
 
@@ -1166,6 +1385,7 @@ async function main(): Promise<void> {
   const force = argv.includes('--force');
   const today = argValue(argv, 'day') || todayWarsaw();
   const providerFilter = argValue(argv, 'provider');
+  const maxPush = parseMaxPushArg(argv);
 
   if (mode === 'reconcile' && !token) {
     throw new Error('SEED_VPS_TOKEN or ADMIN_SECRET missing');
@@ -1183,6 +1403,7 @@ async function main(): Promise<void> {
       force,
       today,
       providerFilter,
+      maxPush,
     });
   } finally {
     handle.close();

@@ -7,7 +7,12 @@ import {
   badge, card, cardHeader, empty, esc, icon, jsStr, pageHeader, safeJson, staticFilePath, table,
 } from '../../ui';
 import { requireSession } from '../common';
-import { blacklistMatch, ruleFromRow } from '../../../seed/core/blacklist';
+import {
+  matchPreparedBlacklist,
+  prepareBlacklistCand,
+  prepareBlacklistRule,
+  ruleFromRow,
+} from '../../../seed/core/blacklist';
 import { parseEventDescription } from '../../../seed/core/eventFormat';
 import { CATEGORY_EVENTS, STATUS_APPROVED, STATUS_PENDING } from '../../../core/models';
 import { addDaysWarsaw, todayWarsaw } from '../../../seed/core/dates';
@@ -15,15 +20,17 @@ import { renderPage } from './shared';
 
 const pageRoutes = new Hono<{ Bindings: Env }>();
 const ACTIVE_WINDOW_PAST_DAYS = 7;
+const ACTIVE_WINDOW_FUTURE_DAYS = 30;
+const BLACKLIST_PAGE_SCAN_LIMIT = 3_000;
 
 function candFromPost(r: { description: string | null; partner_id?: string | null }) {
   const desc = r.description || '';
   const parsed = parseEventDescription(desc);
-  return {
+  return prepareBlacklistCand({
     title: parsed ? parsed.title : desc.trim(),
     venue: parsed ? (parsed.loc.split(',')[0] || '').trim() : '',
     partnerId: r.partner_id || null,
-  };
+  });
 }
 
 pageRoutes.get('/blacklist', async (c) => {
@@ -33,15 +40,18 @@ pageRoutes.get('/blacklist', async (c) => {
   const { results: rules } = await db
     .prepare('SELECT id, pattern, venue, partner_id, partner_name, note, active, created_at FROM event_blacklist ORDER BY created_at DESC')
     .all<{ id: string; pattern: string | null; venue: string | null; partner_id: string | null; partner_name: string | null; note: string | null; active: number | null; created_at: number }>();
-  const cutoff = addDaysWarsaw(todayWarsaw(), -ACTIVE_WINDOW_PAST_DAYS);
+  const today = todayWarsaw();
+  const cutoff = addDaysWarsaw(today, -ACTIVE_WINDOW_PAST_DAYS);
+  const maxDay = addDaysWarsaw(today, ACTIVE_WINDOW_FUTURE_DAYS);
   const { results: posts } = await db
     .prepare(
       `SELECT description, partner_id FROM posts
        WHERE category='${CATEGORY_EVENTS}'
          AND status IN ('${STATUS_APPROVED}','${STATUS_PENDING}')
-         AND event_date >= ?`,
+         AND event_date >= ? AND event_date <= ?
+       LIMIT ${BLACKLIST_PAGE_SCAN_LIMIT}`,
     )
-    .bind(cutoff)
+    .bind(cutoff, maxDay)
     .all<{ description: string | null; partner_id: string | null }>();
   const postCands = (posts ?? []).map(candFromPost);
 
@@ -88,8 +98,8 @@ pageRoutes.get('/blacklist', async (c) => {
 
   const rows = (rules ?? []).map((r) => {
     const rule = { active: r.active !== 0, ...ruleFromRow(r) };
-    const matches = postCands.filter((pc) =>
-      blacklistMatch({ pattern: rule.pattern, venue: rule.venue, partnerId: rule.partnerId }, pc)).length;
+    const compiled = prepareBlacklistRule({ pattern: rule.pattern, venue: rule.venue, partnerId: rule.partnerId });
+    const matches = postCands.filter((pc) => matchPreparedBlacklist(compiled, pc)).length;
     const partnerTxt = [r.partner_name, r.partner_id ? `#${r.partner_id}` : ''].filter(Boolean).join(' ') || '—';
     const statusBadge = rule.active
       ? badge('Aktywna', 'bg-success-lt text-success')

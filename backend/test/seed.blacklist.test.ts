@@ -6,7 +6,7 @@ import {
 } from '../src/seed/core/blacklist';
 import { registerApiBlacklist } from '../src/admin/dashboard/api/blacklist';
 import { createSession, COOKIE_NAME } from '../src/admin/auth';
-import { todayWarsaw } from '../src/seed/core/dates';
+import { addDaysWarsaw, todayWarsaw } from '../src/seed/core/dates';
 
 const rule = (r: Partial<BlacklistRule>): BlacklistRule => ({
   id: 'r', pattern: '', venue: '', partnerId: '', partnerName: '', sources: '', matchMode: 'fuzzy', active: true, ...r,
@@ -212,5 +212,7 @@ test('dashboard GET /blacklist: scans active-window posts once across all rules'
   const postQueries = queries.filter((q) => q.sql.includes('FROM posts'));
   assert.equal(postQueries.length, 1);
   assert.ok(postQueries[0].sql.includes('event_date >= ?'));
-  assert.deepEqual(postQueries[0].args, [todayWarsaw()]);
+  assert.ok(postQueries[0].sql.includes('event_date <= ?'));
+  assert.ok(postQueries[0].sql.includes('LIMIT 3000'));
+  assert.deepEqual(postQueries[0].args, [todayWarsaw(), addDaysWarsaw(todayWarsaw(), 30)]);
 });

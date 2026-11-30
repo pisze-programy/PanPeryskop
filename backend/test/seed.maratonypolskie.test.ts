@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseMpDate, parseList, parseDetail, searchLink, maratonypolskieProvider } from '../src/seed/providers/maratonypolskie';
+import { parseMpDate, parseList, parseDetail, searchLink, decodeEntities, maratonypolskieProvider } from '../src/seed/providers/maratonypolskie';
 
 test('parseMpDate: the three formats the portal uses', () => {
   assert.deepEqual(parseMpDate('2026.9.5'), ['2026-09-05']);
@@ -53,4 +53,9 @@ test('parseDetail: a logged-out page hides the distance and the link', () => {
 test('the source carries our shared poster and goes live without review', () => {
   assert.equal(maratonypolskieProvider.id, 'maratonypolskie');
   assert.equal(maratonypolskieProvider.pendingByDefault, undefined);
+});
+
+test('decodeEntities: decodes decimal and hexadecimal numeric HTML entities', () => {
+  assert.equal(decodeEntities('Ultramaraton Warmiński &#8211; Warneland'), 'Ultramaraton Warmiński – Warneland');
+  assert.equal(decodeEntities('Bieg &#x2013; edycja &#39;27 &amp; więcej'), "Bieg – edycja '27 & więcej");
 });

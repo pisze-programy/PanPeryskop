@@ -65,6 +65,75 @@ export function ruleSources(sources: string): string[] {
   return sources.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
 }
 
+export interface PreparedBlacklistCand {
+  title: string;
+  venue: string;
+  partnerId: string;
+  source: string;
+  flatTitle: string;
+  tokens: Set<string>;
+}
+
+export interface PreparedBlacklistRule {
+  hasPattern: boolean;
+  hasVenue: boolean;
+  hasPartner: boolean;
+  matchMode: BlacklistMatchMode;
+  patternFlat: string;
+  patternTokens: Set<string>;
+  venue: string;
+  partnerId: string;
+  sourceSet: Set<string>;
+}
+
+export function prepareBlacklistCand(cand: BlacklistCand): PreparedBlacklistCand {
+  return {
+    title: cand.title,
+    venue: cand.venue,
+    partnerId: String(cand.partnerId ?? ''),
+    source: String(cand.source ?? '').trim().toLowerCase(),
+    flatTitle: flatNorm(cand.title),
+    tokens: titleTokens(cand.title, cand.venue),
+  };
+}
+
+export function prepareBlacklistRule(rule: {
+  pattern: string;
+  venue: string;
+  partnerId: string;
+  sources?: string;
+  matchMode?: string;
+}): PreparedBlacklistRule {
+  const hasPattern = rule.pattern.trim().length > 0;
+  const matchMode: BlacklistMatchMode = rule.matchMode === 'exact' ? 'exact' : 'fuzzy';
+  return {
+    hasPattern,
+    hasVenue: rule.venue.trim().length > 0,
+    hasPartner: rule.partnerId.trim().length > 0,
+    matchMode,
+    patternFlat: hasPattern && matchMode === 'exact' ? flatNorm(rule.pattern) : '',
+    patternTokens: hasPattern && matchMode !== 'exact' ? titleTokens(rule.pattern) : new Set<string>(),
+    venue: rule.venue,
+    partnerId: rule.partnerId,
+    sourceSet: new Set(ruleSources(rule.sources ?? '')),
+  };
+}
+
+function patternMatchesPrepared(rule: PreparedBlacklistRule, cand: PreparedBlacklistCand): boolean {
+  if (!rule.hasPattern) return true;
+  if (rule.matchMode === 'exact') return rule.patternFlat === cand.flatTitle;
+  return containment(rule.patternTokens, cand.tokens);
+}
+
+export function matchPreparedBlacklist(rule: PreparedBlacklistRule, cand: PreparedBlacklistCand): boolean {
+  if (!rule.hasPattern && !rule.hasPartner) return false;
+  if (rule.sourceSet.size > 0 && !rule.sourceSet.has(cand.source)) return false;
+  if (rule.hasPartner && cand.partnerId !== rule.partnerId) return false;
+  if (!patternMatchesPrepared(rule, cand)) return false;
+  if (rule.hasVenue && !venuesClose(rule.venue, cand.venue)) return false;
+  return true;
+}
+
 export function blacklistMatch(
   rule: { pattern: string; venue: string; partnerId: string; sources?: string; matchMode?: string },
   cand: BlacklistCand

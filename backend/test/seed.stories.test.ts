@@ -79,7 +79,7 @@ test('GET /stories/: skips foodStmt for non-restaurant tags and includes it for 
   assert.ok(allPostsSql.some((sql) => sql.includes("p.category = 'food'")));
 });
 
-test('GET /stories/tag-counts: excludes food category from the day events query', async () => {
+test('GET /stories/tag-counts: scopes day events query to category=events for partial index', async () => {
   clearTagCountsCache();
   const run = makeRecordingDb();
   const day = todayWarsaw();
@@ -88,7 +88,7 @@ test('GET /stories/tag-counts: excludes food category from the day events query'
   assert.equal(res.status, 200);
   const dayQuery = run.queries.find((sql) => sql.includes('event_date = ?'));
   assert.ok(dayQuery);
-  assert.ok(dayQuery.includes("AND category != 'food'"));
+  assert.ok(dayQuery.includes("AND category = 'events'"));
 });
 
 test('GET /stories/ and /stories/tags: cache tagCatalog in isolate', async () => {
@@ -111,11 +111,11 @@ test('GET /stories/ and /stories/tags: cache tagCatalog in isolate', async () =>
   clearTagCountsCache();
 });
 
-test('GET /stories/tag-counts: returns empty outside [today-1d .. today+14d] without querying D1', async () => {
+test('GET /stories/tag-counts: returns empty outside [today-1d .. today+366d] without querying D1', async () => {
   clearTagCountsCache();
   const today = todayWarsaw();
   const tooOld = addDaysWarsaw(today, -2);
-  const tooFar = addDaysWarsaw(today, 15);
+  const tooFar = addDaysWarsaw(today, 367);
   const run = makeRecordingDb();
 
   const oldRes = await storiesRoutes.request(`/tag-counts?city=warszawa&day=${tooOld}`, {}, { DB: run.db } as unknown as Env);
@@ -128,13 +128,24 @@ test('GET /stories/tag-counts: returns empty outside [today-1d .. today+14d] wit
   assert.equal(run.queries.length, 0);
 
   const boundaryMin = addDaysWarsaw(today, -1);
-  const boundaryMax = addDaysWarsaw(today, 14);
+  const boundaryMax = addDaysWarsaw(today, 366);
   const minRes = await storiesRoutes.request(`/tag-counts?city=warszawa&day=${boundaryMin}`, {}, { DB: run.db } as unknown as Env);
   const maxRes = await storiesRoutes.request(`/tag-counts?city=warszawa&day=${boundaryMax}`, {}, { DB: run.db } as unknown as Env);
   assert.equal(minRes.status, 200);
   assert.equal(maxRes.status, 200);
   assert.equal(run.queries.length, 4);
   clearTagCountsCache();
+});
+
+test('GET /stories/sources: returns static enabled providers with 0 D1 queries', async () => {
+  const run = makeRecordingDb();
+  const res = await storiesRoutes.request('/sources', {}, { DB: run.db } as unknown as Env);
+  assert.equal(res.status, 200);
+  assert.equal(run.queries.length, 0);
+  const body = (await res.json()) as { sources: string[] };
+  assert.ok(body.sources.includes('going'));
+  assert.ok(body.sources.includes('kupbilecik'));
+  assert.equal(body.sources.includes('getyourguide'), false);
 });
 
 test('GET /stories/tag-counts: caps cache at 200 entries and evicts oldest', async () => {

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import process from 'node:process';
@@ -170,10 +171,18 @@ async function syncViatorRun(handle: LocalDbHandle, env: Record<string, string>,
   log(`synced ${res.upserted} destinations in ${res.chunks} chunks, pruned=${res.pruned}`);
 }
 
+function safeRealpath(target: string): string {
+  try {
+    return realpathSync(target);
+  } catch {
+    return resolve(target);
+  }
+}
+
 function isMainModule(metaUrl: string): boolean {
   const arg = process.argv[1];
   if (!arg) return false;
-  return resolve(arg) === resolve(fileURLToPath(metaUrl));
+  return safeRealpath(arg) === safeRealpath(fileURLToPath(metaUrl));
 }
 
 async function main(): Promise<void> {

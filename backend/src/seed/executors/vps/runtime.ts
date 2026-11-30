@@ -28,6 +28,7 @@ import { GeoStore, fallbackSeedGeo } from '../../../../src/seed/core/geo';
 import { UA_HEADERS } from '../../../../src/seed/providers/http';
 import { configOf } from '../../../../src/seed/providers/registry';
 import type { SeedCandidate, ProviderId } from '../../../../src/seed/core/types';
+import type { GoingPlaceStore } from '../../../../src/seed/providers/going';
 import type { VpsSpec } from '../../../../src/seed/providers/registry';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -436,6 +437,8 @@ export interface ScopeCtx {
   windowStart: number;
   windowEnd: number;
   cp: Checkpoint;
+  goingPlaceStore?: GoingPlaceStore;
+  stateDir?: string;
 }
 export type ScopeFetch = (scope: string, ctx: ScopeCtx) => Promise<SeedCandidate[]>;
 export interface ScopeSource {

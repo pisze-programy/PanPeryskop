@@ -20,6 +20,8 @@ import { renderPage } from './shared';
 
 const pageRoutes = new Hono<{ Bindings: Env }>();
 const ACTIVE_WINDOW_PAST_DAYS = 7;
+const ACTIVE_WINDOW_FUTURE_DAYS = 30;
+const GEO_PROPAGATION_SCAN_LIMIT = 3_000;
 export const CSV_EXPORT_LIMIT = 2_000;
 const GEO_BATCH_CHUNK = 90;
 
@@ -532,7 +534,9 @@ pageRoutes.get('/events', async (c) => {
 });
 
 async function activeEventFlagCounts(db: D1Database): Promise<{ geoLocked: number; tagsLocked: number; soldOut: number; untagged: number }> {
-  const cutoff = addDaysWarsaw(todayWarsaw(), -ACTIVE_WINDOW_PAST_DAYS);
+  const today = todayWarsaw();
+  const cutoff = addDaysWarsaw(today, -ACTIVE_WINDOW_PAST_DAYS);
+  const maxDay = addDaysWarsaw(today, ACTIVE_WINDOW_FUTURE_DAYS);
   const row = await db
     .prepare(
       `SELECT
@@ -541,9 +545,9 @@ async function activeEventFlagCounts(db: D1Database): Promise<{ geoLocked: numbe
          COALESCE(SUM(CASE WHEN is_sold_out = 1 THEN 1 ELSE 0 END), 0) AS soldOut,
          COALESCE(SUM(CASE WHEN tags IS NULL OR tags = '[]' THEN 1 ELSE 0 END), 0) AS untagged
        FROM posts
-       WHERE category = '${CATEGORY_EVENTS}' AND event_date >= ?`,
+       WHERE category = '${CATEGORY_EVENTS}' AND event_date >= ? AND event_date <= ?`,
     )
-    .bind(cutoff)
+    .bind(cutoff, maxDay)
     .first<{ geoLocked: number; tagsLocked: number; soldOut: number; untagged: number }>();
   return {
     geoLocked: row?.geoLocked ?? 0,
@@ -610,13 +614,17 @@ async function loadGeoPropagationTargets(
   id: string,
   geo: { name: string; lat: number; lng: number },
 ): Promise<Array<{ id: string; description: string; lat: number | null; lng: number | null }>> {
-  const cutoff = addDaysWarsaw(todayWarsaw(), -ACTIVE_WINDOW_PAST_DAYS);
+  const today = todayWarsaw();
+  const cutoff = addDaysWarsaw(today, -ACTIVE_WINDOW_PAST_DAYS);
+  const maxDay = addDaysWarsaw(today, ACTIVE_WINDOW_FUTURE_DAYS);
   const { results } = await db
     .prepare(
       `SELECT id, description, lat, lng FROM posts
-       WHERE category = '${CATEGORY_EVENTS}' AND event_date >= ? AND id <> ?`,
+       WHERE category = '${CATEGORY_EVENTS}' AND event_date >= ? AND event_date <= ? AND id <> ?
+       ORDER BY event_date ASC
+       LIMIT ${GEO_PROPAGATION_SCAN_LIMIT}`,
     )
-    .bind(cutoff, id)
+    .bind(cutoff, maxDay, id)
     .all<{ id: string; description: string; lat: number | null; lng: number | null }>();
   return propagationTargets(results ?? [], geo);
 }

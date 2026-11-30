@@ -26,10 +26,12 @@ const HOST = 'https://app.ticketmaster.com/discovery/v2';
 const COUNTRY = 'PL';
 const LOCALE = 'pl-pl';
 const PAGE_SIZE = 200;
-/** size * page < 1000 is the deep-paging cap: 5 pages of 200 is the maximum. */
+// Ticketmaster Discovery caps deep paging at size * page < 1000.
 const MAX_PAGES = 5;
+const MAX_SLICE_ITEMS = PAGE_SIZE * MAX_PAGES;
+const QUARTERLY_SLICE_DAYS = 92;
 const TIMEOUT_MS = 15_000;
-/** Minimum gap between two requests — Ticketmaster allows 2 req/s. */
+// Ticketmaster enforces 2 req/s; 600 ms pacing keeps single-window calls safe.
 const PACE_MS = 600;
 const DAY_MS = 86_400_000;
 
@@ -57,11 +59,9 @@ interface TmEvent {
 
 let lastCallMs = 0;
 
-/** Serialize every request through one pace gate. A module-level clock is enough
- *  here: the provider owns a single window unit, so all its calls share the
- *  isolate that runs it. */
-async function paced(): Promise<void> {
-  const wait = PACE_MS - (Date.now() - lastCallMs);
+async function paced(paceMs = PACE_MS): Promise<void> {
+  if (paceMs <= 0) return;
+  const wait = paceMs - (Date.now() - lastCallMs);
   if (wait > 0) await new Promise((r) => setTimeout(r, wait));
   lastCallMs = Date.now();
 }
@@ -164,37 +164,129 @@ export function tmIso(ms: number): string {
   return new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
 }
 
-/** One page of the Discovery API over the whole seed window. */
-async function fetchPage(ctx: SeedContext, page: number): Promise<{ events: TmEvent[]; pages: number }> {
-  const key = ctx.env.TICKETMASTER_CONSUMER_KEY;
-  if (!key) throw new Error('TICKETMASTER_CONSUMER_KEY is not set');
-  const windowDays = CONFIG.seed.window.refillAhead + 1;
+export interface TicketmasterWindowOptions {
+  horizonDays?: number;
+  sliceDays?: number;
+  paceMs?: number;
+}
+
+interface TmPageResponse {
+  events: TmEvent[];
+  totalPages: number;
+  totalElements: number;
+}
+
+async function fetchTmSlicePage(
+  apiKey: string,
+  startMs: number,
+  endMs: number,
+  page: number,
+  paceMs: number,
+): Promise<TmPageResponse> {
   const url = new URL(`${HOST}/events.json`);
-  url.searchParams.set('apikey', key);
+  url.searchParams.set('apikey', apiKey);
   url.searchParams.set('locale', LOCALE);
   url.searchParams.set('countryCode', COUNTRY);
   url.searchParams.set('size', String(PAGE_SIZE));
   url.searchParams.set('page', String(page));
   url.searchParams.set('sort', 'date,asc');
-  // A ±1 day margin: the API filters on the UTC instant, while the unit window is
-  // a set of Warsaw calendar days. Out-of-window rows are dropped by the sink.
-  url.searchParams.set('startDateTime', tmIso(ctx.dayStart - DAY_MS));
-  url.searchParams.set('endDateTime', tmIso(warsawMidnightMs(addDaysWarsaw(ctx.day, windowDays)) + DAY_MS));
+  url.searchParams.set('startDateTime', tmIso(startMs));
+  url.searchParams.set('endDateTime', tmIso(endMs));
 
-  await paced();
+  await paced(paceMs);
   const res = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_MS) });
   if (!res.ok) throw new Error(`ticketmaster ${res.status} on page ${page}`);
-  const body = (await res.json()) as { _embedded?: { events?: TmEvent[] }; page?: { totalPages?: number } };
-  return { events: body._embedded?.events || [], pages: body.page?.totalPages || 1 };
+  const body = (await res.json()) as {
+    _embedded?: { events?: TmEvent[] };
+    page?: { totalPages?: number; totalElements?: number };
+  };
+  const events = body._embedded?.events || [];
+  return {
+    events,
+    totalPages: body.page?.totalPages ?? 1,
+    totalElements: body.page?.totalElements ?? events.length,
+  };
 }
 
-/** Candidates for the whole seed window, paginated and aggregated. */
-export async function fetchTicketmasterWindow(ctx: SeedContext): Promise<SeedCandidate[]> {
+function appendUniqueTmEvent(event: TmEvent, seen: Set<string>, out: SeedCandidate[]): void {
+  const id = (event.id || '').trim();
+  if (!id || seen.has(id)) return;
+  seen.add(id);
+  out.push(...parseTmEvent(event));
+}
+
+function appendUniqueTmEvents(events: TmEvent[], seen: Set<string>, out: SeedCandidate[]): void {
+  for (const event of events) appendUniqueTmEvent(event, seen, out);
+}
+
+async function fetchRemainingTmPages(
+  apiKey: string,
+  startMs: number,
+  endMs: number,
+  totalPages: number,
+  paceMs: number,
+  seen: Set<string>,
+  out: SeedCandidate[],
+): Promise<void> {
+  const cap = Math.min(totalPages, MAX_PAGES);
+  for (let page = 1; page < cap; page++) {
+    const res = await fetchTmSlicePage(apiKey, startMs, endMs, page, paceMs);
+    appendUniqueTmEvents(res.events, seen, out);
+  }
+}
+
+async function fetchTmSliceRecursive(
+  apiKey: string,
+  startMs: number,
+  endMs: number,
+  paceMs: number,
+  seen: Set<string>,
+  out: SeedCandidate[],
+): Promise<void> {
+  const first = await fetchTmSlicePage(apiKey, startMs, endMs, 0, paceMs);
+  const exceedsCap = first.totalElements >= MAX_SLICE_ITEMS || first.totalPages > MAX_PAGES;
+  if (exceedsCap && endMs - startMs > DAY_MS) {
+    const midMs = Math.floor((startMs + endMs) / 2);
+    await fetchTmSliceRecursive(apiKey, startMs, midMs, paceMs, seen, out);
+    await fetchTmSliceRecursive(apiKey, midMs + 1000, endMs, paceMs, seen, out);
+    return;
+  }
+  appendUniqueTmEvents(first.events, seen, out);
+  if (first.events.length === 0 || first.totalPages <= 1) return;
+  await fetchRemainingTmPages(apiKey, startMs, endMs, first.totalPages, paceMs, seen, out);
+}
+
+export function buildTmQuarterlySlices(
+  startDay: string,
+  horizonDays: number,
+  sliceDays = QUARTERLY_SLICE_DAYS,
+): Array<{ startMs: number; endMs: number }> {
+  const outerStart = warsawMidnightMs(startDay) - DAY_MS;
+  const outerEnd = warsawMidnightMs(addDaysWarsaw(startDay, horizonDays + 1)) + DAY_MS;
+  const stepMs = Math.max(1, sliceDays) * DAY_MS;
+  const slices: Array<{ startMs: number; endMs: number }> = [];
+  let cursor = outerStart;
+  while (cursor <= outerEnd) {
+    const end = Math.min(cursor + stepMs - 1000, outerEnd);
+    slices.push({ startMs: cursor, endMs: end });
+    cursor = end + 1000;
+  }
+  return slices;
+}
+
+export async function fetchTicketmasterWindow(
+  ctx: SeedContext,
+  opts?: TicketmasterWindowOptions,
+): Promise<SeedCandidate[]> {
+  const key = ctx.env.TICKETMASTER_CONSUMER_KEY;
+  if (!key) throw new Error('TICKETMASTER_CONSUMER_KEY is not set');
+  const horizonDays = opts?.horizonDays ?? CONFIG.seed.catalogHorizonDays;
+  const paceMs = opts?.paceMs ?? PACE_MS;
+  const slices = buildTmQuarterlySlices(ctx.day, horizonDays, opts?.sliceDays ?? QUARTERLY_SLICE_DAYS);
+  const seen = new Set<string>();
   const out: SeedCandidate[] = [];
-  for (let page = 0; page < MAX_PAGES; page++) {
-    const { events, pages } = await fetchPage(ctx, page);
-    for (const e of events) out.push(...parseTmEvent(e));
-    if (events.length === 0 || page + 1 >= pages) break;
+  for (const slice of slices) {
+    await fetchTmSliceRecursive(key, slice.startMs, slice.endMs, paceMs, seen, out);
   }
   return aggregateDayCandidates(out);
 }

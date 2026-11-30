@@ -14,6 +14,7 @@ interface ShrinkResult {
   droppedIndexes: string[];
   applied0083: string[];
   applied0084: string[];
+  applied0085: string[];
   sizeBeforeVacuumBytes: number;
   sizeAfterVacuumBytes: number;
   foreignKeyViolations: number;
@@ -44,6 +45,7 @@ interface ShrinkReport {
   droppedIndexes: string[];
   applied0083: string[];
   applied0084: string[];
+  applied0085: string[];
   foreignKeyViolations: number;
   tables: Record<string, { before: number; after: number; indexCount: number; estimatedWrites: number }>;
   totalEstimatedWrites: number;
@@ -288,7 +290,7 @@ function assertCleanedDatabaseState(db: DatabaseSync, migrationCount: number, la
   assert.equal(countRows(db, 'seed_digest_incomplete'), 1);
   assert.equal(countRows(db, 'content_docs'), 3);
 
-  assert.equal(countRows(db, 'd1_migrations'), migrationCount + 2);
+  assert.equal(countRows(db, 'd1_migrations'), migrationCount + 3);
 
   const bigRow = db.prepare("SELECT payload FROM stay_cache WHERE cache_key = 'sc_big'").get() as { payload: string };
   assert.equal(bigRow.payload, largePayload);
@@ -301,8 +303,12 @@ function assertCleanedDatabaseState(db: DatabaseSync, migrationCount: number, la
 
   assert.equal(hasIndex(db, 'idx_seed_raw_hash'), false);
   assert.equal(hasIndex(db, 'idx_seed_raw_venue'), false);
+  assert.equal(hasIndex(db, 'idx_posts_status'), false);
+  assert.equal(hasIndex(db, 'idx_posts_bbox'), false);
+  assert.equal(hasIndex(db, 'idx_posts_event_date'), false);
 
   assert.equal(hasIndex(db, 'idx_posts_approved_food_geo'), true);
+  assert.equal(hasIndex(db, 'idx_posts_approved_events_day_geo'), true);
   assert.equal(hasIndex(db, 'idx_views_post'), true);
   assert.equal(hasIndex(db, 'idx_likes_post'), true);
   assert.equal(hasIndex(db, 'idx_dislikes_post'), true);
@@ -375,6 +381,12 @@ test('shrinkSqliteDump, exportCleanSql, and splitForFreeTier preserve banners/ac
     assert.deepEqual(shrunk.droppedIndexes.sort(), ['idx_seed_raw_hash', 'idx_seed_raw_venue']);
     assert.equal(shrunk.applied0083.length, 8);
     assert.deepEqual(shrunk.applied0084, ['idx_travel_events_start', 'idx_travel_events_tag_start']);
+    assert.deepEqual(shrunk.applied0085, [
+      'idx_posts_status',
+      'idx_posts_bbox',
+      'idx_posts_event_date',
+      'idx_posts_approved_events_day_geo',
+    ]);
     assert.ok(shrunk.sizeAfterVacuumBytes <= shrunk.sizeBeforeVacuumBytes);
 
     const exported = mod.exportCleanSql(shrunk.dbPath, { maxStatementBytes: MAX_STATEMENT_BYTES });

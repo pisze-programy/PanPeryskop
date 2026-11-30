@@ -21,6 +21,7 @@ const DIGEST_INCOMPLETE_RETENTION_DAYS = 30;
 const PRAGMA_DEFER_FK = 'PRAGMA defer_foreign_keys = TRUE;';
 const MIGRATION_0083_NAME = '0083_perf_indexes_and_content_version.sql';
 const MIGRATION_0084_NAME = '0084_travel_horizon_indexes.sql';
+const MIGRATION_0085_NAME = '0085_posts_horizon_indexes.sql';
 
 const DEAD_TABLES = ['grid_cells', 'media_requests', 'seed_digest', 'seed_digest_done'];
 const DEAD_INDEXES = ['idx_seed_raw_hash', 'idx_seed_raw_venue'];
@@ -100,6 +101,17 @@ const MIGRATION_0084_INDEXES = [
     table: 'travel_events',
     columns: ['tag', 'start_ms'],
     sql: 'CREATE INDEX IF NOT EXISTS idx_travel_events_tag_start ON travel_events(tag, start_ms)',
+  },
+];
+
+const MIGRATION_0085_DROP_INDEXES = ['idx_posts_status', 'idx_posts_bbox', 'idx_posts_event_date'];
+
+const MIGRATION_0085_INDEXES = [
+  {
+    name: 'idx_posts_approved_events_day_geo',
+    table: 'posts',
+    columns: ['event_date', 'lat', 'lng', 'id', 'tags', 'status', 'category'],
+    sql: "CREATE INDEX IF NOT EXISTS idx_posts_approved_events_day_geo ON posts(event_date, lat, lng, id, tags) WHERE status = 'approved' AND category = 'events'",
   },
 ];
 
@@ -707,6 +719,16 @@ function applyLightweight0084(db) {
   return applied;
 }
 
+function applyLightweight0085(db) {
+  const dropped = MIGRATION_0085_DROP_INDEXES.filter((name) => dropDeadIndex(db, name));
+  const created = MIGRATION_0085_INDEXES
+    .filter((spec) => applyMigrationIndex(db, spec))
+    .map((spec) => spec.name);
+  const applied = [...dropped, ...created];
+  recordMigrationApplied(db, MIGRATION_0085_NAME, applied.length);
+  return applied;
+}
+
 function formatFkViolation(row) {
   return `${row.table}(rowid=${row.rowid}) -> ${row.parent}`;
 }
@@ -767,6 +789,7 @@ export function shrinkSqliteDump(options) {
     const { droppedTables, droppedIndexes } = dropDeadSchemaObjects(db);
     const applied0083 = applyLightweight0083(db);
     const applied0084 = applyLightweight0084(db);
+    const applied0085 = applyLightweight0085(db);
     const afterCounts = collectRowCounts(db);
 
     assertNoForeignKeyViolations(db);
@@ -784,6 +807,7 @@ export function shrinkSqliteDump(options) {
       droppedIndexes,
       applied0083,
       applied0084,
+      applied0085,
       sizeBeforeVacuumBytes,
       sizeAfterVacuumBytes,
       foreignKeyViolations: 0,
@@ -1327,6 +1351,7 @@ export function shrinkDumpToDir(options) {
       droppedIndexes: shrunk.droppedIndexes,
       applied0083: shrunk.applied0083,
       applied0084: shrunk.applied0084,
+      applied0085: shrunk.applied0085,
       foreignKeyViolations: shrunk.foreignKeyViolations,
       tables: buildTableReport(shrunk.beforeCounts, shrunk.afterCounts, exported.tableChunks),
       totalEstimatedWrites: exported.totalEstimatedWrites,

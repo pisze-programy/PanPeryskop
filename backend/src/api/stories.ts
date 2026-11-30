@@ -1,13 +1,42 @@
 import { CONFIG } from '../config/index';
 import { Hono } from 'hono';
 import { authenticate } from './auth';
-import { StoryRow, HeatmapCell, POPULARITY_WEIGHTS, TTL_MS, POST_CATEGORY_SET, STATUS_APPROVED, CATEGORY_EVENTS, CATEGORY_FOOD } from '../core/models';
+import {
+  StoryRow,
+  HeatmapCell,
+  POPULARITY_WEIGHTS,
+  TTL_MS,
+  POST_CATEGORY_SET,
+  STATUS_APPROVED,
+  CATEGORY_EVENTS,
+  CATEGORY_FOOD,
+} from '../core/models';
 import { mediaUrl, originFromRequest, resolvePostMedia } from '../core/media';
 import { tagCatalog, type TagEntry } from '../core/tagCatalog';
 import { cityBbox } from '../admin/cities';
 import { addDaysWarsaw, todayWarsaw, warsawMidnightMs } from '../seed/core/dates';
+import { PROVIDER_CONFIGS } from '../seed/providers/registry';
 
 export const storiesRoutes = new Hono<{ Bindings: Env }>();
+
+const ISO_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const FOOD_CURSOR_DAY = '0000-00-00';
+const TAG_RESTAURANTS = 'restauracje';
+const TAG_CATALOG_TTL_MS = 10 * 60_000;
+const TAG_COUNTS_TTL_MS = 3 * CONFIG.time.hourMs;
+const TAG_COUNTS_MIN_OFFSET_DAYS = -1;
+export const TAG_COUNTS_MAX_OFFSET_DAYS = 366;
+export const MAX_RANGE_SPAN_DAYS = 366;
+export const TAG_COUNTS_MAX_ENTRIES = 200;
+export const CALENDAR_MAX_ENTRIES = 200;
+const RANGE_DEFAULT_LIMIT = 40;
+const RANGE_MAX_LIMIT = 100;
+const MAX_KEYSET_ROUNDS = 3;
+
+const ENABLED_SOURCE_IDS = PROVIDER_CONFIGS
+  .filter((cfg) => cfg.enabled)
+  .map((cfg) => cfg.id)
+  .sort();
 
 function hhmmToMs(t: string): number {
   const m = /^(\d{2}):(\d{2})$/.exec(t);
@@ -32,8 +61,10 @@ interface LivenessRow {
   showtime_booking?: string | null;
 }
 
-function applyEventLiveness(row: LivenessRow): boolean {
+function applyEventLiveness(row: LivenessRow, today = todayWarsaw()): boolean {
   if (row.category !== CATEGORY_EVENTS) return true;
+  // Future days have no expired showtimes, so skip JSON parsing to stay within Worker CPU.
+  if (row.event_date && row.event_date > today) return true;
   const times = row.showtimes ? (JSON.parse(row.showtimes) as string[]) : null;
   const res = liveShowtimes(times, row.event_date);
   if (!res.keep) return false;
@@ -46,7 +77,6 @@ function applyEventLiveness(row: LivenessRow): boolean {
   return true;
 }
 
-const TAG_CATALOG_TTL_MS = 10 * 60_000;
 let tagCatalogCache: { storedAt: number; entries: TagEntry[]; ids: Set<string> } | null = null;
 
 async function cachedTagCatalog(db: D1Database): Promise<{ entries: TagEntry[]; ids: Set<string> }> {
@@ -71,16 +101,17 @@ interface TagCountRow {
   tags: string | null;
 }
 
+interface CalendarDayRow {
+  day: string;
+  count: number;
+}
+
 const tagCountsCache = new Map<string, { storedAt: number; rows: TagCountRow[] }>();
-let sourcesCache: { storedAt: number; sources: string[] } | null = null;
-const TAG_COUNTS_TTL_MS = 3 * CONFIG.time.hourMs;
-export const TAG_COUNTS_MAX_ENTRIES = 200;
-const TAG_COUNTS_MIN_OFFSET_DAYS = -1;
-const TAG_COUNTS_MAX_OFFSET_DAYS = 14;
+const calendarCache = new Map<string, { storedAt: number; days: CalendarDayRow[] }>();
 
 export function clearTagCountsCache(): void {
   tagCountsCache.clear();
-  sourcesCache = null;
+  calendarCache.clear();
   tagCatalogCache = null;
 }
 
@@ -90,24 +121,32 @@ function isTagCountsDayInRange(day: string): boolean {
     && day <= addDaysWarsaw(today, TAG_COUNTS_MAX_OFFSET_DAYS);
 }
 
-function evictOldestTagCounts(): void {
-  const oldest = tagCountsCache.keys().next().value;
-  if (oldest !== undefined) tagCountsCache.delete(oldest);
+function clampTagCountsRange(from: string, to: string): { from: string; to: string } | null {
+  const today = todayWarsaw();
+  const minDay = addDaysWarsaw(today, TAG_COUNTS_MIN_OFFSET_DAYS);
+  const maxDay = addDaysWarsaw(today, TAG_COUNTS_MAX_OFFSET_DAYS);
+  const effFrom = from < minDay ? minDay : from;
+  const maxSpanEnd = addDaysWarsaw(effFrom, MAX_RANGE_SPAN_DAYS);
+  const upperBound = maxDay < maxSpanEnd ? maxDay : maxSpanEnd;
+  const effTo = to > upperBound ? upperBound : to;
+  return effFrom <= effTo ? { from: effFrom, to: effTo } : null;
 }
 
-function storeTagCounts(key: string, rows: TagCountRow[]): void {
-  tagCountsCache.delete(key);
-  if (tagCountsCache.size >= TAG_COUNTS_MAX_ENTRIES) evictOldestTagCounts();
-  tagCountsCache.set(key, { storedAt: Date.now(), rows });
+function evictOldestCacheKey<V>(cache: Map<string, V>): void {
+  const oldest = cache.keys().next().value;
+  if (oldest !== undefined) cache.delete(oldest);
 }
 
-async function tagCountsRows(
+function storeBoundedCache<V>(cache: Map<string, V>, maxEntries: number, key: string, value: V): void {
+  cache.delete(key);
+  if (cache.size >= maxEntries) evictOldestCacheKey(cache);
+  cache.set(key, value);
+}
+
+async function tagCountsDayRows(
   db: D1Database,
   key: string,
-  swLat: number,
-  swLng: number,
-  neLat: number,
-  neLng: number,
+  bbox: BBox,
   day: string,
 ): Promise<TagCountRow[]> {
   const hit = tagCountsCache.get(key);
@@ -119,12 +158,12 @@ async function tagCountsRows(
       .prepare(
         `SELECT category, event_date, showtimes, tags FROM posts
          WHERE status = '${STATUS_APPROVED}'
+           AND category = '${CATEGORY_EVENTS}'
            AND event_date = ?
-           AND category != '${CATEGORY_FOOD}'
            AND lat BETWEEN ? AND ?
            AND lng BETWEEN ? AND ?`,
       )
-      .bind(day, swLat, neLat, swLng, neLng),
+      .bind(day, bbox.swLat, bbox.neLat, bbox.swLng, bbox.neLng),
     db
       .prepare(
         `SELECT category, event_date, showtimes, tags FROM posts
@@ -133,11 +172,50 @@ async function tagCountsRows(
            AND lat BETWEEN ? AND ?
            AND lng BETWEEN ? AND ?`,
       )
-      .bind(swLat, neLat, swLng, neLng),
+      .bind(bbox.swLat, bbox.neLat, bbox.swLng, bbox.neLng),
   ]);
 
   const rows = [...(eventsRes.results || []), ...(foodRes.results || [])];
-  storeTagCounts(key, rows);
+  storeBoundedCache(tagCountsCache, TAG_COUNTS_MAX_ENTRIES, key, { storedAt: Date.now(), rows });
+  return rows.map((row) => ({ ...row }));
+}
+
+async function tagCountsRangeRows(
+  db: D1Database,
+  key: string,
+  bbox: BBox,
+  from: string,
+  to: string,
+): Promise<TagCountRow[]> {
+  const hit = tagCountsCache.get(key);
+  if (hit && Date.now() - hit.storedAt < TAG_COUNTS_TTL_MS) return hit.rows.map((row) => ({ ...row }));
+
+  // Select only indexed columns on events so SQLite scans the covering index without table lookups.
+  const [eventsRes, foodRes] = await db.batch<TagCountRow>([
+    db
+      .prepare(
+        `SELECT '${CATEGORY_EVENTS}' AS category, event_date, NULL AS showtimes, tags FROM posts
+         WHERE status = '${STATUS_APPROVED}'
+           AND category = '${CATEGORY_EVENTS}'
+           AND event_date >= ?
+           AND event_date <= ?
+           AND lat BETWEEN ? AND ?
+           AND lng BETWEEN ? AND ?`,
+      )
+      .bind(from, to, bbox.swLat, bbox.neLat, bbox.swLng, bbox.neLng),
+    db
+      .prepare(
+        `SELECT category, event_date, showtimes, tags FROM posts
+         WHERE status = '${STATUS_APPROVED}'
+           AND category = '${CATEGORY_FOOD}'
+           AND lat BETWEEN ? AND ?
+           AND lng BETWEEN ? AND ?`,
+      )
+      .bind(bbox.swLat, bbox.neLat, bbox.swLng, bbox.neLng),
+  ]);
+
+  const rows = [...(eventsRes.results || []), ...(foodRes.results || [])];
+  storeBoundedCache(tagCountsCache, TAG_COUNTS_MAX_ENTRIES, key, { storedAt: Date.now(), rows });
   return rows.map((row) => ({ ...row }));
 }
 
@@ -147,48 +225,59 @@ function addRowTags(counts: Map<string, number>, tagsJson: string | null): void 
   for (const id of ids) counts.set(id, (counts.get(id) ?? 0) + 1);
 }
 
+function summarizeTagCounts(rows: TagCountRow[], today: string): { total: number; counts: { tag: string; count: number }[] } {
+  const live = rows.filter((row) => applyEventLiveness(row, today));
+  const counts = new Map<string, number>();
+  for (const row of live) addRowTags(counts, row.tags);
+  return {
+    total: live.length,
+    counts: Array.from(counts.entries()).map(([tag, count]) => ({ tag, count })),
+  };
+}
+
+async function resolveRangeTagCounts(
+  db: D1Database,
+  city: string,
+  bbox: BBox,
+  from: string | undefined,
+  to: string | undefined,
+  today: string,
+): Promise<{ ok: true; body: { total: number; counts: { tag: string; count: number }[] } } | { ok: false; error: string }> {
+  if (!from || !to || !ISO_DAY_RE.test(from) || !ISO_DAY_RE.test(to) || from > to) {
+    return { ok: false, error: 'Invalid from/to range' };
+  }
+  const clamped = clampTagCountsRange(from, to);
+  if (!clamped) return { ok: true, body: { total: 0, counts: [] } };
+  const rows = await tagCountsRangeRows(db, `${city}\n${clamped.from}\n${clamped.to}`, bbox, clamped.from, clamped.to);
+  return { ok: true, body: summarizeTagCounts(rows, today) };
+}
+
 storiesRoutes.get('/tag-counts', async (c) => {
   const db = c.env.DB;
   const city = c.req.query('city');
   const day = c.req.query('day');
-  if (!city || !day) return c.json({ error: 'city and day required' }, 400);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return c.json({ error: 'Invalid day' }, 400);
+  const from = c.req.query('from');
+  const to = c.req.query('to');
+  if (!city) return c.json({ error: 'city required' }, 400);
   const bbox = cityBbox(city);
   if (!bbox) return c.json({ error: 'Unknown city' }, 404);
+
+  const today = todayWarsaw();
+  if (from !== undefined || to !== undefined) {
+    const res = await resolveRangeTagCounts(db, city, bbox, from, to, today);
+    return res.ok ? c.json(res.body) : c.json({ error: res.error }, 400);
+  }
+
+  if (!day) return c.json({ error: 'city and day required' }, 400);
+  if (!ISO_DAY_RE.test(day)) return c.json({ error: 'Invalid day' }, 400);
   if (!isTagCountsDayInRange(day)) return c.json({ total: 0, counts: [] });
 
-  const rows = await tagCountsRows(db, city + '\n' + day, bbox.swLat, bbox.swLng, bbox.neLat, bbox.neLng, day);
-  const live = rows.filter(applyEventLiveness);
-  const counts = new Map<string, number>();
-  for (const row of live) addRowTags(counts, row.tags);
-
-  return c.json({
-    total: live.length,
-    counts: Array.from(counts.entries()).map(([tag, count]) => ({ tag, count })),
-  });
+  const rows = await tagCountsDayRows(db, `${city}\n${day}`, bbox, day);
+  return c.json(summarizeTagCounts(rows, today));
 });
 
-storiesRoutes.get('/sources', async (c) => {
-  if (sourcesCache && Date.now() - sourcesCache.storedAt < TAG_COUNTS_TTL_MS) {
-    return c.json({ sources: sourcesCache.sources });
-  }
-  const since = addDaysWarsaw(todayWarsaw(), -1);
-  const { results } = await c.env.DB
-    .prepare(
-      `SELECT DISTINCT substr(external_id, 1, instr(external_id, '-') - 1) AS source
-       FROM posts
-       WHERE status = '${STATUS_APPROVED}'
-         AND event_date >= ?
-         AND category = '${CATEGORY_EVENTS}'
-         AND external_id IS NOT NULL
-         AND external_id != ''
-       ORDER BY source`,
-    )
-    .bind(since)
-    .all<{ source: string }>();
-  const sources = (results || []).map((r) => r.source).filter(Boolean);
-  sourcesCache = { storedAt: Date.now(), sources };
-  return c.json({ sources });
+storiesRoutes.get('/sources', (c) => {
+  return c.json({ sources: ENABLED_SOURCE_IDS });
 });
 
 function popularityExpr(): string {
@@ -285,12 +374,82 @@ export function storyJson(r: StoryRow, c: { env: Env; req: { url: string } }): S
 type Query = Record<string, string | undefined>;
 interface BBox { swLat: number; swLng: number; neLat: number; neLng: number }
 
+export interface StoryCursor {
+  day: string;
+  id: string;
+}
+
+export function encodeStoryCursor(day: string, id: string): string {
+  const bytes = new TextEncoder().encode(`${day}|${id}`);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary).replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
+}
+
+function decodeBase64UrlText(raw: string): string | null {
+  try {
+    const b64 = raw.replace(/-/g, '+').replace(/_/g, '/');
+    const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
+    const bin = atob(b64 + pad);
+    const bytes = Uint8Array.from(bin, (ch) => ch.charCodeAt(0));
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+export function decodeStoryCursor(raw: string): StoryCursor | null {
+  if (!raw || raw.length > 512) return null;
+  const text = decodeBase64UrlText(raw);
+  if (!text) return null;
+  const sep = text.indexOf('|');
+  if (sep <= 0 || sep === text.length - 1) return null;
+  const day = text.slice(0, sep);
+  const id = text.slice(sep + 1);
+  if (day !== FOOD_CURSOR_DAY && !ISO_DAY_RE.test(day)) return null;
+  return { day, id };
+}
+
 function parseBBox(q: Query): BBox | null {
   const num = (v: string | undefined) => (v === undefined ? NaN : parseFloat(v));
-  const swLat = num(q.sw_lat), swLng = num(q.sw_lng), neLat = num(q.ne_lat), neLng = num(q.ne_lng);
+  const swLat = num(q.sw_lat);
+  const swLng = num(q.sw_lng);
+  const neLat = num(q.ne_lat);
+  const neLng = num(q.ne_lng);
   if (!isFinite(swLat) || !isFinite(swLng) || !isFinite(neLat) || !isFinite(neLng)) return null;
   if (neLat <= swLat || neLng <= swLng) return null;
   return { swLat, swLng, neLat, neLng };
+}
+
+type BboxOutcome = { ok: true; bbox: BBox; cacheKey: string } | { ok: false; status: 400 | 404; error: string };
+
+function resolveExplicitBbox(q: Query): BboxOutcome {
+  const bbox = parseBBox(q);
+  if (!bbox) return { ok: false, status: 400, error: 'Invalid or missing bbox' };
+  const cacheKey = `${bbox.swLat.toFixed(4)},${bbox.swLng.toFixed(4)},${bbox.neLat.toFixed(4)},${bbox.neLng.toFixed(4)}`;
+  return { ok: true, bbox, cacheKey };
+}
+
+function resolveCityBbox(city: string): BboxOutcome {
+  const bbox = cityBbox(city);
+  if (!bbox) return { ok: false, status: 404, error: 'Unknown city' };
+  return { ok: true, bbox, cacheKey: `city:${city}` };
+}
+
+function resolveRequestBbox(q: Query): BboxOutcome {
+  const hasBboxParam =
+    q.sw_lat !== undefined || q.sw_lng !== undefined || q.ne_lat !== undefined || q.ne_lng !== undefined;
+  if (hasBboxParam) return resolveExplicitBbox(q);
+  if (q.city) return resolveCityBbox(q.city);
+  return { ok: false, status: 400, error: 'Invalid or missing bbox' };
+}
+
+function parseValidDateRange(from: string | undefined, to: string | undefined): { from: string; to: string } | null {
+  if (!from || !to) return null;
+  if (!ISO_DAY_RE.test(from) || !ISO_DAY_RE.test(to)) return null;
+  if (from > to) return null;
+  if (to > addDaysWarsaw(from, MAX_RANGE_SPAN_DAYS)) return null;
+  return { from, to };
 }
 
 export function parseStoriesLimit(raw: string | undefined): number {
@@ -299,13 +458,25 @@ export function parseStoriesLimit(raw: string | undefined): number {
   return Math.max(1, Math.min(1000, n));
 }
 
-const TAG_RESTAURANTS = 'restauracje';
+export function parseRangeStoriesLimit(raw: string | undefined): number {
+  const n = raw ? parseInt(raw, 10) : RANGE_DEFAULT_LIMIT;
+  if (!Number.isFinite(n)) return RANGE_DEFAULT_LIMIT;
+  return Math.max(1, Math.min(RANGE_MAX_LIMIT, n));
+}
 
 interface TagFilter {
   empty: boolean;
   cond: string;
   binds: string[];
   tags: string[] | null;
+}
+
+function buildTagSqlCond(tags: string[] | null): { cond: string; binds: string[] } {
+  if (!tags || tags.length === 0) return { cond: '', binds: [] };
+  return {
+    cond: 'AND (' + tags.map(() => 'p.tags LIKE ?').join(' OR ') + ')',
+    binds: tags.map((t) => `%"${t}"%`),
+  };
 }
 
 async function resolveTagFilter(db: D1Database, q: Query): Promise<TagFilter> {
@@ -317,12 +488,8 @@ async function resolveTagFilter(db: D1Database, q: Query): Promise<TagFilter> {
   const { ids: valid } = await cachedTagCatalog(db);
   const tags = requested.filter((t) => valid.has(t));
   if (tags.length === 0) return { empty: true, cond: '', binds: [], tags: [] };
-  return {
-    empty: false,
-    cond: 'AND (' + tags.map(() => 'p.tags LIKE ?').join(' OR ') + ')',
-    binds: tags.map((t) => `%"${t}"%`),
-    tags,
-  };
+  const built = buildTagSqlCond(tags);
+  return { empty: false, cond: built.cond, binds: built.binds, tags };
 }
 
 function storySelectPrefix(userId: string | null): { sql: string; binds: string[] } {
@@ -349,6 +516,45 @@ function storySelectPrefix(userId: string | null): { sql: string; binds: string[
   };
 }
 
+storiesRoutes.get('/calendar', async (c) => {
+  const q = c.req.query();
+  const loc = resolveRequestBbox(q);
+  if (!loc.ok) return c.json({ error: loc.error }, loc.status);
+
+  const range = parseValidDateRange(q.from, q.to);
+  if (!range) return c.json({ error: 'Invalid from/to range (max 366 days)' }, 400);
+
+  const tagFilter = await resolveTagFilter(c.env.DB, q);
+  c.header('Cache-Control', 'public, max-age=1800');
+  if (tagFilter.empty) return c.json({ days: [] });
+
+  const tagKey = tagFilter.tags ? [...tagFilter.tags].sort().join(',') : '';
+  const cacheKey = `${loc.cacheKey}\n${range.from}\n${range.to}\n${tagKey}`;
+  const hit = calendarCache.get(cacheKey);
+  if (hit && Date.now() - hit.storedAt < TAG_COUNTS_TTL_MS) {
+    return c.json({ days: hit.days });
+  }
+
+  const sql = `SELECT p.event_date AS day, COUNT(*) AS count
+    FROM posts p
+    WHERE p.status = '${STATUS_APPROVED}'
+      AND p.category = '${CATEGORY_EVENTS}'
+      AND p.event_date >= ?
+      AND p.event_date <= ?
+      AND p.lat BETWEEN ? AND ?
+      AND p.lng BETWEEN ? AND ?
+      ${tagFilter.cond}
+    GROUP BY p.event_date
+    ORDER BY p.event_date ASC`;
+  const { results } = await c.env.DB
+    .prepare(sql)
+    .bind(range.from, range.to, loc.bbox.swLat, loc.bbox.neLat, loc.bbox.swLng, loc.bbox.neLng, ...tagFilter.binds)
+    .all<{ day: string; count: number }>();
+  const days = (results ?? []).map((r) => ({ day: r.day, count: Number(r.count) }));
+  storeBoundedCache(calendarCache, CALENDAR_MAX_ENTRIES, cacheKey, { storedAt: Date.now(), days });
+  return c.json({ days });
+});
+
 interface StoryQueryInput {
   bbox: BBox;
   day: string | null;
@@ -366,7 +572,9 @@ function buildMainStoriesStmt(db: D1Database, input: StoryQueryInput): D1Prepare
   const prefix = storySelectPrefix(input.userId);
   const timeCond = input.day ? 'p.event_date = ?' : 'p.created_at >= ? AND p.created_at <= ?';
   const timeBinds = input.day ? [input.day] : [input.windowStart, input.now];
-  const catCond = input.category ? 'AND p.category = ?' : `AND p.category != '${CATEGORY_FOOD}'`;
+  // Use category = 'events' on day queries so SQLite selects the partial covering index.
+  const defaultCatCond = input.day ? `AND p.category = '${CATEGORY_EVENTS}'` : `AND p.category != '${CATEGORY_FOOD}'`;
+  const catCond = input.category ? 'AND p.category = ?' : defaultCatCond;
   const catBinds = input.category ? [input.category] : [];
   const sql = `${prefix.sql}
     WHERE p.status = '${STATUS_APPROVED}'
@@ -420,25 +628,260 @@ async function fetchStoriesRows(db: D1Database, input: StoryQueryInput): Promise
   return merged.slice(0, input.limit);
 }
 
+interface RangeQueryInput {
+  bbox: BBox;
+  from: string;
+  to: string;
+  cursor: StoryCursor | null;
+  limit: number;
+  userId: string | null;
+  eventTagCond: string;
+  eventTagBinds: string[];
+  today: string;
+}
+
+interface RangePageResult {
+  rows: StoryRow[];
+  nextCursor: string | null;
+  hasMore: boolean;
+}
+
+async function fetchRangeFoodRows(
+  db: D1Database,
+  bbox: BBox,
+  userId: string | null,
+  afterId: string | null,
+  limit: number,
+): Promise<{ rows: StoryRow[]; hasMore: boolean }> {
+  const prefix = storySelectPrefix(userId);
+  const idCond = afterId ? 'AND p.id > ?' : '';
+  const idBinds = afterId ? [afterId] : [];
+  const sql = `${prefix.sql}
+    WHERE p.status = '${STATUS_APPROVED}'
+      AND p.category = '${CATEGORY_FOOD}'
+      AND p.lat BETWEEN ? AND ?
+      AND p.lng BETWEEN ? AND ?
+      ${idCond}
+    ORDER BY p.id ASC
+    LIMIT ?`;
+  const { results } = await db
+    .prepare(sql)
+    .bind(...prefix.binds, bbox.swLat, bbox.neLat, bbox.swLng, bbox.neLng, ...idBinds, limit + 1)
+    .all<StoryRow>();
+  const all = results ?? [];
+  const hasMore = all.length > limit;
+  return { rows: hasMore ? all.slice(0, limit) : all, hasMore };
+}
+
+async function fetchRangeEventBatch(
+  db: D1Database,
+  input: RangeQueryInput,
+  cursor: StoryCursor | null,
+  fetchLimit: number,
+): Promise<{ batch: StoryRow[]; rawHasMore: boolean }> {
+  const useCursor = cursor !== null && cursor.day !== FOOD_CURSOR_DAY && cursor.day >= input.from;
+  const effFrom = useCursor ? cursor.day : input.from;
+  if (effFrom > input.to) return { batch: [], rawHasMore: false };
+
+  const prefix = storySelectPrefix(input.userId);
+  const cursorCond = useCursor ? 'AND (p.event_date > ? OR p.id > ?)' : '';
+  const cursorBinds = useCursor ? [cursor.day, cursor.id] : [];
+  const sql = `${prefix.sql}
+    WHERE p.status = '${STATUS_APPROVED}'
+      AND p.category = '${CATEGORY_EVENTS}'
+      AND p.event_date >= ?
+      AND p.event_date <= ?
+      ${cursorCond}
+      AND p.lat BETWEEN ? AND ?
+      AND p.lng BETWEEN ? AND ?
+      ${input.eventTagCond}
+    ORDER BY p.event_date ASC, p.id ASC
+    LIMIT ?`;
+  const { results } = await db
+    .prepare(sql)
+    .bind(
+      ...prefix.binds,
+      effFrom,
+      input.to,
+      ...cursorBinds,
+      input.bbox.swLat,
+      input.bbox.neLat,
+      input.bbox.swLng,
+      input.bbox.neLng,
+      ...input.eventTagBinds,
+      fetchLimit + 1,
+    )
+    .all<StoryRow>();
+  const all = results ?? [];
+  const rawHasMore = all.length > fetchLimit;
+  return { batch: rawHasMore ? all.slice(0, fetchLimit) : all, rawHasMore };
+}
+
+async function fetchRangeEventsPage(db: D1Database, input: RangeQueryInput): Promise<RangePageResult> {
+  const collected: StoryRow[] = [];
+  let curCursor = input.cursor;
+  let hasMore = false;
+  let lastRaw: StoryRow | null = null;
+  let round = 0;
+
+  while (round < MAX_KEYSET_ROUNDS && collected.length < input.limit) {
+    const remaining = input.limit - collected.length;
+    const { batch, rawHasMore } = await fetchRangeEventBatch(db, input, curCursor, remaining);
+    const live = batch.filter((row) => applyEventLiveness(row, input.today));
+    collected.push(...live);
+    hasMore = rawHasMore;
+    lastRaw = batch.length > 0 ? batch[batch.length - 1] : lastRaw;
+    curCursor = lastRaw && lastRaw.event_date ? { day: lastRaw.event_date, id: lastRaw.id } : curCursor;
+    round = rawHasMore ? round + 1 : MAX_KEYSET_ROUNDS;
+  }
+
+  const nextCursor = hasMore && lastRaw && lastRaw.event_date ? encodeStoryCursor(lastRaw.event_date, lastRaw.id) : null;
+  return { rows: collected, nextCursor, hasMore };
+}
+
+async function fetchRangeFoodFirstPage(
+  db: D1Database,
+  bbox: BBox,
+  range: { from: string; to: string },
+  cursor: StoryCursor | null,
+  limit: number,
+  includeEvents: boolean,
+  eventTagSql: { cond: string; binds: string[] },
+  userId: string | null,
+  today: string,
+): Promise<RangePageResult> {
+  const foodRes = await fetchRangeFoodRows(db, bbox, userId, cursor?.id ?? null, limit);
+  const lastFood = foodRes.rows[foodRes.rows.length - 1];
+  if (foodRes.hasMore || !includeEvents) {
+    return {
+      rows: foodRes.rows,
+      nextCursor: foodRes.hasMore && lastFood ? encodeStoryCursor(FOOD_CURSOR_DAY, lastFood.id) : null,
+      hasMore: foodRes.hasMore,
+    };
+  }
+  const remaining = limit - foodRes.rows.length;
+  if (remaining === 0) {
+    const probe = await fetchRangeEventsPage(db, {
+      bbox,
+      from: range.from,
+      to: range.to,
+      cursor: null,
+      limit: 1,
+      userId,
+      eventTagCond: eventTagSql.cond,
+      eventTagBinds: eventTagSql.binds,
+      today,
+    });
+    const moreEvents = probe.rows.length > 0 || probe.hasMore;
+    return {
+      rows: foodRes.rows,
+      nextCursor: moreEvents && lastFood ? encodeStoryCursor(FOOD_CURSOR_DAY, lastFood.id) : null,
+      hasMore: moreEvents,
+    };
+  }
+  const evRes = await fetchRangeEventsPage(db, {
+    bbox,
+    from: range.from,
+    to: range.to,
+    cursor: null,
+    limit: remaining,
+    userId,
+    eventTagCond: eventTagSql.cond,
+    eventTagBinds: eventTagSql.binds,
+    today,
+  });
+  return {
+    rows: [...foodRes.rows, ...evRes.rows],
+    nextCursor: evRes.nextCursor,
+    hasMore: evRes.hasMore,
+  };
+}
+
+async function fetchRangeStoriesPage(
+  db: D1Database,
+  bbox: BBox,
+  range: { from: string; to: string },
+  cursor: StoryCursor | null,
+  limit: number,
+  tags: string[] | null,
+  userId: string | null,
+  today: string,
+): Promise<RangePageResult> {
+  const includeFood = tags !== null && tags.includes(TAG_RESTAURANTS);
+  const eventTags = tags ? tags.filter((t) => t !== TAG_RESTAURANTS) : null;
+  const includeEvents = tags === null || (eventTags !== null && eventTags.length > 0);
+  const eventTagSql = buildTagSqlCond(eventTags);
+
+  if (includeFood && (!cursor || cursor.day === FOOD_CURSOR_DAY)) {
+    return fetchRangeFoodFirstPage(db, bbox, range, cursor, limit, includeEvents, eventTagSql, userId, today);
+  }
+  if (!includeEvents) return { rows: [], nextCursor: null, hasMore: false };
+  return fetchRangeEventsPage(db, {
+    bbox,
+    from: range.from,
+    to: range.to,
+    cursor,
+    limit,
+    userId,
+    eventTagCond: eventTagSql.cond,
+    eventTagBinds: eventTagSql.binds,
+    today,
+  });
+}
+
+async function handleRangeStoriesRequest(
+  c: { env: Env; req: { url: string; query: () => Query; header: (n: string) => string | undefined }; header: (k: string, v: string) => void; json: (body: unknown, status?: 200 | 400 | 404) => Response },
+  q: Query,
+  bbox: BBox,
+  userId: string | null,
+): Promise<Response> {
+  if (q.day !== undefined) return c.json({ error: 'Cannot combine day with from/to' }, 400);
+  const range = parseValidDateRange(q.from, q.to);
+  if (!range) return c.json({ error: 'Invalid from/to range (max 366 days)' }, 400);
+
+  const cursor = q.cursor ? decodeStoryCursor(q.cursor) : null;
+  if (q.cursor && !cursor) return c.json({ error: 'Invalid cursor' }, 400);
+
+  if (!userId) c.header('Cache-Control', 'public, s-maxage=300');
+  const tagFilter = await resolveTagFilter(c.env.DB, q);
+  if (tagFilter.empty) return c.json({ stories: [], next_cursor: null, has_more: false });
+
+  const limit = parseRangeStoriesLimit(q.limit);
+  const page = await fetchRangeStoriesPage(c.env.DB, bbox, range, cursor, limit, tagFilter.tags, userId, todayWarsaw());
+  return c.json({
+    stories: page.rows.map((p) => storyJson(p, c)),
+    next_cursor: page.nextCursor,
+    has_more: page.hasMore,
+  });
+}
+
 storiesRoutes.get('/', async (c) => {
   const db = c.env.DB;
   const q = c.req.query();
-  const bbox = parseBBox(q);
-  if (!bbox) return c.json({ error: 'Invalid or missing bbox' }, 400);
+  const loc = resolveRequestBbox(q);
+  if (!loc.ok) return c.json({ error: loc.error }, loc.status);
+
+  const authHeader = c.req.header('Authorization');
+  const user = authHeader?.startsWith('Bearer ') ? await authenticate(c) : null;
+  const userId = user?.id ?? null;
+
+  if (q.from !== undefined || q.to !== undefined) {
+    return handleRangeStoriesRequest(c as never, q, loc.bbox, userId);
+  }
 
   const day = q.day ? String(q.day) : null;
-  if (day && !/^\d{4}-\d{2}-\d{2}$/.test(day)) return c.json({ error: 'Invalid day' }, 400);
+  if (day && !ISO_DAY_RE.test(day)) return c.json({ error: 'Invalid day' }, 400);
 
+  if (!userId && day !== null) c.header('Cache-Control', 'public, s-maxage=300');
   const tagFilter = await resolveTagFilter(db, q);
   if (tagFilter.empty) return c.json({ stories: [] });
 
   const category = q.category && POST_CATEGORY_SET.has(q.category) ? q.category : null;
-  const authHeader = c.req.header('Authorization');
-  const user = authHeader?.startsWith('Bearer ') ? await authenticate(c) : null;
   const now = Date.now();
+  const today = todayWarsaw();
 
   const results = await fetchStoriesRows(db, {
-    bbox,
+    bbox: loc.bbox,
     day,
     windowStart: now - TTL_MS,
     now,
@@ -447,10 +890,10 @@ storiesRoutes.get('/', async (c) => {
     tagCond: tagFilter.cond,
     tagBinds: tagFilter.binds,
     limit: parseStoriesLimit(q.limit),
-    userId: user?.id ?? null,
+    userId,
   });
 
-  const live = results.filter(applyEventLiveness);
+  const live = results.filter((row) => applyEventLiveness(row, today));
   return c.json({ stories: live.map((p) => storyJson(p, c)) });
 });
 
@@ -464,7 +907,7 @@ storiesRoutes.get('/heatmap', async (c) => {
   const windowStart = now - TTL_MS;
 
   const day = q.day ? String(q.day) : null;
-  if (day && !/^\d{4}-\d{2}-\d{2}$/.test(day)) return c.json({ error: 'Invalid day' }, 400);
+  if (day && !ISO_DAY_RE.test(day)) return c.json({ error: 'Invalid day' }, 400);
   const timeCond = day ? 'event_date = ?' : 'created_at >= ? AND created_at <= ?';
   const timeBinds: unknown[] = day ? [day] : [windowStart, now];
 

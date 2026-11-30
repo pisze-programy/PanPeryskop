@@ -1,11 +1,28 @@
 import { CONFIG } from '../../config/index';
-// goingapp provider — 'fetch' transport. Scrapes Algolia search + place API.
-// API keys come from wrangler vars (ALGOLIA_APP_ID / ALGOLIA_API_KEY /
-// CLOUDINARY_SIG) — never hardcoded (they were previously leaked via git).
 import { SeedProvider, SeedContext, SeedCandidate, ProviderId } from '../core/types';
 import { getJson } from './http';
 import { upsertVenue } from '../venues/venueStore';
 import { goingSlugKey } from '../core/goingTd';
+
+export const GOING_SLICE_MS = 30 * 86_400_000;
+export const GOING_MIN_SLICE_MS = 3_600_000;
+export const GOING_BISECT_THRESHOLD = 950;
+export const GOING_ATTRIBUTES = [
+  'name_pl',
+  'start_date_timestamp',
+  'place_slug',
+  'place_name',
+  'path',
+  'thumbnail',
+  'objectID',
+  'slug',
+  'rundate_slug',
+  'category_slug',
+  'partner_id',
+  'partner_name',
+] as const;
+
+const GOING_ATTRS_PARAM = encodeURIComponent(JSON.stringify(GOING_ATTRIBUTES));
 
 interface GoingHit {
   name_pl?: string;
@@ -24,7 +41,7 @@ interface GoingHit {
   partner_name?: string;
 }
 
-interface PlaceInfo {
+export interface PlaceInfo {
   lat?: number;
   lon?: number;
   name?: string;
@@ -32,125 +49,249 @@ interface PlaceInfo {
   city?: { name?: string };
 }
 
-// Per-process place cache: the same venue repeats across many events (and across
-// runs in the long-lived VPS consumer), so this turns one place request per event
-// into one per distinct venue — cutting residential-proxy traffic without any
-// change to data freshness.
+export interface GoingPlaceStore {
+  get(slug: string): Promise<PlaceInfo | null> | PlaceInfo | null;
+  set(slug: string, place: PlaceInfo): Promise<void> | void;
+}
+
+interface AlgoliaPageResult {
+  hits: GoingHit[];
+  nbHits: number;
+  nbPages: number;
+}
+
 const placeCache = new Map<string, PlaceInfo>();
 
-// Deterministic going tags from the API's own category_slug + title. Canonical
-// ids only; the category is explicit on going's site (as certain as kupbilecik's
-// listing category). `kultura` needs a strong title signal (a film — reż./film/
-// pokaz/…); everything else (rozrywka, unknown slugs) stays untagged on purpose
-// — better no tag than a wrong one.
+export function clearGoingPlaceCache(): void {
+  placeCache.clear();
+}
+
 const GOING_FILM_KW = /(reż|film|pokaz|kino|dokument|seans|festiwal filmowy|premiera|dyrygent|serial)/i;
+
 export function goingTags(categorySlug: string | undefined, title: string | undefined): string[] | null {
   if (categorySlug === 'koncert') return ['muzyka'];
   if (categorySlug === 'teatr') return ['teatr'];
   if (categorySlug === 'inne') return ['inne'];
   if (categorySlug === 'sport') return ['inne'];
-  if (categorySlug === 'kultura') {
-    if (GOING_FILM_KW.test(title || '')) return ['filmy'];
-    return null;
-  }
+  if (categorySlug === 'kultura') return GOING_FILM_KW.test(title || '') ? ['filmy'] : null;
   return null;
 }
 
-async function fetchGoing(ctx: SeedContext): Promise<SeedCandidate[]> {
+export function buildGoingSlices(startMs: number, endMs: number, sliceMs = GOING_SLICE_MS): Array<{ fromMs: number; toMs: number }> {
+  if (endMs < startMs) return [];
+  const step = Math.max(GOING_MIN_SLICE_MS, sliceMs);
+  const slices: Array<{ fromMs: number; toMs: number }> = [];
+  let cursor = startMs;
+  while (cursor <= endMs) {
+    const toMs = Math.min(cursor + step - 1, endMs);
+    slices.push({ fromMs: cursor, toMs });
+    cursor = toMs + 1;
+  }
+  return slices;
+}
+
+async function fetchAlgoliaSlicePage(
+  algoliaUrl: string,
+  fromMs: number,
+  toMs: number,
+  page: number,
+): Promise<AlgoliaPageResult> {
+  const params =
+    `query=&filters=type%3Arundate` +
+    `&numericFilters=start_date_timestamp%3E%3D${fromMs}%2Cstart_date_timestamp%3C%3D${toMs}` +
+    `&attributesToRetrieve=${GOING_ATTRS_PARAM}&hitsPerPage=100&page=${page}`;
+  const res = await fetch(algoliaUrl, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', Origin: CONFIG.providers.going.algoliaOrigin },
+    body: JSON.stringify({ requests: [{ indexName: 'search-main', params }] }),
+  });
+  if (!res.ok) throw new Error(`going algolia -> ${res.status}`);
+  const data = (await res.json()) as { results?: { hits?: GoingHit[]; nbHits?: number; nbPages?: number }[] };
+  const first = data.results?.[0];
+  const hits = first?.hits ?? [];
+  return {
+    hits,
+    nbHits: first?.nbHits ?? hits.length,
+    nbPages: first?.nbPages ?? 1,
+  };
+}
+
+function appendUniqueGoingHit(hit: GoingHit, seen: Set<string>, out: GoingHit[]): void {
+  const key = String(hit.objectID || hit.path || '');
+  if (!key || seen.has(key)) return;
+  seen.add(key);
+  out.push(hit);
+}
+
+function appendUniqueGoingHits(pageHits: GoingHit[], seen: Set<string>, out: GoingHit[]): void {
+  for (const h of pageHits) appendUniqueGoingHit(h, seen, out);
+}
+
+async function fetchRemainingAlgoliaPages(
+  algoliaUrl: string,
+  fromMs: number,
+  toMs: number,
+  nbPages: number,
+  seen: Set<string>,
+  out: GoingHit[],
+): Promise<void> {
+  let page = 1;
+  let more = page < nbPages;
+  while (more) {
+    const res = await fetchAlgoliaSlicePage(algoliaUrl, fromMs, toMs, page);
+    appendUniqueGoingHits(res.hits, seen, out);
+    page += 1;
+    more = res.hits.length >= 100 && page < res.nbPages;
+  }
+}
+
+async function fetchAlgoliaSliceRecursive(
+  algoliaUrl: string,
+  fromMs: number,
+  toMs: number,
+  seen: Set<string>,
+  out: GoingHit[],
+): Promise<void> {
+  const first = await fetchAlgoliaSlicePage(algoliaUrl, fromMs, toMs, 0);
+  // Algolia caps paginationLimitedTo at 1000 hits, so bisect busy windows before paging.
+  if (first.nbHits >= GOING_BISECT_THRESHOLD && toMs - fromMs > GOING_MIN_SLICE_MS) {
+    const mid = Math.floor((fromMs + toMs) / 2);
+    await fetchAlgoliaSliceRecursive(algoliaUrl, fromMs, mid, seen, out);
+    await fetchAlgoliaSliceRecursive(algoliaUrl, mid + 1, toMs, seen, out);
+    return;
+  }
+  appendUniqueGoingHits(first.hits, seen, out);
+  if (first.hits.length < 100 || first.nbPages <= 1) return;
+  await fetchRemainingAlgoliaPages(algoliaUrl, fromMs, toMs, first.nbPages, seen, out);
+}
+
+async function fetchGoingPlaceRemote(slug: string): Promise<PlaceInfo | null> {
+  try {
+    return (await getJson(CONFIG.providers.going.place(slug))) as PlaceInfo;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveGoingPlace(slug: string | undefined, store: GoingPlaceStore | undefined): Promise<PlaceInfo> {
+  if (!slug) return {};
+  const memHit = placeCache.get(slug);
+  if (memHit) return memHit;
+  const persisted = store ? await store.get(slug) : null;
+  if (persisted) {
+    placeCache.set(slug, persisted);
+    return persisted;
+  }
+  const fetched = await fetchGoingPlaceRemote(slug);
+  if (!fetched) return {};
+  placeCache.set(slug, fetched);
+  if (store) await store.set(slug, fetched);
+  return fetched;
+}
+
+async function maybeUpsertGoingVenue(db: D1Database | undefined, place: PlaceInfo): Promise<void> {
+  if (!db) return;
+  if (typeof place.lat !== 'number' || typeof place.lon !== 'number' || !place.name) return;
+  await upsertVenue(db, {
+    name: place.name,
+    lat: place.lat,
+    lng: place.lon,
+    city: place.city?.name || '',
+    provider: ProviderId.GOING,
+  });
+}
+
+function resolveGoingAffiliate(hit: GoingHit, tdMap: Record<string, string> | undefined): string | undefined {
+  if (!hit.slug || !hit.rundate_slug || !tdMap) return undefined;
+  return tdMap[goingSlugKey(hit.slug, hit.rundate_slug)];
+}
+
+function buildGoingCandidate(
+  h: GoingHit,
+  place: PlaceInfo,
+  cloudSig: string,
+  tdMap: Record<string, string> | undefined,
+  rejected: string[],
+): SeedCandidate | null {
+  const id = String(h.objectID || h.path || '').replace(/^rundates\//, '');
+  if (id === '') {
+    rejected.push('missing id');
+    return null;
+  }
+  const cloudPath = h.thumbnail;
+  if (cloudPath === undefined || cloudPath === '') {
+    rejected.push(`${id}: missing image`);
+    return null;
+  }
+  if (h.name_pl === undefined || h.name_pl === '') {
+    rejected.push(`${id}: missing title`);
+    return null;
+  }
+  const startMs = h.start_date_timestamp;
+  if (typeof startMs !== 'number' || startMs <= 0) {
+    rejected.push(`${id}: missing/invalid date`);
+    return null;
+  }
+  const enc = encodeURIComponent(cloudPath).replace(/%2F/g, '/');
+  const goingTagList = goingTags(h.category_slug, h.name_pl);
+  return {
+    source: ProviderId.GOING,
+    externalId: `going-${id}`,
+    title: h.name_pl,
+    startMs,
+    lat: typeof place.lat === 'number' ? place.lat : null,
+    lng: typeof place.lon === 'number' ? place.lon : null,
+    city: place.city?.name ?? '',
+    venue: place.name || h.place_name || '',
+    address: place.address ?? '',
+    link: h.slug && h.rundate_slug
+      ? `${CONFIG.providers.going.base}/wydarzenie/${h.slug}/${h.rundate_slug}`
+      : `${CONFIG.providers.going.base}/${h.path}`,
+    affiliateLink: resolveGoingAffiliate(h, tdMap),
+    mediaUrl: CONFIG.providers.going.poster(enc, cloudSig),
+    thumbUrl: CONFIG.providers.going.thumb(enc, cloudSig),
+    tags: goingTagList === null ? undefined : goingTagList,
+    partnerId: h.partner_id != null ? String(h.partner_id) : undefined,
+    partnerName: h.partner_name,
+  };
+}
+
+async function processGoingHit(
+  hit: GoingHit,
+  ctx: SeedContext,
+  cloudSig: string,
+  tdMap: Record<string, string> | undefined,
+  rejected: string[],
+  out: SeedCandidate[],
+): Promise<void> {
+  const place = await resolveGoingPlace(hit.place_slug, ctx.env.GOING_PLACE_STORE);
+  await maybeUpsertGoingVenue(ctx.env.DB, place);
+  const cand = buildGoingCandidate(hit, place, cloudSig, tdMap, rejected);
+  if (cand) out.push(cand);
+}
+
+export async function fetchGoing(ctx: SeedContext): Promise<SeedCandidate[]> {
   const appId = ctx.env.ALGOLIA_APP_ID;
   const apiKey = ctx.env.ALGOLIA_API_KEY;
   const cloudSig = ctx.env.CLOUDINARY_SIG || '';
   if (!appId || !apiKey) throw new Error('going: ALGOLIA_APP_ID/ALGOLIA_API_KEY not configured');
-  // TradeDoubler slug→click map (built by the VPS runner, env.GOING_TD_MAP).
-  // Absent (e.g. no TD token) → plain links, unchanged behavior.
   const tdMap = ctx.env.GOING_TD_MAP;
   const algoliaUrl = `https://${appId}-dsn.algolia.net/1/indexes/*/queries?x-algolia-api-key=${encodeURIComponent(apiKey)}&x-algolia-application-id=${encodeURIComponent(appId)}`;
 
-  // Page over the whole day — Algolia caps hitsPerPage at 100 and busy days
-  // (fests, weekend concerts) routinely exceed it. Dedupe by objectID across
-  // pages so a pagination overlap never double-ingests a rundate.
-  const base = `query=&filters=type%3Arundate&numericFilters=start_date_timestamp%3E%3D${ctx.dayStart}%2Cstart_date_timestamp%3C%3D${ctx.dayEnd}&hitsPerPage=100`;
   const hits: GoingHit[] = [];
   const seen = new Set<string>();
-  let page = 0;
-  for (;;) {
-    const res = await fetch(algoliaUrl, {
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded', Origin: CONFIG.providers.going.algoliaOrigin },
-      body: JSON.stringify({ requests: [{ indexName: 'search-main', params: `${base}&page=${page}` }] }),
-    });
-    if (!res.ok) throw new Error(`going algolia -> ${res.status}`);
-    const data = (await res.json()) as { results?: { hits?: GoingHit[]; nbPages?: number }[] };
-    const r = data.results?.[0];
-    const pageHits = r?.hits || [];
-    for (const h of pageHits) {
-      const key = String(h.objectID || h.path || '');
-      if (!key || seen.has(key)) continue;
-      seen.add(key);
-      hits.push(h);
-    }
-    if (pageHits.length === 0 || pageHits.length < 100 || page >= (r?.nbPages ?? 1) - 1) break;
-    page++;
+  for (const slice of buildGoingSlices(ctx.dayStart, ctx.dayEnd)) {
+    await fetchAlgoliaSliceRecursive(algoliaUrl, slice.fromMs, slice.toMs, seen, hits);
   }
 
   const out: SeedCandidate[] = [];
   const rejected: string[] = [];
   for (const h of hits) {
-    let place: PlaceInfo = {};
-    const slug = h.place_slug;
-    if (slug) {
-      const cached = placeCache.get(slug);
-      if (cached) {
-        place = cached;
-      } else {
-        try { place = await getJson(CONFIG.providers.going.place(slug)); placeCache.set(slug, place); } catch { /* keep place-less */ }
-      }
-    }
-    // Venue upsert is an optimization for future geo reuse — on the VPS executor
-    // there is no D1 binding, and the candidate already carries lat/lng from the
-    // place API, so this is skipped (worker keeps it).
-    if (ctx.env.DB && typeof place.lat === 'number' && typeof place.lon === 'number' && place.name) {
-      await upsertVenue(ctx.env.DB, { name: place.name, lat: place.lat, lng: place.lon, city: place.city?.name || '', provider: ProviderId.GOING });
-    }
-    const id = String(h.objectID || h.path || '').replace(/^rundates\//, '');
-    // Reject (never substitute): no id, no image, no title, no usable date.
-    if (id === '') { rejected.push('missing id'); continue; }
-    const cloudPath = h.thumbnail;
-    if (cloudPath === undefined || cloudPath === '') { rejected.push(`${id}: missing image`); continue; }
-    if (h.name_pl === undefined || h.name_pl === '') { rejected.push(`${id}: missing title`); continue; }
-    const startMs = h.start_date_timestamp;
-    if (typeof startMs !== 'number' || startMs <= 0) { rejected.push(`${id}: missing/invalid date`); continue; }
-    const enc = encodeURIComponent(cloudPath).replace(/%2F/g, '/');
-    // Affiliate: exact (event-slug, rundate-slug) match against the TD feed map.
-    // No match → plain link (today's behavior — no commission to lose). The
-    // plain link stays in `link` so intra/cross-provider dedupe is unaffected.
-    let affiliateLink: string | undefined;
-    if (h.slug && h.rundate_slug && tdMap) {
-      affiliateLink = tdMap[goingSlugKey(h.slug, h.rundate_slug)];
-    }
-    const goingTagList = goingTags(h.category_slug, h.name_pl);
-    out.push({
-      source: ProviderId.GOING,
-      externalId: `going-${id}`,
-      title: h.name_pl,
-      startMs,
-      lat: typeof place.lat === 'number' ? place.lat : null,
-      lng: typeof place.lon === 'number' ? place.lon : null,
-      city: place.city === undefined || place.city.name === undefined ? '' : place.city.name,
-      venue: place.name === undefined || place.name === '' ? (h.place_name === undefined ? '' : h.place_name) : place.name,
-      address: place.address === undefined ? '' : place.address,
-      link: h.slug && h.rundate_slug
-        ? `${CONFIG.providers.going.base}/wydarzenie/${h.slug}/${h.rundate_slug}`
-        : `${CONFIG.providers.going.base}/${h.path}`,
-      affiliateLink,
-      mediaUrl: CONFIG.providers.going.poster(enc, cloudSig),
-      thumbUrl: CONFIG.providers.going.thumb(enc, cloudSig),
-      tags: goingTagList === null ? undefined : goingTagList,
-      partnerId: h.partner_id != null ? String(h.partner_id) : undefined,
-      partnerName: h.partner_name,
-    });
+    await processGoingHit(h, ctx, cloudSig, tdMap, rejected, out);
   }
-  if (rejected.length) console.warn(`going: rejected ${rejected.length} malformed hit(s): ${rejected.slice(0, 5).join('; ')}${rejected.length > 5 ? ' …' : ''}`);
+  if (rejected.length) {
+    console.warn(`going: rejected ${rejected.length} malformed hit(s): ${rejected.slice(0, 5).join('; ')}${rejected.length > 5 ? ' …' : ''}`);
+  }
   if (tdMap && out.length > 0) {
     const matched = out.filter((c) => c.affiliateLink).length;
     console.log(`going affiliate: ${matched}/${out.length} candidates matched`);
@@ -165,7 +306,5 @@ export const goingProvider: SeedProvider = {
   fetchBytes: (ctx, url) => import('./http').then((m) => m.getBytes(url)),
   scopes: ['all'],
   fetchScope: (ctx, _scope) => fetchGoing(ctx),
-  // VPS staging swaps affiliateLink→link at upload (seed-ingest), mirroring the
-  // queue ingest hook here for parity if going ever moves to the Worker.
   resolveLink: (_ctx, cand) => Promise.resolve(cand.affiliateLink || cand.link),
 };

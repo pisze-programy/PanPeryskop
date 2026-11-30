@@ -1,53 +1,74 @@
-// Shared per-day candidate aggregation: several providers (ebilet segments, kupbilecik
-// API rows) emit the SAME event-day-venue as several candidates — one per time slot or
-// product. The app wants ONE post per event-day-venue carrying showtimes[] — never
-// duplicate posts for the same event on the same day at the same venue.
 import { SeedCandidate, ShowtimeBooking } from './types';
 import { diacriticFold, venueBase } from './match';
-import { toWarsawIso } from './dates';
+import { toWarsawIso, warsawDateOf } from './dates';
 
 function hhmmOf(ms: number): string {
   return toWarsawIso(ms).slice(11, 16);
 }
 
-/** Merge candidates of the same event-day-venue (normalized title + venue + city).
- *  The earliest-start member stays canonical (its externalId/link/media); times are
- *  the sorted union, price the cheapest known, is_sold_out true only when every member
- *  is sold out. Per-showtime booking identities (cinema kinds AND the generic 'link'
- *  kind used by ebilet/kupbilecik) are UNIONED by time — each showtime keeps its own
- *  page/booking, so selecting a time in the app opens that time's link. */
+function candidateGroupKey(c: SeedCandidate): string {
+  const day = warsawDateOf(c.startMs);
+  return `${day}\u0000${diacriticFold(c.title)}\u0000${diacriticFold(venueBase(c.venue))}\u0000${diacriticFold(c.city)}`;
+}
+
+function addCandidateToGroup(groups: Map<string, SeedCandidate[]>, cand: SeedCandidate): void {
+  const key = candidateGroupKey(cand);
+  const arr = groups.get(key);
+  if (arr) {
+    arr.push(cand);
+    return;
+  }
+  groups.set(key, [cand]);
+}
+
+function addMemberTimes(times: Set<string>, member: SeedCandidate): void {
+  const list = member.times && member.times.length > 0 ? member.times : [hhmmOf(member.startMs)];
+  for (const t of list) times.add(t);
+}
+
+function addOneBooking(bookings: Map<string, ShowtimeBooking>, times: Set<string>, booking: ShowtimeBooking): void {
+  if (!bookings.has(booking.time)) bookings.set(booking.time, booking);
+  times.add(booking.time);
+}
+
+function addMemberBookings(bookings: Map<string, ShowtimeBooking>, times: Set<string>, member: SeedCandidate): void {
+  for (const b of member.showtimeBooking || []) addOneBooking(bookings, times, b);
+}
+
+function minKnownPrice(current: number | null, candidate: number | null | undefined): number | null {
+  if (typeof candidate !== 'number') return current;
+  if (current === null || candidate < current) return candidate;
+  return current;
+}
+
+function compareBookingTime(a: ShowtimeBooking, b: ShowtimeBooking): number {
+  if (a.time < b.time) return -1;
+  return a.time > b.time ? 1 : 0;
+}
+
+function mergeCandidateGroup(arr: SeedCandidate[]): SeedCandidate {
+  if (arr.length === 1) return arr[0];
+  arr.sort((a, b) => a.startMs - b.startMs);
+  const winner = arr[0];
+  const times = new Set<string>();
+  const bookings = new Map<string, ShowtimeBooking>();
+  let price: number | null = null;
+  for (const m of arr) {
+    addMemberTimes(times, m);
+    addMemberBookings(bookings, times, m);
+    price = minKnownPrice(price, m.price);
+  }
+  const sortedBookings = [...bookings.values()].sort(compareBookingTime);
+  winner.times = [...times].sort();
+  winner.showtimeBooking = sortedBookings.length > 0 ? sortedBookings : undefined;
+  winner.price = price;
+  winner.isSoldOut = arr.every((m) => m.isSoldOut);
+  return winner;
+}
+
 export function aggregateDayCandidates(cands: SeedCandidate[]): SeedCandidate[] {
   if (cands.length < 2) return cands;
   const groups = new Map<string, SeedCandidate[]>();
-  for (const c of cands) {
-    const key = `${diacriticFold(c.title)}\u0000${diacriticFold(venueBase(c.venue))}\u0000${diacriticFold(c.city)}`;
-    const arr = groups.get(key);
-    if (arr) arr.push(c);
-    else groups.set(key, [c]);
-  }
-  const out: SeedCandidate[] = [];
-  for (const arr of groups.values()) {
-    if (arr.length === 1) { out.push(arr[0]); continue; }
-    arr.sort((a, b) => a.startMs - b.startMs);
-    const winner = arr[0];
-    const times = new Set<string>();
-    const bookings = new Map<string, ShowtimeBooking>();
-    let price: number | null = null;
-    for (const m of arr) {
-      const list = m.times && m.times.length > 0 ? m.times : [hhmmOf(m.startMs)];
-      for (const t of list) times.add(t);
-      for (const b of m.showtimeBooking || []) {
-        if (!bookings.has(b.time)) bookings.set(b.time, b);
-        times.add(b.time);
-      }
-      if (typeof m.price === 'number' && (price === null || m.price < price)) price = m.price;
-    }
-    winner.times = [...times].sort();
-    winner.showtimeBooking = [...bookings.values()].sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
-    if (winner.showtimeBooking.length === 0) winner.showtimeBooking = undefined;
-    winner.price = price;
-    winner.isSoldOut = arr.every((m) => m.isSoldOut);
-    out.push(winner);
-  }
-  return out;
+  for (const c of cands) addCandidateToGroup(groups, c);
+  return [...groups.values()].map(mergeCandidateGroup);
 }

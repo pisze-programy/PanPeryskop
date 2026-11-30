@@ -39,17 +39,23 @@ async function signPayload(payload: string, secret: string): Promise<string> {
   return `${payload}.${b64}`;
 }
 
+function decodeBase64Url(input: string): Uint8Array | null {
+  try {
+    const raw = atob(input.replace(/-/g, '+').replace(/_/g, '/'));
+    return Uint8Array.from(raw, (ch) => ch.charCodeAt(0));
+  } catch {
+    return null;
+  }
+}
+
 async function verifySigned(signed: string, secret: string): Promise<string | null> {
   const dot = signed.lastIndexOf('.');
   if (dot <= 0) return null;
   const payload = signed.slice(0, dot);
   const sigB64 = signed.slice(dot + 1);
+  const sig = decodeBase64Url(sigB64);
+  if (!sig) return null;
   const key = await hmacKey(secret);
-  const sig = new Uint8Array(
-    atob(sigB64.replace(/-/g, '+').replace(/_/g, '/'))
-      .split('')
-      .map((c) => c.charCodeAt(0)),
-  );
   const ok = await crypto.subtle.verify('HMAC', key, sig, new TextEncoder().encode(payload));
   return ok ? payload : null;
 }

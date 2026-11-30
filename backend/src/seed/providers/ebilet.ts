@@ -36,6 +36,7 @@ import { CONFIG } from '../../config/index';
 import { SeedProvider, SeedContext, SeedCandidate, ProviderId } from '../core/types';
 import { resolveGeo } from '../core/geo';
 import { aggregateDayCandidates } from '../core/aggregate';
+import { warsawMidnightMs } from '../core/dates';
 import { detectBlockedBody, parseFeedJson, SourceBlockedError } from '../core/fetchOnce';
 
 const EBILET_UNLIMITED = 'https://api.tradedoubler.com/1.0/productsUnlimited.json';
@@ -51,7 +52,7 @@ interface EbiletOffer {
   sourceProductId?: string;
   priceHistory?: Array<{ date?: number; price?: { value?: string; currency?: string } }>;
 }
-interface EbiletProduct {
+export interface EbiletProduct {
   name?: string;
   fields?: Array<{ name?: string; value?: string }>;
   offers?: EbiletOffer[];
@@ -182,55 +183,48 @@ export function ebiletTags(category: string | null): string | null {
   return INNE.has(path) ? 'inne' : null;
 }
 
-/** Build candidates for ONE target day from one product. All in-day segments of the
- *  product are the SAME event at the SAME venue on different times — they collapse into
- *  ONE post carrying showtimes[] (no duplicate posts). is_sold_out applies only when NO
- *  segment is on sale; the post startMs is the earliest AVAILABLE slot (a venue that sold
- *  out 16:30 but still sells 19:00 starts at 19:00). */
-export function parseEbiletProduct(p: EbiletProduct, day: string, dayStartMs: number): SeedCandidate[] {
-  const name = (p.name || '').trim();
-  const offers = p.offers || [];
-  const sid = offers[0]?.sourceProductId || '';
-  if (!name || !sid) return [];
+interface EbiletSlot {
+  ms: number;
+  soldOut: boolean;
+  hhmm: string;
+  location: string;
+}
 
-  // Collect every usable in-day segment (product × day → one candidate).
-  interface Slot { ms: number; soldOut: boolean; hhmm: string; location: string }
-  const slots: Slot[] = [];
-  for (const f of p.fields || []) {
-    if (!f?.name?.startsWith('Availability|Location|Date|Segment')) continue;
-    const seg = splitSegment(f?.value);
-    if (!seg || seg.date !== day || !seg.availability) continue;
-    const h = Number(seg.time.slice(0, 2));
-    const mi = Number(seg.time.slice(3, 5));
-    slots.push({
-      ms: dayStartMs + (h * 60 + mi) * 60_000,
-      soldOut: SOLD_OUT_RE.test(seg.availability),
-      hhmm: seg.time.slice(0, 5),
-      location: seg.location,
-    });
-  }
-  if (slots.length === 0) return [];
+function slotFromSegment(seg: EbiletSegment, dayStartMs: number): EbiletSlot {
+  const h = Number(seg.time.slice(0, 2));
+  const mi = Number(seg.time.slice(3, 5));
+  return {
+    ms: dayStartMs + (h * 60 + mi) * 60_000,
+    soldOut: SOLD_OUT_RE.test(seg.availability),
+    hhmm: seg.time.slice(0, 5),
+    location: seg.location,
+  };
+}
 
-  // Showtimes = every AVAILABLE slot when any is on sale, else every slot (sold-out
-  // day). Sorted unique HH:MM — the UI renders them as the post's time picker.
+function buildEbiletCandidate(
+  p: EbiletProduct,
+  sid: string,
+  name: string,
+  day: string,
+  slots: EbiletSlot[],
+): SeedCandidate {
   const available = slots.filter((s) => !s.soldOut);
   const pick = available.length > 0 ? available : slots;
   pick.sort((a, b) => a.ms - b.ms);
   const winner = pick[0];
   const soldOut = available.length === 0;
-  const times = [...new Set((available.length > 0 ? available : slots).map((s) => s.hhmm))].sort();
-
+  const times = [...new Set(pick.map((s) => s.hhmm))].sort();
   const { venue, city } = parseEbiletLocation(winner.location);
   const img = isUsableImage(p.productImage?.url);
   const tag = ebiletTags(firstEbiletCategory(p));
   const pageUrl = ebiletPageUrl(p);
-  const affiliate = offers[0]?.productUrl || pageUrl;
+  const affiliate = p.offers?.[0]?.productUrl || pageUrl;
   const showtimeBooking = times.map((time) => ({
     time,
     kind: 'link' as const,
     params: { url: affiliate },
   }));
-  return [{
+  return {
     source: ProviderId.EBILET,
     externalId: `ebilet-${sid}-${day.replace(/-/g, '')}`,
     title: name,
@@ -241,7 +235,7 @@ export function parseEbiletProduct(p: EbiletProduct, day: string, dayStartMs: nu
     venue,
     address: '',
     link: pageUrl,
-    affiliateLink: offers[0]?.productUrl || undefined,
+    affiliateLink: p.offers?.[0]?.productUrl || undefined,
     mediaUrl: img,
     thumbUrl: img || null,
     isSoldOut: soldOut,
@@ -249,7 +243,96 @@ export function parseEbiletProduct(p: EbiletProduct, day: string, dayStartMs: nu
     tags: tag ? [tag] : undefined,
     times,
     showtimeBooking,
-  }];
+  };
+}
+
+function collectEbiletDaySlot(
+  field: { name?: string; value?: string },
+  day: string,
+  dayStartMs: number,
+  slots: EbiletSlot[],
+): void {
+  if (!field?.name?.startsWith('Availability|Location|Date|Segment')) return;
+  const seg = splitSegment(field?.value);
+  if (!seg || seg.date !== day || !seg.availability) return;
+  slots.push(slotFromSegment(seg, dayStartMs));
+}
+
+export function parseEbiletProduct(p: EbiletProduct, day: string, dayStartMs: number): SeedCandidate[] {
+  const name = (p.name || '').trim();
+  const sid = p.offers?.[0]?.sourceProductId || '';
+  if (!name || !sid) return [];
+  const slots: EbiletSlot[] = [];
+  for (const f of p.fields || []) collectEbiletDaySlot(f, day, dayStartMs, slots);
+  if (slots.length === 0) return [];
+  return [buildEbiletCandidate(p, sid, name, day, slots)];
+}
+
+function cachedEbiletDayStart(cache: Map<string, number>, day: string): number {
+  const hit = cache.get(day);
+  if (hit !== undefined) return hit;
+  const ms = warsawMidnightMs(day);
+  cache.set(day, ms);
+  return ms;
+}
+
+function collectEbiletRangeField(
+  field: { name?: string; value?: string },
+  fromDay: string,
+  toDay: string,
+  dayStarts: Map<string, number>,
+  slotsByDay: Map<string, EbiletSlot[]>,
+): void {
+  if (!field?.name?.startsWith('Availability|Location|Date|Segment')) return;
+  const seg = splitSegment(field?.value);
+  // eBilet uses placeholder years such as 2100 for unscheduled events.
+  if (!seg || !seg.availability || seg.date < fromDay || seg.date > toDay) return;
+  const slot = slotFromSegment(seg, cachedEbiletDayStart(dayStarts, seg.date));
+  const list = slotsByDay.get(seg.date);
+  if (list) {
+    list.push(slot);
+    return;
+  }
+  slotsByDay.set(seg.date, [slot]);
+}
+
+function addCandidateToBucket(byDay: Map<string, SeedCandidate[]>, day: string, cand: SeedCandidate): void {
+  const list = byDay.get(day);
+  if (list) {
+    list.push(cand);
+    return;
+  }
+  byDay.set(day, [cand]);
+}
+
+function collectEbiletProductInRange(
+  p: EbiletProduct,
+  fromDay: string,
+  toDay: string,
+  dayStarts: Map<string, number>,
+  byDay: Map<string, SeedCandidate[]>,
+): void {
+  const name = (p.name || '').trim();
+  const sid = p.offers?.[0]?.sourceProductId || '';
+  if (!name || !sid) return;
+  const slotsByDay = new Map<string, EbiletSlot[]>();
+  for (const f of p.fields || []) collectEbiletRangeField(f, fromDay, toDay, dayStarts, slotsByDay);
+  for (const [day, slots] of slotsByDay) {
+    addCandidateToBucket(byDay, day, buildEbiletCandidate(p, sid, name, day, slots));
+  }
+}
+
+export function parseEbiletProductsInRange(
+  products: EbiletProduct[],
+  fromDay: string,
+  toDay: string,
+): Map<string, SeedCandidate[]> {
+  const dayStarts = new Map<string, number>();
+  const byDay = new Map<string, SeedCandidate[]>();
+  for (const p of products) collectEbiletProductInRange(p, fromDay, toDay, dayStarts, byDay);
+  const aggregated = new Map<string, SeedCandidate[]>();
+  for (const [day, list] of byDay) aggregated.set(day, aggregateDayCandidates(list));
+  return aggregated;
 }
 
 // Re-export the shared aggregator under the ebilet name (tests keep importing it

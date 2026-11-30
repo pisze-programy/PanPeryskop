@@ -1,17 +1,6 @@
-// going provider — VPS executor source. Single Algolia query covers all cities
-// (scope 'all'); env keys come from admin/vps/.env via process.env (the
-// orchestrator assigns .env into process.env before providers run). There is no
-// D1 binding on the VPS — going skips venue upserts (see providers/going.ts).
-//
-// TradeDoubler affiliate: api.tradedoubler.com rejects CF Workers egress, so the
-// feed (fid 46830) is downloaded HERE, once per version — lastUpdated-gated and
-// disk-cached (admin/seed/td-going.json) so the 3-downloads/24h-per-version
-// quota is never burned. The built slug→click map rides into the provider via
-// env.GOING_TD_MAP; every failure falls back to plain links (the run never
-// fails on an affiliate hiccup).
-import { existsSync, readFileSync, writeFileSync, renameSync } from 'fs';
-import { join } from 'path';
-import type { ScopeSource } from '../runtime';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import type { ScopeCtx, ScopeSource } from '../runtime';
 import { SEED_DIR } from '../runtime';
 import { goingProvider } from '../../../../seed/providers/going';
 import { ProviderId } from '../../../../seed/core/types';
@@ -22,60 +11,65 @@ import {
   type GoingTdProduct,
 } from '../../../../seed/core/goingTd';
 
-const GOING_TD_CACHE = join(SEED_DIR, 'td-going.json');
-
 interface TdCache {
   version: string;
   products: GoingTdProduct[];
 }
 
-function readTdCache(): TdCache | null {
-  if (!existsSync(GOING_TD_CACHE)) return null;
+export function goingTdCachePath(stateDir?: string): string {
+  return stateDir ? join(stateDir, 'td-going.json') : join(SEED_DIR, 'td-going.json');
+}
+
+function readTdCacheFile(filePath: string): TdCache | null {
+  if (!existsSync(filePath)) return null;
   try {
-    return JSON.parse(readFileSync(GOING_TD_CACHE, 'utf8')) as TdCache;
+    return JSON.parse(readFileSync(filePath, 'utf8')) as TdCache;
   } catch {
     return null;
   }
 }
 
-function writeTdCache(version: string, products: GoingTdProduct[]): void {
-  const tmp = GOING_TD_CACHE + '.tmp';
+function writeTdCacheFile(filePath: string, version: string, products: GoingTdProduct[]): void {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.tmp`;
   writeFileSync(tmp, JSON.stringify({ version, products }));
-  renameSync(tmp, GOING_TD_CACHE);
+  renameSync(tmp, filePath);
 }
 
-async function goingEnv(): Promise<Record<string, unknown>> {
-  const base = {
+export function readGoingTdMap(stateDir?: string): Record<string, string> | undefined {
+  const primary = stateDir ? readTdCacheFile(goingTdCachePath(stateDir)) : null;
+  const cached = primary ?? readTdCacheFile(goingTdCachePath());
+  if (!cached) return undefined;
+  return buildGoingTdMap(cached.products).map;
+}
+
+export async function refreshGoingTdCache(
+  token: string,
+  stateDir?: string,
+): Promise<{ refreshed: boolean; products: number; matched: number }> {
+  const cacheFile = goingTdCachePath(stateDir);
+  const cached = readTdCacheFile(cacheFile);
+  const version = await goingTdVersion(token);
+  if (cached && (version === null || cached.version === version)) {
+    const { stats } = buildGoingTdMap(cached.products);
+    return { refreshed: false, products: stats.products, matched: stats.matched };
+  }
+  const products = await downloadGoingTdProducts(token);
+  writeTdCacheFile(cacheFile, version ?? 'unknown', products);
+  const { stats } = buildGoingTdMap(products);
+  return { refreshed: true, products: stats.products, matched: stats.matched };
+}
+
+function goingEnv(ctx: ScopeCtx): Record<string, unknown> {
+  // Read TradeDoubler cache from disk only so proxy mode spends zero Webshare bytes on TD.
+  const tdMap = readGoingTdMap(ctx.stateDir);
+  return {
     ALGOLIA_APP_ID: process.env.ALGOLIA_APP_ID || '',
     ALGOLIA_API_KEY: process.env.ALGOLIA_API_KEY || '',
     CLOUDINARY_SIG: process.env.CLOUDINARY_SIG || '',
+    GOING_TD_MAP: tdMap,
+    GOING_PLACE_STORE: ctx.goingPlaceStore,
   };
-  const token = process.env.EBILET_TD_TOKEN || process.env.GOING_TD_TOKEN || '';
-  if (!token) {
-    console.warn('going: no TradeDoubler token (EBILET_TD_TOKEN/GOING_TD_TOKEN) — affiliate links skipped');
-    return base;
-  }
-  const cached = readTdCache();
-  try {
-    const version = await goingTdVersion(token);
-    if (cached && (version === null || cached.version === version)) {
-      const { map, stats } = buildGoingTdMap(cached.products);
-      console.log(`going affiliate: cache hit (v${cached.version}) map=${stats.matched}/${stats.products} ambiguous=${stats.ambiguous}`);
-      return { ...base, GOING_TD_MAP: map };
-    }
-    const products = await downloadGoingTdProducts(token);
-    writeTdCache(version ?? 'unknown', products);
-    const { map, stats } = buildGoingTdMap(products);
-    console.log(`going affiliate: downloaded v${version} map=${stats.matched}/${stats.products} ambiguous=${stats.ambiguous}`);
-    return { ...base, GOING_TD_MAP: map };
-  } catch (e) {
-    console.warn(`going affiliate: TD failed (${(e as Error).message}) — falling back to cached copy`);
-    if (cached) {
-      const { map } = buildGoingTdMap(cached.products);
-      return { ...base, GOING_TD_MAP: map };
-    }
-    return base;
-  }
 }
 
 export const goingSource: ScopeSource = {
@@ -84,7 +78,7 @@ export const goingSource: ScopeSource = {
   scopeGeo: () => null,
   fetchScope: async (_scope, ctx) =>
     goingProvider.fetchCandidates({
-      env: (await goingEnv()) as never,
+      env: goingEnv(ctx) as never,
       day: ctx.days[0],
       dayStart: ctx.windowStart,
       dayEnd: ctx.windowEnd,

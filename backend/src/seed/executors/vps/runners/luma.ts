@@ -1,5 +1,3 @@
-// Luma provider — VPS executor ScopeSource (imported by the orchestrator, run in-process).
-import { checkpointGeoStore } from '../runtime';
 import type { ScopeSource } from '../runtime';
 import { fetchLumaCity } from '../../../../seed/providers/luma';
 import { CITIES, cityById } from '../../../../admin/cities';
@@ -17,7 +15,7 @@ export const lumaSource: ScopeSource = {
       day: ctx.days[0],
       dayStart: ctx.windowStart,
       dayEnd: ctx.windowEnd,
-      geoStore: checkpointGeoStore(ctx.cp),
+      deferGeo: true,
     };
     return fetchLumaCity(
       { day: fetchOpts.day, dayStart: fetchOpts.dayStart, dayEnd: fetchOpts.dayEnd },
@@ -26,4 +24,3 @@ export const lumaSource: ScopeSource = {
     );
   },
 };
-

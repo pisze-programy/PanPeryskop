@@ -10,6 +10,7 @@ import { requireSession } from '../common';
 import { CANONICAL_TAG_SET, TAG_LABELS } from '../../../seed/core/tags';
 import { tagCatalog } from '../../../core/tagCatalog';
 import { CATEGORY_EVENTS, STATUS_APPROVED, STATUS_PENDING } from '../../../core/models';
+import { clearTagCountsCache } from '../../../api/stories';
 import { addDaysWarsaw, todayWarsaw } from '../../../seed/core/dates';
 import { renderPage } from './shared';
 
@@ -378,6 +379,7 @@ pageRoutes.post('/tags', async (c) => {
   const exists = await db.prepare('SELECT 1 FROM admin_tags WHERE id=?').bind(id).first();
   if (exists) return c.redirect('/admin/tags?msg=dup');
   await db.prepare('INSERT INTO admin_tags (id, label, created_at) VALUES (?, ?, ?)').bind(id, label, Date.now()).run();
+  clearTagCountsCache();
   return c.redirect('/admin/tags?msg=added');
 });
 
@@ -400,6 +402,7 @@ pageRoutes.post('/tags/order', async (c) => {
     ...ordered.map((id, i) => db.prepare('INSERT INTO tag_order (tag_id, position) VALUES (?, ?)').bind(id, i)),
   ];
   await db.batch(stmts);
+  clearTagCountsCache();
   return c.json({ ok: true, count: ordered.length });
 });
 

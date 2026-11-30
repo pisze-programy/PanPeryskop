@@ -5,8 +5,12 @@ import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { CONFIG, type TravelTag } from '../../../config/index';
 import type { TravelEvent } from '../../../travel/store';
 import { addDaysWarsaw, warsawDateOf } from '../../core/dates';
+import type { GoingPlaceStore, PlaceInfo } from '../../providers/going';
+import type { MpCachedDetail, MpDetailCache } from '../../providers/maratonypolskie';
 
 export const DEFAULT_VPS_STATE_DIR = '/var/lib/panperyskop';
+export const GOING_PLACE_TTL_MS = 30 * 86_400_000;
+export const MP_DETAIL_TTL_MS = 30 * 86_400_000;
 
 export interface LocalDbHandle {
   sqlite: DatabaseSync;
@@ -108,11 +112,27 @@ CREATE TABLE IF NOT EXISTS local_raw (
   reason TEXT,
   pushed_hash TEXT,
   pushed_at INTEGER,
+  last_seen_batch_id TEXT,
+  miss_count INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_local_raw_uniq ON local_raw(day, provider, external_id);
 CREATE INDEX IF NOT EXISTS idx_local_raw_day_status ON local_raw(day, status);
+CREATE INDEX IF NOT EXISTS idx_local_raw_provider_day ON local_raw(provider, day, status);
+
+CREATE TABLE IF NOT EXISTS local_going_places (
+  slug TEXT PRIMARY KEY,
+  payload TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS local_mp_details (
+  code TEXT PRIMARY KEY,
+  distance TEXT,
+  official_link TEXT,
+  updated_at INTEGER NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS local_venues (
   id TEXT PRIMARY KEY,
@@ -368,10 +388,16 @@ function configureSqlitePragmas(sqlite: DatabaseSync, isMemory: boolean): void {
   sqlite.exec('PRAGMA synchronous = NORMAL;');
 }
 
-function ensureLocalTravelPushedHash(sqlite: DatabaseSync): void {
-  const cols = sqlite.prepare('PRAGMA table_info(local_travel_events)').all() as Array<{ name?: string }>;
-  if (cols.some((col) => col.name === 'pushed_hash')) return;
-  sqlite.exec('ALTER TABLE local_travel_events ADD COLUMN pushed_hash TEXT');
+function ensureColumn(sqlite: DatabaseSync, table: string, column: string, definition: string): void {
+  const cols = sqlite.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>;
+  if (cols.some((col) => col.name === column)) return;
+  sqlite.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+}
+
+function ensureLocalSchemaUpgrades(sqlite: DatabaseSync): void {
+  ensureColumn(sqlite, 'local_travel_events', 'pushed_hash', 'TEXT');
+  ensureColumn(sqlite, 'local_raw', 'last_seen_batch_id', 'TEXT');
+  ensureColumn(sqlite, 'local_raw', 'miss_count', 'INTEGER NOT NULL DEFAULT 0');
 }
 
 export function openLocalDb(customPath?: string): LocalDbHandle {
@@ -381,7 +407,7 @@ export function openLocalDb(customPath?: string): LocalDbHandle {
   const sqlite = new DatabaseSync(path);
   configureSqlitePragmas(sqlite, isMemory);
   sqlite.exec(SCHEMA_SQL);
-  ensureLocalTravelPushedHash(sqlite);
+  ensureLocalSchemaUpgrades(sqlite);
   return {
     sqlite,
     d1: createLocalD1(sqlite),
@@ -435,6 +461,161 @@ export function clearLocalRawPushed(sqlite: DatabaseSync, ids: string[], nowMs =
   runInTransaction(sqlite, () => {
     for (const id of ids) ps.run(nowMs, id);
   });
+}
+
+export function markLocalRawSeen(
+  sqlite: DatabaseSync,
+  provider: string,
+  batchId: string,
+  seenKeys: Array<{ day: string; externalId: string }>,
+  nowMs = Date.now(),
+): number {
+  if (seenKeys.length === 0) return 0;
+  const ps = sqlite.prepare(
+    `UPDATE local_raw
+        SET last_seen_batch_id = ?,
+            miss_count = 0,
+            status = CASE WHEN status = 'removed' THEN 'raw' ELSE status END,
+            reason = CASE WHEN status = 'removed' THEN NULL ELSE reason END,
+            pushed_hash = CASE WHEN status = 'removed' THEN NULL ELSE pushed_hash END,
+            updated_at = CASE WHEN status = 'removed' THEN ? ELSE updated_at END
+      WHERE provider = ? AND day = ? AND external_id = ?`,
+  );
+  let touched = 0;
+  runInTransaction(sqlite, () => {
+    for (const key of seenKeys) {
+      touched += Number(ps.run(batchId, nowMs, provider, key.day, key.externalId).changes);
+    }
+  });
+  return touched;
+}
+
+export function recordCleanCatalogSweep(
+  sqlite: DatabaseSync,
+  provider: string,
+  batchId: string,
+  fromDay: string,
+  toDay: string,
+  nowMs = Date.now(),
+): { missed: number; removed: number } {
+  let missed = 0;
+  let removed = 0;
+  runInTransaction(sqlite, () => {
+    missed = Number(
+      sqlite
+        .prepare(
+          `UPDATE local_raw
+              SET miss_count = miss_count + 1, updated_at = ?
+            WHERE provider = ?
+              AND day >= ? AND day <= ?
+              AND status IN ('raw', 'winner', 'done')
+              AND (last_seen_batch_id IS NULL OR last_seen_batch_id <> ?)`,
+        )
+        .run(nowMs, provider, fromDay, toDay, batchId).changes,
+    );
+    // Reject only after 2 consecutive clean full fetches miss the event.
+    removed = Number(
+      sqlite
+        .prepare(
+          `UPDATE local_raw
+              SET status = 'removed',
+                  reason = 'removed upstream (2 consecutive misses)',
+                  updated_at = ?
+            WHERE provider = ?
+              AND day >= ? AND day <= ?
+              AND status IN ('raw', 'winner', 'done')
+              AND miss_count >= 2`,
+        )
+        .run(nowMs, provider, fromDay, toDay).changes,
+    );
+  });
+  return { missed, removed };
+}
+
+export function getLocalGoingPlace(
+  sqlite: DatabaseSync,
+  slug: string,
+  ttlMs = GOING_PLACE_TTL_MS,
+  nowMs = Date.now(),
+): PlaceInfo | null {
+  const row = sqlite
+    .prepare('SELECT payload, updated_at FROM local_going_places WHERE slug = ?')
+    .get(slug) as { payload?: string; updated_at?: number } | undefined;
+  if (!row?.payload || typeof row.updated_at !== 'number') return null;
+  if (nowMs - row.updated_at >= ttlMs) return null;
+  try {
+    return JSON.parse(row.payload) as PlaceInfo;
+  } catch {
+    return null;
+  }
+}
+
+export function setLocalGoingPlace(
+  sqlite: DatabaseSync,
+  slug: string,
+  payload: PlaceInfo,
+  nowMs = Date.now(),
+): void {
+  sqlite
+    .prepare(
+      `INSERT INTO local_going_places (slug, payload, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(slug) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at`,
+    )
+    .run(slug, JSON.stringify(payload), nowMs);
+}
+
+export function createLocalGoingPlaceStore(
+  sqlite: DatabaseSync,
+  ttlMs = GOING_PLACE_TTL_MS,
+): GoingPlaceStore {
+  return {
+    get: (slug) => getLocalGoingPlace(sqlite, slug, ttlMs),
+    set: (slug, place) => setLocalGoingPlace(sqlite, slug, place),
+  };
+}
+
+export function getLocalMpDetail(
+  sqlite: DatabaseSync,
+  code: string,
+  ttlMs = MP_DETAIL_TTL_MS,
+  nowMs = Date.now(),
+): MpCachedDetail | null {
+  const row = sqlite
+    .prepare('SELECT distance, official_link, updated_at FROM local_mp_details WHERE code = ?')
+    .get(code) as { distance?: string | null; official_link?: string | null; updated_at?: number } | undefined;
+  if (!row || typeof row.updated_at !== 'number') return null;
+  if (nowMs - row.updated_at >= ttlMs) return null;
+  return {
+    distance: typeof row.distance === 'string' ? row.distance : null,
+    officialLink: typeof row.official_link === 'string' ? row.official_link : null,
+  };
+}
+
+export function setLocalMpDetail(
+  sqlite: DatabaseSync,
+  code: string,
+  detail: MpCachedDetail,
+  nowMs = Date.now(),
+): void {
+  sqlite
+    .prepare(
+      `INSERT INTO local_mp_details (code, distance, official_link, updated_at) VALUES (?, ?, ?, ?)
+       ON CONFLICT(code) DO UPDATE SET
+         distance = excluded.distance,
+         official_link = excluded.official_link,
+         updated_at = excluded.updated_at`,
+    )
+    .run(code, detail.distance, detail.officialLink, nowMs);
+}
+
+export function createLocalMpDetailCache(
+  sqlite: DatabaseSync,
+  ttlMs = MP_DETAIL_TTL_MS,
+): MpDetailCache {
+  return {
+    get: (code) => getLocalMpDetail(sqlite, code, ttlMs),
+    set: (code, detail) => setLocalMpDetail(sqlite, code, detail),
+  };
 }
 
 export interface HashedTravelEvent {
@@ -619,6 +800,8 @@ export function pruneLocalDb(sqlite: DatabaseSync, nowMs = Date.now()): LocalPru
     runDeleteCount(sqlite, 'DELETE FROM local_viator_products WHERE fetched_at < ?', viatorCutoff) +
     runDeleteCount(sqlite, 'DELETE FROM local_viator_city_cache WHERE fetched_at < ?', viatorCutoff);
   runDeleteCount(sqlite, 'DELETE FROM local_posts_shadow WHERE updated_at < ?', nowMs - 14 * dayMs);
+  runDeleteCount(sqlite, 'DELETE FROM local_going_places WHERE updated_at < ?', nowMs - GOING_PLACE_TTL_MS);
+  runDeleteCount(sqlite, 'DELETE FROM local_mp_details WHERE updated_at < ?', nowMs - MP_DETAIL_TTL_MS);
   sqlite.exec('PRAGMA optimize;');
   return { raw, flightCache, stayCache, imageCache, failures, travelEvents, venues, viator };
 }

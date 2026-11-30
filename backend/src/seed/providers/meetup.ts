@@ -54,8 +54,9 @@ export interface MeetupFetchOptions {
   day: string;
   dayStart: number;
   dayEnd: number;
-  /** Geo cache for (0,0) venues — omit for a pure listing (falls back to center). */
   geoStore?: GeoStore;
+  // Defer Nominatim lookup to direct reconcile so proxy mode never spends quota on geo.
+  deferGeo?: boolean;
 }
 
 // "0,0" is Meetup's "no coordinates" sentinel.
@@ -63,45 +64,57 @@ function hasCoords(v: MeetupNode['venue']): boolean {
   return !!v && typeof v.lat === 'number' && typeof v.lon === 'number' && (v.lat !== 0 || v.lon !== 0);
 }
 
-export function parseMeetupNode(n: MeetupNode, cityName: string, fallback: { lat: number; lng: number }, opts: MeetupFetchOptions): Promise<SeedCandidate | null> {
-  return (async () => {
-    if (!n.id || !n.title) return null;
-    if (n.eventType && n.eventType !== 'PHYSICAL') return null;
-    const startMs = Date.parse(n.dateTime || '');
-    if (Number.isNaN(startMs)) return null;
+async function resolveMeetupNodeCoords(
+  n: MeetupNode,
+  cityName: string,
+  fallback: { lat: number; lng: number },
+  opts: MeetupFetchOptions,
+): Promise<{ lat: number | null; lng: number | null; ok: boolean }> {
+  const venue = n.venue;
+  if (hasCoords(venue)) return { lat: venue!.lat!, lng: venue!.lon!, ok: true };
+  if (opts.deferGeo) return { lat: null, lng: null, ok: true };
+  const resolved = await resolveGeo({
+    name: venue?.name || n.group?.name || '',
+    address: venue?.address || '',
+    city: venue?.city || cityName,
+    store: opts.geoStore,
+    fallback,
+    provider: ProviderId.MEETUP,
+  });
+  if (!resolved) return { lat: null, lng: null, ok: false };
+  return { lat: resolved.lat, lng: resolved.lng, ok: true };
+}
 
-    const venue = n.venue;
-    let lat: number | null = hasCoords(venue) ? venue!.lat! : null;
-    let lng: number | null = hasCoords(venue) ? venue!.lon! : null;
-    if (lat == null || lng == null) {
-      const resolved = await resolveGeo({
-        name: venue?.name || n.group?.name || '',
-        address: venue?.address || '',
-        city: venue?.city || cityName,
-        store: opts.geoStore,
-        fallback,
-        provider: ProviderId.MEETUP,
-      });
-      if (resolved) { lat = resolved.lat; lng = resolved.lng; }
-    }
-    if (lat == null || lng == null) return null;
+export async function parseMeetupNode(
+  n: MeetupNode,
+  cityName: string,
+  fallback: { lat: number; lng: number },
+  opts: MeetupFetchOptions,
+): Promise<SeedCandidate | null> {
+  if (!n.id || !n.title) return null;
+  if (n.eventType && n.eventType !== 'PHYSICAL') return null;
+  const startMs = Date.parse(n.dateTime || '');
+  if (Number.isNaN(startMs)) return null;
 
-    return {
-      source: ProviderId.MEETUP,
-      externalId: `meetup-${n.id}`,
-      title: n.title,
-      startMs,
-      lat,
-      lng,
-      city: venue?.city || cityName,
-      venue: venue?.name || n.group?.name || '',
-      address: venue?.address || '',
-      link: n.eventUrl || `https://www.meetup.com/group/${n.group?.urlname || ''}/events/${n.id}/`,
-      mediaUrl: n.featuredEventPhoto?.highResUrl || '',
-      thumbUrl: null, // meetupstatic thumb_ variants are ~3 KB; seed-ingest builds the thumb
-      tags: ['meetup'],
-    };
-  })();
+  const coords = await resolveMeetupNodeCoords(n, cityName, fallback, opts);
+  if (!coords.ok) return null;
+
+  const venue = n.venue;
+  return {
+    source: ProviderId.MEETUP,
+    externalId: `meetup-${n.id}`,
+    title: n.title,
+    startMs,
+    lat: coords.lat,
+    lng: coords.lng,
+    city: venue?.city || cityName,
+    venue: venue?.name || n.group?.name || '',
+    address: venue?.address || '',
+    link: n.eventUrl || `https://www.meetup.com/group/${n.group?.urlname || ''}/events/${n.id}/`,
+    mediaUrl: n.featuredEventPhoto?.highResUrl || '',
+    thumbUrl: null,
+    tags: ['meetup'],
+  };
 }
 
 async function fetchPage(opts: MeetupFetchOptions, lat: number, lon: number, after?: string): Promise<{ nodes: MeetupNode[]; hasNextPage: boolean; endCursor: string | null }> {

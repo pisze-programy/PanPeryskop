@@ -8,7 +8,9 @@ import { CONFIG } from '../../config/index';
 // There is no start hour and no geo on the site: startMs = 00:00 (showtimes null)
 // and coordinates come from Nominatim via the city.
 import { SeedProvider, SeedContext, SeedCandidate, ProviderId } from '../core/types';
+import { warsawMidnightMs } from '../core/dates';
 import { resolveGeo } from '../core/geo';
+import type { VenueSession } from '../venues/venueStore';
 import { UA_HEADERS } from './http';
 import { snitchReport } from '../alert';
 
@@ -47,14 +49,21 @@ function strip(html: string): string {
   return html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
-function decodeEntities(s: string): string {
+function decodeCodePoint(code: number, fallback: string): string {
+  if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) return fallback;
+  return String.fromCodePoint(code);
+}
+
+export function decodeEntities(s: string): string {
   return s
     .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&')
+    .replace(/&#(\d+);/g, (m, dec: string) => decodeCodePoint(parseInt(dec, 10), m))
+    .replace(/&#x([0-9a-f]+);/gi, (m, hex: string) => decodeCodePoint(parseInt(hex, 16), m))
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'");
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&');
 }
 
 function iso(y: number, m: number, d: number): string {
@@ -183,6 +192,155 @@ export function fetchList(day: string): Promise<MpEvent[]> {
     .then((res) => (res.ok ? res.arrayBuffer() : null))
     .then((buf) => (buf ? parseList(latin2Decode(new Uint8Array(buf))) : []))
     .catch(() => []);
+}
+
+export interface MpCachedDetail {
+  distance: string | null;
+  officialLink: string | null;
+}
+
+export interface MpDetailCache {
+  get(code: string): MpCachedDetail | null;
+  set(code: string, detail: MpCachedDetail): void;
+}
+
+export interface MpRangeOptions {
+  fromDay: string;
+  toDay: string;
+  detailCache?: MpDetailCache;
+  venueSession?: VenueSession;
+  fetchMonth?: (monthStartDay: string) => Promise<MpEvent[]>;
+  fetchEventDetail?: (code: string, cookie: string | undefined) => Promise<MpDetail>;
+  resolveCityGeo?: (city: string) => Promise<{ lat: number; lng: number } | null>;
+}
+
+export function monthsInRange(fromDay: string, toDay: string): string[] {
+  const [startYear, startMonth] = fromDay.split('-').map(Number);
+  const [endYear, endMonth] = toDay.split('-').map(Number);
+  const firstIdx = startYear * 12 + (startMonth - 1);
+  const lastIdx = endYear * 12 + (endMonth - 1);
+  const out: string[] = [];
+  for (let idx = firstIdx; idx <= lastIdx; idx++) {
+    const year = Math.floor(idx / 12);
+    const month = (idx % 12) + 1;
+    out.push(`${year}-${String(month).padStart(2, '0')}-01`);
+  }
+  return out;
+}
+
+function mergeMpEventByCode(byCode: Map<string, MpEvent>, ev: MpEvent): void {
+  const existing = byCode.get(ev.code);
+  if (!existing) {
+    byCode.set(ev.code, { ...ev, dates: [...ev.dates] });
+    return;
+  }
+  const mergedDates = new Set([...existing.dates, ...ev.dates]);
+  existing.dates = [...mergedDates].sort();
+}
+
+function collectMonthEvents(byCode: Map<string, MpEvent>, rows: MpEvent[]): void {
+  for (const row of rows) mergeMpEventByCode(byCode, row);
+}
+
+async function resolveCachedMpDetail(
+  code: string,
+  cookie: string | undefined,
+  opts: MpRangeOptions,
+): Promise<{ detail: MpCachedDetail; expired: boolean }> {
+  const cached = opts.detailCache?.get(code) ?? null;
+  if (cached) return { detail: cached, expired: false };
+  const fetcher = opts.fetchEventDetail ?? fetchDetail;
+  const fresh = await fetcher(code, cookie);
+  const expired = Boolean(cookie) && !fresh.loggedIn;
+  const value: MpCachedDetail = { distance: fresh.distance, officialLink: fresh.officialLink };
+  if (!expired) opts.detailCache?.set(code, value);
+  return { detail: value, expired };
+}
+
+async function resolveMpCityGeoCached(
+  city: string,
+  cache: Map<string, { lat: number; lng: number } | null>,
+  ctx: SeedContext,
+  opts: MpRangeOptions,
+): Promise<{ lat: number; lng: number } | null> {
+  if (!city) return null;
+  if (cache.has(city)) return cache.get(city) ?? null;
+  const resolved = opts.resolveCityGeo
+    ? await opts.resolveCityGeo(city)
+    : await resolveGeo({
+        name: city,
+        city,
+        db: ctx.env.DB,
+        venueSession: opts.venueSession,
+        provider: ProviderId.MARATONYPOLSKIE,
+        fallback: undefined,
+      });
+  const point = resolved ? { lat: resolved.lat, lng: resolved.lng } : null;
+  cache.set(city, point);
+  return point;
+}
+
+function buildMpCandidateForDay(
+  ev: MpEvent,
+  day: string,
+  distance: string | null,
+  officialLink: string | null,
+  geo: { lat: number; lng: number } | null,
+): SeedCandidate {
+  const year = day.slice(0, 4);
+  return {
+    source: ProviderId.MARATONYPOLSKIE,
+    externalId: ev.dates.length > 1 ? `maratonypolskie-${ev.code}-${day}` : `maratonypolskie-${ev.code}`,
+    title: ev.name,
+    startMs: warsawMidnightMs(day),
+    lat: geo ? geo.lat : null,
+    lng: geo ? geo.lng : null,
+    city: ev.city,
+    venue: distance === null ? ev.city : `${ev.city} (${distance})`,
+    address: '',
+    link: officialLink === null ? searchLink(ev.name, ev.city, year) : officialLink,
+    mediaUrl: POSTER,
+    thumbUrl: POSTER_THUMB,
+    tags: ['inne'],
+  };
+}
+
+async function processRangeMpEvent(
+  ev: MpEvent,
+  ctx: SeedContext,
+  opts: MpRangeOptions,
+  cityCache: Map<string, { lat: number; lng: number } | null>,
+  out: SeedCandidate[],
+): Promise<boolean> {
+  const days = ev.dates.filter((d) => d >= opts.fromDay && d <= opts.toDay);
+  if (days.length === 0) return false;
+  const { detail, expired } = await resolveCachedMpDetail(ev.code, ctx.env.MARATONYPOLSKIE_COOKIE, opts);
+  const distance = detail.distance === null ? ev.distance : detail.distance;
+  const geo = await resolveMpCityGeoCached(ev.city, cityCache, ctx, opts);
+  for (const day of days) out.push(buildMpCandidateForDay(ev, day, distance, detail.officialLink, geo));
+  return expired;
+}
+
+export async function fetchMpRange(ctx: SeedContext, opts: MpRangeOptions): Promise<SeedCandidate[]> {
+  const fetchMonth = opts.fetchMonth ?? fetchList;
+  const byCode = new Map<string, MpEvent>();
+  for (const monthDay of monthsInRange(opts.fromDay, opts.toDay)) {
+    collectMonthEvents(byCode, await fetchMonth(monthDay));
+  }
+  const cityCache = new Map<string, { lat: number; lng: number } | null>();
+  const out: SeedCandidate[] = [];
+  let cookieExpired = false;
+  for (const ev of byCode.values()) {
+    const expired = await processRangeMpEvent(ev, ctx, opts, cityCache, out);
+    cookieExpired = cookieExpired || expired;
+  }
+  if (cookieExpired) {
+    await snitchReport(ctx.env, 'panperyskop/seed/maratony-cookie', 'failed', {
+      message: 'maratonypolskie session cookie expired',
+      notify: 'on-error',
+    });
+  }
+  return out;
 }
 
 export async function fetchMp(ctx: SeedContext): Promise<SeedCandidate[]> {

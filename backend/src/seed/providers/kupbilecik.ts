@@ -25,17 +25,23 @@ import { todayWarsaw, addDaysWarsaw } from '../core/dates';
 const KUP_CACHE_PREFIX = 'seed/kupbilecik/';
 const KUP_API_URL = (token: string) => `https://www.kupbilecik.pl/api?t=json&v=1.0&p=631&token=${encodeURIComponent(token)}`;
 
-interface KupCategory { Type?: string; SubCategory?: { Type?: string } }
-interface KupEvent {
+export interface KupCategory { Type?: string; SubCategory?: { Type?: string } }
+export interface KupEvent {
   Id?: number | string;
   Name?: string;
-  Date?: string; // "YYYY-MM-DD HH:MM:SS"
+  Date?: string;
   City?: string;
   Category?: KupCategory;
   Images?: { Image?: string; Mini?: string };
   TicketsInfo?: { Price?: number | null };
   Object?: { Name?: string; Address?: string; Code?: string; Location?: { Lat?: string | number | null; Long?: string | number | null } };
   Link?: string;
+}
+
+export interface ScanKupOptions {
+  chunkSize?: number;
+  onChunk?: (events: KupEvent[]) => Promise<void> | void;
+  startDay?: string;
 }
 
 /** Decode the HTML entities the API sometimes leaves in Name. */
@@ -168,116 +174,198 @@ function trimKupEvent(raw: Record<string, unknown>): KupEvent {
   };
 }
 
-/** Stream-scan a (decompressed) catalog body into per-day trimmed manifests.
- *
- * BYTE-LEVEL scanner — deliberately NOT char/string based. The string version
- * allocated a 1-char string per input char (~60 M allocations for the ~60 MB
- * catalog) and spiked the V8 heap ~90–190 MB, which on the 256 MB VPS box
- * tripped the OOM-killer. Scanning raw bytes keeps live memory ≈ one event:
- * structural bytes (`"`, `\`, `{`, `}`) are all ASCII (< 0x80) and UTF-8
- * continuation bytes are ≥ 0x80, so multi-byte characters can never collide
- * with them. objBuf is a growable Uint8Array reused between events. */
+const ISO_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const DEFAULT_KUP_CHUNK_SIZE = 500;
+
+interface KupScannerState {
+  probe: number[];
+  inArray: boolean;
+  depth: number;
+  inString: boolean;
+  escaped: boolean;
+  active: boolean;
+  objBuf: Uint8Array;
+  objLen: number;
+  total: number;
+  startDay: string;
+  endDay: string;
+  chunkSize: number;
+  streaming: boolean;
+  byDay: Map<string, KupEvent[]>;
+  pending: KupEvent[];
+  decoder: TextDecoder;
+}
+
+function pushScannerByte(st: KupScannerState, b: number): void {
+  if (st.objLen === st.objBuf.length) {
+    const grown = new Uint8Array(st.objBuf.length * 2);
+    grown.set(st.objBuf);
+    st.objBuf = grown;
+  }
+  st.objBuf[st.objLen++] = b;
+}
+
+function isKupDayInRange(day: string, startDay: string, endDay: string): boolean {
+  return ISO_DAY_RE.test(day) && day >= startDay && day <= endDay;
+}
+
+function recordKupEvent(st: KupScannerState, day: string, event: KupEvent): boolean {
+  if (st.streaming) {
+    st.pending.push(event);
+    return st.pending.length >= st.chunkSize;
+  }
+  const list = st.byDay.get(day) ?? [];
+  list.push(event);
+  st.byDay.set(day, list);
+  return false;
+}
+
+function closeScannerEvent(st: KupScannerState): boolean {
+  const raw = JSON.parse(st.decoder.decode(st.objBuf.subarray(0, st.objLen))) as Record<string, unknown>;
+  st.objLen = 0;
+  st.active = false;
+  st.total += 1;
+  const day = String(raw.Date || '').slice(0, 10);
+  if (!isKupDayInRange(day, st.startDay, st.endDay)) return false;
+  return recordKupEvent(st, day, trimKupEvent(raw));
+}
+
+function stepScannerProbe(st: KupScannerState, b: number): boolean {
+  st.probe.push(b);
+  if (st.probe.length > 32_000) throw new SourceShapeError('kupbilecik', 'events array not found in first 32KB');
+  if (!probeHasEventsArray(st.probe)) return false;
+  st.inArray = true;
+  st.probe.length = 0;
+  return false;
+}
+
+function stepScannerStringByte(st: KupScannerState, b: number): boolean {
+  if (st.escaped) {
+    st.escaped = false;
+    return false;
+  }
+  if (b === 0x5c) {
+    st.escaped = true;
+    return false;
+  }
+  if (b === 0x22) st.inString = false;
+  return false;
+}
+
+function stepScannerOpenBrace(st: KupScannerState, b: number): boolean {
+  st.depth += 1;
+  if (st.depth !== 1) return false;
+  st.active = true;
+  st.objLen = 0;
+  pushScannerByte(st, b);
+  return false;
+}
+
+function stepScannerCloseBrace(st: KupScannerState): boolean {
+  if (st.depth === 0) return false;
+  st.depth -= 1;
+  return st.depth === 0 ? closeScannerEvent(st) : false;
+}
+
+function stepScannerByte(st: KupScannerState, b: number): boolean {
+  if (!st.inArray) return stepScannerProbe(st, b);
+  if (st.active) pushScannerByte(st, b);
+  if (st.inString) return stepScannerStringByte(st, b);
+  if (b === 0x22) {
+    st.inString = true;
+    return false;
+  }
+  if (b === 0x7b) return stepScannerOpenBrace(st, b);
+  if (b === 0x7d) return stepScannerCloseBrace(st);
+  return false;
+}
+
+function scanBytesUntilFlush(st: KupScannerState, value: Uint8Array, start: number): number {
+  let i = start;
+  while (i < value.length && !stepScannerByte(st, value[i])) i += 1;
+  return i < value.length ? i + 1 : value.length;
+}
+
+function validateKupHeadChunk(decoder: TextDecoder, value: Uint8Array): void {
+  // Decode only the first 2 KB so block checks never materialize a 60 MB string.
+  const head = decoder.decode(value.subarray(0, Math.min(2048, value.length)));
+  const blocked = detectBlockedBody(head);
+  if (blocked) throw new SourceBlockedError('kupbilecik', `matched "${blocked}"`);
+  if (!head.trimStart().startsWith('{')) throw new SourceShapeError('kupbilecik', 'response does not start with a JSON object');
+}
+
+async function flushScannerPending(
+  st: KupScannerState,
+  onChunk: ScanKupOptions['onChunk'],
+  force: boolean,
+): Promise<void> {
+  if (!onChunk || st.pending.length === 0) return;
+  if (!force && st.pending.length < st.chunkSize) return;
+  const batch = st.pending.splice(0, st.pending.length);
+  await onChunk(batch);
+}
+
+async function consumeKupChunk(
+  st: KupScannerState,
+  value: Uint8Array,
+  onChunk: ScanKupOptions['onChunk'],
+): Promise<void> {
+  let pos = 0;
+  while (pos < value.length) {
+    pos = scanBytesUntilFlush(st, value, pos);
+    await flushScannerPending(st, onChunk, false);
+  }
+}
+
+async function readKupStreamLoop(
+  st: KupScannerState,
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  onChunk: ScanKupOptions['onChunk'],
+): Promise<void> {
+  let step = await reader.read();
+  if (step.done || !step.value) return;
+  validateKupHeadChunk(st.decoder, step.value);
+  await consumeKupChunk(st, step.value, onChunk);
+  step = await reader.read();
+  while (!step.done && step.value) {
+    await consumeKupChunk(st, step.value, onChunk);
+    step = await reader.read();
+  }
+}
+
 export async function scanKupEvents(
   body: ReadableStream<Uint8Array>,
   daysAhead = CONFIG.seed.window.refillAhead,
+  opts?: ScanKupOptions,
 ): Promise<{ byDay: Map<string, KupEvent[]>; total: number }> {
-  const today = todayWarsaw();
-  const days = new Set(Array.from({ length: daysAhead + 1 }, (_, i) => addDaysWarsaw(today, i)));
-  const byDay = new Map<string, KupEvent[]>();
-  const decoder = new TextDecoder();
-
-  // Rolling probe for the `"events":[` marker — bounded to 32 KB.
-  const probe: number[] = [];
-  let inArray = false;
-  let firstChunk = true;
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  let active = false;
-  // Growable per-event byte buffer (reused across events — only grows to the
-  // largest event's size, then stays put).
-  let objBuf = new Uint8Array(4096);
-  let objLen = 0;
-  const pushObj = (b: number): void => {
-    if (objLen === objBuf.length) {
-      const n = new Uint8Array(objBuf.length * 2);
-      n.set(objBuf);
-      objBuf = n;
-    }
-    objBuf[objLen++] = b;
-  };
-  let total = 0;
-
-  const closeEvent = (): void => {
-    const raw = JSON.parse(decoder.decode(objBuf.subarray(0, objLen))) as Record<string, unknown>;
-    objLen = 0;
-    active = false;
-    total++;
-    const day = String(raw.Date || '').slice(0, 10);
-    if (days.has(day)) {
-      const list = byDay.get(day) ?? [];
-      list.push(trimKupEvent(raw));
-      byDay.set(day, list);
-    }
+  const startDay = opts?.startDay ?? todayWarsaw();
+  const chunkSize = Math.max(1, opts?.chunkSize ?? DEFAULT_KUP_CHUNK_SIZE);
+  const onChunk = opts?.onChunk;
+  // Byte-level scanner keeps peak heap near one chunk on the 256 MB VPS box.
+  const st: KupScannerState = {
+    probe: [],
+    inArray: false,
+    depth: 0,
+    inString: false,
+    escaped: false,
+    active: false,
+    objBuf: new Uint8Array(4096),
+    objLen: 0,
+    total: 0,
+    startDay,
+    endDay: addDaysWarsaw(startDay, daysAhead),
+    chunkSize,
+    streaming: Boolean(onChunk),
+    byDay: new Map<string, KupEvent[]>(),
+    pending: [],
+    decoder: new TextDecoder(),
   };
 
-  const reader = body.getReader();
-
-  const handleByte = (b: number): void => {
-    if (!inArray) {
-      probe.push(b);
-      if (probe.length > 32_000) throw new SourceShapeError('kupbilecik', 'events array not found in first 32KB');
-      if (probeHasEventsArray(probe)) {
-        inArray = true;
-        probe.length = 0;
-      }
-      return;
-    }
-    if (active) pushObj(b);
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (b === 0x5c /* \ */) escaped = true;
-      else if (b === 0x22 /* " */) inString = false;
-      return;
-    }
-    if (b === 0x22 /* " */) {
-      inString = true;
-      return;
-    }
-    if (b === 0x7b /* { */) {
-      depth++;
-      if (depth === 1) {
-        active = true;
-        objLen = 0;
-        pushObj(b);
-      }
-      return;
-    }
-    if (b === 0x7d /* } */) {
-      if (depth === 0) return; // root object close (after the events array)
-      depth--;
-      if (depth === 0) closeEvent();
-      return;
-    }
-  };
-
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (firstChunk) {
-      firstChunk = false;
-      // Bound the validation decode to the first 2 KB — the block text (~90 B)
-      // and the leading `{` both live there; never decode a 60 MB chunk.
-      const head = decoder.decode(value.subarray(0, Math.min(2048, value.length)));
-      const blocked = detectBlockedBody(head);
-      if (blocked) throw new SourceBlockedError('kupbilecik', `matched "${blocked}"`);
-      if (!head.trimStart().startsWith('{')) throw new SourceShapeError('kupbilecik', 'response does not start with a JSON object');
-    }
-    for (let i = 0; i < value.length; i++) handleByte(value[i]);
-  }
-  if (!inArray) throw new SourceShapeError('kupbilecik', 'events array not found in body');
-  if (total === 0) throw new SourceShapeError('kupbilecik', 'zero events — catalog empty or shape changed');
-  return { byDay, total };
+  await readKupStreamLoop(st, body.getReader(), onChunk);
+  await flushScannerPending(st, onChunk, true);
+  if (!st.inArray) throw new SourceShapeError('kupbilecik', 'events array not found in body');
+  if (st.total === 0) throw new SourceShapeError('kupbilecik', 'zero events — catalog empty or shape changed');
+  return { byDay: st.byDay, total: st.total };
 }
 
 /** True when `probe` bytes contain `"events"` `:` `[` (whitespace-insensitive). */

@@ -50,11 +50,15 @@ adminRoutes.get('/posts/by-external/:ext', async (c) => {
   return c.json({ status: row?.status ?? null });
 });
 
+const ADMIN_BLACKLIST_WINDOW_DAYS = 30;
+const ADMIN_BLACKLIST_SCAN_LIMIT = 3_000;
+const ADMIN_IDS_SCAN_LIMIT = 5_000;
+
 adminRoutes.get('/seed/rejected', async (c) => {
   if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
   const today = todayWarsaw();
   const { results } = await c.env.DB
-    .prepare('SELECT external_id FROM posts WHERE status = ? AND external_id IS NOT NULL AND event_date >= ?')
+    .prepare(`SELECT external_id FROM posts WHERE status = ? AND external_id IS NOT NULL AND event_date >= ? LIMIT ${ADMIN_IDS_SCAN_LIMIT}`)
     .bind(STATUS_REJECTED, today)
     .all<{ external_id: string }>();
   return c.json({ ids: (results || []).map((r) => r.external_id) });
@@ -64,7 +68,7 @@ adminRoutes.get('/seed/existing', async (c) => {
   if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
   const today = todayWarsaw();
   const { results } = await c.env.DB
-    .prepare(`SELECT external_id FROM posts WHERE status = '${STATUS_APPROVED}' AND external_id IS NOT NULL AND event_date >= ?`)
+    .prepare(`SELECT external_id FROM posts WHERE status = '${STATUS_APPROVED}' AND external_id IS NOT NULL AND event_date >= ? LIMIT ${ADMIN_IDS_SCAN_LIMIT}`)
     .bind(today)
     .all<{ external_id: string }>();
   return c.json({ ids: (results || []).map((r) => r.external_id) });
@@ -95,9 +99,10 @@ adminRoutes.post('/seed/blacklist/preview', async (c) => {
     matchMode: body.match_mode === 'exact' ? 'exact' : 'fuzzy',
   };
   const today = todayWarsaw();
+  const maxDay = addDaysWarsaw(today, ADMIN_BLACKLIST_WINDOW_DAYS);
   const { results } = await c.env.DB
-    .prepare("SELECT description, partner_id, external_id FROM posts WHERE category='events' AND status IN ('approved','pending') AND event_date >= ?")
-    .bind(today)
+    .prepare(`SELECT description, partner_id, external_id FROM posts WHERE category='events' AND status IN ('approved','pending') AND event_date >= ? AND event_date <= ? LIMIT ${ADMIN_BLACKLIST_SCAN_LIMIT}`)
+    .bind(today, maxDay)
     .all<{ description: string | null; partner_id: string | null; external_id: string | null }>();
   const bySource: Record<string, number> = {};
   const titles: Record<string, number> = {};
@@ -155,9 +160,10 @@ adminRoutes.get('/seed/blacklist/matches', async (c) => {
   const rules = (ruleRows ?? []).map((r) => ({ id: r.id, active: true, ...ruleFromRow(r) }));
 
   const today = todayWarsaw();
+  const maxDay = addDaysWarsaw(today, ADMIN_BLACKLIST_WINDOW_DAYS);
   const { results } = await c.env.DB
-    .prepare("SELECT id, description, partner_id, external_id, event_date FROM posts WHERE category='events' AND status IN ('approved','pending') AND event_date >= ?")
-    .bind(today)
+    .prepare(`SELECT id, description, partner_id, external_id, event_date FROM posts WHERE category='events' AND status IN ('approved','pending') AND event_date >= ? AND event_date <= ? LIMIT ${ADMIN_BLACKLIST_SCAN_LIMIT}`)
+    .bind(today, maxDay)
     .all<{ id: string; description: string | null; partner_id: string | null; external_id: string | null; event_date: string | null }>();
 
   const matches: { id: string; title: string; source: string; event_date: string; ruleId: string }[] = [];

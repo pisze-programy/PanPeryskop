@@ -85,59 +85,72 @@ export interface LumaFetchOptions {
   day: string;
   dayStart: number;
   dayEnd: number;
-  /** Geo cache for missing-coordinate events — same path as every provider. */
   geoStore?: GeoStore;
+  // Defer Nominatim lookup to direct reconcile so proxy mode never spends quota on geo.
+  deferGeo?: boolean;
 }
 
-export function parseLumaEntry(e: LumaEntry, cityName: string, fallback: { lat: number; lng: number }, opts: LumaFetchOptions): Promise<SeedCandidate | null> {
-  return (async () => {
-    const ev = e.event;
-    if (!ev || !ev.api_id || !ev.name) return null;
-    // Physical-only: keep offline (+ hybrid, which has an in-person component);
-    // drop pure online events — the app maps physical meetups.
-    if (ev.location_type === 'online') return null;
+async function resolveLumaEntryCoords(
+  ev: NonNullable<LumaEntry['event']>,
+  cityName: string,
+  fallback: { lat: number; lng: number },
+  opts: LumaFetchOptions,
+): Promise<{ lat: number | null; lng: number | null; ok: boolean }> {
+  const geo = ev.geo_address_info;
+  const coord = ev.coordinate && typeof ev.coordinate.latitude === 'number'
+    ? ev.coordinate
+    : geo?.place_coordinate && typeof geo.place_coordinate.latitude === 'number'
+      ? geo.place_coordinate
+      : null;
+  const lat = coord && typeof coord.latitude === 'number' ? coord.latitude : null;
+  const lng = coord && typeof coord.longitude === 'number' ? coord.longitude : null;
+  if (lat !== null && lng !== null) return { lat, lng, ok: true };
+  if (opts.deferGeo) return { lat: null, lng: null, ok: true };
+  const resolved = await resolveGeo({
+    name: geo?.short_address || geo?.address || '',
+    address: geo?.address || '',
+    city: geo?.city || cityName,
+    store: opts.geoStore,
+    fallback,
+    provider: ProviderId.LUMA,
+  });
+  if (!resolved) return { lat: null, lng: null, ok: false };
+  return { lat: resolved.lat, lng: resolved.lng, ok: true };
+}
 
-    const startMs = Date.parse(e.start_at || ev.start_at || '');
-    if (Number.isNaN(startMs)) return null;
+export async function parseLumaEntry(
+  e: LumaEntry,
+  cityName: string,
+  fallback: { lat: number; lng: number },
+  opts: LumaFetchOptions,
+): Promise<SeedCandidate | null> {
+  const ev = e.event;
+  if (!ev || !ev.api_id || !ev.name) return null;
+  if (ev.location_type === 'online') return null;
 
-    const geo = ev.geo_address_info;
-    const coord = (ev.coordinate && typeof ev.coordinate.latitude === 'number')
-      ? ev.coordinate
-      : (geo?.place_coordinate && typeof geo.place_coordinate.latitude === 'number' ? geo.place_coordinate : null);
-    let lat: number | null = coord && typeof coord.latitude === 'number' ? coord.latitude : null;
-    let lng: number | null = coord && typeof coord.longitude === 'number' ? coord.longitude : null;
-    if (lat == null || lng == null) {
-      // Same geo path as every provider: cache → Nominatim → city-center fallback.
-      const resolved = await resolveGeo({
-        name: geo?.short_address || geo?.address || '',
-        address: geo?.address || '',
-        city: geo?.city || cityName,
-        store: opts.geoStore,
-        fallback,
-        provider: ProviderId.LUMA,
-      });
-      if (resolved) { lat = resolved.lat; lng = resolved.lng; }
-    }
-    if (lat == null || lng == null) return null;
+  const startMs = Date.parse(e.start_at || ev.start_at || '');
+  if (Number.isNaN(startMs)) return null;
 
-    const { venue, address } = venueFromShort(geo);
+  const coords = await resolveLumaEntryCoords(ev, cityName, fallback, opts);
+  if (!coords.ok) return null;
 
-    return {
-      source: ProviderId.LUMA,
-      externalId: `luma-${ev.api_id}`,
-      title: ev.name,
-      startMs,
-      lat,
-      lng,
-      city: geo?.city || cityName,
-      venue,
-      address,
-      link: `${CONFIG.providers.luma.eventWeb}/${ev.url || ev.api_id}`,
-      mediaUrl: isUsableImage(ev.cover_url) || isUsableImage(ev.social_image_url),
-      thumbUrl: null, // lumacdn has no resize; the VPS/seed-ingest path builds the thumb
-      tags: ['meetup'],
-    };
-  })();
+  const geo = ev.geo_address_info;
+  const { venue, address } = venueFromShort(geo);
+  return {
+    source: ProviderId.LUMA,
+    externalId: `luma-${ev.api_id}`,
+    title: ev.name,
+    startMs,
+    lat: coords.lat,
+    lng: coords.lng,
+    city: geo?.city || cityName,
+    venue,
+    address,
+    link: `${CONFIG.providers.luma.eventWeb}/${ev.url || ev.api_id}`,
+    mediaUrl: isUsableImage(ev.cover_url) || isUsableImage(ev.social_image_url),
+    thumbUrl: null,
+    tags: ['meetup'],
+  };
 }
 
 async function fetchPage(url: string): Promise<LumaPage> {

@@ -8,7 +8,8 @@ export const seed = {
     intervalDays,
     refillAhead: daysAhead + intervalDays - 1,
   },
-  // Generous on purpose: the VPS egresses through the phone's cellular node, where
-  // a tight 10-20s timeout drops valid responses.
+  catalogHorizonDays: 365,
+  defaultMaxPush: 5000,
+  // Cellular and residential proxy routes drop valid responses under tight 10-20s timeouts.
   fetchTimeoutMs: 60_000,
 } as const;

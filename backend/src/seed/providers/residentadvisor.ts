@@ -30,10 +30,8 @@ const AREAS: Record<string, number> = {
 };
 const TIMEOUT_MS = 20_000;
 const PACE_MS = 700;
-/** The API caps one page at 100. */
 const PAGE_SIZE = 100;
-/** A safety stop. The 90-day window is about two pages. */
-const MAX_PAGES = 6;
+const MAX_PAGES = 12;
 const DEFAULT_MEDIA = 'https://api.panperyskop.app/media/posts/defaults/techno-party-club.jpg';
 const DEFAULT_THUMB = 'https://api.panperyskop.app/media/posts/defaults/techno-party-club-thumb.jpg';
 
@@ -96,8 +94,9 @@ function text(s: string | null | undefined): string {
 
 let lastCallMs = 0;
 
-async function paced(): Promise<void> {
-  const wait = PACE_MS - (Date.now() - lastCallMs);
+async function paced(paceMs = PACE_MS): Promise<void> {
+  if (paceMs <= 0) return;
+  const wait = paceMs - (Date.now() - lastCallMs);
   if (wait > 0) await new Promise((r) => setTimeout(r, wait));
   lastCallMs = Date.now();
 }
@@ -254,43 +253,54 @@ export function parseRaEvent(e: RaEvent): SeedCandidate[] {
   }];
 }
 
-async function fetchAreas(from: string, to: string): Promise<RaEvent[]> {
+async function fetchRaPage(from: string, to: string, page: number, paceMs: number): Promise<RaEvent[]> {
+  const body = JSON.stringify({
+    query: QUERY,
+    variables: { areas: Object.values(AREAS), from, to, page },
+  });
+  await paced(paceMs);
+  const res = await fetch(HOST, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'User-Agent': 'PanPeryskop/1.0 (event seed; contact: dev@panperyskop.app)',
+      Referer: 'https://ra.co/events/pl',
+    },
+    body,
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  });
+  if (!res.ok) throw new Error(`residentadvisor ${res.status}`);
+  const json = (await res.json()) as {
+    data?: { eventListings?: { data?: { event?: RaEvent }[] } };
+    errors?: unknown;
+  };
+  if (json.errors) throw new Error('residentadvisor graphql error');
+  const rows = json.data?.eventListings?.data ?? [];
+  return rows.map((row) => row.event).filter((ev): ev is RaEvent => Boolean(ev));
+}
+
+async function fetchAreas(from: string, to: string, paceMs: number): Promise<RaEvent[]> {
   const out: RaEvent[] = [];
-  for (let page = 1; page <= MAX_PAGES; page++) {
-    const body = JSON.stringify({
-      query: QUERY,
-      variables: { areas: Object.values(AREAS), from, to, page },
-    });
-    await paced();
-    const res = await fetch(HOST, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'User-Agent': 'PanPeryskop/1.0 (event seed; contact: dev@panperyskop.app)',
-        Referer: 'https://ra.co/events/pl',
-      },
-      body,
-      signal: AbortSignal.timeout(TIMEOUT_MS),
-    });
-    if (!res.ok) throw new Error(`residentadvisor ${res.status}`);
-    const json = (await res.json()) as {
-      data?: { eventListings?: { data?: { event?: RaEvent }[] } };
-      errors?: unknown;
-    };
-    if (json.errors) throw new Error(`residentadvisor graphql error`);
-    const rows = json.data?.eventListings?.data ?? [];
-    for (const row of rows) if (row.event) out.push(row.event);
-    if (rows.length < PAGE_SIZE) break;
+  let page = 1;
+  let more = true;
+  while (more && page <= MAX_PAGES) {
+    const events = await fetchRaPage(from, to, page, paceMs);
+    out.push(...events);
+    more = events.length >= PAGE_SIZE;
+    page += 1;
   }
   return out;
 }
 
-/** Candidates for the whole seed window. */
-export async function fetchResidentadvisorWindow(ctx: SeedContext): Promise<SeedCandidate[]> {
-  const windowDays = CONFIG.seed.window.refillAhead + 1;
+export async function fetchResidentadvisorWindow(
+  ctx: SeedContext,
+  opts?: { horizonDays?: number; paceMs?: number },
+): Promise<SeedCandidate[]> {
+  const horizonDays = opts?.horizonDays ?? CONFIG.seed.catalogHorizonDays;
+  const paceMs = opts?.paceMs ?? PACE_MS;
   const from = new Date(warsawMidnightMs(ctx.day)).toISOString();
-  const to = new Date(warsawMidnightMs(addDaysWarsaw(ctx.day, windowDays))).toISOString();
-  const events = await fetchAreas(from, to);
+  const to = new Date(warsawMidnightMs(addDaysWarsaw(ctx.day, horizonDays + 1))).toISOString();
+  const events = await fetchAreas(from, to, paceMs);
   const out: SeedCandidate[] = [];
   for (const e of events) out.push(...parseRaEvent(e));
   return aggregateDayCandidates(out);

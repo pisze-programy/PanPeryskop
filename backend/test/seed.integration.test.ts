@@ -334,10 +334,10 @@ test('integration: stories queries use expected indexes after ANALYZE and includ
   const dayPlan = queryPlan(
     sqlite,
     `SELECT p.* FROM posts p JOIN users u ON p.user_id = u.id
-     WHERE p.status = 'approved' AND p.event_date = ? AND p.lat BETWEEN ? AND ? AND p.lng BETWEEN ? AND ?`,
+     WHERE p.status = 'approved' AND p.category = 'events' AND p.event_date = ? AND p.lat BETWEEN ? AND ? AND p.lng BETWEEN ? AND ?`,
     today, 52.0, 52.5, 20.9, 21.3,
   );
-  assert.ok(dayPlan.includes('idx_posts_event_date'), `expected idx_posts_event_date, got:\n${dayPlan}`);
+  assert.ok(dayPlan.includes('idx_posts_approved_events_day_geo'), `expected idx_posts_approved_events_day_geo, got:\n${dayPlan}`);
   assert.ok(!dayPlan.includes('idx_posts_status'), `unexpected idx_posts_status:\n${dayPlan}`);
   assert.ok(!dayPlan.includes('SCAN p'), `unexpected SCAN p:\n${dayPlan}`);
 

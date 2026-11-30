@@ -1,19 +1,21 @@
 import { CONFIG } from '../config/index';
-// Event reachability from an origin airport: only events with a real flight
-// option are worth showing ("disappointment hurts"). Geo-based (event→airport
-// ≤200km, identical to the iOS rail radius) — never a fragile city-name join.
-//
-// Reachable = for some airport within 200km of the event that Ryanair OR Wizzair
-// serves from the origin, the route flies on ≥1 day in the outbound window
-// [D-3,D-1] AND ≥1 in the return window [D+1,D+3] (strictly around the event day
-// — matches FlightScoring). The two carriers' days are pooled: one-way legs from
-// different carriers still get the traveller there and back.
-import { addDaysWarsaw, warsawDateOf } from '../seed/core/dates';
+import { addDaysWarsaw, todayWarsaw, warsawDateOf } from '../seed/core/dates';
 import { destinationsFrom, type Destination } from './airports';
 import { fetchRyanairAvailabilities, fetchWizzairFlyingDays } from './flightsApi';
-import { loadRouteDays } from './routeDays';
+import {
+  epochDay,
+  fallbackFloorForTable,
+  isWindowPastPublishedSchedule,
+  loadRouteDays,
+  windowHasFlightsEpochDay,
+  type PackedSchedule,
+  type RouteDaysEntry,
+} from './routeDays';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const NEARBY_KM = CONFIG.travel.reachability.nearbyKm;
+// 1 degree latitude is ~111.2 km; 0.1 degree margin prevents false misses near the 200 km boundary.
+const LAT_DELTA_DEG = NEARBY_KM / 111.0 + 0.1;
 
 export function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
   const R = 6371;
@@ -24,6 +26,21 @@ export function haversineKm(lat1: number, lng1: number, lat2: number, lng2: numb
     Math.sin(dLat / 2) ** 2 +
     Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
   return 2 * R * Math.asin(Math.sqrt(a));
+}
+
+export function isWithinDeltaBox(lat: number, lng: number, destLat: number, destLng: number): boolean {
+  if (Math.abs(destLat - lat) > LAT_DELTA_DEG) return false;
+  const maxAbsLat = Math.min(80, Math.abs(lat) + LAT_DELTA_DEG);
+  const cosLat = Math.max(0.15, Math.cos((maxAbsLat * Math.PI) / 180));
+  return Math.abs(destLng - lng) <= LAT_DELTA_DEG / cosLat;
+}
+
+export function isAirportNearbyEvent(
+  event: { lat: number; lng: number },
+  dest: { lat: number; lng: number },
+): boolean {
+  if (!isWithinDeltaBox(event.lat, event.lng, dest.lat, dest.lng)) return false;
+  return haversineKm(event.lat, event.lng, dest.lat, dest.lng) <= NEARBY_KM;
 }
 
 export interface TravelEventRow {
@@ -38,13 +55,14 @@ export interface TravelEventRow {
   tag: string;
   link: string | null;
   reachableAirports?: string[];
-  /** Per destination: the carriers with a valid window around the event day. */
   reachableCarriers?: Record<string, string[]>;
+  scheduleConfirmed?: boolean;
 }
 
 export interface ReachableEvent extends TravelEventRow {
   reachableAirports: string[];
   reachableCarriers: Record<string, string[]>;
+  scheduleConfirmed?: boolean;
 }
 
 export interface ReachabilityResult {
@@ -58,13 +76,20 @@ export function windowHasFlights(flyingDays: Set<string>, eventDay: string): boo
   return anyDay([...CONFIG.travel.reachability.outboundOffsets]) && anyDay([...CONFIG.travel.reachability.returnOffsets]);
 }
 
-/** The airports near the day's events — the only ones worth a live fare lookup. */
+function addNearbyForEvent(
+  candidates: Destination[],
+  event: { lat: number; lng: number },
+  byIata: Map<string, Destination>,
+): void {
+  for (const dest of candidates.filter((d) => isAirportNearbyEvent(event, d))) {
+    byIata.set(dest.iata, dest);
+  }
+}
+
 export function nearbyCandidates(candidates: Destination[], events: { lat: number; lng: number }[]): Destination[] {
   const byIata = new Map<string, Destination>();
   for (const e of events) {
-    for (const d of candidates) {
-      if (haversineKm(e.lat, e.lng, d.lat, d.lng) <= CONFIG.travel.reachability.nearbyKm) byIata.set(d.iata, d);
-    }
+    addNearbyForEvent(candidates, e, byIata);
   }
   return [...byIata.values()];
 }
@@ -83,7 +108,6 @@ interface RouteDays {
   wizzair: Set<string>;
 }
 
-/** Carriers whose own flight days satisfy both the outbound and return window. */
 export function reachableCarriers(days: RouteDays, eventDay: string): Array<'ryanair' | 'wizzair'> {
   const out: Array<'ryanair' | 'wizzair'> = [];
   if (windowHasFlights(days.ryanair, eventDay)) out.push('ryanair');
@@ -91,29 +115,90 @@ export function reachableCarriers(days: RouteDays, eventDay: string): Array<'rya
   return out;
 }
 
+export interface CarrierScheduleMatch {
+  carriers: Array<'ryanair' | 'wizzair'>;
+  confirmed: boolean;
+}
+
+export interface CarrierFallbackFloors {
+  ryanair: number;
+  wizzair: number;
+}
+
+export function buildCarrierFallbackFloors(
+  table: Map<string, RouteDaysEntry>,
+  todayEpoch = epochDay(todayWarsaw()),
+): CarrierFallbackFloors {
+  return {
+    ryanair: fallbackFloorForTable(table, 'ryanair', todayEpoch),
+    wizzair: fallbackFloorForTable(table, 'wizzair', todayEpoch),
+  };
+}
+
+type SingleCarrierOutcome = 'confirmed' | 'fallback' | 'none';
+
+function checkPublishedSchedule(schedule: PackedSchedule, eventEpochDay: number): SingleCarrierOutcome {
+  if (windowHasFlightsEpochDay(schedule, eventEpochDay)) return 'confirmed';
+  return isWindowPastPublishedSchedule(schedule, eventEpochDay) ? 'fallback' : 'none';
+}
+
+function checkSingleCarrierSchedule(
+  dest: Destination,
+  carrier: 'ryanair' | 'wizzair',
+  schedule: PackedSchedule | null,
+  eventEpochDay: number,
+  fallbackFloor: number,
+): SingleCarrierOutcome {
+  if (!dest.providers.has(carrier)) return 'none';
+  if (schedule) return checkPublishedSchedule(schedule, eventEpochDay);
+  const maxReturn = eventEpochDay + Math.max(...CONFIG.travel.reachability.returnOffsets);
+  return maxReturn >= fallbackFloor ? 'fallback' : 'none';
+}
+
+export function matchScheduleCarriers(
+  dest: Destination,
+  eventEpochDay: number,
+  entry: RouteDaysEntry | undefined,
+  floors: CarrierFallbackFloors,
+): CarrierScheduleMatch {
+  const ryanair = checkSingleCarrierSchedule(dest, 'ryanair', entry?.ryanair ?? null, eventEpochDay, floors.ryanair);
+  const wizzair = checkSingleCarrierSchedule(dest, 'wizzair', entry?.wizzair ?? null, eventEpochDay, floors.wizzair);
+  const carriers: Array<'ryanair' | 'wizzair'> = [];
+  if (ryanair !== 'none') carriers.push('ryanair');
+  if (wizzair !== 'none') carriers.push('wizzair');
+  return { carriers, confirmed: ryanair === 'confirmed' || wizzair === 'confirmed' };
+}
+
+async function addCarrierDays(
+  dest: Destination,
+  carrier: 'ryanair' | 'wizzair',
+  origin: string,
+  eventDay: string,
+  db: D1Database,
+): Promise<Set<string>> {
+  if (!dest.providers.has(carrier)) return new Set<string>();
+  const days = carrier === 'ryanair'
+    ? await fetchRyanairAvailabilities(db, origin, dest.iata)
+    : await fetchWizzairFlyingDays(origin, dest.iata, eventDay, db);
+  return new Set(days);
+}
+
 async function routeFlyingDays(origin: string, route: Route, db: D1Database): Promise<RouteDays> {
-  const ryanair = new Set<string>();
-  const wizzair = new Set<string>();
-  if (route.dest.providers.has('ryanair')) {
-    for (const day of await fetchRyanairAvailabilities(db, origin, route.dest.iata)) ryanair.add(day);
-  }
-  if (route.dest.providers.has('wizzair')) {
-    for (const day of await fetchWizzairFlyingDays(origin, route.dest.iata, route.eventDay, db)) wizzair.add(day);
-  }
+  const [ryanair, wizzair] = await Promise.all([
+    addCarrierDays(route.dest, 'ryanair', origin, route.eventDay, db),
+    addCarrierDays(route.dest, 'wizzair', origin, route.eventDay, db),
+  ]);
   return { ryanair, wizzair };
 }
 
-async function withRetry<T>(fn: () => Promise<T>): Promise<T> {
-  let lastError: unknown;
-  for (let attempt = 0; attempt < CONFIG.travel.flights.routeRetries; attempt++) {
-    try {
-      return await fn();
-    } catch (error) {
-      lastError = error;
-      if (attempt < CONFIG.travel.flights.routeRetries - 1) await sleep(300 * (attempt + 1) + Math.random() * 200);
-    }
+async function withRetry<T>(fn: () => Promise<T>, attempt = 0): Promise<T> {
+  try {
+    return await fn();
+  } catch (error) {
+    if (attempt >= CONFIG.travel.flights.routeRetries - 1) throw error;
+    await sleep(300 * (attempt + 1) + Math.random() * 200);
+    return withRetry(fn, attempt + 1);
   }
-  throw lastError;
 }
 
 async function mapPool<T>(items: T[], limit: number, worker: (item: T) => Promise<void>): Promise<void> {
@@ -127,86 +212,140 @@ async function mapPool<T>(items: T[], limit: number, worker: (item: T) => Promis
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, runner));
 }
 
-function routesFor(origin: string, events: TravelEventRow[]): { routes: Route[]; nearbyByEvent: Map<TravelEventRow, Destination[]> } {
+function recordEventNearby(
+  event: TravelEventRow,
+  candidates: Destination[],
+  nearbyByEvent: Map<TravelEventRow, Destination[]>,
+  dests: Set<string>,
+): void {
+  const nearby = nearbyCandidates(candidates, [event]);
+  if (nearby.length === 0) return;
+  nearbyByEvent.set(event, nearby);
+  nearby.forEach((d) => dests.add(d.iata));
+}
+
+function collectNearby(origin: string, events: TravelEventRow[]): {
+  nearbyByEvent: Map<TravelEventRow, Destination[]>;
+  dests: string[];
+} {
   const candidates = destinationsFrom(origin).filter((d) => d.providers.has('ryanair') || d.providers.has('wizzair'));
   const nearbyByEvent = new Map<TravelEventRow, Destination[]>();
-  const routes: Route[] = [];
-  const seen = new Set<string>();
+  const dests = new Set<string>();
   for (const event of events) {
-    const nearby = nearbyCandidates(candidates, [event]);
-    if (nearby.length === 0) continue;
-    nearbyByEvent.set(event, nearby);
-    const eventDay = warsawDateOf(event.start_ms);
-    for (const dest of nearby) {
-      const route: Route = { dest, eventDay };
-      const key = routeKey(route);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      routes.push(route);
-    }
+    recordEventNearby(event, candidates, nearbyByEvent, dests);
   }
-  return { routes, nearbyByEvent };
+  return { nearbyByEvent, dests: [...dests] };
+}
+
+function isMissingSchedule(dest: Destination, entry: RouteDaysEntry | undefined): boolean {
+  const missingRyanair = dest.providers.has('ryanair') && entry?.ryanair == null;
+  const missingWizzair = dest.providers.has('wizzair') && entry?.wizzair == null;
+  return missingRyanair || missingWizzair;
+}
+
+function addFallbackRouteForDest(
+  dest: Destination,
+  eventDay: string,
+  table: Map<string, RouteDaysEntry>,
+  seen: Set<string>,
+  fallback: Route[],
+): void {
+  if (!isMissingSchedule(dest, table.get(dest.iata))) return;
+  const route: Route = { dest, eventDay };
+  const key = routeKey(route);
+  if (seen.has(key)) return;
+  seen.add(key);
+  fallback.push(route);
+}
+
+function collectFallbackRoutesForEvent(
+  event: TravelEventRow,
+  nearby: Destination[],
+  table: Map<string, RouteDaysEntry>,
+  seen: Set<string>,
+  fallback: Route[],
+): void {
+  const eventDay = warsawDateOf(event.start_ms);
+  for (const dest of nearby) {
+    addFallbackRouteForDest(dest, eventDay, table, seen, fallback);
+  }
+}
+
+function resolveDestFromSources(
+  dest: Destination,
+  eventDay: string,
+  eventEpochDay: number,
+  table: Map<string, RouteDaysEntry>,
+  floors: CarrierFallbackFloors,
+  liveDays: Map<string, RouteDays | null>,
+): CarrierScheduleMatch {
+  const live = liveDays.get(routeKey({ dest, eventDay }));
+  if (live) {
+    const carriers = reachableCarriers(live, eventDay);
+    return { carriers, confirmed: carriers.length > 0 };
+  }
+  return matchScheduleCarriers(dest, eventEpochDay, table.get(dest.iata), floors);
+}
+
+function applyDestReachability(
+  dest: Destination,
+  eventDay: string,
+  eventEpoch: number,
+  table: Map<string, RouteDaysEntry>,
+  floors: CarrierFallbackFloors,
+  liveDays: Map<string, RouteDays | null>,
+  acc: { reachable: string[]; carriers: Record<string, string[]>; confirmed: boolean },
+): void {
+  const match = resolveDestFromSources(dest, eventDay, eventEpoch, table, floors, liveDays);
+  if (match.carriers.length === 0) return;
+  acc.reachable.push(dest.iata);
+  acc.carriers[dest.iata] = match.carriers;
+  if (match.confirmed) acc.confirmed = true;
+}
+
+function buildReachableEvent(
+  event: TravelEventRow,
+  nearby: Destination[],
+  table: Map<string, RouteDaysEntry>,
+  floors: CarrierFallbackFloors,
+  liveDays: Map<string, RouteDays | null>,
+): ReachableEvent | null {
+  const eventDay = warsawDateOf(event.start_ms);
+  const eventEpoch = epochDay(eventDay);
+  const acc = { reachable: [] as string[], carriers: {} as Record<string, string[]>, confirmed: false };
+  for (const dest of nearby) {
+    applyDestReachability(dest, eventDay, eventEpoch, table, floors, liveDays, acc);
+  }
+  if (acc.reachable.length === 0) return null;
+  return { ...event, reachableAirports: acc.reachable, reachableCarriers: acc.carriers, scheduleConfirmed: acc.confirmed };
 }
 
 export async function reachableEvents(origin: string, events: TravelEventRow[], db: D1Database): Promise<ReachabilityResult> {
-  const { nearbyByEvent } = routesFor(origin, events);
-  const dests = new Set<string>();
-  for (const nearby of nearbyByEvent.values()) for (const d of nearby) dests.add(d.iata);
-  const table = await loadRouteDays(db, origin, [...dests]);
+  const { nearbyByEvent, dests } = collectNearby(origin, events);
+  const table = await loadRouteDays(db, origin, dests);
+  const floors = buildCarrierFallbackFloors(table);
 
-  const flyingByRoute = new Map<string, RouteDays | null>();
-  // Routes the table does not know yet (a fresh table, or a new route). They get
-  // one live lookup each. Once the drain has covered them this list is empty.
   const fallback: Route[] = [];
   const seenFallback = new Set<string>();
-
   for (const [event, nearby] of nearbyByEvent) {
-    const eventDay = warsawDateOf(event.start_ms);
-    for (const dest of nearby) {
-      const entry = table.get(dest.iata);
-      const missing = dest.providers.has('ryanair') && entry?.ryanair == null
-        || dest.providers.has('wizzair') && entry?.wizzair == null;
-      if (missing) {
-        const route: Route = { dest, eventDay };
-        const key = routeKey(route);
-        if (!seenFallback.has(key)) { seenFallback.add(key); fallback.push(route); }
-        continue;
-      }
-      flyingByRoute.set(routeKey({ dest, eventDay }), {
-        ryanair: entry?.ryanair ?? new Set<string>(),
-        wizzair: entry?.wizzair ?? new Set<string>(),
-      });
-    }
+    collectFallbackRoutesForEvent(event, nearby, table, seenFallback, fallback);
   }
 
-  let okRoutes = flyingByRoute.size;
+  const liveDays = new Map<string, RouteDays | null>();
+  let okRoutes = table.size;
   let failedRoutes = 0;
   await mapPool(fallback, CONFIG.travel.flights.routeConcurrency, async (route) => {
     try {
-      flyingByRoute.set(routeKey(route), await withRetry(() => routeFlyingDays(origin, route, db)));
-      okRoutes++;
+      liveDays.set(routeKey(route), await withRetry(() => routeFlyingDays(origin, route, db)));
+      okRoutes += 1;
     } catch {
-      flyingByRoute.set(routeKey(route), null);
-      failedRoutes++;
+      liveDays.set(routeKey(route), null);
+      failedRoutes += 1;
     }
   });
 
-  const out: ReachableEvent[] = [];
-  for (const [event, nearby] of nearbyByEvent) {
-    const eventDay = warsawDateOf(event.start_ms);
-    const reachable: string[] = [];
-    const carriers: Record<string, string[]> = {};
-    for (const dest of nearby) {
-      const days = flyingByRoute.get(routeKey({ dest, eventDay }));
-      if (!days) continue;
-      const serving = reachableCarriers(days, eventDay);
-      if (serving.length === 0) continue;
-      reachable.push(dest.iata);
-      carriers[dest.iata] = serving;
-    }
-    if (reachable.length > 0) {
-      out.push({ ...event, reachableAirports: reachable, reachableCarriers: carriers });
-    }
-  }
+  const out = [...nearbyByEvent.entries()]
+    .map(([event, nearby]) => buildReachableEvent(event, nearby, table, floors, liveDays))
+    .filter((resolved): resolved is ReachableEvent => resolved !== null);
   return { events: out, okRoutes, failedRoutes };
 }

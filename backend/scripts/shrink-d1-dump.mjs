@@ -20,6 +20,7 @@ const TRAVEL_EVENT_RETENTION_DAYS = 7;
 const DIGEST_INCOMPLETE_RETENTION_DAYS = 30;
 const PRAGMA_DEFER_FK = 'PRAGMA defer_foreign_keys = TRUE;';
 const MIGRATION_0083_NAME = '0083_perf_indexes_and_content_version.sql';
+const MIGRATION_0084_NAME = '0084_travel_horizon_indexes.sql';
 
 const DEAD_TABLES = ['grid_cells', 'media_requests', 'seed_digest', 'seed_digest_done'];
 const DEAD_INDEXES = ['idx_seed_raw_hash', 'idx_seed_raw_venue'];
@@ -84,6 +85,21 @@ const MIGRATION_0083_INDEXES = [
     table: 'reconciliation_failures',
     columns: ['created_at'],
     sql: 'CREATE INDEX IF NOT EXISTS idx_recon_failures_created ON reconciliation_failures(created_at)',
+  },
+];
+
+const MIGRATION_0084_INDEXES = [
+  {
+    name: 'idx_travel_events_start',
+    table: 'travel_events',
+    columns: ['start_ms'],
+    sql: 'CREATE INDEX IF NOT EXISTS idx_travel_events_start ON travel_events(start_ms)',
+  },
+  {
+    name: 'idx_travel_events_tag_start',
+    table: 'travel_events',
+    columns: ['tag', 'start_ms'],
+    sql: 'CREATE INDEX IF NOT EXISTS idx_travel_events_tag_start ON travel_events(tag, start_ms)',
   },
 ];
 
@@ -653,7 +669,7 @@ function hasAllColumns(db, table, columns) {
   return columns.every((col) => columnExists(db, table, col));
 }
 
-function apply0083Index(db, spec) {
+function applyMigrationIndex(db, spec) {
   if (!tableExists(db, spec.table)) return false;
   if (!hasAllColumns(db, spec.table, spec.columns)) return false;
   if (indexExists(db, spec.name)) return false;
@@ -668,18 +684,26 @@ function apply0083TemplateVersion(db) {
   return true;
 }
 
-function record0083Migration(db, appliedCount) {
+function recordMigrationApplied(db, name, appliedCount) {
   if (appliedCount === 0) return;
   if (!columnExists(db, 'd1_migrations', 'name')) return;
-  db.prepare('INSERT OR IGNORE INTO d1_migrations (name) VALUES (?)').run(MIGRATION_0083_NAME);
+  db.prepare('INSERT OR IGNORE INTO d1_migrations (name) VALUES (?)').run(name);
 }
 
 function applyLightweight0083(db) {
   const applied = MIGRATION_0083_INDEXES
-    .filter((spec) => apply0083Index(db, spec))
+    .filter((spec) => applyMigrationIndex(db, spec))
     .map((spec) => spec.name);
   if (apply0083TemplateVersion(db)) applied.push('content_pages.template_version');
-  record0083Migration(db, applied.length);
+  recordMigrationApplied(db, MIGRATION_0083_NAME, applied.length);
+  return applied;
+}
+
+function applyLightweight0084(db) {
+  const applied = MIGRATION_0084_INDEXES
+    .filter((spec) => applyMigrationIndex(db, spec))
+    .map((spec) => spec.name);
+  recordMigrationApplied(db, MIGRATION_0084_NAME, applied.length);
   return applied;
 }
 
@@ -742,6 +766,7 @@ export function shrinkSqliteDump(options) {
 
     const { droppedTables, droppedIndexes } = dropDeadSchemaObjects(db);
     const applied0083 = applyLightweight0083(db);
+    const applied0084 = applyLightweight0084(db);
     const afterCounts = collectRowCounts(db);
 
     assertNoForeignKeyViolations(db);
@@ -758,6 +783,7 @@ export function shrinkSqliteDump(options) {
       droppedTables,
       droppedIndexes,
       applied0083,
+      applied0084,
       sizeBeforeVacuumBytes,
       sizeAfterVacuumBytes,
       foreignKeyViolations: 0,
@@ -1300,6 +1326,7 @@ export function shrinkDumpToDir(options) {
       droppedTables: shrunk.droppedTables,
       droppedIndexes: shrunk.droppedIndexes,
       applied0083: shrunk.applied0083,
+      applied0084: shrunk.applied0084,
       foreignKeyViolations: shrunk.foreignKeyViolations,
       tables: buildTableReport(shrunk.beforeCounts, shrunk.afterCounts, exported.tableChunks),
       totalEstimatedWrites: exported.totalEstimatedWrites,

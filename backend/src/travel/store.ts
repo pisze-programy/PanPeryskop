@@ -46,23 +46,30 @@ function isTravelEvent(v: unknown): v is TravelEvent {
 export function normalizeLink(link: string | null | undefined): string | null {
   const raw = (link ?? '').trim();
   if (!raw) return null;
-  const stripped = raw.replace(/^(https?:\/\/)+/i, '');
+  const stripped = raw.replace(/^(https?:\/{2,})+/i, '').replace(/^\/+/, '');
   if (!stripped || /\s/.test(stripped)) return null;
   if (!/^[a-z0-9.-]+\.[a-z]{2,}/i.test(stripped)) return null;
   return `https://${stripped}`;
 }
 
-/** Validate + dedupe manifest events; throws on a malformed row. */
+function appendSanitizedEvent(
+  e: unknown,
+  index: number,
+  seen: Set<string>,
+  out: TravelEvent[],
+): void {
+  if (!isTravelEvent(e)) throw new Error(`travel manifest row ${index} invalid`);
+  const key = `${e.provider}:${e.externalId}`;
+  if (seen.has(key)) return;
+  seen.add(key);
+  out.push({ ...e, link: normalizeLink(e.link) });
+}
+
 export function sanitizeManifest(manifest: TravelManifest): TravelEvent[] {
   const seen = new Set<string>();
   const out: TravelEvent[] = [];
   for (let i = 0; i < manifest.events.length; i++) {
-    const e = manifest.events[i];
-    if (!isTravelEvent(e)) throw new Error(`travel manifest row ${i} invalid`);
-    const key = `${e.provider}:${e.externalId}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push({ ...e, link: normalizeLink(e.link) });
+    appendSanitizedEvent(manifest.events[i], i, seen, out);
   }
   return out;
 }

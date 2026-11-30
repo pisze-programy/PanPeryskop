@@ -454,17 +454,29 @@ function parseValidIdList(raw: unknown): number[] | null {
   return raw.map(parseFiniteInt).filter((id): id is number => id !== null);
 }
 
+type ViatorPruneOutcome = { ok: true; pruned: number } | { ok: false; error: string };
+
+async function pruneViatorByTimestamp(db: D1Database, explicitSyncTs: number | null): Promise<ViatorPruneOutcome> {
+  if (explicitSyncTs === null) return { ok: false, error: 'syncTs required for timestamp prune' };
+  const hasFresh = await db
+    .prepare('SELECT 1 AS ok FROM viator_destinations WHERE updated_at >= ? LIMIT 1')
+    .bind(explicitSyncTs)
+    .first();
+  if (!hasFresh) return { ok: false, error: 'no destinations at syncTs; refusing to prune' };
+  const res = await db.prepare('DELETE FROM viator_destinations WHERE updated_at < ?').bind(explicitSyncTs).run();
+  return { ok: true, pruned: Number(res.meta?.changes ?? 0) };
+}
+
 async function pruneViatorIfRequested(
   db: D1Database,
   pruneMissing: unknown,
   rawValidIds: unknown,
-  syncTs: number,
-): Promise<number> {
-  if (pruneMissing !== true) return 0;
+  explicitSyncTs: number | null,
+): Promise<ViatorPruneOutcome> {
+  if (pruneMissing !== true) return { ok: true, pruned: 0 };
   const validIds = parseValidIdList(rawValidIds);
-  if (validIds !== null) return pruneViatorByIds(db, validIds);
-  const res = await db.prepare('DELETE FROM viator_destinations WHERE updated_at < ?').bind(syncTs).run();
-  return Number(res.meta?.changes ?? 0);
+  if (validIds !== null) return { ok: true, pruned: await pruneViatorByIds(db, validIds) };
+  return pruneViatorByTimestamp(db, explicitSyncTs);
 }
 
 vpsAdminRoutes.post('/travel/viator/destinations', async (c) => {
@@ -479,11 +491,13 @@ vpsAdminRoutes.post('/travel/viator/destinations', async (c) => {
   const items = parseAllStrict(body.items, parseViatorItem);
   if (!items) return c.json({ error: 'Invalid destination item' }, 400);
 
-  const syncTs = typeof body.syncTs === 'number' && Number.isFinite(body.syncTs) ? Math.floor(body.syncTs) : Date.now();
-  const stmts = items.map((item) => prepareViatorStmt(c.env.DB, item, syncTs));
+  const explicitSyncTs = typeof body.syncTs === 'number' && Number.isFinite(body.syncTs) ? Math.floor(body.syncTs) : null;
+  const upsertTs = explicitSyncTs ?? Date.now();
+  const stmts = items.map((item) => prepareViatorStmt(c.env.DB, item, upsertTs));
   await runStatementChunks(c.env.DB, stmts, VIATOR_BATCH_CAP);
-  const pruned = await pruneViatorIfRequested(c.env.DB, body.pruneMissing, body.validIds, syncTs);
-  return c.json({ ok: true, upserted: items.length, pruned });
+  const prune = await pruneViatorIfRequested(c.env.DB, body.pruneMissing, body.validIds, explicitSyncTs);
+  if (!prune.ok) return c.json({ error: prune.error }, 400);
+  return c.json({ ok: true, upserted: items.length, pruned: prune.pruned });
 });
 
 vpsAdminRoutes.get('/seed/blacklist/active', async (c) => {

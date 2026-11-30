@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import { normalizeLink, sanitizeManifest } from '../src/travel/store';
 import type { TravelEvent, TravelManifest } from '../src/travel/store';
 
-test('normalizeLink: a doubly-prefixed website collapses to one scheme', () => {
+test('normalizeLink: a doubly-prefixed or triple-slash website collapses to one scheme', () => {
   assert.equal(normalizeLink('http://Http://www.trailribeirasacra.es'), 'https://www.trailribeirasacra.es');
+  assert.equal(normalizeLink('https:///www.mountainmarathon.ch'), 'https://www.mountainmarathon.ch');
 });
 
 test('normalizeLink: a plain address gets https', () => {

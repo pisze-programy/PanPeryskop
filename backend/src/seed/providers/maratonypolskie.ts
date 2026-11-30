@@ -96,7 +96,7 @@ function parseMiejsce(raw: string): { city: string; distance: string | null } {
   return { city, distance: distances.length > 0 ? distances[0] : null };
 }
 
-interface MpEvent {
+export interface MpEvent {
   code: string;
   dates: string[];
   city: string;

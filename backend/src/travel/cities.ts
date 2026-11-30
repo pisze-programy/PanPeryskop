@@ -1,9 +1,15 @@
-// City-break destinations. The list is seeded from Nomads.com (see
-// gen-cities.ts). Reachability is derived from route_days, so a city read makes
-// no provider call.
+import { todayWarsaw } from '../seed/core/dates';
+import { canonicalIata, destinationsFrom, type Destination } from './airports';
 import citiesJson from './data/cities.json';
-import { canonicalIata } from './airports';
-import { maskHas, type DbReader } from './routeDays';
+import {
+  decodePackedSchedule,
+  epochDay,
+  isPastPublishedSchedule,
+  maskHasEpochDay,
+  SCHEDULE_FALLBACK_MIN_DAYS,
+  type DbReader,
+  type PackedSchedule,
+} from './routeDays';
 
 export interface CityFacts {
   costLocalUsd: number;
@@ -79,6 +85,7 @@ export interface CityView {
   facts: CityFacts;
   airports: string[];
   reachable: boolean;
+  scheduleConfirmed?: boolean;
   connections: CityConnection[];
   season: CitySeasonMonth[];
 }
@@ -107,6 +114,20 @@ interface CityRow {
   next: string;
   similar: string;
   facts: string;
+}
+
+interface RouteDayRow {
+  origin?: string;
+  dest: string;
+  carrier: string;
+  horizon_start: number;
+  horizon_days: number;
+  mask: string;
+}
+
+interface ReachableDestState {
+  carriers: Set<string>;
+  confirmed: boolean;
 }
 
 function parseList(raw: string): string[] {
@@ -178,9 +199,97 @@ export async function saveCities(db: D1Database, entries: CityEntry[]): Promise<
   return entries.length;
 }
 
-async function reachableDests(db: DbReader, origins: string[], day: string): Promise<Map<string, Set<string>>> {
-  const out = new Map<string, Set<string>>();
+function addReachableCarrier(
+  out: Map<string, ReachableDestState>,
+  rawDest: string,
+  carrier: string,
+  confirmed: boolean,
+): void {
+  const dest = canonicalIata(rawDest);
+  const state = out.get(dest) ?? { carriers: new Set<string>(), confirmed: false };
+  state.carriers.add(carrier);
+  if (confirmed) state.confirmed = true;
+  out.set(dest, state);
+}
+
+function publishedEndOf(schedule: PackedSchedule): number {
+  const horizonEnd = schedule.start + schedule.days;
+  if (schedule.days <= SCHEDULE_FALLBACK_MIN_DAYS) return horizonEnd;
+  const floor = schedule.start + SCHEDULE_FALLBACK_MIN_DAYS;
+  if (schedule.lastFlightDay === null) return floor;
+  return Math.max(floor, schedule.lastFlightDay + 1);
+}
+
+function applyRouteRowForDay(
+  row: RouteDayRow,
+  targetDay: number,
+  out: Map<string, ReachableDestState>,
+  meta: { minStart: number | null; maxPublishedEnd: number | null; covered: Set<string> },
+): void {
+  const schedule = decodePackedSchedule(row.mask, row.horizon_start, row.horizon_days);
+  meta.minStart = meta.minStart === null || schedule.start < meta.minStart ? schedule.start : meta.minStart;
+  const end = publishedEndOf(schedule);
+  meta.maxPublishedEnd = meta.maxPublishedEnd === null || end > meta.maxPublishedEnd ? end : meta.maxPublishedEnd;
+  meta.covered.add(`${canonicalIata(row.dest)}|${row.carrier}`);
+  if (maskHasEpochDay(schedule, targetDay)) {
+    addReachableCarrier(out, row.dest, row.carrier, true);
+    return;
+  }
+  if (isPastPublishedSchedule(schedule, targetDay)) {
+    addReachableCarrier(out, row.dest, row.carrier, false);
+  }
+}
+
+function addUncoveredCarrier(
+  iata: string,
+  carrier: string,
+  covered: Set<string>,
+  out: Map<string, ReachableDestState>,
+): void {
+  const key = `${canonicalIata(iata)}|${carrier}`;
+  if (covered.has(key)) return;
+  addReachableCarrier(out, iata, carrier, false);
+}
+
+function addStaticDestForFallback(
+  dest: Destination,
+  covered: Set<string>,
+  out: Map<string, ReachableDestState>,
+): void {
+  for (const carrier of dest.providers) {
+    addUncoveredCarrier(dest.iata, carrier, covered, out);
+  }
+}
+
+function applyStaticFallbackForOrigins(
+  origins: string[],
+  covered: Set<string>,
+  out: Map<string, ReachableDestState>,
+): void {
+  const dests = origins.flatMap((origin) => destinationsFrom(origin));
+  for (const dest of dests) {
+    addStaticDestForFallback(dest, covered, out);
+  }
+}
+
+function computeCityFallbackFloor(
+  minStart: number | null,
+  maxPublishedEnd: number | null,
+  todayEpoch: number,
+): number {
+  if (maxPublishedEnd !== null) return maxPublishedEnd;
+  if (minStart !== null) return minStart + SCHEDULE_FALLBACK_MIN_DAYS;
+  return todayEpoch + SCHEDULE_FALLBACK_MIN_DAYS;
+}
+
+async function reachableDests(
+  db: DbReader,
+  origins: string[],
+  day: string,
+): Promise<Map<string, ReachableDestState>> {
+  const out = new Map<string, ReachableDestState>();
   if (origins.length === 0) return out;
+  const targetDay = epochDay(day);
   const placeholders = origins.map(() => '?').join(',');
   const { results } = await db
     .prepare(
@@ -188,20 +297,20 @@ async function reachableDests(db: DbReader, origins: string[], day: string): Pro
        FROM route_days WHERE origin IN (${placeholders})`,
     )
     .bind(...origins)
-    .all<{ dest: string; carrier: string; horizon_start: number; horizon_days: number; mask: string }>();
+    .all<RouteDayRow>();
+  const meta = { minStart: null as number | null, maxPublishedEnd: null as number | null, covered: new Set<string>() };
   for (const row of results ?? []) {
-    if (!maskHas(row.mask, row.horizon_start, row.horizon_days, day)) continue;
-    const dest = canonicalIata(row.dest);
-    const carriers = out.get(dest) ?? new Set<string>();
-    carriers.add(row.carrier);
-    out.set(dest, carriers);
+    applyRouteRowForDay(row, targetDay, out, meta);
+  }
+  const fallbackFloor = computeCityFallbackFloor(meta.minStart, meta.maxPublishedEnd, epochDay(todayWarsaw()));
+  if (targetDay >= fallbackFloor) {
+    applyStaticFallbackForOrigins(origins, meta.covered, out);
   }
   return out;
 }
 
 export interface CityBreakView {
   cities: CityView[];
-  /** Every destination with a flight from the origins on the day. */
   airports: CityConnection[];
 }
 
@@ -329,18 +438,25 @@ export async function citySeasonByCity(db: DbReader): Promise<Map<string, CitySe
 
 function buildCityView(
   city: ParsedCityStatic,
-  reachable: Map<string, Set<string>>,
+  reachable: Map<string, ReachableDestState>,
   season: Map<string, CitySeasonMonth[]>,
 ): CityView {
-  const connections = city.airports
-    .filter((iata) => reachable.has(iata))
-    .map((iata) => ({ iata, carriers: [...(reachable.get(iata) ?? [])].sort() }));
-  return {
+  const matched = city.airports
+    .map((iata) => ({ iata, state: reachable.get(iata) }))
+    .filter((item): item is { iata: string; state: ReachableDestState } => item.state !== undefined);
+  const connections = matched.map(({ iata, state }) => ({
+    iata,
+    carriers: [...state.carriers].sort(),
+  }));
+  const isReachable = connections.length > 0;
+  const base: CityView = {
     ...city,
     season: season.get(city.id) ?? [],
-    reachable: connections.length > 0,
+    reachable: isReachable,
     connections,
   };
+  if (!isReachable) return base;
+  return { ...base, scheduleConfirmed: matched.some((item) => item.state.confirmed) };
 }
 
 export async function cityBreakForDay(db: DbReader, origins: string[], day: string): Promise<CityBreakView> {
@@ -350,7 +466,7 @@ export async function cityBreakForDay(db: DbReader, origins: string[], day: stri
     citySeasonByCity(db),
   ]);
   const airports = [...reachable.entries()]
-    .map(([iata, carriers]) => ({ iata, carriers: [...carriers].sort() }))
+    .map(([iata, state]) => ({ iata, carriers: [...state.carriers].sort() }))
     .sort((a, b) => a.iata.localeCompare(b.iata));
   const cities = staticCities.map((city) => buildCityView(city, reachable, season));
   return { cities, airports };

@@ -1,6 +1,9 @@
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import { CONFIG, type TravelTag } from '../../../config/index';
+import type { TravelEvent } from '../../../travel/store';
 import { addDaysWarsaw, warsawDateOf } from '../../core/dates';
 
 export const DEFAULT_VPS_STATE_DIR = '/var/lib/panperyskop';
@@ -159,11 +162,13 @@ CREATE TABLE IF NOT EXISTS local_travel_events (
   tag TEXT NOT NULL,
   link TEXT,
   meta TEXT,
+  pushed_hash TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (provider, external_id)
 );
 CREATE INDEX IF NOT EXISTS idx_local_travel_events_bbox ON local_travel_events(lat, lng, start_ms);
+CREATE INDEX IF NOT EXISTS idx_local_travel_events_start ON local_travel_events(start_ms);
 
 CREATE TABLE IF NOT EXISTS local_reconciliation_failures (
   id TEXT PRIMARY KEY,
@@ -363,6 +368,12 @@ function configureSqlitePragmas(sqlite: DatabaseSync, isMemory: boolean): void {
   sqlite.exec('PRAGMA synchronous = NORMAL;');
 }
 
+function ensureLocalTravelPushedHash(sqlite: DatabaseSync): void {
+  const cols = sqlite.prepare('PRAGMA table_info(local_travel_events)').all() as Array<{ name?: string }>;
+  if (cols.some((col) => col.name === 'pushed_hash')) return;
+  sqlite.exec('ALTER TABLE local_travel_events ADD COLUMN pushed_hash TEXT');
+}
+
 export function openLocalDb(customPath?: string): LocalDbHandle {
   const path = resolveLocalDbPath(customPath);
   const isMemory = path === ':memory:';
@@ -370,6 +381,7 @@ export function openLocalDb(customPath?: string): LocalDbHandle {
   const sqlite = new DatabaseSync(path);
   configureSqlitePragmas(sqlite, isMemory);
   sqlite.exec(SCHEMA_SQL);
+  ensureLocalTravelPushedHash(sqlite);
   return {
     sqlite,
     d1: createLocalD1(sqlite),
@@ -425,12 +437,117 @@ export function clearLocalRawPushed(sqlite: DatabaseSync, ids: string[], nowMs =
   });
 }
 
+export interface HashedTravelEvent {
+  event: TravelEvent;
+  hash: string;
+}
+
+export function travelEventHash(event: TravelEvent): string {
+  const payload = JSON.stringify([
+    event.provider,
+    event.externalId,
+    event.title,
+    event.lat,
+    event.lng,
+    event.city,
+    event.country,
+    event.startMs,
+    event.tag,
+    event.link ?? null,
+    event.meta ?? null,
+  ]);
+  return createHash('sha256').update(payload).digest('hex');
+}
+
+export function loadLocalTravelHashes(sqlite: DatabaseSync, provider: string): Map<string, string> {
+  const rows = sqlite
+    .prepare('SELECT external_id, pushed_hash FROM local_travel_events WHERE provider = ? AND pushed_hash IS NOT NULL')
+    .all(provider) as Array<{ external_id: string; pushed_hash: string }>;
+  return new Map(rows.map((r) => [r.external_id, r.pushed_hash]));
+}
+
+export function diffTravelEvents(
+  events: TravelEvent[],
+  existing: Map<string, string>,
+  force = false,
+): { toPush: HashedTravelEvent[]; unchanged: number } {
+  const hashed = events.map((event) => ({ event, hash: travelEventHash(event) }));
+  if (force) return { toPush: hashed, unchanged: 0 };
+  const toPush = hashed.filter((item) => existing.get(item.event.externalId) !== item.hash);
+  return { toPush, unchanged: hashed.length - toPush.length };
+}
+
+export function recordLocalTravelPushed(
+  sqlite: DatabaseSync,
+  pushed: HashedTravelEvent[],
+  nowMs = Date.now(),
+): number {
+  if (pushed.length === 0) return 0;
+  const ins = sqlite.prepare(
+    `INSERT INTO local_travel_events
+       (provider, external_id, title, lat, lng, city, country, start_ms, tag, link, meta, pushed_hash, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(provider, external_id) DO UPDATE SET
+       title = excluded.title, lat = excluded.lat, lng = excluded.lng, city = excluded.city,
+       country = excluded.country, start_ms = excluded.start_ms, tag = excluded.tag,
+       link = excluded.link, meta = excluded.meta, pushed_hash = excluded.pushed_hash,
+       updated_at = excluded.updated_at`,
+  );
+  runInTransaction(sqlite, () => {
+    for (const { event: e, hash } of pushed) {
+      ins.run(
+        e.provider, e.externalId, e.title, e.lat, e.lng, e.city, e.country,
+        e.startMs, e.tag, e.link ?? null, e.meta ?? null, hash, nowMs, nowMs,
+      );
+    }
+  });
+  return pushed.length;
+}
+
+export function loadLocalWmPolandEvents(sqlite: DatabaseSync): TravelEvent[] {
+  const rows = sqlite
+    .prepare(
+      `SELECT provider, external_id, title, lat, lng, city, country, start_ms, tag, link, meta
+         FROM local_travel_events
+        WHERE provider = ? AND (country = 'Poland' OR meta LIKE '%"countryCode":"PL"%')`,
+    )
+    .all(CONFIG.travel.worldsmarathons.provider) as Array<{
+    provider: string;
+    external_id: string;
+    title: string;
+    lat: number;
+    lng: number;
+    city: string;
+    country: string;
+    start_ms: number;
+    tag: string;
+    link: string | null;
+    meta: string | null;
+  }>;
+  return rows.map((r) => ({
+    provider: r.provider,
+    externalId: r.external_id,
+    title: r.title,
+    lat: r.lat,
+    lng: r.lng,
+    city: r.city,
+    country: r.country,
+    startMs: r.start_ms,
+    tag: r.tag as TravelTag,
+    link: r.link,
+    meta: r.meta,
+  }));
+}
+
+export function pruneLocalTravelEvents(sqlite: DatabaseSync, nowMs = Date.now()): number {
+  return runDeleteCount(sqlite, 'DELETE FROM local_travel_events WHERE start_ms < ?', nowMs - 7 * 86_400_000);
+}
+
 export function replaceLocalTravelEvents(
   sqlite: DatabaseSync,
   events: LocalTravelEventInput[],
   nowMs = Date.now(),
 ): number {
-  const del = sqlite.prepare('DELETE FROM local_travel_events');
   const ins = sqlite.prepare(
     `INSERT INTO local_travel_events
        (provider, external_id, title, lat, lng, city, country, start_ms, tag, link, meta, created_at, updated_at)
@@ -440,14 +557,16 @@ export function replaceLocalTravelEvents(
        country = excluded.country, start_ms = excluded.start_ms, tag = excluded.tag,
        link = excluded.link, meta = excluded.meta, updated_at = excluded.updated_at`,
   );
+  // Preserve pushed_hash and >110d rows when content-job syncs its 110d snapshot.
+  const prune = sqlite.prepare('DELETE FROM local_travel_events WHERE start_ms < ?');
   runInTransaction(sqlite, () => {
-    del.run();
     for (const e of events) {
       ins.run(
         e.provider, e.external_id, e.title, e.lat, e.lng, e.city, e.country,
         e.start_ms, e.tag, e.link, e.meta, nowMs, nowMs,
       );
     }
+    prune.run(nowMs - 7 * 86_400_000);
   });
   return events.length;
 }

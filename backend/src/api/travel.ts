@@ -1,23 +1,60 @@
-import { CONFIG, type TravelTag } from '../config/index';
+import { captureException, isInitialized } from '@sentry/cloudflare';
 import { Hono, type Context } from 'hono';
-import { isPlaceKind, type TravelPlace } from '../travel/places';
-import { airportForCity, destinationsFrom, type Destination } from '../travel/airports';
-import { fetchRyanairMonth, fetchRyanairWindow, fetchWizzairMonth, fetchWizzairWindow, readFlightCache, writeFlightCache } from '../travel/flightsApi';
-import { busBookingUrl, fetchBusDay, resolveBusCity } from '../travel/flixbus';
 import { signRedirect } from '../analytics/redirect';
-import { haversineKm, nearbyCandidates, reachableCarriers, type ReachableEvent, type TravelEventRow } from '../travel/reachability';
-import { loadRouteDays, type RouteDaysEntry } from '../travel/routeDays';
+import { CONFIG, type TravelTag } from '../config/index';
+import { addDaysWarsaw, todayWarsaw, warsawDateOf } from '../seed/core/dates';
+import { airportForCity, destinationsFrom, type Destination } from '../travel/airports';
+import { alertFlightFailure } from '../travel/alerts';
 import { buildCatalogue } from '../travel/catalogue';
 import { cityBreakForDay } from '../travel/cities';
-import { viatorNearestCity, viatorProductsForCity, viatorConfigured, viatorWindowFor } from '../travel/viator';
-import { staysWidgetUrl, type StayTheme, type StayView } from '../travel/stay22';
+import {
+  fetchRyanairMonth,
+  fetchRyanairWindow,
+  fetchWizzairMonth,
+  fetchWizzairWindow,
+  readFlightCache,
+  writeFlightCache,
+} from '../travel/flightsApi';
+import { busBookingUrl, fetchBusDay, resolveBusCity } from '../travel/flixbus';
+import { isPlaceKind, type TravelPlace } from '../travel/places';
 import { carRentalPrice, carRentalUrl } from '../travel/qeeq';
 import { cityForAirport, cityIdFor, luggagePrice, luggageSlug, luggageUrl } from '../travel/radical';
-import { alertFlightFailure } from '../travel/alerts';
-import { addDaysWarsaw, todayWarsaw, warsawDateOf } from '../seed/core/dates';
-import { captureException, isInitialized } from '@sentry/cloudflare';
+import {
+  buildCarrierFallbackFloors,
+  haversineKm,
+  matchScheduleCarriers,
+  nearbyCandidates,
+  type CarrierFallbackFloors,
+  type ReachableEvent,
+  type TravelEventRow,
+} from '../travel/reachability';
+import { dateOfEpochDay, epochDay, loadRouteDays, type RouteDaysEntry } from '../travel/routeDays';
+import { staysWidgetUrl, type StayTheme, type StayView } from '../travel/stay22';
+import { viatorConfigured, viatorNearestCity, viatorProductsForCity, viatorWindowFor } from '../travel/viator';
 
 export const travelRoutes = new Hono<{ Bindings: Env }>();
+
+export const MAX_EVENTS_ORIGINS = 3;
+export const MAX_CITIES_ORIGINS = 5;
+const PLACES_MAX_DAYS_AHEAD = 90;
+const DAY_MS = 86_400_000;
+const HOUR_MS = 3_600_000;
+const ISO_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
+const EVENTS_CACHE_CONTROL = 'public, max-age=900';
+const MAX_EPOCH_DAY_CACHE = 4096;
+
+const hourEpochDayCache = new Map<number, number>();
+
+function warsawEpochDayOf(startMs: number): number {
+  const hourKey = Math.floor(startMs / HOUR_MS);
+  const cached = hourEpochDayCache.get(hourKey);
+  if (cached !== undefined) return cached;
+  const value = epochDay(warsawDateOf(startMs));
+  if (hourEpochDayCache.size >= MAX_EPOCH_DAY_CACHE) hourEpochDayCache.clear();
+  hourEpochDayCache.set(hourKey, value);
+  return value;
+}
 
 export function isAirportGeo(tag: string, city: string, lat: number, lng: number): boolean {
   if (tag !== CONFIG.travel.tags.espn) return false;
@@ -30,12 +67,68 @@ function withVenueFlag(e: TravelEventRow): TravelEventRow & { venueIsAirport: bo
   return { ...e, venueIsAirport: isAirportGeo(e.tag, e.city, e.lat, e.lng) };
 }
 
-
 interface BBox {
   swLat: number;
   swLng: number;
   neLat: number;
   neLng: number;
+}
+
+export interface EventsCursor {
+  startMs: number;
+  provider: string;
+  externalId: string;
+}
+
+function toBase64Url(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function fromBase64Url(token: string): string | null {
+  if (!BASE64URL_RE.test(token)) return null;
+  const padded = token.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((token.length + 3) % 4);
+  try {
+    const binary = atob(padded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+export function encodeEventsCursor(startMs: number, provider: string, externalId: string): string {
+  return toBase64Url(`${startMs}|${provider}|${externalId}`);
+}
+
+export function decodeEventsCursor(raw: string | undefined): EventsCursor | null {
+  if (!raw) return null;
+  const decoded = fromBase64Url(raw);
+  if (!decoded) return null;
+  const p1 = decoded.indexOf('|');
+  if (p1 <= 0) return null;
+  const p2 = decoded.indexOf('|', p1 + 1);
+  if (p2 <= p1 + 1) return null;
+  const startMs = Number(decoded.slice(0, p1));
+  const provider = decoded.slice(p1 + 1, p2);
+  const externalId = decoded.slice(p2 + 1);
+  if (!Number.isFinite(startMs) || !provider || !externalId) return null;
+  return { startMs, provider, externalId };
+}
+
+function parseEventBound(raw: string | undefined, endOfDay: boolean): number {
+  if (!raw) return NaN;
+  if (ISO_DAY_RE.test(raw)) {
+    return Date.parse(endOfDay ? `${raw}T23:59:59.999Z` : `${raw}T00:00:00Z`);
+  }
+  return Number(raw);
 }
 
 function parseBBox(q: Record<string, string | undefined>): BBox | null {
@@ -61,72 +154,134 @@ travelRoutes.get('/catalogue', (c) => {
   return c.json(CATALOGUE);
 });
 
-export const MAX_EVENTS_ORIGINS = 3;
-export const MAX_CITIES_ORIGINS = 5;
-const PLACES_MAX_DAYS_AHEAD = 90;
-
-// Empty origins is a valid request: every city comes back unreachable, which is
-// the "ignore the day" variant the app can switch to.
 travelRoutes.get('/cities', async (c) => {
   const q = c.req.query();
   const origins = parseOrigins(q.origins ?? q.origin, MAX_CITIES_ORIGINS);
   const day = q.day ?? '';
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return c.json({ error: 'day required (YYYY-MM-DD)' }, 400);
+  if (!ISO_DAY_RE.test(day)) return c.json({ error: 'day required (YYYY-MM-DD)' }, 400);
   const { cities, airports } = await cityBreakForDay(c.env.DB, origins, day);
   return c.json({ cities, airports });
 });
+
+interface TagFilterResult {
+  requested: boolean;
+  tags: string[];
+}
+
+function parseRequestedTags(q: Record<string, string | undefined>): TagFilterResult {
+  if (q.tags === undefined && q.tag === undefined) return { requested: false, tags: [] };
+  const raw = String(q.tags ?? q.tag ?? '')
+    .split(',')
+    .map((t) => t.trim())
+    .filter(Boolean);
+  const valid = [...new Set(raw.filter((t) => CONFIG.travel.tags.set.has(t as TravelTag)))].sort();
+  return { requested: true, tags: valid };
+}
+
+function buildTagSql(tags: string[]): { clause: string; binds: string[] } {
+  if (tags.length === 0) return { clause: '', binds: [] };
+  if (tags.length === 1) return { clause: 'AND tag = ?', binds: tags };
+  return { clause: `AND tag IN (${tags.map(() => '?').join(', ')})`, binds: tags };
+}
+
+function buildCursorSql(cursor: EventsCursor | null): { clause: string; binds: Array<number | string> } {
+  if (!cursor) return { clause: '', binds: [] };
+  return {
+    clause: 'AND (start_ms > ? OR (start_ms = ? AND (provider > ? OR (provider = ? AND external_id > ?))))',
+    binds: [cursor.startMs, cursor.startMs, cursor.provider, cursor.provider, cursor.externalId],
+  };
+}
+
+function applyPublicCacheHeader(c: Context<{ Bindings: Env }>): void {
+  if (!c.req.header('Authorization')) c.header('Cache-Control', EVENTS_CACHE_CONTROL);
+}
+
+function bboxCachePart(bbox: BBox | null): string {
+  if (!bbox) return '';
+  return `${bbox.swLat.toFixed(2)},${bbox.swLng.toFixed(2)},${bbox.neLat.toFixed(2)},${bbox.neLng.toFixed(2)}`;
+}
+
+interface EventsPageMeta {
+  nextCursor: string | null;
+  hasMore: boolean;
+  cacheScope: string;
+}
+
+async function queryEventsPage(
+  db: D1Database,
+  from: number,
+  to: number,
+  bbox: BBox | null,
+  tags: string[],
+  cursor: EventsCursor | null,
+  limit: number,
+): Promise<{ rows: TravelEventRow[]; hasMore: boolean; nextCursor: string | null }> {
+  const effectiveFrom = cursor ? Math.max(from, cursor.startMs) : from;
+  const bboxClause = bbox ? 'AND lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?' : '';
+  const bboxBinds = bbox ? [bbox.swLat, bbox.neLat, bbox.swLng, bbox.neLng] : [];
+  const tagSql = buildTagSql(tags);
+  const cursorSql = buildCursorSql(cursor);
+  const { results } = await db
+    .prepare(
+      `SELECT provider, external_id, title, lat, lng, city, country, start_ms, tag, link, meta
+       FROM travel_events
+       WHERE start_ms >= ? AND start_ms <= ?
+       ${tagSql.clause}
+       ${bboxClause}
+       ${cursorSql.clause}
+       ORDER BY start_ms ASC, provider ASC, external_id ASC
+       LIMIT ?`,
+    )
+    .bind(effectiveFrom, to, ...tagSql.binds, ...bboxBinds, ...cursorSql.binds, limit + 1)
+    .all<TravelEventRow>();
+  const all = results ?? [];
+  const hasMore = all.length > limit;
+  const rows = hasMore ? all.slice(0, limit) : all;
+  const last = hasMore ? rows[rows.length - 1] : null;
+  const nextCursor = last ? encodeEventsCursor(last.start_ms, last.provider, last.external_id) : null;
+  return { rows, hasMore, nextCursor };
+}
 
 travelRoutes.get('/events', async (c) => {
   const q = c.req.query();
   const wantsBbox = ['sw_lat', 'sw_lng', 'ne_lat', 'ne_lng'].some((k) => q[k] !== undefined);
   const bbox = wantsBbox ? parseBBox(q) : null;
   if (wantsBbox && !bbox) return c.json({ error: 'Invalid bbox' }, 400);
-  const from = Number(q.from);
-  const to = Number(q.to);
-  if (!isFinite(from) || !isFinite(to) || to <= from) return c.json({ error: 'Invalid or missing from/to (epoch ms)' }, 400);
+  const from = parseEventBound(q.from, false);
+  const to = parseEventBound(q.to, true);
+  if (!isFinite(from) || !isFinite(to) || to <= from) {
+    return c.json({ error: 'Invalid or missing from/to (epoch ms)' }, 400);
+  }
   if (to - from > CONFIG.travel.api.maxWindowMs) return c.json({ error: 'Window too large' }, 400);
-  const hasTagFilter = q.tags !== undefined || q.tag !== undefined;
-  let tagCond = '';
-  let tagBinds: string[] = [];
-  if (hasTagFilter) {
-    const requested = String(q.tags ?? q.tag ?? '')
-      .split(',')
-      .map((t) => t.trim())
-      .filter(Boolean);
-    const tags = requested.filter((t) => CONFIG.travel.tags.set.has(t as TravelTag));
-    if (tags.length === 0) return c.json({ events: [] });
-    tagCond = 'AND (' + tags.map(() => 'tag = ?').join(' OR ') + ')';
-    tagBinds = tags;
+  const cursor = q.cursor !== undefined ? decodeEventsCursor(q.cursor) : null;
+  if (q.cursor !== undefined && !cursor) return c.json({ error: 'Invalid cursor' }, 400);
+
+  const tagFilter = parseRequestedTags(q);
+  if (tagFilter.requested && tagFilter.tags.length === 0) {
+    applyPublicCacheHeader(c);
+    return c.json({ events: [], enriched: true, next_cursor: null, has_more: false });
   }
   const limit = parseLimit(q.limit);
   const origins = parseOrigins(q.origins ?? q.origin, MAX_EVENTS_ORIGINS);
-
-  const bboxCond = bbox ? 'AND lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?' : '';
-  const bboxBinds = bbox ? [bbox.swLat, bbox.neLat, bbox.swLng, bbox.neLng] : [];
-  const { results } = await c.env.DB
-    .prepare(
-      `SELECT provider, external_id, title, lat, lng, city, country, start_ms, tag, link, meta
-       FROM travel_events
-       WHERE 1=1 ${bboxCond}
-       AND start_ms >= ? AND start_ms <= ?
-       ${tagCond}
-       ORDER BY start_ms
-       LIMIT ${limit}`
-    )
-    .bind(...bboxBinds, from, to, ...tagBinds)
-    .all<{ city: string }>();
-
-  const events = ((results ?? []) as TravelEventRow[]).map(withVenueFlag);
+  const page = await queryEventsPage(c.env.DB, from, to, bbox, tagFilter.tags, cursor, limit);
+  const events = page.rows.map(withVenueFlag);
 
   if (origins.length === 0) {
-    return c.json({ events, enriched: true });
+    applyPublicCacheHeader(c);
+    return c.json({ events, enriched: true, next_cursor: page.nextCursor, has_more: page.hasMore });
   }
-  return await enrichedEvents(c, events, origins, from, to);
+  const cacheScope = `${q.cursor ?? ''}:${limit}:${tagFilter.tags.join(',')}:${bboxCachePart(bbox)}`;
+  return await enrichedEvents(c, events, origins, from, to, {
+    nextCursor: page.nextCursor,
+    hasMore: page.hasMore,
+    cacheScope,
+  });
 });
 
 interface Enrichment {
   airports: Record<string, string[]>;
   carriers: Record<string, Record<string, string[]>>;
+  confirmed: Record<string, boolean>;
   knownRoutes: number;
 }
 
@@ -139,13 +294,29 @@ function parseOrigins(raw: string | undefined, max: number): string[] {
   return [...new Set(valid)].slice(0, max);
 }
 
-function reachCacheKey(origins: string[], from: number, to: number): string {
-  return `reach2:${origins.join('+')}:${from}:${to}`;
+function dayBucket(ms: number): string {
+  return dateOfEpochDay(Math.floor(ms / DAY_MS));
+}
+
+export function reachCacheKey(
+  origins: string[],
+  from: number,
+  to: number,
+  cacheScope = '',
+): string {
+  const sortedOrigins = [...origins].sort().join('+');
+  const base = `reach2:${sortedOrigins}:${dayBucket(from)}:${dayBucket(to)}`;
+  return cacheScope ? `${base}:${cacheScope}` : base;
 }
 
 interface ReachCache {
   airports: Record<string, string[]>;
   carriers: Record<string, Record<string, string[]>>;
+  confirmed?: Record<string, boolean>;
+}
+
+function eventKey(event: TravelEventRow): string {
+  return `${event.provider}:${event.external_id}`;
 }
 
 function recordNearbyEvent(
@@ -167,42 +338,44 @@ function collectNearbyByEvent(
   const candidates = destinationsFrom(origin).filter((d) => d.providers.has('ryanair') || d.providers.has('wizzair'));
   const nearbyByEvent = new Map<TravelEventRow, Destination[]>();
   const dests = new Set<string>();
-  for (const event of events) recordNearbyEvent(event, candidates, nearbyByEvent, dests);
+  for (const event of events) {
+    recordNearbyEvent(event, candidates, nearbyByEvent, dests);
+  }
   return { nearbyByEvent, dests: [...dests] };
 }
 
 function matchDestinationCarriers(
   dest: Destination,
-  eventDay: string,
+  eventEpoch: number,
   table: Map<string, RouteDaysEntry>,
-  reachable: string[],
-  carriers: Record<string, string[]>,
+  floors: CarrierFallbackFloors,
+  acc: { reachable: string[]; carriers: Record<string, string[]>; confirmed: boolean },
 ): void {
-  const entry = table.get(dest.iata);
-  if (!entry) return;
-  const days = {
-    ryanair: entry.ryanair ?? new Set<string>(),
-    wizzair: entry.wizzair ?? new Set<string>(),
-  };
-  const serving = reachableCarriers(days, eventDay);
-  if (serving.length === 0) return;
-  reachable.push(dest.iata);
-  carriers[dest.iata] = serving;
+  const match = matchScheduleCarriers(dest, eventEpoch, table.get(dest.iata), floors);
+  if (match.carriers.length === 0) return;
+  acc.reachable.push(dest.iata);
+  acc.carriers[dest.iata] = match.carriers;
+  if (match.confirmed) acc.confirmed = true;
 }
 
 function resolveEventReachability(
   event: TravelEventRow,
   nearby: Destination[],
   table: Map<string, RouteDaysEntry>,
+  floors: CarrierFallbackFloors,
 ): ReachableEvent | null {
-  const eventDay = warsawDateOf(event.start_ms);
-  const reachable: string[] = [];
-  const carriers: Record<string, string[]> = {};
+  const eventEpoch = warsawEpochDayOf(event.start_ms);
+  const acc = { reachable: [] as string[], carriers: {} as Record<string, string[]>, confirmed: false };
   for (const dest of nearby) {
-    matchDestinationCarriers(dest, eventDay, table, reachable, carriers);
+    matchDestinationCarriers(dest, eventEpoch, table, floors, acc);
   }
-  if (reachable.length === 0) return null;
-  return { ...event, reachableAirports: reachable, reachableCarriers: carriers };
+  if (acc.reachable.length === 0) return null;
+  return {
+    ...event,
+    reachableAirports: acc.reachable,
+    reachableCarriers: acc.carriers,
+    scheduleConfirmed: acc.confirmed,
+  };
 }
 
 // Worker Free tier relies only on VPS-populated route_days to avoid 50-subrequest and 10 ms CPU limits.
@@ -210,11 +383,13 @@ async function reachableEventsFromTable(
   origin: string,
   events: TravelEventRow[],
   db: D1Database,
+  todayEpoch: number,
 ): Promise<{ events: ReachableEvent[]; knownRoutes: number }> {
   const { nearbyByEvent, dests } = collectNearbyByEvent(origin, events);
   const table = await loadRouteDays(db, origin, dests);
+  const floors = buildCarrierFallbackFloors(table, todayEpoch);
   const out = [...nearbyByEvent.entries()]
-    .map(([event, nearby]) => resolveEventReachability(event, nearby, table))
+    .map(([event, nearby]) => resolveEventReachability(event, nearby, table, floors))
     .filter((resolved): resolved is ReachableEvent => resolved !== null);
   return { events: out, knownRoutes: table.size };
 }
@@ -228,42 +403,62 @@ function mergeEventCarriers(
   }
 }
 
+function mergeSingleOriginEvent(
+  airports: Record<string, string[]>,
+  carriers: Record<string, Record<string, string[]>>,
+  confirmed: Record<string, boolean>,
+  event: ReachableEvent,
+): void {
+  const key = eventKey(event);
+  airports[key] = [...new Set([...(airports[key] ?? []), ...event.reachableAirports])];
+  const merged = carriers[key] ?? {};
+  mergeEventCarriers(merged, event.reachableCarriers);
+  carriers[key] = merged;
+  if (event.scheduleConfirmed) confirmed[key] = true;
+}
+
 function mergeOriginEvents(
   airports: Record<string, string[]>,
   carriers: Record<string, Record<string, string[]>>,
+  confirmed: Record<string, boolean>,
   events: ReachableEvent[],
 ): void {
   for (const event of events) {
-    const key = `${event.provider}:${event.external_id}`;
-    airports[key] = [...new Set([...(airports[key] ?? []), ...event.reachableAirports])];
-    const merged = carriers[key] ?? {};
-    mergeEventCarriers(merged, event.reachableCarriers);
-    carriers[key] = merged;
+    mergeSingleOriginEvent(airports, carriers, confirmed, event);
   }
 }
 
 async function enrich(origins: string[], events: TravelEventRow[], db: D1Database): Promise<Enrichment> {
   const airports: Record<string, string[]> = {};
   const carriers: Record<string, Record<string, string[]>> = {};
+  const confirmed: Record<string, boolean> = {};
   for (const event of events) {
-    const key = `${event.provider}:${event.external_id}`;
+    const key = eventKey(event);
     airports[key] = [];
     carriers[key] = {};
+    confirmed[key] = false;
   }
-  const results = await Promise.all(origins.map((origin) => reachableEventsFromTable(origin, events, db)));
+  const todayEpoch = epochDay(todayWarsaw());
+  const results = await Promise.all(origins.map((origin) => reachableEventsFromTable(origin, events, db, todayEpoch)));
   let knownRoutes = 0;
   for (const result of results) {
     knownRoutes += result.knownRoutes;
-    mergeOriginEvents(airports, carriers, result.events);
+    mergeOriginEvents(airports, carriers, confirmed, result.events);
   }
-  return { airports, carriers, knownRoutes };
+  return { airports, carriers, confirmed, knownRoutes };
 }
 
 function enrichSingleEvent(event: TravelEventRow, cache: ReachCache): ReachableEvent | null {
-  const key = `${event.provider}:${event.external_id}`;
+  const key = eventKey(event);
   const found = cache.airports[key];
   if (!found || found.length === 0) return null;
-  return { ...event, reachableAirports: found, reachableCarriers: cache.carriers[key] ?? {} };
+  const scheduleConfirmed = cache.confirmed ? cache.confirmed[key] === true : true;
+  return {
+    ...event,
+    reachableAirports: found,
+    reachableCarriers: cache.carriers[key] ?? {},
+    scheduleConfirmed,
+  };
 }
 
 function applyEnrichment(events: TravelEventRow[], cache: ReachCache): ReachableEvent[] {
@@ -272,34 +467,61 @@ function applyEnrichment(events: TravelEventRow[], cache: ReachCache): Reachable
     .filter((event): event is ReachableEvent => event !== null);
 }
 
+function cacheCoversEvents(cached: unknown, events: TravelEventRow[]): cached is ReachCache {
+  if (!cached || typeof cached !== 'object') return false;
+  const airports = (cached as ReachCache).airports;
+  if (!airports || typeof airports !== 'object') return false;
+  return events.every((event) => Object.prototype.hasOwnProperty.call(airports, eventKey(event)));
+}
+
 async function enrichedEvents(
   c: Context<{ Bindings: Env }>,
   events: TravelEventRow[],
   origins: string[],
   from: number,
   to: number,
+  meta: EventsPageMeta,
 ): Promise<Response> {
   const db = c.env.DB;
-  const cacheKey = reachCacheKey(origins, from, to);
+  const cacheKey = reachCacheKey(origins, from, to, meta.cacheScope);
   const cached = await readFlightCache(db, cacheKey);
-  if (cached) return c.json({ events: applyEnrichment(events, cached as ReachCache), enriched: true });
+  if (cacheCoversEvents(cached, events)) {
+    applyPublicCacheHeader(c);
+    return c.json({
+      events: applyEnrichment(events, cached),
+      enriched: true,
+      next_cursor: meta.nextCursor,
+      has_more: meta.hasMore,
+    });
+  }
 
   const result = await enrich(origins, events, db);
+  const payload: ReachCache = {
+    airports: result.airports,
+    carriers: result.carriers,
+    confirmed: result.confirmed,
+  };
   if (result.knownRoutes > 0) {
-    const payload: ReachCache = { airports: result.airports, carriers: result.carriers };
     await writeFlightCache(db, cacheKey, payload, CONFIG.travel.flights.enrichTtlMs);
   }
-  return c.json({ events: applyEnrichment(events, { airports: result.airports, carriers: result.carriers }), enriched: true });
+  applyPublicCacheHeader(c);
+  return c.json({
+    events: applyEnrichment(events, payload),
+    enriched: true,
+    next_cursor: meta.nextCursor,
+    has_more: meta.hasMore,
+  });
 }
 
 function parseLimit(raw: string | undefined): number {
   const n = Number(raw);
-  return Number.isFinite(n) && n > 0 ? Math.min(Math.floor(n), CONFIG.travel.api.maxLimit) : CONFIG.travel.api.maxLimit;
+  if (!Number.isFinite(n) || n <= 0) return CONFIG.travel.api.defaultLimit;
+  return Math.min(Math.floor(n), CONFIG.travel.api.maxLimit);
 }
 
 export function clampPlacesDay(raw: string | undefined): string {
   const today = todayWarsaw();
-  if (!raw || !/^\d{4}-\d{2}-\d{2}$/.test(raw)) return today;
+  if (!raw || !ISO_DAY_RE.test(raw)) return today;
   if (raw < today) return today;
   const maxDay = addDaysWarsaw(today, PLACES_MAX_DAYS_AHEAD);
   return raw > maxDay ? maxDay : raw;
@@ -325,8 +547,7 @@ travelRoutes.get('/places', async (c) => {
 
 const noPlaces = { places: [] as TravelPlace[], total: 0, hasMore: false };
 
-// Attractions never fall back to the local catalogue: invented places with
-// GetYourGuide links are worse than an empty section.
+// Attractions never fall back to the local catalogue because invented places with external links are worse than an empty section.
 async function viatorAttractions(
   env: Env,
   lat: number,
@@ -375,29 +596,38 @@ function flightRoute(q: Record<string, string | undefined>): { origin: string; d
   return { origin, destination };
 }
 
+function fetchCarrierWindow(
+  airline: 'ryanair' | 'wizzair',
+  origin: string,
+  destination: string,
+  month: string,
+  eventDay: string,
+  db: D1Database,
+) {
+  if (month) {
+    return airline === 'ryanair'
+      ? fetchRyanairMonth(origin, destination, month, db)
+      : fetchWizzairMonth(origin, destination, month, db);
+  }
+  return airline === 'ryanair'
+    ? fetchRyanairWindow(origin, destination, eventDay, db)
+    : fetchWizzairWindow(origin, destination, eventDay, db);
+}
+
 async function flightHandler(c: Context<{ Bindings: Env }>, airline: 'ryanair' | 'wizzair'): Promise<Response> {
   const q = c.req.query();
   const route = flightRoute(q);
   if (!route) return c.json({ error: 'origin and destination required (IATA)' }, 400);
-  // `month` returns the whole month for the city-break calendar; `eventDay`
-  // returns the ±7 day window around an event. Same response shape.
   const month = q.month ?? '';
   const eventDay = q.eventDay ?? '';
-  if (!month && !/^\d{4}-\d{2}-\d{2}$/.test(eventDay)) return c.json({ error: 'eventDay or month required' }, 400);
+  if (!month && !ISO_DAY_RE.test(eventDay)) return c.json({ error: 'eventDay or month required' }, 400);
   if (month && !/^\d{4}-\d{2}-01$/.test(month)) return c.json({ error: 'month must be YYYY-MM-01' }, 400);
   try {
-    const window = month
-      ? await (airline === 'ryanair'
-        ? fetchRyanairMonth(route.origin, route.destination, month, c.env.DB)
-        : fetchWizzairMonth(route.origin, route.destination, month, c.env.DB))
-      : await (airline === 'ryanair'
-        ? fetchRyanairWindow(route.origin, route.destination, eventDay, c.env.DB)
-        : fetchWizzairWindow(route.origin, route.destination, eventDay, c.env.DB));
+    const window = await fetchCarrierWindow(airline, route.origin, route.destination, month, eventDay, c.env.DB);
     return c.json(window);
   } catch (e) {
     const detail = (e as Error).message;
-    // Sentry sees every live flight failure: the handler swallows the throw, so
-    // without this the outage is invisible (only the Snitch alert records it).
+    // Capture explicitly because this handler returns 502 instead of throwing to the Worker boundary.
     if (isInitialized()) captureException(e, { tags: { area: 'travel/flights', carrier: airline } });
     await alertFlightFailure(c.env, airline, detail);
     return c.json({ error: detail }, 502);
@@ -417,12 +647,10 @@ function busParams(q: Record<string, string | undefined>): BusParams | null {
   const fromCity = (q.fromCity ?? '').trim();
   const toCity = (q.toCity ?? '').trim();
   const eventDay = q.eventDay ?? '';
-  if (!fromCity || !toCity || !/^\d{4}-\d{2}-\d{2}$/.test(eventDay)) return null;
+  if (!fromCity || !toCity || !ISO_DAY_RE.test(eventDay)) return null;
   return { fromCity, toCity, eventDay };
 }
 
-// Bus offers for one city pair around the event day. Empty is a valid answer
-// (no route); a thrown failure is a 502 the app retries.
 travelRoutes.get('/bus/flixbus', async (c) => {
   const params = busParams(c.req.query());
   if (!params) return c.json({ error: 'fromCity, toCity and eventDay (YYYY-MM-DD) required' }, 400);
@@ -460,17 +688,39 @@ travelRoutes.get('/luggage-link', async (c) => {
 });
 
 function isDay(value: string | undefined): value is string {
-  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value);
+  return typeof value === 'string' && ISO_DAY_RE.test(value);
 }
 
-// Stay22 hotel map widget URL. The app opens the URL, the widget does the rest.
+interface StayAnchor {
+  lat: number | undefined;
+  lng: number | undefined;
+  address: string | undefined;
+}
+
+async function resolveStayAnchor(
+  db: D1Database,
+  q: Record<string, string | undefined>,
+  hasCoordinates: boolean,
+  lat: number,
+  lng: number,
+  address: string,
+): Promise<StayAnchor> {
+  if (hasCoordinates) return { lat, lng, address: undefined };
+  const nearLat = Number(q.nearLat);
+  const nearLng = Number(q.nearLng);
+  const nearValid = Number.isFinite(nearLat) && Number.isFinite(nearLng) && Math.abs(nearLat) <= 90 && Math.abs(nearLng) <= 180;
+  if (!nearValid) return { lat: undefined, lng: undefined, address };
+  const city = await viatorNearestCity(db, nearLat, nearLng);
+  if (city?.lat == null || city?.lng == null) return { lat: undefined, lng: undefined, address };
+  return { lat: city.lat, lng: city.lng, address: undefined };
+}
+
 travelRoutes.get('/stays-widget', async (c) => {
   const q = c.req.query();
   const aid = c.env.STAY22_AID;
   if (!aid) return c.json({ error: 'STAY22_AID is not configured' }, 500);
 
-  const day = /^\d{4}-\d{2}-\d{2}$/;
-  if (!day.test(q.checkin ?? '') || !day.test(q.checkout ?? '')) {
+  if (!ISO_DAY_RE.test(q.checkin ?? '') || !ISO_DAY_RE.test(q.checkout ?? '')) {
     return c.json({ error: 'checkin and checkout must be YYYY-MM-DD' }, 400);
   }
   const checkin = q.checkin as string;
@@ -484,49 +734,25 @@ travelRoutes.get('/stays-widget', async (c) => {
     return c.json({ error: 'lat/lng or address required' }, 400);
   }
 
-  // An address-only anchor ("Centrum") is resolved to the nearest catalogue city,
-  // so the widget always has coordinates and shows its marker.
-  let resolvedLat = hasCoordinates ? lat : undefined;
-  let resolvedLng = hasCoordinates ? lng : undefined;
-  let resolvedAddress = hasCoordinates ? undefined : address;
-  if (!hasCoordinates && address) {
-    const nearLat = Number(q.nearLat);
-    const nearLng = Number(q.nearLng);
-    const near = Number.isFinite(nearLat) && Number.isFinite(nearLng) && Math.abs(nearLat) <= 90 && Math.abs(nearLng) <= 180;
-    if (near) {
-      const city = await viatorNearestCity(c.env.DB, nearLat, nearLng);
-      if (city?.lat != null && city?.lng != null) {
-        resolvedLat = city.lat;
-        resolvedLng = city.lng;
-        resolvedAddress = undefined;
-      }
-    }
-  }
-
+  const anchor = await resolveStayAnchor(c.env.DB, q, hasCoordinates, lat, lng, address);
   const theme: StayTheme = q.theme === 'dark' ? 'dark' : 'light';
   const view: StayView = q.view === 'full' ? 'full' : 'mini';
   const priceper = q.priceper === 'total' ? 'total' : q.priceper === 'nightly' ? 'nightly' : undefined;
-  const minstars = clampInt(q.minstars, 0, 5);
-  const minguest = clampInt(q.minguest, 0, 100);
-  const adults = clampInt(q.adults, 0, 6) ?? 1;
-  const minPrice = clampInt(q.min, 0, 100000);
-  const maxPrice = clampInt(q.max, 0, 100000);
-  const zoom = clampInt(q.zoom, 4, 16);
   const url = staysWidgetUrl(aid, {
-    lat: resolvedLat,
-    lng: resolvedLng,
-    address: resolvedAddress,
+    lat: anchor.lat,
+    lng: anchor.lng,
+    address: anchor.address,
     checkin,
     checkout,
     theme,
     view,
     priceper,
-    minstars,
-    minguest,
-    adults,
-    minPrice,
-    maxPrice,
-    zoom,
+    minstars: clampInt(q.minstars, 0, 5),
+    minguest: clampInt(q.minguest, 0, 100),
+    adults: clampInt(q.adults, 0, 6) ?? 1,
+    minPrice: clampInt(q.min, 0, 100000),
+    maxPrice: clampInt(q.max, 0, 100000),
+    zoom: clampInt(q.zoom, 4, 16),
   });
   return c.json({ url });
 });

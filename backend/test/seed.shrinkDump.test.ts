@@ -13,6 +13,7 @@ interface ShrinkResult {
   droppedTables: string[];
   droppedIndexes: string[];
   applied0083: string[];
+  applied0084: string[];
   sizeBeforeVacuumBytes: number;
   sizeAfterVacuumBytes: number;
   foreignKeyViolations: number;
@@ -42,6 +43,7 @@ interface ShrinkReport {
   droppedTables: string[];
   droppedIndexes: string[];
   applied0083: string[];
+  applied0084: string[];
   foreignKeyViolations: number;
   tables: Record<string, { before: number; after: number; indexCount: number; estimatedWrites: number }>;
   totalEstimatedWrites: number;
@@ -286,7 +288,7 @@ function assertCleanedDatabaseState(db: DatabaseSync, migrationCount: number, la
   assert.equal(countRows(db, 'seed_digest_incomplete'), 1);
   assert.equal(countRows(db, 'content_docs'), 3);
 
-  assert.equal(countRows(db, 'd1_migrations'), migrationCount + 1);
+  assert.equal(countRows(db, 'd1_migrations'), migrationCount + 2);
 
   const bigRow = db.prepare("SELECT payload FROM stay_cache WHERE cache_key = 'sc_big'").get() as { payload: string };
   assert.equal(bigRow.payload, largePayload);
@@ -307,6 +309,8 @@ function assertCleanedDatabaseState(db: DatabaseSync, migrationCount: number, la
   assert.equal(hasIndex(db, 'idx_recon_failures_batch'), true);
   assert.equal(hasIndex(db, 'idx_recon_failures_created'), true);
   assert.equal(hasIndex(db, 'idx_seed_units_batch'), true);
+  assert.equal(hasIndex(db, 'idx_travel_events_start'), true);
+  assert.equal(hasIndex(db, 'idx_travel_events_tag_start'), true);
 
   const pageRow = db.prepare("SELECT template_version FROM content_pages WHERE origin_id = 'waw'").get() as { template_version: number };
   assert.equal(pageRow.template_version, 0);
@@ -370,6 +374,7 @@ test('shrinkSqliteDump, exportCleanSql, and splitForFreeTier preserve banners/ac
     assert.equal(shrunk.droppedTables.length, 4);
     assert.deepEqual(shrunk.droppedIndexes.sort(), ['idx_seed_raw_hash', 'idx_seed_raw_venue']);
     assert.equal(shrunk.applied0083.length, 8);
+    assert.deepEqual(shrunk.applied0084, ['idx_travel_events_start', 'idx_travel_events_tag_start']);
     assert.ok(shrunk.sizeAfterVacuumBytes <= shrunk.sizeBeforeVacuumBytes);
 
     const exported = mod.exportCleanSql(shrunk.dbPath, { maxStatementBytes: MAX_STATEMENT_BYTES });

@@ -119,7 +119,7 @@ export const travel = {
       kaliningrad: 'Europe/Kaliningrad',
     } as Record<string, string>,
   },
-  backfillDays: 90,
+  backfillDays: 365,
   replenishDays: 7,
   batchCap: queue.d1BatchCap,
   reachability: {
@@ -131,8 +131,8 @@ export const travel = {
   // Materialized flight schedule (route_days). The schedule is seasonal, so the
   // TTL is long. The VPS fetches it through Webshare; the Worker only reads.
   routeDays: {
-    horizonDays: 90,
-    ttlMs: 14 * 24 * 3_600_000,
+    horizonDays: 365,
+    ttlMs: 30 * 24 * 3_600_000,
   },
   flights: {
     fareBase: 'https://www.ryanair.com/api/farfnd/3/oneWayFares',
@@ -292,8 +292,9 @@ export const travel = {
     defaultPrice: 20,
   },
   api: {
-    maxWindowMs: 370 * 24 * 3_600_000,
-    maxLimit: 1000,
+    maxWindowMs: 400 * 24 * 3_600_000,
+    defaultLimit: 300,
+    maxLimit: 500,
     iataPattern: /^[A-Z]{3}$/,
   },
   catalogue: {

@@ -1,59 +1,81 @@
 import { CONFIG, type TravelRunType } from '../config/index';
+import { addDaysWarsaw, todayWarsaw } from '../seed/core/dates';
 import { GeoStore } from '../seed/core/geo';
-import { todayWarsaw, addDaysWarsaw } from '../seed/core/dates';
-import { TravelManifest, TravelEvent } from './store';
+import { TravelEvent, TravelManifest } from './store';
 
 export interface TravelSource {
   id: string;
   fetchDay(day: string, opts: { store?: GeoStore }): Promise<TravelEvent[]>;
+  fetchRange?(fromDay: string, toDay: string, opts: { store?: GeoStore }): Promise<TravelEvent[]>;
 }
 
 export interface TravelRunOptions {
   runType: TravelRunType;
   store?: GeoStore;
   coveredDays?: Set<string>;
+  horizonDays?: number;
 }
 
-/**
- * Days to fetch. Backfill: today..today+89. Replenish: refresh today..today+6 PLUS
- * any still-uncovered days beyond the window (up to +89), so the rolling frontier
- * keeps advancing each week instead of the far days going stale.
- */
+function buildDaySpan(today: string, count: number): string[] {
+  return Array.from({ length: count }, (_, i) => addDaysWarsaw(today, i));
+}
+
+function uncoveredFrontierDays(today: string, coveredDays: Set<string>): string[] {
+  const count = Math.max(0, CONFIG.travel.backfillDays - CONFIG.travel.replenishDays);
+  return Array.from({ length: count }, (_, idx) => addDaysWarsaw(today, CONFIG.travel.replenishDays + idx)).filter(
+    (day) => !coveredDays.has(day),
+  );
+}
+
 function travelDays(runType: TravelRunType, coveredDays?: Set<string>): string[] {
   const today = todayWarsaw();
-  const refresh = runType === 'replenish' ? CONFIG.travel.replenishDays - 1 : CONFIG.travel.backfillDays - 1;
-  const out: string[] = [];
-  for (let i = 0; i <= refresh; i++) out.push(addDaysWarsaw(today, i));
-  if (runType === 'replenish' && coveredDays) {
-    for (let i = CONFIG.travel.replenishDays; i < CONFIG.travel.backfillDays; i++) {
-      const day = addDaysWarsaw(today, i);
-      if (!coveredDays.has(day)) out.push(day);
-    }
+  const baseCount = runType === 'replenish' ? CONFIG.travel.replenishDays : CONFIG.travel.backfillDays;
+  const base = buildDaySpan(today, baseCount);
+  if (runType !== 'replenish' || !coveredDays) return base;
+  return [...base, ...uncoveredFrontierDays(today, coveredDays)];
+}
+
+function addUniqueTravelEvent(event: TravelEvent, seen: Set<string>, out: TravelEvent[]): void {
+  if (seen.has(event.externalId)) return;
+  seen.add(event.externalId);
+  out.push(event);
+}
+
+function dedupeTravelEvents(events: TravelEvent[]): TravelEvent[] {
+  const seen = new Set<string>();
+  const out: TravelEvent[] = [];
+  for (const event of events) {
+    addUniqueTravelEvent(event, seen, out);
   }
   return out;
+}
+
+function refreshWindow(): Set<string> {
+  return new Set(buildDaySpan(todayWarsaw(), CONFIG.travel.replenishDays));
+}
+
+async function runRangeProvider(source: TravelSource, opts: TravelRunOptions): Promise<TravelManifest> {
+  const totalDays = opts.horizonDays ?? CONFIG.travel.backfillDays;
+  const days = buildDaySpan(todayWarsaw(), totalDays);
+  const raw = await source.fetchRange!(days[0], days[days.length - 1], { store: opts.store });
+  return { provider: source.id, runType: opts.runType, days, events: dedupeTravelEvents(raw) };
+}
+
+function shouldFetchDay(day: string, coveredDays: Set<string> | undefined, refresh: Set<string> | null): boolean {
+  if (!coveredDays?.has(day)) return true;
+  return refresh?.has(day) ?? false;
 }
 
 export async function runTravelProvider(source: TravelSource, opts: TravelRunOptions): Promise<TravelManifest> {
+  if (source.fetchRange) return runRangeProvider(source, opts);
   const { runType, store, coveredDays } = opts;
   const days = travelDays(runType, coveredDays);
   const refresh = runType === 'replenish' ? refreshWindow() : null;
-  const events: TravelEvent[] = [];
-  const seen = new Set<string>();
-  for (const day of days) {
-    if (coveredDays?.has(day) && !refresh?.has(day)) continue;
-    for (const e of await source.fetchDay(day, { store })) {
-      if (seen.has(e.externalId)) continue;
-      seen.add(e.externalId);
-      events.push(e);
-    }
+  const pendingDays = days.filter((day) => shouldFetchDay(day, coveredDays, refresh));
+  const raw: TravelEvent[] = [];
+  for (const day of pendingDays) {
+    const dayEvents = await source.fetchDay(day, { store });
+    raw.push(...dayEvents);
   }
-  return { provider: source.id, runType, days, events };
-}
-
-/** The near window a replenish run always refetches, covered or not. */
-function refreshWindow(): Set<string> {
-  const today = todayWarsaw();
-  const out = new Set<string>();
-  for (let i = 0; i < CONFIG.travel.replenishDays; i++) out.add(addDaysWarsaw(today, i));
-  return out;
+  return { provider: source.id, runType, days, events: dedupeTravelEvents(raw) };
 }

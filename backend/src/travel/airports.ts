@@ -169,8 +169,9 @@ function wizzairDestinations(iata: string): Set<string> {
   return withReverse(wizzairExplicit, iata);
 }
 
-/** Union of reachable airports from `origin` across both providers, with geo. */
-export function destinationsFrom(origin: string): Destination[] {
+const destinationsCache = new Map<string, Destination[]>();
+
+function computeDestinationsFrom(origin: string): Destination[] {
   const byIata = new Map<string, Destination>();
   const add = (raw: string, provider: 'ryanair' | 'wizzair') => {
     const iata = canonicalIata(raw);
@@ -184,6 +185,14 @@ export function destinationsFrom(origin: string): Destination[] {
   for (const d of ryanairDestinations(origin)) add(d, 'ryanair');
   for (const d of wizzairDestinations(origin)) add(d, 'wizzair');
   return [...byIata.values()].sort((a, b) => a.city.localeCompare(b.city));
+}
+
+export function destinationsFrom(origin: string): Destination[] {
+  const cached = destinationsCache.get(origin);
+  if (cached) return cached;
+  const computed = computeDestinationsFrom(origin);
+  destinationsCache.set(origin, computed);
+  return computed;
 }
 
 /** Folded city names reachable from `origin` — the event-city filter set. */

@@ -40,6 +40,43 @@ final class HTTPClientTests: XCTestCase {
             XCTFail("unexpected error: \(error)")
         }
     }
+
+    func testFormattedIfNoneMatchQuotesRawAndPreservesQuotedOrWeakEtags() {
+        XCTAssertEqual(HTTPClient.formattedIfNoneMatch("80423b64"), "\"80423b64\"")
+        XCTAssertEqual(HTTPClient.formattedIfNoneMatch("  80423b64  "), "\"80423b64\"")
+        XCTAssertEqual(HTTPClient.formattedIfNoneMatch("\"80423b64\""), "\"80423b64\"")
+        XCTAssertEqual(HTTPClient.formattedIfNoneMatch("W/\"80423b64\""), "W/\"80423b64\"")
+        XCTAssertEqual(HTTPClient.formattedIfNoneMatch("W/80423b64"), "W/\"80423b64\"")
+        XCTAssertEqual(HTTPClient.formattedIfNoneMatch("*"), "*")
+        XCTAssertNil(HTTPClient.formattedIfNoneMatch(""))
+        XCTAssertNil(HTTPClient.formattedIfNoneMatch("   "))
+        XCTAssertNil(HTTPClient.formattedIfNoneMatch("W/"))
+    }
+
+    func testGetConditionalQuotesRawEtagAndReturnsNilOn304() async throws {
+        StubURLProtocol.handler = { request in
+            XCTAssertEqual(request.value(forHTTPHeaderField: "If-None-Match"), "\"abc123\"")
+            return (HTTPURLResponse(url: request.url!, statusCode: 304, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let data = try await makeClient().getConditional("/travel/catalogue", etag: "abc123")
+        XCTAssertNil(data)
+    }
+
+    func testGetConditionalPreservesQuotedAndWeakEtagHeaders() async throws {
+        StubURLProtocol.handler = { request in
+            XCTAssertEqual(request.value(forHTTPHeaderField: "If-None-Match"), "W/\"abc123\"")
+            return (HTTPURLResponse(url: request.url!, statusCode: 304, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let weakData = try await makeClient().getConditional("/travel/catalogue", etag: "W/\"abc123\"")
+        XCTAssertNil(weakData)
+
+        StubURLProtocol.handler = { request in
+            XCTAssertEqual(request.value(forHTTPHeaderField: "If-None-Match"), "\"abc123\"")
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
+        }
+        let strongData = try await makeClient().getConditional("/travel/catalogue", etag: "\"abc123\"")
+        XCTAssertEqual(strongData, Data("{}".utf8))
+    }
 }
 
 final class StubURLProtocol: URLProtocol {

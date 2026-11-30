@@ -43,7 +43,7 @@ final class TripsViewModel: ObservableObject, MapContentProvider {
     private static let refinementAttempts = 12
     private static let refinementDelayMilliseconds = 400
     private var cachedOriginAirlines: [Airline] = []
-    private var cachedPosts: [Post] = []
+    private(set) var cachedPosts: [Post] = []
     /// Loading scene: origin→airport connections drawn while the events load.
     @Published private(set) var loadingArcs: [MapOverlay] = []
     /// Pins enter only after the loading scene ends. Data is always kept in
@@ -314,11 +314,14 @@ final class TripsViewModel: ObservableObject, MapContentProvider {
     }
 
     func selectNearbyEvent(_ event: TravelEvent) {
-        registerEventIfNeeded(event)
-        _ = selectTravelEvent(postId: event.id)
+        presentEvent(event)
     }
 
     func openEventFromList(_ event: TravelEvent) {
+        presentEvent(event)
+    }
+
+    private func presentEvent(_ event: TravelEvent) {
         registerEventIfNeeded(event)
         clearLoadingScene()
         selectedTravelEvent = event
@@ -327,10 +330,23 @@ final class TripsViewModel: ObservableObject, MapContentProvider {
         selectedEventGroup = EventGroup(events: [event])
     }
 
+    static func matchesSelectedDay(_ event: TravelEvent, selectedDayIso: String) -> Bool {
+        let date = Date(timeIntervalSince1970: TimeInterval(event.start_ms) / 1000)
+        return AppConstants.isoDayFormatter.string(from: date) == selectedDayIso
+    }
+
     private func registerEventIfNeeded(_ event: TravelEvent) {
-        if !events.contains(where: { $0.id == event.id }) {
-            events.append(event)
-        }
+        guard Self.matchesSelectedDay(event, selectedDayIso: dayIso(offset: selectedDayOffset)) else { return }
+        appendEventIfMissing(event)
+        appendCachedPostIfMissing(event)
+    }
+
+    private func appendEventIfMissing(_ event: TravelEvent) {
+        guard !events.contains(where: { $0.id == event.id }) else { return }
+        events.append(event)
+    }
+
+    private func appendCachedPostIfMissing(_ event: TravelEvent) {
         guard !cachedPosts.contains(where: { $0.id == event.id }),
               let post = event.asPost else { return }
         cachedPosts.append(post)

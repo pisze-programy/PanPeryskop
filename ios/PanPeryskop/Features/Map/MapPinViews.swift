@@ -137,32 +137,52 @@ struct SinglePostPin: View {
         .overlay(Capsule().stroke(.white, lineWidth: 1))
     }
 
+    nonisolated static func fallbackStyle(for post: Post) -> TravelPinStyle? {
+        if post.isRestaurant {
+            return TravelPinStyle(icon: "fork.knife", startHex: 0xE4572E, endHex: 0x8C1D18)
+        }
+        if let style = post.travelPin { return style }
+        if post.isRun {
+            return TravelPinStyle(icon: "figure.run", startHex: 0xF29F3D, endHex: 0xB8621B)
+        }
+        if post.clubNight != nil {
+            return TravelPinStyle(icon: "music.note", startHex: 0x5B3FD1, endHex: 0x1E1548)
+        }
+        return nil
+    }
+
+    nonisolated static func fallbackIconName(for post: Post) -> String {
+        fallbackStyle(for: post)?.icon ?? "photo.badge.exclamationmark"
+    }
+
+    @ViewBuilder
     private var fallbackIcon: some View {
+        if let style = Self.fallbackStyle(for: post) {
+            gradientFallbackPin(style)
+        } else {
+            missingPhotoFallbackPin
+        }
+    }
+
+    private func gradientFallbackPin(_ style: TravelPinStyle) -> some View {
         ZStack {
-            if post.isRestaurant {
-                LinearGradient(
-                    colors: [Color(hex: 0xE4572E), Color(hex: 0x8C1D18)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                Image(systemName: "fork.knife")
-                    .font(.body)
-                    .foregroundColor(.white)
-            } else if let style = post.travelPin {
-                LinearGradient(
-                    colors: [Color(hex: style.startHex), Color(hex: style.endHex)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                Image(systemName: style.icon)
-                    .font(.body)
-                    .foregroundColor(.white)
-            } else {
-                Circle().fill(Color.white.opacity(0.9))
-                Image(systemName: "photo.badge.exclamationmark")
-                    .font(.body)
-                    .foregroundColor(.black.opacity(0.7))
-            }
+            LinearGradient(
+                colors: [Color(hex: style.startHex), Color(hex: style.endHex)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            Image(systemName: style.icon)
+                .font(.body)
+                .foregroundColor(.white)
+        }
+    }
+
+    private var missingPhotoFallbackPin: some View {
+        ZStack {
+            Circle().fill(Color.white.opacity(0.9))
+            Image(systemName: "photo.badge.exclamationmark")
+                .font(.body)
+                .foregroundColor(.black.opacity(0.7))
         }
     }
 

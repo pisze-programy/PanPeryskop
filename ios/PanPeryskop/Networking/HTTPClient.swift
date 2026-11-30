@@ -44,10 +44,31 @@ struct HTTPClient {
         return try decoder.decode(T.self, from: data)
     }
 
+    static func formattedIfNoneMatch(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed == "*" || isQuotedEntityTag(trimmed) { return trimmed }
+        if trimmed.hasPrefix("W/") { return formattedWeakEntityTag(trimmed) }
+        return "\"\(trimmed)\""
+    }
+
+    private static func formattedWeakEntityTag(_ value: String) -> String? {
+        let tag = String(value.dropFirst(2))
+        guard !tag.isEmpty else { return nil }
+        return "W/\"\(tag)\""
+    }
+
+    private static func isQuotedEntityTag(_ value: String) -> Bool {
+        if value.hasPrefix("\"") && value.hasSuffix("\"") && value.count >= 2 { return true }
+        return value.hasPrefix("W/\"") && value.hasSuffix("\"") && value.count >= 4
+    }
+
     /// GET with an `If-None-Match` validator. Returns `nil` on 304 (unchanged).
     func getConditional(_ path: String, etag: String?, timeout: TimeInterval? = nil) async throws -> Data? {
         var request = authorizedRequest(path)
-        if let etag { request.setValue(etag, forHTTPHeaderField: "If-None-Match") }
+        if let header = etag.flatMap(Self.formattedIfNoneMatch) {
+            request.setValue(header, forHTTPHeaderField: "If-None-Match")
+        }
         if let timeout { request.timeoutInterval = timeout }
         let (data, response) = try await session.data(for: request)
         if let http = response as? HTTPURLResponse, http.statusCode == 304 { return nil }

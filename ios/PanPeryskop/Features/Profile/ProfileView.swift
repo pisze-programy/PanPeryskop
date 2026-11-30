@@ -8,6 +8,7 @@ struct ProfileView: View {
 
     @State private var avatarItem: PhotosPickerItem?
     @State private var uploadingAvatar = false
+    @State private var avatarError: String?
     @State private var showNicknameEditor = false
 
     var body: some View {
@@ -16,6 +17,7 @@ struct ProfileView: View {
                 VStack(spacing: Theme.Spacing.xl) {
                     backHeader
                     avatarSection
+                    avatarErrorView
                     usernameRow
                     deviceIdLabel
                     providerLabelView
@@ -140,20 +142,50 @@ struct ProfileView: View {
         }
     }
 
+    @ViewBuilder
+    private var avatarErrorView: some View {
+        if let avatarError {
+            Text(avatarError)
+                .font(.caption)
+                .foregroundColor(.red)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, Theme.Spacing.l)
+        }
+    }
+
     @MainActor
     private func uploadAvatar(from item: PhotosPickerItem) async {
         uploadingAvatar = true
-        defer { uploadingAvatar = false }
-        do {
-            guard let data = try await item.loadTransferable(type: Data.self) else { return }
-            guard let image = UIImage(data: data) else { return }
-            let resized = image.resized(to: 128)
-            guard let jpeg = resized.jpegData(compressionQuality: 0.7) else { return }
-            let url = try await APIClient.uploadAvatar(jpeg)
-            authManager.setAvatarUrl(url)
-        } catch {
-            print("Failed to upload avatar:", error)
+        avatarError = nil
+        defer {
+            uploadingAvatar = false
+            avatarItem = nil
         }
+        do {
+            try await performAvatarUpload(from: item)
+        } catch is CancellationError {
+            return
+        } catch {
+            let message = Self.avatarUploadErrorMessage(for: error)
+            avatarError = message
+            ToastManager.shared.show(message)
+        }
+    }
+
+    @MainActor
+    private func performAvatarUpload(from item: PhotosPickerItem) async throws {
+        guard let data = try await item.loadTransferable(type: Data.self),
+              let image = UIImage(data: data),
+              let jpeg = image.resized(to: 128).jpegData(compressionQuality: 0.7) else { return }
+        let url = try await APIClient.uploadAvatar(jpeg)
+        authManager.setAvatarUrl(url)
+    }
+
+    nonisolated static func avatarUploadErrorMessage(for error: Error) -> String {
+        if case APIError.server(statusCode: 503, _) = error {
+            return "Zmiana zdjęcia profilowego jest chwilowo niedostępna."
+        }
+        return "Nie udało się zapisać zdjęcia profilowego. Spróbuj ponownie."
     }
 }
 

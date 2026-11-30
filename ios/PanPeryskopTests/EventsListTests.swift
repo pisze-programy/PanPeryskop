@@ -1434,6 +1434,72 @@ final class EventsListTests: XCTestCase {
         }
     }
 
+    func testSinglePostPinFallbackIconsCoverRunClubRestaurantTravelAndDefault() throws {
+        let runPost = try makePost(id: "run-1", source: "maratonypolskie")
+        let clubPost = try makePost(
+            id: "club-1",
+            source: "residentadvisor",
+            meta: #"{"venue":"Smolna","lineup":["DJ A"]}"#
+        )
+        let restaurantPost = try makePost(id: "food-1", tags: ["restauracje"])
+        var travelPost = try makePost(id: "travel-1", source: "espn")
+        travelPost.travelPin = TravelPinStyle(icon: "sportscourt.fill", startHex: 0x0d48bd, endHex: 0xc6007e)
+        let plainPost = try makePost(id: "plain-1", source: "going")
+        XCTAssertEqual(SinglePostPin.fallbackIconName(for: runPost), "figure.run")
+        XCTAssertEqual(SinglePostPin.fallbackIconName(for: clubPost), "music.note")
+        XCTAssertEqual(SinglePostPin.fallbackIconName(for: restaurantPost), "fork.knife")
+        XCTAssertEqual(SinglePostPin.fallbackIconName(for: travelPost), "sportscourt.fill")
+        XCTAssertEqual(SinglePostPin.fallbackIconName(for: plainPost), "photo.badge.exclamationmark")
+        XCTAssertNil(SinglePostPin.fallbackStyle(for: plainPost))
+    }
+
+    func testTripsViewModelDayMatchGuardPreventsGhostPinForFutureListEvent() {
+        clearPrefs(Self.tripsPrefsKeys)
+        registerVerifyStub { request in
+            (Self.okResponse(for: request), Data(#"{"cities":[]}"#.utf8))
+        }
+        let tripsVM = TripsViewModel()
+        let todayEvent = makeSyntheticTravelEvents(prefix: "today", count: 1, startDayOffset: 0)[0]
+        let futureEvent = makeSyntheticTravelEvents(prefix: "future", count: 1, startDayOffset: 200)[0]
+        XCTAssertTrue(TripsViewModel.matchesSelectedDay(todayEvent, selectedDayIso: tripsVM.dayIso(offset: 0)))
+        XCTAssertFalse(TripsViewModel.matchesSelectedDay(futureEvent, selectedDayIso: tripsVM.dayIso(offset: 0)))
+        tripsVM.openEventFromList(futureEvent)
+        XCTAssertEqual(tripsVM.selectedTravelEvent, futureEvent)
+        XCTAssertEqual(tripsVM.selectedEventGroup, EventGroup(events: [futureEvent]))
+        XCTAssertTrue(tripsVM.showFlightLayer)
+        XCTAssertFalse(tripsVM.cachedPosts.contains(where: { $0.id == futureEvent.id }))
+        XCTAssertFalse(tripsVM.events.contains(where: { $0.id == futureEvent.id }))
+        tripsVM.clearSelectionPublic()
+        XCTAssertNil(tripsVM.selectedTravelEvent)
+        XCTAssertFalse(tripsVM.cachedPosts.contains(where: { $0.id == futureEvent.id }))
+        tripsVM.selectNearbyEvent(futureEvent)
+        XCTAssertEqual(tripsVM.selectedTravelEvent, futureEvent)
+        XCTAssertEqual(tripsVM.selectedEventGroup, EventGroup(events: [futureEvent]))
+        XCTAssertFalse(tripsVM.cachedPosts.contains(where: { $0.id == futureEvent.id }))
+        tripsVM.openEventFromList(todayEvent)
+        XCTAssertEqual(tripsVM.selectedTravelEvent, todayEvent)
+        XCTAssertEqual(tripsVM.cachedPosts.map(\.id), [todayEvent.id])
+        XCTAssertEqual(tripsVM.events.map(\.id), [todayEvent.id])
+        tripsVM.selectNearbyEvent(todayEvent)
+        XCTAssertEqual(tripsVM.cachedPosts.map(\.id), [todayEvent.id])
+    }
+
+    func testPartnerLogoAndProfileAndEuropaEmptyBadgeHelpers() {
+        XCTAssertFalse(PartnerLogo.needsRemoteFetch(for: "revolut", hasBundledAsset: { $0 == "revolut" }))
+        XCTAssertTrue(PartnerLogo.needsRemoteFetch(for: "futurepartner", hasBundledAsset: { $0 == "revolut" }))
+        XCTAssertEqual(
+            ProfileView.avatarUploadErrorMessage(for: APIError.server(statusCode: 503, message: nil)),
+            "Zmiana zdjęcia profilowego jest chwilowo niedostępna."
+        )
+        XCTAssertEqual(
+            ProfileView.avatarUploadErrorMessage(for: APIError.server(statusCode: 500, message: "boom")),
+            "Nie udało się zapisać zdjęcia profilowego. Spróbuj ponownie."
+        )
+        XCTAssertTrue(EuropaEventsListView.showsEmptyBadge(for: "biegi", selectedTagIds: ["biegi"]))
+        XCTAssertFalse(EuropaEventsListView.showsEmptyBadge(for: "pilka-nozna", selectedTagIds: ["biegi"]))
+        XCTAssertTrue(EuropaEventsListView.showsEmptyBadge(for: "pilka-nozna", selectedTagIds: ["biegi", "pilka-nozna"]))
+    }
+
     private func makePost(
         id: String,
         description: String = "Koncert: 18:00, Klub",
@@ -1443,7 +1509,8 @@ final class EventsListTests: XCTestCase {
         linkUrl: String? = nil,
         isSoldOut: Bool? = nil,
         showtimes: [String]? = nil,
-        showtimeBooking: [[String: Any]]? = nil
+        showtimeBooking: [[String: Any]]? = nil,
+        meta: String? = nil
     ) throws -> Post {
         let raw: [String: Any?] = [
             "id": id,
@@ -1468,6 +1535,7 @@ final class EventsListTests: XCTestCase {
             "is_sold_out": isSoldOut,
             "showtimes": showtimes,
             "showtime_booking": showtimeBooking,
+            "meta": meta,
         ]
         let payload = raw.compactMapValues { $0 }
         let data = try JSONSerialization.data(withJSONObject: payload)

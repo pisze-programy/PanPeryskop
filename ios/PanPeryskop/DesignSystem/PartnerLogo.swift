@@ -11,15 +11,26 @@ struct PartnerLogo: View {
         URL(string: "\(APIClient.baseURL)/media/partners/\(name).png")
     }
 
+    private var bundledImage: UIImage? {
+        UIImage(named: name)
+    }
+
     private var displayedImage: Image? {
-        if let remote = shownRemote { return Image(uiImage: remote) }
-        return UIImage(named: name).map(Image.init)
+        if let bundled = bundledImage { return Image(uiImage: bundled) }
+        return shownRemote.map(Image.init)
     }
 
     private var shownRemote: UIImage? {
         if loadedName == name, let loadedImage { return loadedImage }
         guard let url else { return nil }
         return RemoteImageStore.shared.cached(url)
+    }
+
+    nonisolated static func needsRemoteFetch(
+        for name: String,
+        hasBundledAsset: (String) -> Bool = { UIImage(named: $0) != nil }
+    ) -> Bool {
+        !hasBundledAsset(name)
     }
 
     var body: some View {
@@ -49,6 +60,10 @@ struct PartnerLogo: View {
     }
 
     private func loadLogo() async {
+        guard Self.needsRemoteFetch(for: name) else {
+            clearRemoteIfLoaded()
+            return
+        }
         guard let url else {
             apply(nil, for: name)
             return
@@ -61,6 +76,11 @@ struct PartnerLogo: View {
         let image = await RemoteImageStore.shared.load(url)
         guard !Task.isCancelled else { return }
         apply(image, for: name)
+    }
+
+    private func clearRemoteIfLoaded() {
+        guard loadedImage != nil || loadedName != nil else { return }
+        apply(nil, for: nil)
     }
 
     private func apply(_ image: UIImage?, for targetName: String?) {

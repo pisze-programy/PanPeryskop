@@ -97,10 +97,14 @@ struct EuropaEventsListView: View {
             label: tag.label,
             isSelected: effectiveEventTagIds.contains(tag.rawValue),
             badgeCount: listViewModel.tagCounts[tag.rawValue] ?? 0,
-            showsBadgeWhenEmpty: true
+            showsBadgeWhenEmpty: Self.showsEmptyBadge(for: tag.rawValue, selectedTagIds: effectiveEventTagIds)
         ) {
             toggleEventTag(tag.rawValue)
         }
+    }
+
+    nonisolated static func showsEmptyBadge(for tagId: String, selectedTagIds: Set<String>) -> Bool {
+        selectedTagIds.contains(tagId)
     }
 
     private var eventsScrollContent: some View {

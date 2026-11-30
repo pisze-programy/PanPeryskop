@@ -10,57 +10,181 @@ import { requireSession } from '../common';
 import { CANONICAL_TAG_SET, TAG_LABELS } from '../../../seed/core/tags';
 import { tagCatalog } from '../../../core/tagCatalog';
 import { CATEGORY_EVENTS, STATUS_APPROVED, STATUS_PENDING } from '../../../core/models';
+import { addDaysWarsaw, todayWarsaw } from '../../../seed/core/dates';
 import { renderPage } from './shared';
 
 const pageRoutes = new Hono<{ Bindings: Env }>();
 
-const NON_CINEMA = "substr(p.external_id,1,instr(p.external_id,'-')-1) NOT IN ('helios','cinemacity','multikino')";
+const CINEMA_SOURCES = new Set(['helios', 'cinemacity', 'multikino']);
+const ACTIVE_PAST_DAYS = 7;
+
+interface TagPostRow {
+  status: string;
+  tags: string | null;
+  source: string;
+}
+
+interface TagStats {
+  total: number;
+  tagged: number;
+  multi: number;
+  counts: Map<string, number>;
+  nonCinemaCounts: Map<string, number>;
+  sourcesByTag: Map<string, { source: string; n: number }[]>;
+  statusByTag: Map<string, { status: string; n: number }[]>;
+}
+
+interface TagAccumulator {
+  tagged: number;
+  multi: number;
+  counts: Map<string, number>;
+  nonCinemaCounts: Map<string, number>;
+  sourceMap: Map<string, Map<string, number>>;
+  statusMap: Map<string, Map<string, number>>;
+}
+
+function parseJsonSafe(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+function parseTagList(raw: string | null): string[] {
+  if (!raw || raw === '[]') return [];
+  const parsed = parseJsonSafe(raw);
+  if (!Array.isArray(parsed)) return [];
+  return parsed.filter((v): v is string => typeof v === 'string' && v.length > 0);
+}
+
+function bumpCount(map: Map<string, number>, key: string): void {
+  map.set(key, (map.get(key) ?? 0) + 1);
+}
+
+function bumpNested(outer: Map<string, Map<string, number>>, tag: string, key: string): void {
+  let inner = outer.get(tag);
+  if (!inner) {
+    inner = new Map<string, number>();
+    outer.set(tag, inner);
+  }
+  bumpCount(inner, key);
+}
+
+function sortedEntries<K extends string>(
+  source: Map<string, Map<string, number>>,
+  field: K,
+): Map<string, Array<{ [P in K]: string } & { n: number }>> {
+  const out = new Map<string, Array<{ [P in K]: string } & { n: number }>>();
+  for (const [tag, map] of source) {
+    const list = [...map.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .map(([k, n]) => ({ [field]: k, n } as { [P in K]: string } & { n: number }));
+    out.set(tag, list);
+  }
+  return out;
+}
+
+function tallySingleTag(acc: TagAccumulator, tag: string, source: string, status: string, isCinema: boolean): void {
+  bumpCount(acc.counts, tag);
+  if (!isCinema) bumpCount(acc.nonCinemaCounts, tag);
+  bumpNested(acc.sourceMap, tag, source);
+  bumpNested(acc.statusMap, tag, status);
+}
+
+function tallyRowTags(acc: TagAccumulator, row: TagPostRow, tags: string[]): void {
+  const isCinema = CINEMA_SOURCES.has(row.source);
+  for (const tag of tags) {
+    tallySingleTag(acc, tag, row.source, row.status, isCinema);
+  }
+}
+
+function accumulateRow(acc: TagAccumulator, row: TagPostRow): void {
+  const tags = parseTagList(row.tags);
+  if (tags.length === 0) return;
+  acc.tagged += 1;
+  if (tags.length > 1) acc.multi += 1;
+  tallyRowTags(acc, row, tags);
+}
+
+export function summarizeTagRows(rows: TagPostRow[]): TagStats {
+  const acc: TagAccumulator = {
+    tagged: 0,
+    multi: 0,
+    counts: new Map<string, number>(),
+    nonCinemaCounts: new Map<string, number>(),
+    sourceMap: new Map<string, Map<string, number>>(),
+    statusMap: new Map<string, Map<string, number>>(),
+  };
+
+  for (const row of rows) {
+    accumulateRow(acc, row);
+  }
+
+  return {
+    total: rows.length,
+    tagged: acc.tagged,
+    multi: acc.multi,
+    counts: acc.counts,
+    nonCinemaCounts: acc.nonCinemaCounts,
+    sourcesByTag: sortedEntries(acc.sourceMap, 'source'),
+    statusByTag: sortedEntries(acc.statusMap, 'status'),
+  };
+}
+
+function buildKnownTags(
+  catalog: { id: string; label: string }[],
+  counts: Map<string, number>,
+): { id: string; label: string; custom: boolean }[] {
+  const known = catalog.map((t) => ({ id: t.id, label: t.label, custom: !CANONICAL_TAG_SET.has(t.id) }));
+  const seen = new Set(known.map((k) => k.id));
+  const extras = [...counts.keys()]
+    .filter((id) => !seen.has(id))
+    .map((id) => ({ id, label: TAG_LABELS[id] ?? id, custom: true }));
+  return [...known, ...extras];
+}
+
+async function loadEventTagRows(db: D1Database, allHistory: boolean): Promise<TagPostRow[]> {
+  if (allHistory) {
+    const res = await db
+      .prepare(
+        `SELECT status, tags, substr(external_id, 1, instr(external_id, '-') - 1) AS source
+         FROM posts WHERE category = '${CATEGORY_EVENTS}'`,
+      )
+      .all<TagPostRow>();
+    return res.results ?? [];
+  }
+  const cutoff = addDaysWarsaw(todayWarsaw(), -ACTIVE_PAST_DAYS);
+  const res = await db
+    .prepare(
+      `SELECT status, tags, substr(external_id, 1, instr(external_id, '-') - 1) AS source
+       FROM posts WHERE category = '${CATEGORY_EVENTS}' AND event_date >= ?`,
+    )
+    .bind(cutoff)
+    .all<TagPostRow>();
+  return res.results ?? [];
+}
 
 pageRoutes.get('/tags', async (c) => {
   const db = c.env.DB;
   const q = c.req.query();
   const msg = q.msg ? String(q.msg) : null;
-  const catalog = await tagCatalog(db);
-
-  const [total, tagged, locked, customTags, perTag, perTagSource, perTagStatus, nonCinema, multiTag] = await Promise.all([
-    db.prepare(`SELECT COUNT(*) n FROM posts WHERE category='${CATEGORY_EVENTS}'`).first<{ n: number }>(),
-    db.prepare(`SELECT COUNT(*) n FROM posts WHERE category='${CATEGORY_EVENTS}' AND tags IS NOT NULL AND tags <> '[]'`).first<{ n: number }>(),
-    db.prepare(`SELECT COUNT(*) n FROM posts WHERE category='${CATEGORY_EVENTS}' AND tags_locked=1`).first<{ n: number }>(),
+  const allHistory = q.scope === 'all';
+  const [catalog, customTags, eventRows] = await Promise.all([
+    tagCatalog(db),
     db.prepare('SELECT id, label, created_at FROM admin_tags ORDER BY created_at DESC').all<{ id: string; label: string; created_at: number }>(),
-    db.prepare(`SELECT j.value AS tag, COUNT(*) n FROM posts p, json_each(p.tags) j
-                WHERE p.category='${CATEGORY_EVENTS}' AND p.tags IS NOT NULL AND p.tags <> '[]' GROUP BY j.value ORDER BY n DESC`).all<{ tag: string; n: number }>(),
-    db.prepare(`SELECT j.value AS tag, substr(p.external_id,1,instr(p.external_id,'-')-1) AS source, COUNT(*) n
-                FROM posts p, json_each(p.tags) j
-                WHERE p.category='${CATEGORY_EVENTS}' AND p.tags IS NOT NULL AND p.tags <> '[]'
-                GROUP BY tag, source ORDER BY tag, n DESC`).all<{ tag: string; source: string; n: number }>(),
-    db.prepare(`SELECT j.value AS tag, p.status, COUNT(*) n
-                FROM posts p, json_each(p.tags) j
-                WHERE p.category='${CATEGORY_EVENTS}' AND p.tags IS NOT NULL AND p.tags <> '[]'
-                GROUP BY tag, status ORDER BY tag, n DESC`).all<{ tag: string; status: string; n: number }>(),
-    db.prepare(`SELECT j.value AS tag, COUNT(*) n FROM posts p, json_each(p.tags) j
-                WHERE p.category='${CATEGORY_EVENTS}' AND p.tags IS NOT NULL AND p.tags <> '[]' AND ${NON_CINEMA}
-                GROUP BY j.value ORDER BY n DESC`).all<{ tag: string; n: number }>(),
-    db.prepare(`SELECT COUNT(*) n FROM posts WHERE category='${CATEGORY_EVENTS}' AND tags IS NOT NULL AND json_array_length(tags) > 1`).first<{ n: number }>(),
+    loadEventTagRows(db, allHistory),
   ]);
 
-  const nTotal = total?.n ?? 0;
-  const nTagged = tagged?.n ?? 0;
+  const stats = summarizeTagRows(eventRows);
+  const nTotal = stats.total;
+  const nTagged = stats.tagged;
   const nEmpty = nTotal - nTagged;
-  const counts = new Map((perTag.results ?? []).map((r) => [r.tag, r.n]));
-  const sourcesByTag = new Map<string, { source: string; n: number }[]>();
-  for (const r of perTagSource.results ?? []) {
-    const arr = sourcesByTag.get(r.tag) ?? [];
-    arr.push({ source: r.source, n: r.n });
-    sourcesByTag.set(r.tag, arr);
-  }
-  const statusByTag = new Map<string, { status: string; n: number }[]>();
-  for (const r of perTagStatus.results ?? []) {
-    const arr = statusByTag.get(r.tag) ?? [];
-    arr.push({ status: r.status, n: r.n });
-    statusByTag.set(r.tag, arr);
-  }
-  const nonCinemaCounts = new Map((nonCinema.results ?? []).map((r) => [r.tag, r.n]));
-  const nMulti = multiTag?.n ?? 0;
+  const counts = stats.counts;
+  const sourcesByTag = stats.sourcesByTag;
+  const statusByTag = stats.statusByTag;
+  const nonCinemaCounts = stats.nonCinemaCounts;
+  const nMulti = stats.multi;
   const customRows = customTags.results ?? [];
   const pctTagged = nTotal ? Math.round((nTagged / nTotal) * 100) : 0;
 
@@ -114,9 +238,7 @@ pageRoutes.get('/tags', async (c) => {
       </div>`,
   });
 
-  // ---- Tag card grid ----
-  const known = catalog.map((t) => ({ id: t.id, label: t.label, custom: !CANONICAL_TAG_SET.has(t.id) }));
-  for (const id of counts.keys()) if (!known.some((k) => k.id === id)) known.push({ id, label: TAG_LABELS[id] ?? id, custom: true });
+  const known = buildKnownTags(catalog, counts);
   const gridCards = known
     .map((t) => {
       const n = counts.get(t.id) ?? 0;
@@ -157,11 +279,16 @@ pageRoutes.get('/tags', async (c) => {
     : msg === 'dup' ? '<div class="alert alert-warning">Tag już istnieje.</div>'
     : msg === 'invalid' ? '<div class="alert alert-warning">Nieprawidłowa nazwa taga.</div>' : '';
 
+  const scopeLabel = allHistory ? 'cała historia' : `ostatnie ${ACTIVE_PAST_DAYS} dni + nadchodzące`;
+  const scopeToggleHref = allHistory ? '/admin/tags' : '/admin/tags?scope=all';
+  const scopeToggleLabel = allHistory ? 'Tylko aktywne okno' : 'Pokaż całą historię';
+
   const header = pageHeader({
     pretitle: 'Panel · Taksonomia',
     title: 'Tagi',
-    subtitle: `<div class="text-secondary mt-1">${nTotal} eventów · ${nTagged} z tagiem (${pctTagged}%) · ${customRows.length} tagów własnych</div>`,
+    subtitle: `<div class="text-secondary mt-1">${nTotal} eventów · ${nTagged} z tagiem (${pctTagged}%) · ${customRows.length} tagów własnych · zakres: <strong>${scopeLabel}</strong></div>`,
     actions: `<div class="btn-list">
+      <a class="btn btn-outline-secondary" href="${scopeToggleHref}">${icon('clock')} ${scopeToggleLabel}</a>
       <a class="btn btn-outline-secondary" href="/admin/events">${icon('calendar-event')} Moderacja</a>
       <a class="btn btn-primary" href="#ppTagAdd" data-bs-toggle="collapse">${icon('plus')} Dodaj tag</a>
     </div>`,

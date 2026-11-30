@@ -63,13 +63,13 @@ export async function produceSeedWindow(
       `UPDATE seed_units
           SET status = CASE WHEN status='failed' AND strikes + 1 >= ? THEN 'failed' ELSE 'pending' END,
               strikes = CASE WHEN status='failed' THEN strikes + 1 ELSE 0 END,
-              generation=?, claimed_by=NULL, claimed_at=NULL, lease_expires_at=NULL, error=NULL,
-              attempts=0, updated_at=?
+              batch_id=?, generation=?, claimed_by=NULL, claimed_at=NULL, lease_expires_at=NULL, error=NULL,
+              attempts=0, created_at=?, updated_at=?
         WHERE generation < ?
           AND status IN ('done','failed')
           AND day IN (${placeholders})`,
     )
-    .bind(MAX_UNIT_STRIKES, generation, t, generation, ...days)
+    .bind(MAX_UNIT_STRIKES, batchId, generation, t, t, generation, ...days)
     .run();
 
   // Insert new units. UNIQUE(day, provider, slice, kind) keeps re-runs idempotent.
@@ -131,10 +131,10 @@ export async function produceProviderWindow(
     const upd = await env.DB
       .prepare(
         `UPDATE seed_units SET status='pending', batch_id=?, generation=?, attempts=0, rows_written=0,
-             claimed_by=NULL, claimed_at=NULL, lease_expires_at=NULL, error=NULL, updated_at=?
+             claimed_by=NULL, claimed_at=NULL, lease_expires_at=NULL, error=NULL, created_at=?, updated_at=?
            WHERE day=? AND provider=? AND slice=? AND kind=?`,
       )
-      .bind(batchId, generation, t, u.day, u.provider, u.slice, u.kind)
+      .bind(batchId, generation, t, t, u.day, u.provider, u.slice, u.kind)
       .run();
     if (Number(upd?.meta?.changes ?? 0) === 0) {
       await env.DB

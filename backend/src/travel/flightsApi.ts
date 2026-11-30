@@ -10,6 +10,7 @@ import { CONFIG } from '../config/index';
 //   POST {api}/search/timetable with both directions, 7 days each, price+hours.
 //   The API path is versioned and the version lives in the site HTML (24 h cache).
 import { addDaysWarsaw } from '../seed/core/dates';
+import { BatchDeleteResult, deleteInBatchesResult } from '../seed/pipeline/cleanup';
 
 export interface FlightCell {
   date: string;          // YYYY-MM-DD
@@ -104,10 +105,23 @@ export async function writeFlightCache(db: D1Database, key: string, value: unkno
   await writeCache(db, key, value, ttlMs);
 }
 
-/** Drop expired cache rows. The table has an expires_at index but no other job. */
-export async function pruneFlightCache(db: D1Database): Promise<number> {
-  const result = await db.prepare('DELETE FROM flight_cache WHERE expires_at < ?').bind(Date.now()).run();
-  return Number(result.meta?.changes ?? 0);
+export async function pruneFlightCacheResult(
+  db: D1Database,
+  batchSize = 2000,
+  maxBatches = 10,
+): Promise<BatchDeleteResult> {
+  return deleteInBatchesResult(
+    db,
+    'DELETE FROM flight_cache WHERE cache_key IN (SELECT cache_key FROM flight_cache WHERE expires_at < ? LIMIT ?)',
+    [Date.now()],
+    batchSize,
+    maxBatches,
+  );
+}
+
+export async function pruneFlightCache(db: D1Database, batchSize = 2000, maxBatches = 10): Promise<number> {
+  const { deleted } = await pruneFlightCacheResult(db, batchSize, maxBatches);
+  return deleted;
 }
 
 async function cachedJson(db: D1Database, key: string, ttlMs: number, fetchFn: () => Promise<any | null>, failureTtlMs = 0): Promise<any | null> {

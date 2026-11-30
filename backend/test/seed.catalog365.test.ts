@@ -8,6 +8,7 @@ import { Hono } from 'hono';
 import { CONFIG } from '../src/config/index';
 import { COOKIE_NAME, createSession, readSession } from '../src/admin/auth';
 import { dashboardRoutes } from '../src/admin/dashboard';
+import { daySeries } from '../src/admin/queries/shared';
 import {
   clearTagCountsCache,
   decodeStoryCursor,
@@ -25,9 +26,9 @@ import {
   GOING_ATTRIBUTES,
 } from '../src/seed/providers/going';
 import { scanKupEvents } from '../src/seed/providers/kupbilecik';
-import { parseLumaEntry } from '../src/seed/providers/luma';
-import { fetchMpRange, monthsInRange } from '../src/seed/providers/maratonypolskie';
-import { parseMeetupNode } from '../src/seed/providers/meetup';
+import { fetchLumaCity, parseLumaEntry } from '../src/seed/providers/luma';
+import { fetchList, fetchListStrict, fetchMpRange, monthsInRange } from '../src/seed/providers/maratonypolskie';
+import { fetchMeetupCity, parseMeetupNode } from '../src/seed/providers/meetup';
 import { fetchResidentadvisorWindow } from '../src/seed/providers/residentadvisor';
 import { fetchTicketmasterWindow } from '../src/seed/providers/ticketmaster';
 import { writeRawRows } from '../src/seed/pipeline/queue/raw';
@@ -35,16 +36,23 @@ import { VenueSession } from '../src/seed/venues/venueStore';
 import {
   createLocalGoingPlaceStore,
   createLocalMpDetailCache,
+  getLocalMeta,
+  hasDeferredReconcileWork,
   markLocalRawPushed,
   markLocalRawSeen,
   openLocalDb,
   recordCleanCatalogSweep,
 } from '../src/seed/executors/vps/localDb';
+import { lumaSource } from '../src/seed/executors/vps/runners/luma';
+import { meetupSource } from '../src/seed/executors/vps/runners/meetup';
+import { fetchWithRetry, type ScopeCtx } from '../src/seed/executors/vps/runtime';
 import {
+  collectKupCandidatesByDay,
   isMainModule,
   parseMaxPushArg,
   providerHorizonBounds,
   reconcileDayAndPreparePushes,
+  runModeWithHandle,
 } from '../src/seed/executors/vps/seedJob';
 
 function makeCandidate(overrides: Partial<SeedCandidate> = {}): SeedCandidate {
@@ -687,6 +695,447 @@ test('stories range pagination, calendar, tag-counts range, malformed auth cooki
     assert.ok(freshTags.tags.some((t) => t.id === 'standup-live'));
 
     assert.equal(decodeStoryCursor(encodeStoryCursor('2027-01-01', 'id|with|pipe'))?.id, 'id|with|pipe');
+  } finally {
+    clearTagCountsCache();
+    sqlite.close();
+  }
+});
+
+test('maratonypolskie fetchListStrict throws on non-2xx or network error and aborts fetchMpRange', async () => {
+  const prevFetch = globalThis.fetch;
+  const okRowHtml =
+    '<tr><td></td><td>12.04.2027 (pn)</td><td>Warszawa 10 km.</td>' +
+    '<td><a href="?dzial=3&action=5&code=77001&bieganie">Bieg Wiosenny</a></td></tr>';
+
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const body = String(init?.body ?? '');
+    if (body.includes('czasm1=maj')) return new Response('Service Unavailable', { status: 503 });
+    if (body.includes('czasm1=czerwiec')) throw new Error('connect ETIMEDOUT');
+    return new Response(okRowHtml, { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    const april = await fetchListStrict('2027-04-01');
+    assert.equal(april.length, 1);
+    await assert.rejects(() => fetchListStrict('2027-05-01'), /503/);
+    await assert.rejects(() => fetchListStrict('2027-06-01'), /ETIMEDOUT/);
+    assert.deepEqual(await fetchList('2027-05-01'), []);
+
+    const ctx = {
+      env: {} as Env,
+      day: '2027-04-01',
+      dayStart: warsawMidnightMs('2027-04-01'),
+      dayEnd: warsawMidnightMs('2027-04-02'),
+      createdAt: Date.now(),
+      recordBrowserMs: () => {},
+    };
+    await assert.rejects(
+      () => fetchMpRange(ctx, { fromDay: '2027-04-01', toDay: '2027-05-31' }),
+      /503/,
+    );
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+function makeScopeCtx(day: string): ScopeCtx {
+  return {
+    days: [day],
+    windowStart: warsawMidnightMs(day),
+    windowEnd: warsawMidnightMs(addDaysWarsaw(day, 365)),
+    cp: { target: day, completed: false, completedAt: 0, scopes: {}, geo: {} },
+  };
+}
+
+function buildMockLumaResponse(url: string, state: { lumaFailsLeft: number }): Response {
+  const hasCursor = url.includes('pagination_cursor=luma-p2');
+  if (hasCursor && state.lumaFailsLeft > 0) {
+    state.lumaFailsLeft -= 1;
+    return new Response('Bad Gateway', { status: 502 });
+  }
+  const entry = hasCursor
+    ? {
+        start_at: '2027-05-10T18:00:00.000Z',
+        event: {
+          api_id: 'luma-p2-ev',
+          name: 'Luma Page 2',
+          location_type: 'offline',
+          coordinate: { latitude: 52.23, longitude: 21.01 },
+          geo_address_info: { city: 'Warszawa', short_address: 'Hub, Warszawa' },
+          cover_url: 'https://cdn.lu.ma/p2.jpg',
+        },
+      }
+    : {
+        start_at: '2027-04-10T18:00:00.000Z',
+        event: {
+          api_id: 'luma-p1-ev',
+          name: 'Luma Page 1',
+          location_type: 'offline',
+          coordinate: { latitude: 52.23, longitude: 21.01 },
+          geo_address_info: { city: 'Warszawa', short_address: 'Hub, Warszawa' },
+          cover_url: 'https://cdn.lu.ma/p1.jpg',
+        },
+      };
+  return new Response(
+    JSON.stringify({ entries: [entry], has_more: !hasCursor, next_cursor: hasCursor ? null : 'luma-p2' }),
+    { status: 200 },
+  );
+}
+
+function buildMockMeetupResponse(init: RequestInit | undefined, state: { meetupFailsLeft: number }): Response {
+  const body = JSON.parse(String(init?.body ?? '{}')) as { variables?: { after?: string } };
+  const isPage2 = body.variables?.after === 'meetup-p2';
+  if (isPage2 && state.meetupFailsLeft > 0) {
+    state.meetupFailsLeft -= 1;
+    return new Response('Bad Gateway', { status: 502 });
+  }
+  const node = isPage2
+    ? {
+        id: 'mp-2',
+        title: 'Meetup Page 2',
+        dateTime: '2027-05-12T18:00:00+02:00',
+        eventType: 'PHYSICAL',
+        venue: { name: 'Biuro', city: 'Warszawa', lat: 52.23, lon: 21.01 },
+      }
+    : {
+        id: 'mp-1',
+        title: 'Meetup Page 1',
+        dateTime: '2027-04-12T18:00:00+02:00',
+        eventType: 'PHYSICAL',
+        venue: { name: 'Biuro', city: 'Warszawa', lat: 52.23, lon: 21.01 },
+      };
+  return new Response(
+    JSON.stringify({
+      data: {
+        result: {
+          pageInfo: { hasNextPage: !isPage2, endCursor: isPage2 ? null : 'meetup-p2' },
+          edges: [{ node }],
+        },
+      },
+    }),
+    { status: 200 },
+  );
+}
+
+test('luma and meetup rethrow page >= 1 errors in strict/deferGeo mode and recover via fetchWithRetry', async () => {
+  const prevFetch = globalThis.fetch;
+  const mockState = { lumaFailsLeft: 1, meetupFailsLeft: 1 };
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes('luma')) return buildMockLumaResponse(url, mockState);
+    return buildMockMeetupResponse(init, mockState);
+  }) as typeof fetch;
+
+  try {
+    const day = '2026-11-30';
+    const ctx = { day, dayStart: warsawMidnightMs(day), dayEnd: warsawMidnightMs(addDaysWarsaw(day, 365)) };
+
+    mockState.lumaFailsLeft = 1;
+    await assert.rejects(
+      () => fetchLumaCity(ctx, 'warszawa', { ...ctx, deferGeo: true }),
+      /502/,
+    );
+
+    mockState.lumaFailsLeft = 1;
+    const lumaRetried = await fetchWithRetry(lumaSource, 'warszawa', makeScopeCtx(day), { retries: 2, retryDelayMs: 0 });
+    assert.deepEqual(
+      lumaRetried.map((c) => c.externalId),
+      ['luma-luma-p1-ev', 'luma-luma-p2-ev'],
+    );
+
+    mockState.lumaFailsLeft = 5;
+    await assert.rejects(
+      () => fetchWithRetry(lumaSource, 'warszawa', makeScopeCtx(day), { retries: 2, retryDelayMs: 0 }),
+      /502/,
+    );
+
+    mockState.lumaFailsLeft = 1;
+    const lumaLegacy = await fetchLumaCity(ctx, 'warszawa', { ...ctx, deferGeo: false, strictPages: false });
+    assert.deepEqual(lumaLegacy.map((c) => c.externalId), ['luma-luma-p1-ev']);
+
+    mockState.meetupFailsLeft = 1;
+    await assert.rejects(
+      () => fetchMeetupCity(ctx, 'warszawa', { ...ctx, strictPages: true }),
+      /502/,
+    );
+
+    mockState.meetupFailsLeft = 1;
+    const meetupRetried = await fetchWithRetry(meetupSource, 'warszawa', makeScopeCtx(day), { retries: 2, retryDelayMs: 0 });
+    assert.deepEqual(
+      meetupRetried.map((c) => c.externalId),
+      ['meetup-mp-1', 'meetup-mp-2'],
+    );
+
+    mockState.meetupFailsLeft = 5;
+    await assert.rejects(
+      () => fetchWithRetry(meetupSource, 'warszawa', makeScopeCtx(day), { retries: 2, retryDelayMs: 0 }),
+      /502/,
+    );
+
+    mockState.meetupFailsLeft = 1;
+    const meetupLegacy = await fetchMeetupCity(ctx, 'warszawa', { ...ctx, deferGeo: false, strictPages: false });
+    assert.deepEqual(meetupLegacy.map((c) => c.externalId), ['meetup-mp-1']);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('collectKupCandidatesByDay aggregates 1,050 performances across 500-event chunks into 60 unique shows', async () => {
+  const startDay = '2026-11-30';
+  const showsCount = 60;
+  const totalPerformances = 1050;
+  const events: string[] = [];
+
+  for (let i = 0; i < totalPerformances; i++) {
+    const showIdx = i % showsCount;
+    const slotIdx = Math.floor(i / showsCount);
+    const day = addDaysWarsaw(startDay, 10 + (showIdx % 12));
+    const hour = 10 + Math.floor((slotIdx * 30) / 60);
+    const minute = (slotIdx * 30) % 60;
+    const hhmm = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+    events.push(
+      JSON.stringify({
+        Id: 100_000 + i,
+        Name: `Show ${showIdx}`,
+        Date: `${day} ${hhmm}:00`,
+        City: 'Warszawa',
+        Category: { Type: 'teatr', SubCategory: { Type: '' } },
+        Images: { Image: `https://img.kupbilecik.pl/${showIdx}.jpg` },
+        TicketsInfo: { Price: 80 + slotIdx },
+        Object: { Name: `Scena ${showIdx}`, Address: 'ul. Testowa 1', Location: { Lat: '52.23', Long: '21.01' } },
+        Link: `https://www.kupbilecik.pl/imprezy/${100_000 + i}/`,
+      }),
+    );
+  }
+
+  const stream = makeByteStream(`{"events":[${events.join(',')}]}`);
+  const byDay = await collectKupCandidatesByDay(stream, startDay, 365, 500);
+  const all = [...byDay.values()].flat();
+  assert.equal(all.length, showsCount);
+  const firstShow = all.find((c) => c.title === 'Show 0');
+  assert.ok(firstShow);
+  assert.equal(firstShow.times?.length, 18);
+  assert.equal(firstShow.price, 80);
+});
+
+async function stageDistinctTicketmasterDays(
+  handle: ReturnType<typeof openLocalDb>,
+  venueSession: VenueSession,
+  startDay: string,
+  dayCount: number,
+  perDay: number,
+): Promise<void> {
+  for (let dayOffset = 0; dayOffset < dayCount; dayOffset++) {
+    const day = addDaysWarsaw(startDay, dayOffset);
+    const slice = Array.from({ length: perDay }, (_, j) => {
+      const idx = dayOffset * perDay + j;
+      return makeCandidate({
+        source: ProviderId.TICKETMASTER,
+        externalId: `tm-cap-${String(idx).padStart(3, '0')}`,
+        title: `UniqueBand${idx} Tour`,
+        venue: `ArenaHall${idx}`,
+        startMs: warsawMidnightMs(day) + 20 * 3_600_000,
+      });
+    });
+    await writeRawRows(handle.d1, { day, batchId: 'b0', unitId: `u${dayOffset}`, provider: ProviderId.TICKETMASTER, candidates: slice }, 50, venueSession);
+  }
+}
+
+test('hasDeferredReconcileWork and runModeWithHandle drain capped pushes on non-seed days without shifting cadence', async () => {
+  const handle = openLocalDb(':memory:');
+  const stateDir = mkdtempSync(join(tmpdir(), 'pp-deferred-'));
+  const prevFetch = globalThis.fetch;
+  const reportedCadenceDays: Array<string | undefined> = [];
+  let pushedTotal = 0;
+  let rejectedTotal = 0;
+  let workerCalls = 0;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    workerCalls += 1;
+    const url = String(input);
+    if (url.endsWith('/admin/seed/blacklist/active')) {
+      return new Response(JSON.stringify({ rules: [] }), { status: 200 });
+    }
+    if (url.endsWith('/admin/seed/posts/upsert')) {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { posts?: unknown[]; rejects?: unknown[] };
+      const posts = body.posts?.length ?? 0;
+      const rejects = body.rejects?.length ?? 0;
+      pushedTotal += posts;
+      rejectedTotal += rejects;
+      return new Response(JSON.stringify({ ok: true, inserted: posts, updated: 0, rejected: rejects }), { status: 200 });
+    }
+    if (url.endsWith('/admin/seed/report')) {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { markCadenceDay?: string };
+      reportedCadenceDays.push(body.markCadenceDay);
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    return new Response('Not Found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const venueSession = new VenueSession(handle.d1);
+    assert.equal(hasDeferredReconcileWork(handle, '2026-11-30'), false);
+
+    await stageDistinctTicketmasterDays(handle, venueSession, '2026-12-05', 6, 10);
+
+    assert.equal(hasDeferredReconcileWork(handle, '2026-11-30'), true);
+    assert.equal(hasDeferredReconcileWork(handle, '2027-01-01'), false);
+
+    const baseOpts = {
+      env: {},
+      base: 'http://worker.local',
+      token: 'seed-tok',
+      adminSecret: '',
+      stateDir,
+      force: false,
+      providerFilter: null,
+      maxPush: 25,
+    };
+
+    await runModeWithHandle(handle, { ...baseOpts, mode: 'reconcile', today: '2026-11-30' });
+    assert.equal(pushedTotal, 25);
+    assert.equal(getLocalMeta(handle.sqlite, 'last_seed_day'), '2026-11-30');
+    assert.deepEqual(reportedCadenceDays, ['2026-11-30']);
+
+    const callsBeforeProxySkip = workerCalls;
+    await runModeWithHandle(handle, { ...baseOpts, mode: 'proxy', today: '2026-12-01' });
+    await runModeWithHandle(handle, { ...baseOpts, mode: 'direct', today: '2026-12-01' });
+    assert.equal(workerCalls, callsBeforeProxySkip);
+
+    await runModeWithHandle(handle, { ...baseOpts, mode: 'reconcile', today: '2026-12-01' });
+    assert.equal(pushedTotal, 50);
+    assert.equal(getLocalMeta(handle.sqlite, 'last_seed_day'), '2026-11-30');
+    assert.deepEqual(reportedCadenceDays, ['2026-11-30', undefined]);
+
+    await runModeWithHandle(handle, { ...baseOpts, mode: 'reconcile', today: '2026-12-02' });
+    assert.equal(pushedTotal, 60);
+    assert.equal(hasDeferredReconcileWork(handle, '2026-12-02'), false);
+    assert.equal(getLocalMeta(handle.sqlite, 'last_seed_day'), '2026-11-30');
+
+    const callsWhenEmpty = workerCalls;
+    await runModeWithHandle(handle, { ...baseOpts, mode: 'reconcile', today: '2026-12-02' });
+    assert.equal(workerCalls, callsWhenEmpty);
+
+    handle.sqlite
+      .prepare("UPDATE local_raw SET status = 'removed', reason = 'removed upstream (2 consecutive misses)' WHERE external_id = 'tm-cap-000'")
+      .run();
+    assert.equal(hasDeferredReconcileWork(handle, '2026-12-02'), true);
+
+    await runModeWithHandle(handle, { ...baseOpts, mode: 'reconcile', today: '2026-12-02' });
+    assert.equal(rejectedTotal, 1);
+    assert.equal(hasDeferredReconcileWork(handle, '2026-12-02'), false);
+    assert.equal(getLocalMeta(handle.sqlite, 'last_seed_day'), '2026-11-30');
+  } finally {
+    globalThis.fetch = prevFetch;
+    handle.close();
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('daySeries excludes future-dated posts and bounds idx_posts_created scan', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    applyAllMigrations(sqlite);
+    sqlite.prepare("INSERT INTO users (id, device_id, session_token, role, created_at) VALUES ('u1','seed','tok','user',1)").run();
+    const now = Date.now();
+    const ins = sqlite.prepare(
+      `INSERT INTO posts (id, user_id, type, lat, lng, description, status, created_at, category, event_date)
+       VALUES (?, 'u1', 'photo', 52.23, 21.01, 'Event', 'approved', ?, 'events', ?)`,
+    );
+    ins.run('past-1', now - 2 * 86_400_000, addDaysWarsaw(todayWarsaw(), -2));
+    ins.run('past-2', now - 60_000, todayWarsaw());
+    ins.run('future-1', now + 10 * 86_400_000, addDaysWarsaw(todayWarsaw(), 10));
+    ins.run('future-2', now + 300 * 86_400_000, addDaysWarsaw(todayWarsaw(), 300));
+
+    const db = makeSqliteD1(sqlite);
+    const series = await daySeries(db, 'posts', 'created_at', now - 14 * 86_400_000);
+    const total = series.reduce((acc, row) => acc + row.n, 0);
+    assert.equal(total, 2);
+
+    const plan = sqlite
+      .prepare(
+        `EXPLAIN QUERY PLAN
+         SELECT date(created_at/1000,'unixepoch','+1 hours') AS d, COUNT(*) AS n
+         FROM posts WHERE created_at>=? AND created_at<=? GROUP BY d ORDER BY d`,
+      )
+      .all(now - 14 * 86_400_000, now) as Array<{ detail?: string }>;
+    const details = plan.map((r) => r.detail ?? '').join(' | ');
+    assert.ok(details.includes('idx_posts_created'), `expected idx_posts_created in plan: ${details}`);
+    assert.ok(details.includes('created_at>? AND created_at<?'), `expected bounded range scan in plan: ${details}`);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test('GET /stories sets Vary: Authorization and omits Cache-Control whenever Authorization header is present', async () => {
+  clearTagCountsCache();
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    applyAllMigrations(sqlite);
+    sqlite.prepare("INSERT INTO users (id, device_id, session_token, role, created_at) VALUES ('u1','dev-1','valid-tok','user',1)").run();
+    const today = todayWarsaw();
+    const d1 = addDaysWarsaw(today, 5);
+    const d2 = addDaysWarsaw(today, 15);
+    sqlite
+      .prepare(
+        `INSERT INTO posts (id, user_id, type, lat, lng, description, status, created_at, category, event_date, tags, showtimes)
+         VALUES ('ev-a', 'u1', 'photo', 52.23, 21.01, 'Gig: 20:00, Klub', 'approved', ?, 'events', ?, '["muzyka"]', '["20:00"]')`,
+      )
+      .run(Date.now(), d1);
+
+    const env = { DB: makeSqliteD1(sqlite) } as unknown as Env;
+
+    const rangeAnon = await storiesRoutes.request(`/?city=warszawa&from=${d1}&to=${d2}`, {}, env);
+    assert.equal(rangeAnon.status, 200);
+    assert.equal(rangeAnon.headers.get('Vary'), 'Authorization');
+    assert.equal(rangeAnon.headers.get('Cache-Control'), 'public, s-maxage=300');
+
+    const rangeAuthed = await storiesRoutes.request(
+      `/?city=warszawa&from=${d1}&to=${d2}`,
+      { headers: { Authorization: 'Bearer valid-tok' } },
+      env,
+    );
+    assert.equal(rangeAuthed.status, 200);
+    assert.equal(rangeAuthed.headers.get('Vary'), 'Authorization');
+    assert.equal(rangeAuthed.headers.get('Cache-Control'), null);
+
+    const rangeBadToken = await storiesRoutes.request(
+      `/?city=warszawa&from=${d1}&to=${d2}`,
+      { headers: { Authorization: 'Bearer invalid-tok' } },
+      env,
+    );
+    assert.equal(rangeBadToken.status, 200);
+    assert.equal(rangeBadToken.headers.get('Vary'), 'Authorization');
+    assert.equal(rangeBadToken.headers.get('Cache-Control'), null);
+
+    const rangeBasic = await storiesRoutes.request(
+      `/?city=warszawa&from=${d1}&to=${d2}`,
+      { headers: { Authorization: 'Basic abc' } },
+      env,
+    );
+    assert.equal(rangeBasic.status, 200);
+    assert.equal(rangeBasic.headers.get('Vary'), 'Authorization');
+    assert.equal(rangeBasic.headers.get('Cache-Control'), null);
+
+    const dayAnon = await storiesRoutes.request(`/?city=warszawa&day=${d1}`, {}, env);
+    assert.equal(dayAnon.status, 200);
+    assert.equal(dayAnon.headers.get('Vary'), 'Authorization');
+    assert.equal(dayAnon.headers.get('Cache-Control'), 'public, s-maxage=300');
+
+    const dayBadAuth = await storiesRoutes.request(
+      `/?city=warszawa&day=${d1}`,
+      { headers: { Authorization: 'Bearer invalid-tok' } },
+      env,
+    );
+    assert.equal(dayBadAuth.status, 200);
+    assert.equal(dayBadAuth.headers.get('Vary'), 'Authorization');
+    assert.equal(dayBadAuth.headers.get('Cache-Control'), null);
+
+    const liveAnon = await storiesRoutes.request('/?city=warszawa', {}, env);
+    assert.equal(liveAnon.status, 200);
+    assert.equal(liveAnon.headers.get('Vary'), 'Authorization');
+    assert.equal(liveAnon.headers.get('Cache-Control'), null);
   } finally {
     clearTagCountsCache();
     sqlite.close();

@@ -37,6 +37,7 @@ import {
   createLocalMpDetailCache,
   DEFAULT_VPS_STATE_DIR,
   getLocalMeta,
+  hasDeferredReconcileWork,
   loadVpsEnv,
   markLocalRawPushed,
   markLocalRawSeen,
@@ -654,12 +655,33 @@ function appendKupChunkEvent(
   byDay.set(day, parsed);
 }
 
-function parseKupChunkByDay(events: KupEvent[]): Map<string, SeedCandidate[]> {
-  const dayStarts = new Map<string, number>();
-  const byDay = new Map<string, SeedCandidate[]>();
+function appendKupChunk(
+  events: KupEvent[],
+  dayStarts: Map<string, number>,
+  byDay: Map<string, SeedCandidate[]>,
+): void {
   for (const ev of events) appendKupChunkEvent(ev, dayStarts, byDay);
+}
+
+export async function collectKupCandidatesByDay(
+  stream: ReadableStream<Uint8Array>,
+  startDay: string,
+  horizonDays = CONFIG.seed.catalogHorizonDays,
+  chunkSize = KUP_STREAM_CHUNK,
+): Promise<Map<string, SeedCandidate[]>> {
+  const dayStarts = new Map<string, number>();
+  const rawByDay = new Map<string, SeedCandidate[]>();
+  await scanKupEvents(stream, horizonDays, {
+    startDay,
+    chunkSize,
+    onChunk: (chunkEvents) => {
+      appendKupChunk(chunkEvents, dayStarts, rawByDay);
+    },
+  });
   const aggregated = new Map<string, SeedCandidate[]>();
-  for (const [day, list] of byDay) aggregated.set(day, aggregateDayCandidates(list));
+  for (const [day, list] of rawByDay) {
+    aggregated.set(day, aggregateDayCandidates(list));
+  }
   return aggregated;
 }
 
@@ -673,19 +695,8 @@ async function runDirectKupbilecik(
 ): Promise<{ written: number; seenCount: number }> {
   const token = env.KUPBILECIK_API_TOKEN;
   if (!token) throw new Error('KUPBILECIK_API_TOKEN missing');
-  let written = 0;
-  let seenCount = 0;
-  await scanKupEvents(await fetchKupCatalog(token), CONFIG.seed.catalogHorizonDays, {
-    startDay: bounds.fromDay,
-    chunkSize: KUP_STREAM_CHUNK,
-    onChunk: async (chunkEvents) => {
-      const byDay = parseKupChunkByDay(chunkEvents);
-      const res = await stageBucketedByDay(handle, venueSession, batchId, sweepId, ProviderId.KUPBILECIK, byDay, bounds);
-      written += res.written;
-      seenCount += res.seenCount;
-    },
-  });
-  return { written, seenCount };
+  const byDay = await collectKupCandidatesByDay(await fetchKupCatalog(token), bounds.fromDay);
+  return stageBucketedByDay(handle, venueSession, batchId, sweepId, ProviderId.KUPBILECIK, byDay, bounds);
 }
 
 async function runDirectEventim(
@@ -1176,7 +1187,7 @@ async function postSeedReport(
   token: string,
   state: SeedRunState,
   failures: FailureInput[],
-  markCadenceDay: string,
+  markCadenceDay?: string,
 ): Promise<void> {
   const status = state.errors.length > 0 ? 'failed' : 'done';
   const reason = state.errors.length > 0 ? state.errors.slice(0, 5).join('; ').slice(0, 500) : undefined;
@@ -1288,6 +1299,7 @@ async function runReconcileMode(
   today: string,
   maxPush: number,
   state: SeedRunState,
+  markCadenceDay?: string,
 ): Promise<void> {
   configureNominatimPace(NOMINATIM_VPS_PACE_MS);
   const blacklistRules = await fetchActiveBlacklist(base, token);
@@ -1315,8 +1327,8 @@ async function runReconcileMode(
   const rejected = await pushRejectsInBatches(handle, base, token, allRejects, allDisplacedIds);
   const deferred = countDeferredWinners(handle, today);
   const failures = await loadBatchFailures(handle, state.batchId);
-  await postSeedReport(base, token, state, failures, today);
-  setLocalMeta(handle.sqlite, 'last_seed_day', today);
+  await postSeedReport(base, token, state, failures, markCadenceDay);
+  if (markCadenceDay) setLocalMeta(handle.sqlite, 'last_seed_day', markCadenceDay);
   log(
     `reconcile done: inserted=${pushTotals.inserted} updated=${pushTotals.updated} unchanged=${unchanged} rejected=${rejected} deferred=${deferred} failures=${failures.length}`,
   );
@@ -1341,30 +1353,59 @@ export function isMainModule(metaUrl: string, argv1 = process.argv[1]): boolean 
   return safeRealpath(argv1) === safeRealpath(fileURLToPath(metaUrl));
 }
 
-async function runModeWithHandle(
-  handle: LocalDbHandle,
-  opts: {
-    mode: SeedMode;
-    env: Record<string, string>;
-    base: string;
-    token: string;
-    adminSecret: string;
-    stateDir: string;
-    force: boolean;
-    today: string;
-    providerFilter: string | null;
-    maxPush: number;
-  },
-): Promise<void> {
-  if (!opts.force && !(await isSeedDayDue(handle, opts.base, opts.adminSecret, opts.today))) {
+export interface RunModeOptions {
+  mode: SeedMode;
+  env: Record<string, string>;
+  base: string;
+  token: string;
+  adminSecret: string;
+  stateDir: string;
+  force: boolean;
+  today: string;
+  providerFilter: string | null;
+  maxPush: number;
+}
+
+interface CadenceDecision {
+  run: boolean;
+  deferredOnly: boolean;
+  markCadenceDay?: string;
+}
+
+async function resolveCadenceDecision(handle: LocalDbHandle, opts: RunModeOptions): Promise<CadenceDecision> {
+  if (opts.force) return { run: true, deferredOnly: false, markCadenceDay: opts.today };
+  const isDue = await isSeedDayDue(handle, opts.base, opts.adminSecret, opts.today);
+  if (isDue) return { run: true, deferredOnly: false, markCadenceDay: opts.today };
+  if (opts.mode === 'reconcile' && hasDeferredReconcileWork(handle, opts.today)) {
+    return { run: true, deferredOnly: true, markCadenceDay: undefined };
+  }
+  return { run: false, deferredOnly: false, markCadenceDay: undefined };
+}
+
+export async function runModeWithHandle(handle: LocalDbHandle, opts: RunModeOptions): Promise<void> {
+  const cadence = await resolveCadenceDecision(handle, opts);
+  if (!cadence.run) {
     log(`not a seed day (${opts.today}) — skip --mode=${opts.mode}`);
     return;
+  }
+  if (cadence.deferredOnly) {
+    log(`non-seed day (${opts.today}) — draining deferred reconcile work`);
   }
   const state = loadRunState(handle, opts.today, opts.force);
   if (opts.mode === 'proxy') await runProxyMode(handle, opts.stateDir, opts.today, opts.providerFilter, state);
   if (opts.mode === 'direct') await runDirectMode(handle, opts.env, opts.stateDir, opts.today, opts.providerFilter, state);
   if (opts.mode === 'reconcile') {
-    await runReconcileMode(handle, opts.env, opts.stateDir, opts.base, opts.token, opts.today, opts.maxPush, state);
+    await runReconcileMode(
+      handle,
+      opts.env,
+      opts.stateDir,
+      opts.base,
+      opts.token,
+      opts.today,
+      opts.maxPush,
+      state,
+      cadence.markCadenceDay,
+    );
   }
   saveRunState(handle, state);
 }

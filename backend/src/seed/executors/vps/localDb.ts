@@ -455,6 +455,28 @@ export function markLocalRawPushed(
   });
 }
 
+function unwrapSqlite(target: Pick<LocalDbHandle, 'sqlite'> | DatabaseSync): DatabaseSync {
+  return 'sqlite' in target ? target.sqlite : target;
+}
+
+export function hasDeferredReconcileWork(
+  target: Pick<LocalDbHandle, 'sqlite'> | DatabaseSync,
+  today: string,
+): boolean {
+  const row = unwrapSqlite(target)
+    .prepare(
+      `SELECT 1 AS ok FROM local_raw
+        WHERE day >= ?
+          AND (
+            status IN ('raw', 'winner')
+            OR (status IN ('duplicate', 'removed') AND pushed_hash IS NOT NULL)
+          )
+        LIMIT 1`,
+    )
+    .get(today) as { ok?: number } | undefined;
+  return row?.ok === 1;
+}
+
 export function clearLocalRawPushed(sqlite: DatabaseSync, ids: string[], nowMs = Date.now()): void {
   if (ids.length === 0) return;
   const ps = sqlite.prepare('UPDATE local_raw SET pushed_hash = NULL, updated_at = ? WHERE id = ?');

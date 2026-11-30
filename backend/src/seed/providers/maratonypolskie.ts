@@ -167,9 +167,9 @@ export function fetchDetail(code: string, cookie: string | undefined): Promise<M
     .catch(() => EMPTY_DETAIL);
 }
 
-export function fetchList(day: string): Promise<MpEvent[]> {
+function buildListBody(day: string): string {
   const [y, m] = day.split('-').map(Number);
-  const body = new URLSearchParams({
+  return new URLSearchParams({
     dzienp1: '1',
     dzienk1: '31',
     czasm1: MP_MONTHS[m - 1],
@@ -183,15 +183,22 @@ export function fetchList(day: string): Promise<MpEvent[]> {
     dzial: '3',
     action: '1',
   }).toString();
-  return fetch(CONFIG.providers.maratonypolskie.list, {
+}
+
+export async function fetchListStrict(day: string): Promise<MpEvent[]> {
+  const res = await fetch(CONFIG.providers.maratonypolskie.list, {
     method: 'POST',
     headers: { ...UA_HEADERS, 'Content-Type': 'application/x-www-form-urlencoded' },
-    body,
+    body: buildListBody(day),
     signal: AbortSignal.timeout(MP_TIMEOUT_MS),
-  })
-    .then((res) => (res.ok ? res.arrayBuffer() : null))
-    .then((buf) => (buf ? parseList(latin2Decode(new Uint8Array(buf))) : []))
-    .catch(() => []);
+  });
+  if (!res.ok) throw new Error(`maratonypolskie list ${day} -> ${res.status}`);
+  const buf = await res.arrayBuffer();
+  return parseList(latin2Decode(new Uint8Array(buf)));
+}
+
+export function fetchList(day: string): Promise<MpEvent[]> {
+  return fetchListStrict(day).catch(() => []);
 }
 
 export interface MpCachedDetail {
@@ -322,7 +329,7 @@ async function processRangeMpEvent(
 }
 
 export async function fetchMpRange(ctx: SeedContext, opts: MpRangeOptions): Promise<SeedCandidate[]> {
-  const fetchMonth = opts.fetchMonth ?? fetchList;
+  const fetchMonth = opts.fetchMonth ?? fetchListStrict;
   const byCode = new Map<string, MpEvent>();
   for (const monthDay of monthsInRange(opts.fromDay, opts.toDay)) {
     collectMonthEvents(byCode, await fetchMonth(monthDay));

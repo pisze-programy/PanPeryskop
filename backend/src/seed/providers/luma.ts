@@ -88,6 +88,8 @@ export interface LumaFetchOptions {
   geoStore?: GeoStore;
   // Defer Nominatim lookup to direct reconcile so proxy mode never spends quota on geo.
   deferGeo?: boolean;
+  // Propagate page >= 1 errors so catalog sweeps never treat partial city fetches as clean.
+  strictPages?: boolean;
 }
 
 async function resolveLumaEntryCoords(
@@ -159,9 +161,63 @@ async function fetchPage(url: string): Promise<LumaPage> {
   return (await res.json()) as LumaPage;
 }
 
-// Fetch one city (a queue/local fetch scope). Warsaw uses its place id; the rest
-// use a bbox around the city center (±LUMA_BBOX_RADIUS degrees). Returns ALL
-// upcoming offline events — the caller filters by the seed day window.
+function handleLumaPageError(err: unknown, cityId: string, page: number, strict: boolean): null {
+  if (page === 0 || strict) throw err;
+  console.error(`luma city=${cityId} page=${page} failed: ${(err as Error).message}`);
+  return null;
+}
+
+async function loadLumaPage(url: string, cityId: string, page: number, strict: boolean): Promise<LumaPage | null> {
+  try {
+    return await fetchPage(url);
+  } catch (e) {
+    return handleLumaPageError(e, cityId, page, strict);
+  }
+}
+
+async function pushParsedLumaEntry(
+  entry: LumaEntry,
+  cityName: string,
+  fallback: { lat: number; lng: number },
+  opts: LumaFetchOptions,
+  out: SeedCandidate[],
+): Promise<void> {
+  const cand = await parseLumaEntry(entry, cityName, fallback, opts);
+  if (cand) out.push(cand);
+}
+
+async function appendLumaEntries(
+  entries: LumaEntry[],
+  cityName: string,
+  fallback: { lat: number; lng: number },
+  opts: LumaFetchOptions,
+  out: SeedCandidate[],
+): Promise<void> {
+  for (const entry of entries) {
+    await pushParsedLumaEntry(entry, cityName, fallback, opts, out);
+  }
+}
+
+async function fetchLumaPageStep(
+  base: string,
+  cityId: string,
+  cityName: string,
+  fallback: { lat: number; lng: number },
+  opts: LumaFetchOptions,
+  page: number,
+  cursor: string | null,
+  out: SeedCandidate[],
+): Promise<{ nextCursor: string | null; done: boolean }> {
+  const cursorParam = cursor ? `&pagination_cursor=${encodeURIComponent(cursor)}` : '';
+  const url = `${CONFIG.providers.luma.api}/get-paginated-events?${base}&pagination_limit=${CONFIG.providers.luma.limit}${cursorParam}`;
+  const strict = Boolean(opts.deferGeo || opts.strictPages);
+  const data = await loadLumaPage(url, cityId, page, strict);
+  if (!data) return { nextCursor: null, done: true };
+  await appendLumaEntries(data.entries || [], cityName, fallback, opts, out);
+  const nextCursor = data.has_more && data.next_cursor ? data.next_cursor : null;
+  return { nextCursor, done: nextCursor === null };
+}
+
 export async function fetchLumaCity(ctx: SeedFetchCtx, cityId: string, opts?: LumaFetchOptions): Promise<SeedCandidate[]> {
   const city = cityById(cityId);
   if (!city) return [];
@@ -172,24 +228,11 @@ export async function fetchLumaCity(ctx: SeedFetchCtx, cityId: string, opts?: Lu
 
   const out: SeedCandidate[] = [];
   let cursor: string | null = null;
-  for (let page = 0; page < 10; page++) {
-    const url = `${CONFIG.providers.luma.api}/get-paginated-events?${base}&pagination_limit=${CONFIG.providers.luma.limit}${cursor ? `&pagination_cursor=${encodeURIComponent(cursor)}` : ''}`;
-    let data: LumaPage;
-    try { data = await fetchPage(url); }
-    catch (e) {
-      // A failed FIRST page means the whole city failed — propagate so the scope
-      // is retried instead of being marked done with empty results. Only later
-      // pages degrade gracefully (partial data is kept).
-      if (page === 0) throw e;
-      console.error(`luma city=${cityId} page=${page} failed: ${(e as Error).message}`);
-      break;
-    }
-    for (const e of data.entries || []) {
-      const c = await parseLumaEntry(e, city.name, { lat: city.lat, lng: city.lng }, o);
-      if (c) out.push(c);
-    }
-    if (!data.has_more || !data.next_cursor) break;
-    cursor = data.next_cursor;
+  let done = false;
+  for (let page = 0; page < 10 && !done; page++) {
+    const step = await fetchLumaPageStep(base, cityId, city.name, { lat: city.lat, lng: city.lng }, o, page, cursor, out);
+    cursor = step.nextCursor;
+    done = step.done;
   }
   return out;
 }

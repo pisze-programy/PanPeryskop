@@ -829,6 +829,16 @@ async function fetchRangeStoriesPage(
   });
 }
 
+function applyStoriesCacheHeaders(
+  c: { req: { header: (n: string) => string | undefined }; header: (k: string, v: string) => void },
+  cacheable: boolean,
+): void {
+  c.header('Vary', 'Authorization');
+  if (cacheable && !c.req.header('Authorization')) {
+    c.header('Cache-Control', 'public, s-maxage=300');
+  }
+}
+
 async function handleRangeStoriesRequest(
   c: { env: Env; req: { url: string; query: () => Query; header: (n: string) => string | undefined }; header: (k: string, v: string) => void; json: (body: unknown, status?: 200 | 400 | 404) => Response },
   q: Query,
@@ -842,7 +852,7 @@ async function handleRangeStoriesRequest(
   const cursor = q.cursor ? decodeStoryCursor(q.cursor) : null;
   if (q.cursor && !cursor) return c.json({ error: 'Invalid cursor' }, 400);
 
-  if (!userId) c.header('Cache-Control', 'public, s-maxage=300');
+  applyStoriesCacheHeaders(c, true);
   const tagFilter = await resolveTagFilter(c.env.DB, q);
   if (tagFilter.empty) return c.json({ stories: [], next_cursor: null, has_more: false });
 
@@ -872,7 +882,7 @@ storiesRoutes.get('/', async (c) => {
   const day = q.day ? String(q.day) : null;
   if (day && !ISO_DAY_RE.test(day)) return c.json({ error: 'Invalid day' }, 400);
 
-  if (!userId && day !== null) c.header('Cache-Control', 'public, s-maxage=300');
+  applyStoriesCacheHeaders(c, day !== null);
   const tagFilter = await resolveTagFilter(db, q);
   if (tagFilter.empty) return c.json({ stories: [] });
 

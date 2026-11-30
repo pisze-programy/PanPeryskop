@@ -57,6 +57,8 @@ export interface MeetupFetchOptions {
   geoStore?: GeoStore;
   // Defer Nominatim lookup to direct reconcile so proxy mode never spends quota on geo.
   deferGeo?: boolean;
+  // Propagate page >= 1 errors so catalog sweeps never treat partial city fetches as clean.
+  strictPages?: boolean;
 }
 
 // "0,0" is Meetup's "no coordinates" sentinel.
@@ -147,35 +149,87 @@ async function fetchPage(opts: MeetupFetchOptions, lat: number, lon: number, aft
   };
 }
 
-// Fetch one city (a queue/local fetch scope). radius 40 km, PHYSICAL only,
-// events starting today+. Returns all upcoming candidates — the caller filters
-// by the seed day window. Pagination via the `after` cursor (page size 200).
+interface MeetupPageResult {
+  nodes: MeetupNode[];
+  nextAfter: string | null;
+}
+
+function handleMeetupPageError(err: unknown, cityId: string, page: number, strict: boolean): null {
+  if (page === 0 || strict) throw err;
+  console.error(`meetup city=${cityId} page=${page} failed: ${(err as Error).message}`);
+  return null;
+}
+
+async function loadMeetupPage(
+  opts: MeetupFetchOptions,
+  cityId: string,
+  lat: number,
+  lng: number,
+  after: string | null,
+  page: number,
+  strict: boolean,
+): Promise<MeetupPageResult | null> {
+  try {
+    const r = await fetchPage(opts, lat, lng, after ?? undefined);
+    return {
+      nodes: r.nodes,
+      nextAfter: !r.hasNextPage || !r.endCursor ? null : r.endCursor,
+    };
+  } catch (e) {
+    return handleMeetupPageError(e, cityId, page, strict);
+  }
+}
+
+async function pushParsedMeetupNode(
+  node: MeetupNode,
+  cityName: string,
+  fallback: { lat: number; lng: number },
+  opts: MeetupFetchOptions,
+  out: SeedCandidate[],
+): Promise<void> {
+  const cand = await parseMeetupNode(node, cityName, fallback, opts);
+  if (cand) out.push(cand);
+}
+
+async function appendMeetupNodes(
+  nodes: MeetupNode[],
+  cityName: string,
+  fallback: { lat: number; lng: number },
+  opts: MeetupFetchOptions,
+  out: SeedCandidate[],
+): Promise<void> {
+  for (const node of nodes) {
+    await pushParsedMeetupNode(node, cityName, fallback, opts, out);
+  }
+}
+
+async function fetchMeetupPageStep(
+  cityId: string,
+  cityName: string,
+  fallback: { lat: number; lng: number },
+  opts: MeetupFetchOptions,
+  page: number,
+  after: string | null,
+  out: SeedCandidate[],
+): Promise<{ nextAfter: string | null; done: boolean }> {
+  const strict = Boolean(opts.deferGeo || opts.strictPages);
+  const data = await loadMeetupPage(opts, cityId, fallback.lat, fallback.lng, after, page, strict);
+  if (!data) return { nextAfter: null, done: true };
+  await appendMeetupNodes(data.nodes, cityName, fallback, opts, out);
+  return { nextAfter: data.nextAfter, done: data.nextAfter === null };
+}
+
 export async function fetchMeetupCity(ctx: SeedFetchCtx, cityId: string, opts?: MeetupFetchOptions): Promise<SeedCandidate[]> {
   const city = cityById(cityId);
   if (!city) return [];
   const o: MeetupFetchOptions = opts ?? { day: ctx.day, dayStart: ctx.dayStart, dayEnd: ctx.dayEnd };
   const out: SeedCandidate[] = [];
   let after: string | null = null;
-  for (let page = 0; page < 10; page++) {
-    let nodes: MeetupNode[];
-    let nextAfter: string | null;
-    try {
-      const r = await fetchPage(o, city.lat, city.lng, after ?? undefined);
-      nodes = r.nodes;
-      nextAfter = (!r.hasNextPage || !r.endCursor) ? null : r.endCursor;
-    } catch (e) {
-      // A failed FIRST page means the whole city failed — propagate so the scope
-      // is retried instead of being marked done with empty results.
-      if (page === 0) throw e;
-      console.error(`meetup city=${cityId} page=${page} failed: ${(e as Error).message}`);
-      break;
-    }
-    for (const n of nodes) {
-      const c = await parseMeetupNode(n, city.name, { lat: city.lat, lng: city.lng }, o);
-      if (c) out.push(c);
-    }
-    if (!nextAfter) break;
-    after = nextAfter;
+  let done = false;
+  for (let page = 0; page < 10 && !done; page++) {
+    const step = await fetchMeetupPageStep(cityId, city.name, { lat: city.lat, lng: city.lng }, o, page, after, out);
+    after = step.nextAfter;
+    done = step.done;
   }
   return out;
 }

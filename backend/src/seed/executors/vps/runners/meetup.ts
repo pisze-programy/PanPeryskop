@@ -16,6 +16,7 @@ export const meetupSource: ScopeSource = {
       dayStart: ctx.windowStart,
       dayEnd: ctx.windowEnd,
       deferGeo: true,
+      strictPages: true,
     };
     return fetchMeetupCity(
       { day: fetchOpts.day, dayStart: fetchOpts.dayStart, dayEnd: fetchOpts.dayEnd },

@@ -16,6 +16,7 @@ export const lumaSource: ScopeSource = {
       dayStart: ctx.windowStart,
       dayEnd: ctx.windowEnd,
       deferGeo: true,
+      strictPages: true,
     };
     return fetchLumaCity(
       { day: fetchOpts.day, dayStart: fetchOpts.dayStart, dayEnd: fetchOpts.dayEnd },

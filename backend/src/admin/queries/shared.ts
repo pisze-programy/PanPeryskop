@@ -16,14 +16,15 @@ export async function daySeries(
   table: string,
   col: string,
   sinceMs: number,
-  extraWhere = ''
+  extraWhere = '',
+  untilMs = Date.now(),
 ): Promise<{ d: string; n: number }[]> {
   const { results } = await db
     .prepare(
       `SELECT date(${col}/1000,'unixepoch','${warsawBucketHours()}') AS d, COUNT(*) AS n
-       FROM ${table} WHERE ${col}>=?${extraWhere} GROUP BY d ORDER BY d`
+       FROM ${table} WHERE ${col}>=? AND ${col}<=?${extraWhere} GROUP BY d ORDER BY d`,
     )
-    .bind(sinceMs)
+    .bind(sinceMs, untilMs)
     .all<{ d: string; n: number }>();
   return results;
 }

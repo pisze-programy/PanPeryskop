@@ -189,7 +189,7 @@ export function parseEventimRowsInRange(
 /** Candidates for one target day from the warmed R2 feed. The feed body is
  *  validated (parseFeedJson) — a missing/corrupt copy throws, never seeds garbage. */
 export async function fetchEventimDay(ctx: SeedContext): Promise<SeedCandidate[]> {
-  const obj = await ctx.env.MEDIA.get(FEED_KEY);
+  const obj = ctx.env.MEDIA ? await ctx.env.MEDIA.get(FEED_KEY).catch(() => null) : null;
   if (!obj) throw new Error('eventim feed missing — run the awin warm (POST /admin/seed/awin/feed)');
   const rows = parseFeedJson(await obj.text(), 'awin-eventim', (v): v is AwinRow[] => Array.isArray(v));
   const out: SeedCandidate[] = [];

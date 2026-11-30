@@ -13,6 +13,7 @@ import { getOrCreateSeedUser } from '../seed/pipeline/queue/state';
 import { ORIGIN_PAGES, type OriginPage } from '../travel/webpage';
 import { pageKey, putOriginJson, TEMPLATE_VERSION } from '../travel/content';
 import { prepareSavePostStmt } from './posts';
+import { extractBearerToken, hasBearerSecret, tokenMatches } from '../core/bearerAuth';
 
 export const vpsAdminRoutes = new Hono<{ Bindings: Env }>();
 
@@ -117,34 +118,13 @@ interface ExistingPostRow {
   thumb_key: string | null;
 }
 
-function bearerToken(c: AuthContext): string | undefined {
-  const raw = c.req.header('Authorization');
-  if (!raw || !raw.startsWith('Bearer ')) return undefined;
-  return raw.slice(7);
-}
-
-async function tokenMatches(a: string | undefined, b: string | undefined): Promise<boolean> {
-  if (!a || !b) return false;
-  const enc = new TextEncoder();
-  const [da, db] = await Promise.all([
-    crypto.subtle.digest('SHA-256', enc.encode(a)),
-    crypto.subtle.digest('SHA-256', enc.encode(b)),
-  ]);
-  const ba = new Uint8Array(da);
-  const bb = new Uint8Array(db);
-  let diff = 0;
-  for (let i = 0; i < ba.length; i++) {
-    diff |= ba[i] ^ bb[i];
-  }
-  return diff === 0;
-}
-
 async function hasAdminAuth(c: AuthContext): Promise<boolean> {
-  return tokenMatches(bearerToken(c), c.env.ADMIN_SECRET);
+  return hasBearerSecret(c.req.header('Authorization'), c.env.ADMIN_SECRET);
 }
 
 async function hasSeedAuth(c: AuthContext): Promise<boolean> {
-  const token = bearerToken(c);
+  const token = extractBearerToken(c.req.header('Authorization'));
+  if (!token) return false;
   if (await tokenMatches(token, c.env.SEED_VPS_TOKEN)) return true;
   return tokenMatches(token, c.env.ADMIN_SECRET);
 }
@@ -195,6 +175,36 @@ function normalizePageRow(row: ContentPageRow | null): ContentPageRow | null {
   };
 }
 
+async function probeMediaBucket(media: R2Bucket): Promise<void> {
+  if (typeof media.head === 'function') {
+    await media.head('plan/_probe');
+    return;
+  }
+  await media.get('plan/_probe');
+}
+
+async function isR2Available(media: R2Bucket | undefined): Promise<boolean> {
+  if (!media) return false;
+  try {
+    await probeMediaBucket(media);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function emptyContentState(r2Available: boolean): Record<string, unknown> {
+  return {
+    originId: null,
+    r2Available,
+    state: null,
+    hashes: {},
+    indexHash: null,
+    destinations: [],
+    templateVersion: TEMPLATE_VERSION,
+  };
+}
+
 async function readSpecificOriginState(db: D1Database, originId: string): Promise<Record<string, unknown>> {
   const [stateRow, meta] = await Promise.all([
     db
@@ -205,6 +215,7 @@ async function readSpecificOriginState(db: D1Database, originId: string): Promis
   ]);
   return {
     originId,
+    r2Available: true,
     state: normalizePageRow(stateRow),
     hashes: meta.hashes,
     indexHash: meta.indexHash,
@@ -219,20 +230,12 @@ async function readNextStaleOriginState(db: D1Database): Promise<Record<string, 
     .all<ContentPageRow>();
   const rows = (results ?? []).map((r) => normalizePageRow(r)!);
   const next = pickNextStaleOrigin(rows, Date.now());
-  if (!next) {
-    return {
-      originId: null,
-      state: null,
-      hashes: {},
-      indexHash: null,
-      destinations: [],
-      templateVersion: TEMPLATE_VERSION,
-    };
-  }
+  if (!next) return emptyContentState(true);
   const state = rows.find((r) => r.origin_id === next.id) ?? null;
   const meta = await loadOriginDocMetadata(db, next.id);
   return {
     originId: next.id,
+    r2Available: true,
     state,
     hashes: meta.hashes,
     indexHash: meta.indexHash,
@@ -244,8 +247,9 @@ async function readNextStaleOriginState(db: D1Database): Promise<Record<string, 
 vpsAdminRoutes.get('/content/state', async (c) => {
   if (!(await hasAdminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const rawOrigin = c.req.query('origin')?.trim() ?? '';
+  if (rawOrigin !== '' && !ORIGIN_ID_RE.test(rawOrigin)) return c.json({ error: 'Invalid origin' }, 400);
+  if (!(await isR2Available(c.env.MEDIA))) return c.json(emptyContentState(false));
   if (rawOrigin === '') return c.json(await readNextStaleOriginState(c.env.DB));
-  if (!ORIGIN_ID_RE.test(rawOrigin)) return c.json({ error: 'Invalid origin' }, 400);
   return c.json(await readSpecificOriginState(c.env.DB, rawOrigin));
 });
 
@@ -303,6 +307,38 @@ function prepareContentDocStmt(db: D1Database, page: UploadPageInput, nowMs: num
     .bind(page.slug, page.originId, page.kind, page.bytes, page.hash, nowMs);
 }
 
+async function uploadPagesToR2(
+  media: R2Bucket | undefined,
+  pages: UploadPageInput[],
+  nowMs: number,
+): Promise<boolean> {
+  if (!media) return false;
+  try {
+    await Promise.all(
+      pages.map((page) =>
+        media.put(pageKey(page.slug), page.html, {
+          httpMetadata: { contentType: 'text/html; charset=utf-8' },
+          customMetadata: { v: String(nowMs), h: page.hash, tv: String(TEMPLATE_VERSION) },
+        }),
+      ),
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function writeOriginJsonSafe(env: Env, originId: string, json: string | null): Promise<boolean> {
+  if (!env.MEDIA) return false;
+  if (!json) return isR2Available(env.MEDIA);
+  try {
+    await putOriginJson(env, originId, json);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 vpsAdminRoutes.post('/content/upload', async (c) => {
   if (!(await hasAdminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const body = await c.req.json<{ pages?: unknown }>().catch(() => null);
@@ -315,14 +351,8 @@ vpsAdminRoutes.post('/content/upload', async (c) => {
   if (!pages) return c.json({ error: 'Invalid page item' }, 400);
 
   const nowMs = Date.now();
-  await Promise.all(
-    pages.map((page) =>
-      c.env.MEDIA.put(pageKey(page.slug), page.html, {
-        httpMetadata: { contentType: 'text/html; charset=utf-8' },
-        customMetadata: { v: String(nowMs), h: page.hash, tv: String(TEMPLATE_VERSION) },
-      }),
-    ),
-  );
+  const uploaded = await uploadPagesToR2(c.env.MEDIA, pages, nowMs);
+  if (!uploaded) return c.json({ error: 'Media storage unavailable' }, 503);
   await c.env.DB.batch(pages.map((page) => prepareContentDocStmt(c.env.DB, page, nowMs)));
   return c.json({ ok: true, uploaded: pages.length });
 });
@@ -342,7 +372,8 @@ vpsAdminRoutes.post('/content/finish', async (c) => {
     ? Math.max(0, Math.floor(body.templateVersion))
     : TEMPLATE_VERSION;
   const json = typeof body.json === 'string' && body.json.length > 0 ? body.json : null;
-  if (json) await putOriginJson(c.env, body.originId, json);
+  const stored = await writeOriginJsonSafe(c.env, body.originId, json);
+  if (!stored) return c.json({ error: 'Media storage unavailable' }, 503);
 
   const nowMs = Date.now();
   await c.env.DB

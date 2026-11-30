@@ -110,15 +110,15 @@ function collectMediaKeys(posts: PostMediaRow[], avatarKey: string | null): stri
   return avatarKey ? [...postKeys, avatarKey] : postKeys;
 }
 
-async function deleteMediaKeys(media: R2Bucket, keys: string[]): Promise<void> {
-  if (keys.length === 0) return;
+async function deleteMediaKeys(media: R2Bucket | undefined, keys: string[]): Promise<void> {
+  if (!media || keys.length === 0) return;
   for (let i = 0; i < keys.length; i += R2_DELETE_CHUNK) {
     await media.delete(keys.slice(i, i + R2_DELETE_CHUNK)).catch(() => {});
   }
 }
 
 export async function deleteUserAccount(
-  env: { DB: D1Database; MEDIA: R2Bucket },
+  env: { DB: D1Database; MEDIA?: R2Bucket },
   user: User,
 ): Promise<void> {
   const { results: posts } = await env.DB
@@ -129,6 +129,16 @@ export async function deleteUserAccount(
   await deleteUserRows(env.DB, user.id, user.device_id);
   const keys = collectMediaKeys(posts ?? [], user.avatar_key ?? null);
   await deleteMediaKeys(env.MEDIA, keys);
+}
+
+async function storeAvatarMedia(media: R2Bucket | undefined, key: string, data: Uint8Array): Promise<boolean> {
+  if (!media) return false;
+  try {
+    await media.put(key, data, { httpMetadata: { contentType: 'image/jpeg' } });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 usersRoutes.post('/avatar', async (c) => {
@@ -150,7 +160,8 @@ usersRoutes.post('/avatar', async (c) => {
   }
 
   const key = `users/${user.id}/avatar.jpg`;
-  await c.env.MEDIA.put(key, data, { httpMetadata: { contentType: 'image/jpeg' } });
+  const stored = await storeAvatarMedia(c.env.MEDIA, key, data);
+  if (!stored) return c.json({ error: 'Media storage unavailable' }, 503);
   await c.env.DB.prepare('UPDATE users SET avatar_key = ? WHERE id = ?').bind(key, user.id).run();
 
   return c.json({

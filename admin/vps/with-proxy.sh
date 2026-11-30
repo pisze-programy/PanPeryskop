@@ -1,13 +1,18 @@
 #!/bin/sh
 set -eu
-export PATH="/usr/bin:/bin:/usr/local/bin:$PATH"
+export PATH="$PATH:/usr/local/bin:/usr/bin:/bin"
 
 REPO_DIR="${REPO_DIR:-/opt/panperyskop}"
 ENV_FILE="${ENV_FILE:-$REPO_DIR/admin/vps/.env}"
 LOCK_FILE="${LOCK_FILE:-/var/lock/panperyskop.lock}"
 
+if [ -f "$ENV_FILE" ] && [ ! -r "$ENV_FILE" ]; then
+  echo "WARN: $ENV_FILE exists but is not readable by $(id -un); run with sudo" >&2
+fi
 set -a
-[ -f "$ENV_FILE" ] && . "$ENV_FILE" 2>/dev/null || true
+if [ -r "$ENV_FILE" ]; then
+  . "$ENV_FILE"
+fi
 set +a
 
 if [ -z "${WEBSHARE_URL:-}" ]; then

@@ -84,7 +84,7 @@ say "crontab installed (serialized one-shot jobs, no daemon)"
 if [ -f "$ENV_FILE" ]; then
   say "env file found ($ENV_FILE)"
 else
-  say "WARN: $ENV_FILE is missing; upload BASE_URL, ADMIN_SECRET, SEED_VPS_TOKEN, WEBSHARE_URL"
+  say "WARN: $ENV_FILE is missing; upload BASE_URL, ADMIN_SECRET, SEED_VPS_TOKEN, WEBSHARE_URL, and optional keys (REDIRECT_SIGNING_SECRET, STAY22_AID, VIATOR_API_KEY, provider tokens)"
 fi
 
 sh -n "$REPO_DIR/admin/vps/with-proxy.sh" \

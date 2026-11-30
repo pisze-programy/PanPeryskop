@@ -118,31 +118,47 @@ export function geoQueryCandidates(name: string, address: string, city: string):
   return [...new Set(candidates.map((p) => [...new Set(p)].filter(Boolean).join(', ')))].filter(Boolean);
 }
 
+async function lookupCachedGeo(opts: ResolveGeoOptions, lookupName: string): Promise<GeoPoint | null> {
+  if (opts.db) {
+    const hit = await resolveVenueGeo(opts.db, lookupName, opts.city, opts.venueSession);
+    return hit ? { lat: hit.lat, lng: hit.lng, address: '' } : null;
+  }
+  if (opts.store) return opts.store.get(lookupName, opts.city);
+  return null;
+}
+
+async function cacheResolvedGeo(opts: ResolveGeoOptions, name: string, geo: GeoPoint): Promise<void> {
+  if (opts.db && name) {
+    await upsertVenue(
+      opts.db,
+      { name, lat: geo.lat, lng: geo.lng, city: opts.city || null, provider: opts.provider },
+      opts.venueSession,
+    );
+    return;
+  }
+  if (opts.store) {
+    await opts.store.set(name || opts.address!, opts.city || null, geo);
+  }
+}
+
+async function findNominatimGeo(queries: string[], index = 0): Promise<GeoPoint | null> {
+  if (index >= queries.length) return null;
+  const geo = await nominatim(queries[index]);
+  return geo ?? findNominatimGeo(queries, index + 1);
+}
+
 export async function resolveGeo(opts: ResolveGeoOptions): Promise<GeoPoint | null> {
   const name = (opts.name || '').trim();
-  // Nothing to resolve — straight to the fallback (never hit the store/geocoder).
   if (!name && !opts.address) return opts.fallback ? fallbackPoint(opts.fallback) : null;
 
-  if (opts.db) {
-    const hit = await resolveVenueGeo(opts.db, name || opts.address!, opts.city, opts.venueSession);
-    if (hit) return { lat: hit.lat, lng: hit.lng, address: '' };
-  } else if (opts.store) {
-    const hit = await opts.store.get(name || opts.address!, opts.city);
-    if (hit) return hit;
+  const cached = await lookupCachedGeo(opts, name || opts.address!);
+  if (cached) return cached;
+
+  const resolved = await findNominatimGeo(geoQueryCandidates(name, opts.address || '', opts.city || ''));
+  if (resolved) {
+    await cacheResolvedGeo(opts, name, resolved);
+    return resolved;
   }
 
-  for (const q of geoQueryCandidates(name, opts.address || '', opts.city || '')) {
-    const geo = await nominatim(q);
-    if (geo) {
-      if (opts.db && name) {
-        await upsertVenue(opts.db, { name, lat: geo.lat, lng: geo.lng, city: opts.city || null, provider: opts.provider }, opts.venueSession);
-      } else if (opts.store) {
-        await opts.store.set(name || opts.address!, opts.city || null, geo);
-      }
-      return geo;
-    }
-  }
-
-  // 3. Fallback.
   return opts.fallback ? fallbackPoint(opts.fallback) : null;
 }

@@ -147,10 +147,23 @@ function parseBBox(q: Record<string, string | undefined>): BBox | null {
 const CATALOGUE = buildCatalogue(new Date().toISOString());
 const CATALOGUE_ETAG = `"${CATALOGUE.version}"`;
 
+function stripEtagQuotes(tag: string): string {
+  const clean = tag.trim().replace(/^W\//i, '');
+  if (clean.startsWith('"') && clean.endsWith('"') && clean.length >= 2) {
+    return clean.slice(1, -1);
+  }
+  return clean;
+}
+
+function catalogueEtagMatches(header: string | undefined, version: string): boolean {
+  if (!header) return false;
+  return header.split(',').some((part) => stripEtagQuotes(part) === version);
+}
+
 travelRoutes.get('/catalogue', (c) => {
-  if (c.req.header('If-None-Match') === CATALOGUE_ETAG) return c.body(null, 304);
   c.header('ETag', CATALOGUE_ETAG);
   c.header('Cache-Control', 'no-cache');
+  if (catalogueEtagMatches(c.req.header('If-None-Match'), CATALOGUE.version)) return c.body(null, 304);
   return c.json(CATALOGUE);
 });
 

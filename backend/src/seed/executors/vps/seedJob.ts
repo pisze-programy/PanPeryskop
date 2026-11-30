@@ -962,7 +962,7 @@ async function resolveWinnerCoordsLocal(
   if (resolved) return { lat: resolved.lat, lng: resolved.lng, geoPending: false };
   if (row.city) {
     const fb = fallbackSeedGeo(row.city);
-    return { lat: fb.lat, lng: fb.lng, geoPending: false };
+    return { lat: fb.lat, lng: fb.lng, geoPending: fb.lat === 0 && fb.lng === 0 };
   }
   return { lat: 0, lng: 0, geoPending: true };
 }

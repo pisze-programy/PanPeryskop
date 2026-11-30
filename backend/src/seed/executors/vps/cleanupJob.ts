@@ -42,7 +42,6 @@ const LIGHT_STEPS: CleanupStep[] = [
 ];
 
 const NON_SEED_HEAVY_STEPS: CleanupStep[] = [
-  { task: 'manifests', batchSize: 500, maxBatches: 1, maxRounds: 1 },
   { task: 'posts', batchSize: 900, maxBatches: 1, maxRounds: 3 },
   { task: 'seed', batchSize: 1000, maxBatches: 2, maxRounds: 2 },
 ];

@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
-import { gridCellId, TTL_MS, STATUS_APPROVED, STATUS_REJECTED, CATEGORY_EVENTS, CATEGORY_FOOD, PostRow } from '../core/models';
-import { mediaUrl, originFromRequest, resolvePostMedia } from '../core/media';
+import { gridCellId, TTL_MS, STATUS_APPROVED, STATUS_REJECTED, CATEGORY_EVENTS, CATEGORY_FOOD, StoryRow } from '../core/models';
 import { warsawDateOf } from '../seed/core/dates';
+import { storyJson } from './stories';
 
 export const postsRoutes = new Hono<{ Bindings: Env }>();
 
@@ -187,24 +187,9 @@ postsRoutes.get('/:id', async (c) => {
        AND (p.created_at >= ? OR p.category = '${CATEGORY_FOOD}')`,
     )
     .bind(c.req.param('id'), now - TTL_MS)
-    .first<PostRow & { author_name: string; author_avatar_key: string | null }>();
+    .first<StoryRow>();
 
   if (!post) return c.json({ error: 'Not found' }, 404);
 
-  const origin = originFromRequest(c);
-  const mediaUrls = resolvePostMedia(origin, post);
-
-  return c.json({
-    ...post,
-    is_sponsored: post.is_sponsored === 1,
-    liked: false,
-    disliked: false,
-    watched: false,
-    author_name: post.author_name || 'unknown',
-    author_avatar_url: mediaUrl(origin, post.author_avatar_key),
-    media_url: mediaUrls.media_url,
-    thumb_url: mediaUrls.thumb_url,
-    showtime_booking: post.showtime_booking ? JSON.parse(post.showtime_booking) : null,
-    tags: post.tags ? JSON.parse(post.tags) : null,
-  });
+  return c.json(storyJson({ ...post, author_name: post.author_name || 'unknown', disliked: 0, watched: 0 }, c));
 });

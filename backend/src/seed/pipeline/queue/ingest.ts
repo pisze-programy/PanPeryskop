@@ -124,7 +124,7 @@ async function resolveWinnerCoords(
   if (geo) return { lat: geo.lat, lng: geo.lng, geoPending: false };
   if (row.city !== null && row.city !== '') {
     const fb = fallbackSeedGeo(row.city);
-    return { lat: fb.lat, lng: fb.lng, geoPending: false };
+    return { lat: fb.lat, lng: fb.lng, geoPending: fb.lat === 0 && fb.lng === 0 };
   }
   return { lat: 0, lng: 0, geoPending: true };
 }
@@ -159,6 +159,7 @@ async function uploadPrimaryMedia(
   if (!mediaType || !mediaType.startsWith('image/')) {
     throw new Error(`bad media ${mediaType ?? 'unknown'}`);
   }
+  if (!env.MEDIA) throw new Error('Media storage unavailable');
   const mediaKey = `posts/${postId}/media.${extForMediaType(mediaType)}`;
   await env.MEDIA.put(mediaKey, mediaBytes, { httpMetadata: { contentType: mediaType } });
   return mediaKey;
@@ -171,6 +172,7 @@ async function fetchAndStoreThumb(
   postId: string,
   thumbUrl: string,
 ): Promise<string | null> {
+  if (!env.MEDIA) return null;
   const thumbBytes = await provider.fetchBytes(ctx, thumbUrl);
   const thumbType = detectMediaType(thumbBytes);
   if (!thumbType) return null;

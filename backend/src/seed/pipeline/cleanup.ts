@@ -199,15 +199,21 @@ async function pruneManifestPage(media: R2Bucket, objects: R2Object[], cutoff: s
   return keys.length;
 }
 
-export async function pruneSeedManifests(env: Env, keepDays = 10): Promise<number> {
-  const cutoff = new Date(Date.now() - keepDays * CONFIG.time.dayMs).toISOString().slice(0, 10);
+async function drainManifestPages(media: R2Bucket, cutoff: string): Promise<number> {
   let cursor: string | undefined;
   let removed = 0;
   do {
-    const page = await env.MEDIA.list({ prefix: 'seed/kupbilecik/', cursor });
-    removed += await pruneManifestPage(env.MEDIA, page.objects, cutoff);
+    const page = await media.list({ prefix: 'seed/kupbilecik/', cursor });
+    removed += await pruneManifestPage(media, page.objects, cutoff);
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
+  return removed;
+}
+
+export async function pruneSeedManifests(env: Env, keepDays = 10): Promise<number> {
+  if (!env.MEDIA) return 0;
+  const cutoff = new Date(Date.now() - keepDays * CONFIG.time.dayMs).toISOString().slice(0, 10);
+  const removed = await drainManifestPages(env.MEDIA, cutoff).catch(() => 0);
   if (removed) console.log(`seed manifests pruned: ${removed} (kept last ${keepDays} days)`);
   return removed;
 }
@@ -375,11 +381,19 @@ function isExpiredContentDocSlug(slug: string, currentMonth: string): boolean {
   return monthKey !== null && monthKey < currentMonth;
 }
 
+async function deleteMediaKeysSafe(media: R2Bucket | undefined, keys: string[]): Promise<void> {
+  if (!media || keys.length === 0) return;
+  try {
+    await media.delete(keys);
+  } catch {
+    return;
+  }
+}
+
 async function deleteContentDocChunk(db: D1Database, slugs: string[], media?: R2Bucket): Promise<void> {
   const ph = slugs.map(() => '?').join(',');
   await db.prepare(`DELETE FROM content_docs WHERE slug IN (${ph})`).bind(...slugs).run();
-  if (!media) return;
-  await media.delete(slugs.map((slug) => `plan/${slug}.html`)).catch(() => {});
+  await deleteMediaKeysSafe(media, slugs.map((slug) => `plan/${slug}.html`));
 }
 
 export async function pruneExpiredContentDocs(

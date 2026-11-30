@@ -394,44 +394,63 @@ async function ebiletFeedVersion(token: string): Promise<string | null> {
   }
 }
 
+async function parseCachedEbiletFeed(cached: R2ObjectBody | null): Promise<{ products: EbiletProduct[] } | null> {
+  if (!cached) return null;
+  try {
+    return parseFeedJson(await cached.text(), 'ebilet-cache', isEbiletFeed);
+  } catch (e) {
+    console.warn(`ebilet cached copy unusable (${(e as Error).message}) — refetching`);
+    return null;
+  }
+}
+
+async function cacheEbiletFeedBestEffort(
+  media: R2Bucket | undefined,
+  feed: { products: EbiletProduct[] },
+  feedUpdated: string,
+): Promise<void> {
+  if (!media) return;
+  await media.put(FEED_CACHE_KEY, JSON.stringify(feed), {
+    httpMetadata: { contentType: 'application/json' },
+    customMetadata: { feedUpdated },
+  }).catch(() => {});
+}
+
+async function refreshEbiletFeedWithFallback(
+  media: R2Bucket | undefined,
+  token: string,
+  version: string,
+  fallback: { products: EbiletProduct[] },
+): Promise<{ products: EbiletProduct[] }> {
+  try {
+    const feed = await fetchEbiletFeed(token);
+    await cacheEbiletFeedBestEffort(media, feed, version);
+    return feed;
+  } catch (e) {
+    console.warn(`ebilet feed download failed (${(e as Error).message}) — using cached copy`);
+    return fallback;
+  }
+}
+
+async function resolveCachedEbiletFeed(
+  media: R2Bucket | undefined,
+  token: string,
+  cached: R2ObjectBody | null,
+  usable: { products: EbiletProduct[] },
+): Promise<{ products: EbiletProduct[] }> {
+  const version = await ebiletFeedVersion(token);
+  if (version === null || cached?.customMetadata?.feedUpdated === version) return usable;
+  return refreshEbiletFeedWithFallback(media, token, version, usable);
+}
+
 async function loadFeed(ctx: SeedContext): Promise<{ products: EbiletProduct[] }> {
   const token = ctx.env.EBILET_TD_TOKEN;
   if (!token) throw new Error('EBILET_TD_TOKEN secret missing');
-  const cached = await ctx.env.MEDIA.get(FEED_CACHE_KEY);
-  const readCached = async (): Promise<{ products: EbiletProduct[] } | null> => {
-    if (!cached) return null;
-    try {
-      return parseFeedJson(await cached.text(), 'ebilet-cache', isEbiletFeed);
-    } catch (e) {
-      console.warn(`ebilet cached copy unusable (${(e as Error).message}) — refetching`);
-      return null;
-    }
-  };
-
-  const usable = await readCached();
-  if (usable) {
-    const version = await ebiletFeedVersion(token);
-    // Version check blocked/error (worker egress to TD) → trust the external cache.
-    if (version === null || cached!.customMetadata?.feedUpdated === version) return usable;
-    // Version changed → try to download ourselves; fall back to the cache on failure.
-    try {
-      const feed = await fetchEbiletFeed(token);
-      await ctx.env.MEDIA.put(FEED_CACHE_KEY, JSON.stringify(feed), {
-        httpMetadata: { contentType: 'application/json' },
-        customMetadata: { feedUpdated: version },
-      }).catch(() => { /* cache write is best-effort */ });
-      return feed;
-    } catch (e) {
-      console.warn(`ebilet feed download failed (${(e as Error).message}) — using cached copy`);
-      return usable;
-    }
-  }
-  // No cache yet: the worker download will fail until an external job warms R2.
+  const cached = ctx.env.MEDIA ? await ctx.env.MEDIA.get(FEED_CACHE_KEY).catch(() => null) : null;
+  const usable = await parseCachedEbiletFeed(cached);
+  if (usable) return resolveCachedEbiletFeed(ctx.env.MEDIA, token, cached, usable);
   const feed = await fetchEbiletFeed(token);
-  await ctx.env.MEDIA.put(FEED_CACHE_KEY, JSON.stringify(feed), {
-    httpMetadata: { contentType: 'application/json' },
-    customMetadata: { feedUpdated: 'external' },
-  }).catch(() => { /* cache write is best-effort */ });
+  await cacheEbiletFeedBestEffort(ctx.env.MEDIA, feed, 'external');
   return feed;
 }
 

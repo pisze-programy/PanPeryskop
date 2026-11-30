@@ -45,6 +45,7 @@ All cron entries use Warsaw time and serialize through `/var/lock/panperyskop.lo
 | Flight schedules | `0 11 * * *` | `with-proxy.sh` | `travel.mjs --provider=route-days` | Refresh `route_days` via Webshare |
 | ESPN soccer | `10 0 * * 1` | `no-proxy.sh` | `travel.mjs --provider=espn` | Replenish European soccer events |
 | Worldsmarathons | `25 0 * * 1` | `no-proxy.sh` | `travel.mjs --provider=worldsmarathons` | Replenish European running events |
+| MaratonyPolskie | `35 0 * * 1` | `no-proxy.sh` | `travel.mjs --provider=maratonypolskie` | Replenish Polish running events |
 | Viator catalogue | `40 3 * * 1` | `no-proxy.sh` | `viator-job.mjs` | Sync Viator destinations in 500-row chunks |
 
 ## Environment variables
@@ -87,18 +88,20 @@ Do not commit `backend/dist/`. The directory is gitignored and rebuilt on every 
 
 ## Manual checks
 
+Run manual launcher commands with `sudo` so files in `/var/lib/panperyskop` and `/var/lock` keep `root:root` ownership.
+
 ```sh
 # Rebuild one origin page without proxy
-ssh frog '/opt/panperyskop/admin/vps/no-proxy.sh /opt/panperyskop/backend/dist/content-job.mjs --origin=poznan'
+ssh frog 'sudo /opt/panperyskop/admin/vps/no-proxy.sh /opt/panperyskop/backend/dist/content-job.mjs --origin=poznan'
 
 # Run daily cleanup and local SQLite prune
-ssh frog '/opt/panperyskop/admin/vps/no-proxy.sh /opt/panperyskop/backend/dist/cleanup-job.mjs'
+ssh frog 'sudo /opt/panperyskop/admin/vps/no-proxy.sh /opt/panperyskop/backend/dist/cleanup-job.mjs'
 
 # Refresh Viator destinations
-ssh frog '/opt/panperyskop/admin/vps/no-proxy.sh /opt/panperyskop/backend/dist/viator-job.mjs'
+ssh frog 'sudo /opt/panperyskop/admin/vps/no-proxy.sh /opt/panperyskop/backend/dist/viator-job.mjs'
 
 # Run a small route-days batch through Webshare
-ssh frog '/opt/panperyskop/admin/vps/with-proxy.sh /opt/panperyskop/backend/dist/travel.mjs --provider=route-days --limit=10 --batches=1'
+ssh frog 'sudo /opt/panperyskop/admin/vps/with-proxy.sh /opt/panperyskop/backend/dist/travel.mjs --provider=route-days --limit=10 --batches=1'
 
 # Inspect logs
 ssh frog 'tail -n 50 /opt/panperyskop/admin/vps/logs/seed-reconcile.log'

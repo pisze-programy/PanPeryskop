@@ -154,6 +154,7 @@ function createWorkerFixture(): {
       puts.push({ key, body });
     },
     get: async () => null,
+    head: async () => null,
     delete: async () => {},
   };
   const env = {
@@ -704,6 +705,7 @@ test('contentJob, viatorJob, seedJob, and cleanupJob chunking and planning helpe
   const nonSeedPlan = buildCleanupPlan(false);
   const nonSeedPosts = nonSeedPlan.find((s) => s.task === 'posts');
   const nonSeedRaw = nonSeedPlan.find((s) => s.task === 'seed');
+  assert.equal(nonSeedPlan.some((s) => s.task === 'manifests'), false);
   assert.equal(nonSeedPosts?.batchSize, 900);
   assert.equal(nonSeedRaw?.maxBatches, 2);
 });

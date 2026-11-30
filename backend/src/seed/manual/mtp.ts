@@ -40,6 +40,61 @@ export interface MtpIngestResult {
   winner?: { provider: string; title: string; link: string | null; externalId: string };
 }
 
+async function fetchMtpImageBytes(input: MtpEventInput): Promise<Uint8Array> {
+  if (input.imageData) {
+    return Uint8Array.from(atob(input.imageData), (c) => c.charCodeAt(0));
+  }
+  const res = await fetch(input.imageUrl, {
+    headers: { 'User-Agent': 'Mozilla/5.0' },
+    signal: AbortSignal.timeout(60_000),
+  });
+  if (!res.ok) throw new Error(`media ${res.status}`);
+  return new Uint8Array(await res.arrayBuffer());
+}
+
+async function putMtpImageSafe(
+  media: R2Bucket | undefined,
+  key: string,
+  bytes: Uint8Array,
+  contentType: string,
+): Promise<boolean> {
+  if (!media) return false;
+  try {
+    await media.put(key, bytes, { httpMetadata: { contentType } });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+type MtpMediaOutcome =
+  | { ok: true; mediaKey: string }
+  | { ok: false; result: MtpIngestResult };
+
+async function resolveMtpMediaKey(
+  env: Env,
+  input: MtpEventInput,
+  postId: string,
+  existingKey: string | null,
+): Promise<MtpMediaOutcome> {
+  if (existingKey) return { ok: true, mediaKey: existingKey };
+  let bytes: Uint8Array;
+  try {
+    bytes = await fetchMtpImageBytes(input);
+  } catch (e) {
+    return { ok: false, result: { externalId: input.externalId, status: 'error', reason: (e as Error).message } };
+  }
+  const mediaType = detectMediaType(bytes);
+  if (!mediaType || !mediaType.startsWith('image/')) {
+    return { ok: false, result: { externalId: input.externalId, status: 'no_media' } };
+  }
+  const mediaKey = `posts/${postId}/media.${extForMediaType(mediaType)}`;
+  if (!(await putMtpImageSafe(env.MEDIA, mediaKey, bytes, mediaType))) {
+    return { ok: false, result: { externalId: input.externalId, status: 'error', reason: 'media_unavailable' } };
+  }
+  return { ok: true, mediaKey };
+}
+
 export async function ingestMtpEvent(env: Env, input: MtpEventInput): Promise<MtpIngestResult> {
   const t0 = Date.now();
   const day = input.day;
@@ -69,33 +124,12 @@ export async function ingestMtpEvent(env: Env, input: MtpEventInput): Promise<Mt
     await rejectPosts(env.DB, matched.map((e) => e.postId));
   }
 
-  let bytes: Uint8Array;
   const existingPost = await env.DB.prepare('SELECT id, media_key FROM posts WHERE external_id=?').bind(input.externalId).first<{ id: string; media_key: string | null }>();
   const postId = existingPost?.id ?? nanoid(24);
   const isUpdate = Boolean(existingPost);
-  // Reuse stored media on re-runs — re-downloading every image on a retry trips
-  // static.mtp.pl's burst throttle (it 429/502s after ~100 rapid requests).
-  let mediaKey: string | null = existingPost?.media_key ?? null;
-  if (!mediaKey) {
-    try {
-      if (input.imageData) {
-        bytes = Uint8Array.from(atob(input.imageData), (c) => c.charCodeAt(0));
-      } else {
-        const res = await fetch(input.imageUrl, {
-          headers: { 'User-Agent': 'Mozilla/5.0' },
-          signal: AbortSignal.timeout(60_000),
-        });
-        if (!res.ok) throw new Error(`media ${res.status}`);
-        bytes = new Uint8Array(await res.arrayBuffer());
-      }
-    } catch (e) {
-      return { externalId: input.externalId, status: 'error', reason: (e as Error).message };
-    }
-    const mediaType = detectMediaType(bytes);
-    if (!mediaType || !mediaType.startsWith('image/')) return { externalId: input.externalId, status: 'no_media' };
-    mediaKey = `posts/${postId}/media.${extForMediaType(mediaType)}`;
-    await env.MEDIA.put(mediaKey, bytes, { httpMetadata: { contentType: mediaType } });
-  }
+  const mediaOutcome = await resolveMtpMediaKey(env, input, postId, existingPost?.media_key ?? null);
+  if (!mediaOutcome.ok) return mediaOutcome.result;
+  const mediaKey = mediaOutcome.mediaKey;
 
   const user = await getOrCreateSeedUser(env.DB);
   const seedCand = {

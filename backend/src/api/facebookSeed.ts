@@ -108,7 +108,7 @@ async function parseIngestForm(form: ParsedForm): Promise<FormResult> {
 }
 
 facebookSeedRoutes.post('/seed/facebook/preview', async (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const body = await c.req.json<{ events?: unknown }>().catch(() => ({} as { events?: unknown }));
   const raw = Array.isArray(body?.events) ? body.events : [];
   if (raw.length > FACEBOOK_PREVIEW_BATCH_CAP) {
@@ -129,7 +129,7 @@ facebookSeedRoutes.post('/seed/facebook/preview', async (c) => {
 });
 
 facebookSeedRoutes.post('/seed/facebook/geopreview', async (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const body = await c.req.json<{ events?: unknown }>().catch(() => ({} as { events?: unknown }));
   const raw = Array.isArray(body?.events) ? body.events : [];
   if (raw.length > FACEBOOK_PREVIEW_BATCH_CAP) {
@@ -151,7 +151,7 @@ facebookSeedRoutes.post('/seed/facebook/geopreview', async (c) => {
 
 // Authoritative per-event ingest (multipart). The addon uploads one event at a time.
 facebookSeedRoutes.post('/seed/facebook', async (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const contentType = c.req.header('Content-Type') || '';
   if (!contentType.includes('multipart/form-data')) {
     return c.json({ error: 'must use multipart/form-data' }, 400);
@@ -159,8 +159,12 @@ facebookSeedRoutes.post('/seed/facebook', async (c) => {
   const form = await c.req.parseBody() as ParsedForm;
   const parsed = await parseIngestForm(form);
   if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+  if (!c.env.MEDIA) return c.json({ error: 'Media storage unavailable' }, 503);
 
   const result = await ingestFacebookEvent(c.env, parsed.input);
+  if (result.status === 'error' && result.reason === 'media_unavailable') {
+    return c.json({ error: 'Media storage unavailable' }, 503);
+  }
   const code = result.status === STATUS_PENDING ? 201 : 200;
   return c.json(result, code);
 });

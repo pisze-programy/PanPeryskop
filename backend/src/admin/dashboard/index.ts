@@ -14,4 +14,8 @@ dashboardRoutes.get('/static/*', (c) => {
 
 dashboardRoutes.route('/api', apiRoutes);
 dashboardRoutes.use('*', requireDashboardAuth);
+dashboardRoutes.use('*', async (c, next) => {
+  if (c.req.method === 'GET' && c.req.path === '/admin/') return c.redirect('/admin', 302);
+  return next();
+});
 dashboardRoutes.route('/', pageRoutes);

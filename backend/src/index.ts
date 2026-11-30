@@ -24,6 +24,7 @@ import { withSentry } from '@sentry/cloudflare';
 import { sentryOptions } from './analytics/sentry';
 import { drainCleanupTask, isCleanupTaskName } from './seed/pipeline/cleanupRunner';
 import { configureNominatimPace } from './seed/core/geo';
+import { hasBearerSecret } from './core/bearerAuth';
 
 // OSM policy caps shared datacenter IP geocoding at 4 req/min.
 configureNominatimPace(15_000);
@@ -55,42 +56,23 @@ app.route('/admin', adminRoutes);
 app.route('/admin', facebookSeedRoutes);
 app.route('/admin', vpsAdminRoutes);
 
-async function tokenMatches(a: string | undefined, b: string | undefined): Promise<boolean> {
-  if (!a || !b) return false;
-  const enc = new TextEncoder();
-  const [da, db] = await Promise.all([
-    crypto.subtle.digest('SHA-256', enc.encode(a)),
-    crypto.subtle.digest('SHA-256', enc.encode(b)),
-  ]);
-  const ba = new Uint8Array(da);
-  const bb = new Uint8Array(db);
-  let diff = 0;
-  for (let i = 0; i < ba.length; i++) diff |= ba[i] ^ bb[i];
-  return diff === 0;
-}
-
-async function hasAdminBearer(authHeader: string | undefined, secret: string | undefined): Promise<boolean> {
-  const token = authHeader?.replace('Bearer ', '');
-  return tokenMatches(token, secret);
-}
-
 // Register Bearer-protected admin routes before dashboardRoutes cookie auth middleware.
 app.post('/admin/seed', async (c) => {
-  if (!(await hasAdminBearer(c.req.header('Authorization'), c.env.ADMIN_SECRET))) {
+  if (!(await hasBearerSecret(c.req.header('Authorization'), c.env.ADMIN_SECRET))) {
     return c.json({ error: 'Forbidden' }, 403);
   }
   return c.json({ error: 'Seed moved to VPS runner', runner: 'admin/vps/seed-job.mjs' }, 410);
 });
 
 app.post('/admin/content/build', async (c) => {
-  if (!(await hasAdminBearer(c.req.header('Authorization'), c.env.ADMIN_SECRET))) {
+  if (!(await hasBearerSecret(c.req.header('Authorization'), c.env.ADMIN_SECRET))) {
     return c.json({ error: 'Forbidden' }, 403);
   }
   return c.json({ error: 'Content build moved to VPS runner', runner: 'admin/vps/content-job.mjs' }, 410);
 });
 
 app.post('/admin/cleanup/drain', async (c) => {
-  if (!(await hasAdminBearer(c.req.header('Authorization'), c.env.ADMIN_SECRET))) {
+  if (!(await hasBearerSecret(c.req.header('Authorization'), c.env.ADMIN_SECRET))) {
     return c.json({ error: 'Forbidden' }, 403);
   }
   const body = (await c.req.json<{ task?: unknown; batchSize?: number; maxBatches?: number }>().catch(() => ({}))) as {
@@ -104,7 +86,7 @@ app.post('/admin/cleanup/drain', async (c) => {
 });
 
 app.post('/admin/content/indexnow', async (c) => {
-  if (!(await hasAdminBearer(c.req.header('Authorization'), c.env.ADMIN_SECRET))) {
+  if (!(await hasBearerSecret(c.req.header('Authorization'), c.env.ADMIN_SECRET))) {
     return c.json({ error: 'Forbidden' }, 403);
   }
   const subs = await docUrls(c.env, PUBLIC_BASE);
@@ -154,6 +136,14 @@ function retiredCrestNotFound(): Response {
   });
 }
 
+function mediaNotFound(): Response {
+  // Short cache on missing or disabled R2 objects prevents uncached retry and Sentry storms.
+  return new Response('404 Not Found', {
+    status: 404,
+    headers: { 'Cache-Control': 'public, max-age=300', 'Access-Control-Allow-Origin': '*' },
+  });
+}
+
 function rangeNotSatisfiable(size: number, headers: Headers): Response {
   headers.set('Content-Range', `bytes */${size}`);
   return new Response(null, { status: 416, headers });
@@ -173,8 +163,8 @@ async function serveMediaRange(
   if (isNaN(start) || start > size - 1) return rangeNotSatisfiable(size, headers);
   const validEnd = isNaN(end) || end >= size ? size - 1 : end;
   if (start > validEnd) return rangeNotSatisfiable(size, headers);
-  const partial = await media.get(key, { range: { offset: start, length: validEnd - start + 1 } });
-  if (!partial) return new Response('404 Not Found', { status: 404 });
+  const partial = await media.get(key, { range: { offset: start, length: validEnd - start + 1 } }).catch(() => null);
+  if (!partial) return mediaNotFound();
   headers.set('Content-Range', `bytes ${start}-${validEnd}/${size}`);
   headers.set('Content-Length', String(validEnd - start + 1));
   return new Response(partial.body, { status: 206, headers });
@@ -190,8 +180,9 @@ app.all('/media/*', async (c) => {
   const edgeHit = cacheReq ? await edgeCache()?.match(cacheReq) : undefined;
   if (edgeHit) return edgeHit;
 
-  const object = await c.env.MEDIA.get(key);
-  if (!object) return c.notFound();
+  if (!c.env.MEDIA) return mediaNotFound();
+  const object = await c.env.MEDIA.get(key).catch(() => null);
+  if (!object) return mediaNotFound();
 
   const headers = new Headers();
   object.writeHttpMetadata(headers);

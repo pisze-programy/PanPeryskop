@@ -54,6 +54,7 @@ export interface ContentPageUpload {
 
 export interface RemoteContentState {
   originId: string | null;
+  r2Available?: boolean;
   state: {
     origin_id: string;
     slug: string;
@@ -246,7 +247,7 @@ function buildLocalContentEnv(handle: LocalDbHandle, env: Record<string, string>
     VIATOR_API_KEY: env.VIATOR_API_KEY,
     VIATOR_API_KEY_SANDBOX: env.VIATOR_API_KEY_SANDBOX,
     VIATOR_ENV: env.VIATOR_ENV,
-    REDIRECT_BASE: env.REDIRECT_BASE,
+    REDIRECT_BASE: env.REDIRECT_BASE || PUBLIC_BASE,
     REDIRECT_SIGNING_SECRET: env.REDIRECT_SIGNING_SECRET,
     ADMIN_COOKIE_SECRET: env.ADMIN_COOKIE_SECRET,
   } as unknown as Env;
@@ -264,6 +265,10 @@ async function runContentBuild(
   if (requestedOrigin && !resolvedReq) throw new Error(`unknown origin "${requestedOrigin}"`);
 
   const remote = await fetchRemoteState(base, secret, resolvedReq?.id ?? null);
+  if (remote.r2Available === false) {
+    log('R2 storage unavailable — skip');
+    return;
+  }
   if (!remote.originId) {
     log('all origins are fresh — skip');
     return;

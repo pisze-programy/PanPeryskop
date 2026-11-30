@@ -170,6 +170,7 @@ planRoutes.get('/sitemap.xml', serveSitemap);
 planRoutes.get('/coverage.json', serveCoverage);
 
 planRoutes.get('/json/:originId', async (c) => {
+  if (!c.env.MEDIA) return c.notFound();
   const originId = c.req.param('originId');
   const stored = await c.env.MEDIA.get(originJsonKey(originId)).catch(() => null);
   if (!stored) return c.notFound();

@@ -261,6 +261,33 @@ export async function previewGeo(env: Env, events: GeoPreviewInput[]): Promise<G
   return out;
 }
 
+async function putImageSafe(
+  media: R2Bucket | undefined,
+  key: string,
+  bytes: Uint8Array,
+  contentType: string,
+): Promise<boolean> {
+  if (!media) return false;
+  try {
+    await media.put(key, bytes, { httpMetadata: { contentType } });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function storeFacebookThumb(
+  media: R2Bucket | undefined,
+  postId: string,
+  thumb: Uint8Array | null | undefined,
+): Promise<{ ok: true; key: string | null } | { ok: false }> {
+  if (!thumb || thumb.length === 0) return { ok: true, key: null };
+  const thumbType = detectMediaType(thumb) ?? 'image/jpeg';
+  const thumbKey = `posts/${postId}/thumb.${extForMediaType(thumbType)}`;
+  const stored = await putImageSafe(media, thumbKey, thumb, thumbType);
+  return stored ? { ok: true, key: thumbKey } : { ok: false };
+}
+
 export async function ingestFacebookEvent(env: Env, input: IngestInput): Promise<IngestResult> {
   const t0 = Date.now();
   const day = warsawDateOf(input.startMs);
@@ -305,14 +332,13 @@ export async function ingestFacebookEvent(env: Env, input: IngestInput): Promise
   const isUpdate = Boolean(existingPost);
 
   const mediaKey = `posts/${postId}/media.${extForMediaType(mediaType)}`;
-  await env.MEDIA.put(mediaKey, input.file, { httpMetadata: { contentType: mediaType } });
-
-  let thumbKey: string | null = null;
-  if (input.thumb && input.thumb.length > 0) {
-    const thumbType = detectMediaType(input.thumb) ?? 'image/jpeg';
-    thumbKey = `posts/${postId}/thumb.${extForMediaType(thumbType)}`;
-    await env.MEDIA.put(thumbKey, input.thumb, { httpMetadata: { contentType: thumbType } });
+  if (!(await putImageSafe(env.MEDIA, mediaKey, input.file, mediaType))) {
+    return { status: 'error', reason: 'media_unavailable' };
   }
+
+  const thumbResult = await storeFacebookThumb(env.MEDIA, postId, input.thumb);
+  if (!thumbResult.ok) return { status: 'error', reason: 'media_unavailable' };
+  const thumbKey = thumbResult.key;
 
   const user = await getOrCreateSeedUser(env.DB);
   const seedCand = {

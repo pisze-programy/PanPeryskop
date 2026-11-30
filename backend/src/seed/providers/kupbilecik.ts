@@ -131,7 +131,7 @@ export function parseKupEvent(e: KupEvent, day: string, dayStartMs: number): See
  *  error instead of seeding garbage. An empty array is valid (a day with no events). */
 export async function fetchKupDay(ctx: SeedContext): Promise<SeedCandidate[]> {
   const key = `${KUP_CACHE_PREFIX}${ctx.day}.json`;
-  const obj = await ctx.env.MEDIA.get(key);
+  const obj = ctx.env.MEDIA ? await ctx.env.MEDIA.get(key).catch(() => null) : null;
   if (!obj) throw new Error(`kupbilecik manifest missing for ${ctx.day} — run the warm (admin POST /admin/seed/kupbilecik/warm or the SEED_CRON)`);
   const rows = parseFeedJson(await obj.text(), 'kupbilecik', (v): v is KupEvent[] => Array.isArray(v));
   const out: SeedCandidate[] = [];

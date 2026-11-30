@@ -41,6 +41,7 @@ function makePage(slug: string, originId: string, kind: string, html: string): R
 }
 
 async function putHtml(env: Env, page: RenderedPage): Promise<void> {
+  if (!env.MEDIA) throw new Error('Media storage unavailable');
   await env.MEDIA.put(pageKey(page.slug), page.html, {
     httpMetadata: { contentType: 'text/html; charset=utf-8' },
     customMetadata: { v: String(Date.now()), h: page.hash, tv: String(TEMPLATE_VERSION) },
@@ -48,6 +49,7 @@ async function putHtml(env: Env, page: RenderedPage): Promise<void> {
 }
 
 export async function putOriginJson(env: Env, originId: string, json: string): Promise<void> {
+  if (!env.MEDIA) throw new Error('Media storage unavailable');
   await env.MEDIA.put(originJsonKey(originId), json, {
     httpMetadata: { contentType: 'application/json; charset=utf-8' },
     customMetadata: { v: String(Date.now()) },
@@ -370,7 +372,8 @@ function monthKeyOf(slug: string): string {
 }
 
 export async function readStoredPageMeta(env: Env, slug: string): Promise<{ html: string; etag: string; lastModified: string } | null> {
-  const object = await env.MEDIA.get(pageKey(slug));
+  if (!env.MEDIA) return null;
+  const object = await env.MEDIA.get(pageKey(slug)).catch(() => null);
   if (!object) return null;
   const version = object.customMetadata?.v ?? '0';
   const ms = Number(version);

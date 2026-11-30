@@ -493,12 +493,36 @@ test('integration: cleanup enforces FK safety when seed_raw points to old unit/b
   assert.ok(remainingTokens.includes('revolut'));
   assert.deepEqual(remainingPosts, ['p_food']);
 
-  sqlite.prepare('INSERT INTO stay_cache (cache_key, payload, expires_at) VALUES (?, ?, ?)').run('stay-exp-2', '[]', now - 1000);
   const brokenMediaEnv = {
     DB: d1(sqlite),
     MEDIA: { list: async () => { throw new Error('r2 down'); }, delete: async () => {} },
   } as unknown as Env;
-  await assert.rejects(() => runCleanupCron(brokenMediaEnv), /manifests: r2 down/);
+  const r2DownReport = await runCleanupCron(brokenMediaEnv);
+  assert.equal(r2DownReport.failed.length, 0);
+  assert.equal(r2DownReport.results.find((r) => r.task === 'manifests')?.deleted, 0);
+
+  sqlite.prepare('INSERT INTO stay_cache (cache_key, payload, expires_at) VALUES (?, ?, ?)').run('stay-exp-2', '[]', now - 1000);
+  const baseDb = d1(sqlite);
+  const failingFlightsDb = {
+    ...baseDb,
+    prepare: (sql: string) => {
+      if (sql.includes('DELETE FROM flight_cache')) {
+        return {
+          bind: () => ({
+            run: async () => {
+              throw new Error('flights db down');
+            },
+          }),
+        };
+      }
+      return baseDb.prepare(sql);
+    },
+  } as unknown as D1Database;
+  const brokenDbEnv = {
+    DB: failingFlightsDb,
+    MEDIA: { list: async () => ({ objects: [], truncated: false }), delete: async () => {} },
+  } as unknown as Env;
+  await assert.rejects(() => runCleanupCron(brokenDbEnv), /flights: flights db down/);
   const staysAfterFailure = (sqlite.prepare('SELECT cache_key FROM stay_cache').all() as { cache_key: string }[]).map((r) => r.cache_key);
   assert.deepEqual(staysAfterFailure, ['stay-fresh']);
 

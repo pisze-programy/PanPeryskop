@@ -298,8 +298,13 @@ async function reachableDests(
     )
     .bind(...origins)
     .all<RouteDayRow>();
+  const rows = results ?? [];
+  if (rows.length === 0) {
+    applyStaticFallbackForOrigins(origins, new Set<string>(), out);
+    return out;
+  }
   const meta = { minStart: null as number | null, maxPublishedEnd: null as number | null, covered: new Set<string>() };
-  for (const row of results ?? []) {
+  for (const row of rows) {
     applyRouteRowForDay(row, targetDay, out, meta);
   }
   const fallbackFloor = computeCityFallbackFloor(meta.minStart, meta.maxPublishedEnd, epochDay(todayWarsaw()));

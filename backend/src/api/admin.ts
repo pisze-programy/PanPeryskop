@@ -23,26 +23,42 @@ import { buildDueRoutes, saveRouteDays, routeDaysHorizon } from '../travel/route
 import { CITY_ENTRIES, clearCitiesCache, saveCities } from '../travel/cities';
 import { blacklistMatch, findBlacklist, ruleSources, ruleFromRow } from '../seed/core/blacklist';
 import { parseEventDescription } from '../seed/core/eventFormat';
+import { extractBearerToken, hasBearerSecret, tokenMatches } from '../core/bearerAuth';
 
 export const adminRoutes = new Hono<{ Bindings: Env }>();
 
-export function adminAuth(c: { env: Env; req: { header: (n: string) => string | undefined } }): boolean {
-  const token = c.req.header('Authorization')?.replace('Bearer ', '');
-  return Boolean(c.env.ADMIN_SECRET) && token === c.env.ADMIN_SECRET;
+export async function adminAuth(c: { env: Env; req: { header: (n: string) => string | undefined } }): Promise<boolean> {
+  return hasBearerSecret(c.req.header('Authorization'), c.env.ADMIN_SECRET);
 }
 
-/** Auth for the seed unit endpoints only: the scoped VPS token OR the admin
- *  secret (for manual/CLI use). A compromised VPS never gets full admin. */
-export function unitAuth(c: { env: Env; req: { header: (n: string) => string | undefined } }): boolean {
-  const token = c.req.header('Authorization')?.replace('Bearer ', '');
+export async function unitAuth(c: { env: Env; req: { header: (n: string) => string | undefined } }): Promise<boolean> {
+  const token = extractBearerToken(c.req.header('Authorization'));
   if (!token) return false;
-  return (Boolean(c.env.SEED_VPS_TOKEN) && token === c.env.SEED_VPS_TOKEN)
-    || (Boolean(c.env.ADMIN_SECRET) && token === c.env.ADMIN_SECRET);
+  if (await tokenMatches(token, c.env.SEED_VPS_TOKEN)) return true;
+  return tokenMatches(token, c.env.ADMIN_SECRET);
+}
+
+async function putR2Json(
+  media: R2Bucket | undefined,
+  key: string,
+  value: string,
+  feedUpdated: string,
+): Promise<boolean> {
+  if (!media) return false;
+  try {
+    await media.put(key, value, {
+      httpMetadata: { contentType: 'application/json' },
+      customMetadata: { feedUpdated },
+    });
+    return true;
+  } catch {
+    return false;
+  }
 }
 // Current status of a post by external_id — lets seed-ingest skip entries whose
 // post was manually rejected (never re-approve them).
 adminRoutes.get('/posts/by-external/:ext', async (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const row = await c.env.DB
     .prepare('SELECT status FROM posts WHERE external_id = ?')
     .bind(c.req.param('ext'))
@@ -55,7 +71,7 @@ const ADMIN_BLACKLIST_SCAN_LIMIT = 3_000;
 const ADMIN_IDS_SCAN_LIMIT = 5_000;
 
 adminRoutes.get('/seed/rejected', async (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const today = todayWarsaw();
   const { results } = await c.env.DB
     .prepare(`SELECT external_id FROM posts WHERE status = ? AND external_id IS NOT NULL AND event_date >= ? LIMIT ${ADMIN_IDS_SCAN_LIMIT}`)
@@ -65,7 +81,7 @@ adminRoutes.get('/seed/rejected', async (c) => {
 });
 
 adminRoutes.get('/seed/existing', async (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const today = todayWarsaw();
   const { results } = await c.env.DB
     .prepare(`SELECT external_id FROM posts WHERE status = '${STATUS_APPROVED}' AND external_id IS NOT NULL AND event_date >= ? LIMIT ${ADMIN_IDS_SCAN_LIMIT}`)
@@ -77,7 +93,7 @@ adminRoutes.get('/seed/existing', async (c) => {
 // Active event-blacklist rules — seed-ingest fetches this ONCE (not per entry)
 // so it can skip blacklisted events BEFORE downloading their media.
 adminRoutes.get('/seed/blacklist', async (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const { results } = await c.env.DB
     .prepare('SELECT id, pattern, venue, partner_id, partner_name, sources, match_mode FROM event_blacklist WHERE active = 1')
     .all<{ id: string; pattern: string; venue: string | null; partner_id: string | null; partner_name: string | null; sources: string | null; match_mode: string | null }>();
@@ -89,7 +105,7 @@ adminRoutes.get('/seed/blacklist', async (c) => {
 // Returns the per-source split and the matched titles — a rule with a source scope
 // shows precisely which providers lose events.
 adminRoutes.post('/seed/blacklist/preview', async (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const body = (await c.req.json<{ pattern?: string; venue?: string; partner_id?: string; sources?: string; match_mode?: string }>().catch(() => ({}))) as { pattern?: string; venue?: string; partner_id?: string; sources?: string; match_mode?: string };
   const rule = {
     pattern: (body.pattern ?? '').trim(),
@@ -130,7 +146,7 @@ adminRoutes.post('/seed/blacklist/preview', async (c) => {
 // dashboard: at least a pattern or an organizer, sources limited to real
 // provider ids, match_mode 'fuzzy' (default) or 'exact'.
 adminRoutes.post('/seed/blacklist', async (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const body = await c.req.json<{ pattern?: string; venue?: string; partner_id?: string; partner_name?: string; sources?: string; match_mode?: string; note?: string }>().catch(() => ({} as { pattern?: string; venue?: string; partner_id?: string; partner_name?: string; sources?: string; match_mode?: string; note?: string }));
   const pattern = (body.pattern ?? '').trim();
   const partnerId = (body.partner_id ?? '').trim();
@@ -153,7 +169,7 @@ adminRoutes.post('/seed/blacklist', async (c) => {
 // that were stored before it existed. Runs the same matcher as ingest, so the
 // result is exactly what the rules would have dropped.
 adminRoutes.get('/seed/blacklist/matches', async (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const { results: ruleRows } = await c.env.DB
     .prepare('SELECT id, pattern, venue, partner_id, partner_name, sources, match_mode FROM event_blacklist WHERE active = 1')
     .all<{ id: string; pattern: string; venue: string | null; partner_id: string | null; partner_name: string | null; sources: string | null; match_mode: string | null }>();
@@ -194,7 +210,7 @@ adminRoutes.get('/seed/blacklist/matches', async (c) => {
 // Seed cadence — the VPS warms and the orchestrator read this to run only on
 // seed (full-window refill) days.
 adminRoutes.get('/seed/cadence', async (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const last = await getLastSeedDay(c.env.DB);
   const today = todayWarsaw();
   // due = a refill is due (cron will run) OR the refill already ran today (lastSeedDay
@@ -221,7 +237,7 @@ async function rejectExternalIdChunk(db: D1Database, chunk: string[], reason: st
 }
 
 adminRoutes.post('/seed/reject', async (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const body = await c.req.json<{ ids?: unknown; reason?: unknown }>().catch(() => ({})) as { ids?: unknown; reason?: unknown };
   const ids = Array.isArray(body.ids) ? body.ids.filter((x): x is string => typeof x === 'string' && /^[a-z0-9_-]{1,200}$/i.test(x)) : [];
   if (ids.length === 0) return c.json({ error: 'ids required' }, 400);
@@ -238,7 +254,7 @@ adminRoutes.post('/seed/reject', async (c) => {
 // — once source_url is set, later calls are no-ops (guard keeps re-runs cheap).
 // seed-ingest calls this for existing entries that now carry an affiliate_link.
 adminRoutes.post('/seed/affiliate', async (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const body = await c.req.json<{ external_id?: unknown; link_url?: unknown; source_url?: unknown }>().catch(() => ({})) as { external_id?: unknown; link_url?: unknown; source_url?: unknown };
   const ext = typeof body.external_id === 'string' ? body.external_id.trim() : '';
   const isHttp = (v: unknown): v is string => typeof v === 'string' && /^https?:\/\/.+/.test(v);
@@ -255,7 +271,7 @@ adminRoutes.post('/seed/affiliate', async (c) => {
 
 // Per-source per-day approved-event counts over the seed window — the VPS
 adminRoutes.get('/seed/coverage', async (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const today = todayWarsaw();
   const window = Array.from({ length: CONFIG.seed.window.daysAhead + 1 }, (_, i) => addDaysWarsaw(today, i));
   const { results } = await c.env.DB.prepare(
@@ -279,15 +295,14 @@ adminRoutes.get('/seed/coverage', async (c) => {
 // download fails, so an external job (VPS/mac) pushes the feed here on change.
 // Body = the raw productsUnlimited JSON response.
 adminRoutes.post('/seed/ebilet/feed', async (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const body = await c.req.text();
   if (!body || body.length < 1000 || !body.includes('"products"')) {
     return c.json({ error: 'Invalid feed body' }, 400);
   }
-  await c.env.MEDIA.put('seed/ebilet-feed.json', body, {
-    httpMetadata: { contentType: 'application/json' },
-    customMetadata: { feedUpdated: 'external' },
-  });
+  if (!(await putR2Json(c.env.MEDIA, 'seed/ebilet-feed.json', body, 'external'))) {
+    return c.json({ error: 'Media storage unavailable' }, 503);
+  }
   return c.json({ ok: true, bytes: body.length });
 });
 
@@ -296,13 +311,12 @@ adminRoutes.post('/seed/ebilet/feed', async (c) => {
 // the event rows here; the Worker provider reads only its batch day from
 // seed/awin-eventim.json.
 adminRoutes.post('/seed/awin/feed', async (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const body = await c.req.json<unknown>().catch(() => null);
   if (!Array.isArray(body) || body.length < 10) return c.json({ error: 'Invalid feed body' }, 400);
-  await c.env.MEDIA.put('seed/awin-eventim.json', JSON.stringify(body), {
-    httpMetadata: { contentType: 'application/json' },
-    customMetadata: { feedUpdated: new Date().toISOString() },
-  });
+  if (!(await putR2Json(c.env.MEDIA, 'seed/awin-eventim.json', JSON.stringify(body), new Date().toISOString()))) {
+    return c.json({ error: 'Media storage unavailable' }, 503);
+  }
   return c.json({ ok: true, events: body.length });
 });
 
@@ -310,9 +324,10 @@ adminRoutes.post('/seed/awin/feed', async (c) => {
 // year by backend/scripts/mtp-backfill.mjs and posted here as a JSON batch of
 // per-day fair events (geo fixed to the MTP complex; each starts 00:00 Warsaw).
 adminRoutes.post('/seed/mtp', async (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const body = await c.req.json<MtpEventInput[]>().catch(() => null);
   if (!Array.isArray(body) || body.length === 0) return c.json({ error: 'events[] required' }, 400);
+  if (!c.env.MEDIA) return c.json({ error: 'Media storage unavailable' }, 503);
   const results = [];
   for (const ev of body) {
     if (!ev || !ev.externalId || !ev.title || !/^\d{4}-\d{2}-\d{2}$/.test(ev.day || '') || !ev.link || !ev.imageUrl) {
@@ -327,7 +342,7 @@ adminRoutes.post('/seed/mtp', async (c) => {
 // Manual curated-restaurant import (map "Restauracje" tag). The list lives in
 // seed/manual/restaurants.ts — re-run after editing it. Idempotent by external_id.
 adminRoutes.post('/seed/restaurants', async (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const results = await ingestRestaurants(c.env);
   const ok = results.filter((r) => r.status === 'ok').length;
   return c.json({ ok: true, ingested: ok, failed: results.length - ok, results });
@@ -336,7 +351,7 @@ adminRoutes.post('/seed/restaurants', async (c) => {
 // One-off Worker-only refill of a single provider's window units. Never touches
 // another provider, so it costs no proxy data. Body: { provider }.
 adminRoutes.post('/seed/provider', async (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const body = await c.req.json<{ provider?: unknown }>().catch(() => ({} as { provider?: unknown }));
   const id = typeof body.provider === 'string' ? body.provider : '';
   const cfg = configOf(id as ProviderId);
@@ -352,7 +367,7 @@ adminRoutes.post('/seed/provider', async (c) => {
 const CLUB_MEDIA_KEY = 'posts/defaults/techno-party-club.jpg';
 const CLUB_THUMB_KEY = 'posts/defaults/techno-party-club-thumb.jpg';
 adminRoutes.post('/seed/ra-media', async (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const res = await c.env.DB
     .prepare(`UPDATE posts SET media_key=?, thumb_key=?, external_media_url=NULL, external_thumb_url=NULL
               WHERE external_id LIKE 'ra-%'`)
@@ -364,7 +379,7 @@ adminRoutes.post('/seed/ra-media', async (c) => {
 // Manual city-break import. The list is generated by `npm run gen:cities` —
 // re-run after a source change. Idempotent by city id.
 adminRoutes.post('/seed/cities', async (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const saved = await saveCities(c.env.DB, CITY_ENTRIES);
   return c.json({ ok: true, saved });
 });
@@ -372,7 +387,7 @@ adminRoutes.post('/seed/cities', async (c) => {
 // Our own photo or video for one city, replacing the hotlink. The 4090 job
 // uploads the file to R2 and posts the public path here.
 adminRoutes.post('/seed/cities/media', async (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const body = await c.req
     .json<{ id?: unknown; image?: unknown; imageLarge?: unknown; video?: unknown }>()
     .catch(() => ({} as { id?: unknown; image?: unknown; imageLarge?: unknown; video?: unknown }));
@@ -399,16 +414,15 @@ adminRoutes.post('/seed/cities/media', async (c) => {
 // one window day) here; the provider reads only its batch day. R2 key:
 // seed/kupbilecik/<day>.json
 adminRoutes.post('/seed/kupbilecik/day', async (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const body = await c.req.json<{ day?: unknown; events?: unknown }>().catch(() => ({} as { day?: unknown; events?: unknown }));
   const day = typeof body.day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.day) ? body.day : null;
   const events = Array.isArray(body.events) ? body.events : null;
   if (!day || !events) return c.json({ error: 'day + events[] required' }, 400);
   if (events.length > 2000) return c.json({ error: 'too many events' }, 400);
-  await c.env.MEDIA.put(`seed/kupbilecik/${day}.json`, JSON.stringify(events), {
-    httpMetadata: { contentType: 'application/json' },
-    customMetadata: { feedUpdated: 'external' },
-  });
+  if (!(await putR2Json(c.env.MEDIA, `seed/kupbilecik/${day}.json`, JSON.stringify(events), 'external'))) {
+    return c.json({ error: 'Media storage unavailable' }, 503);
+  }
   return c.json({ ok: true, day, events: events.length });
 });
 
@@ -416,7 +430,7 @@ adminRoutes.post('/seed/kupbilecik/day', async (c) => {
 // for an executor (pending, or a claimed one whose lease expired). Returns the
 // claim token the caller must present to /raw, /complete or /fail.
 adminRoutes.post('/seed/units/claim', async (c) => {
-  if (!unitAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await unitAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const body = await c.req.json<{ executor?: unknown }>().catch(() => ({} as { executor?: unknown }));
   if (body.executor !== 'worker' && body.executor !== 'vps') {
     return c.json({ error: 'executor must be worker or vps' }, 400);
@@ -466,7 +480,7 @@ function groupCandidatesByDay(
 }
 
 adminRoutes.post('/seed/units/:id/raw', async (c) => {
-  if (!unitAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await unitAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const unitId = c.req.param('id');
   const body = await c.req.json<{ token?: unknown; candidates?: unknown }>()
     .catch(() => ({} as { token?: unknown; candidates?: unknown }));
@@ -507,7 +521,7 @@ adminRoutes.post('/seed/units/:id/raw', async (c) => {
 });
 
 adminRoutes.post('/seed/units/complete', async (c) => {
-  if (!unitAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await unitAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const body = await c.req.json<{ unitId?: unknown; token?: unknown; rowsWritten?: unknown; error?: unknown }>()
     .catch(() => ({} as { unitId?: unknown; token?: unknown; rowsWritten?: unknown; error?: unknown }));
   if (typeof body.unitId !== 'string' || !body.unitId) return c.json({ error: 'unitId required' }, 400);
@@ -523,12 +537,12 @@ adminRoutes.post('/seed/units/complete', async (c) => {
 });
 
 adminRoutes.post('/seed/finalize', async (c) => {
-  if (!unitAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await unitAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   return c.json({ error: 'Queue finalize removed on Free tier; run VPS reconcile instead' }, 410);
 });
 
 adminRoutes.post('/seed/ingest', async (c) => {
-  if (!unitAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await unitAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const body = await c.req.json<{ day?: unknown; limit?: unknown }>().catch(() => ({} as { day?: unknown; limit?: unknown }));
   if (typeof body.day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(body.day)) return c.json({ error: 'day=YYYY-MM-DD required' }, 400);
   const limit = typeof body.limit === 'number' && Number.isFinite(body.limit)
@@ -539,7 +553,7 @@ adminRoutes.post('/seed/ingest', async (c) => {
 
 // Counts by unit status for one day — the reconcile gate and today's debug view.
 adminRoutes.get('/seed/units/status', async (c) => {
-  if (!unitAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await unitAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const day = String(c.req.query('day') ?? '').trim();
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return c.json({ error: 'day=YYYY-MM-DD required' }, 400);
   return c.json({ day, counts: await unitDayStatus(c.env.DB, day) });
@@ -548,12 +562,20 @@ adminRoutes.get('/seed/units/status', async (c) => {
 const R2_BULK_DELETE_CAP = 1000;
 const CLEANUP_ID_CHUNK = 90;
 
-async function deleteMediaKeysBulk(media: R2Bucket, keys: string[]): Promise<number> {
+async function deleteMediaChunkSafe(media: R2Bucket, chunk: string[]): Promise<number> {
+  try {
+    await media.delete(chunk);
+    return chunk.length;
+  } catch {
+    return 0;
+  }
+}
+
+async function deleteMediaKeysBulk(media: R2Bucket | undefined, keys: string[]): Promise<number> {
+  if (!media || keys.length === 0) return 0;
   let deleted = 0;
   for (let i = 0; i < keys.length; i += R2_BULK_DELETE_CAP) {
-    const chunk = keys.slice(i, i + R2_BULK_DELETE_CAP);
-    await media.delete(chunk);
-    deleted += chunk.length;
+    deleted += await deleteMediaChunkSafe(media, keys.slice(i, i + R2_BULK_DELETE_CAP));
   }
   return deleted;
 }
@@ -570,7 +592,7 @@ async function deleteCleanupPostChunk(db: D1Database, chunk: string[]): Promise<
   ]);
 }
 adminRoutes.post('/events/cleanup', async (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const db = c.env.DB;
   const source = String(c.req.query('source') ?? '').trim();
   const sources = source ? source.split(',').map((s) => s.trim()).filter((s) => /^[a-z0-9_-]+$/.test(s)) : [];
@@ -617,7 +639,7 @@ adminRoutes.post('/events/cleanup', async (c) => {
 });
 
 adminRoutes.post('/posts/:id/approve', async (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const db = c.env.DB;
   const postId = c.req.param('id');
 
@@ -626,7 +648,7 @@ adminRoutes.post('/posts/:id/approve', async (c) => {
 });
 
 adminRoutes.post('/posts/:id/reject', async (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
 
   const db = c.env.DB;
   const postId = c.req.param('id');
@@ -647,7 +669,7 @@ adminRoutes.post('/posts/:id/reject', async (c) => {
 // Set a post's tags directly (Bearer/CLI) — mirrors the admin dashboard tag edit:
 // only canonical ids pass, and the post is LOCKED so the seed never overwrites it.
 adminRoutes.post('/posts/:id/tags', async (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const body = await c.req.json<{ tags?: unknown }>().catch(() => ({}) as { tags?: unknown });
   const raw = Array.isArray(body.tags) ? body.tags : null;
   const tags = raw ? [...new Set(raw.filter((t): t is string => typeof t === 'string' && CANONICAL_TAG_SET.has(t)))].sort() : null;
@@ -660,7 +682,7 @@ adminRoutes.post('/posts/:id/tags', async (c) => {
 });
 
 adminRoutes.post('/ban', async (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
 
   const db = c.env.DB;
   const body = await c.req
@@ -682,7 +704,7 @@ adminRoutes.post('/ban', async (c) => {
 });
 
 adminRoutes.post('/unban', async (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
 
   const db = c.env.DB;
   const body = await c.req
@@ -700,7 +722,7 @@ adminRoutes.post('/unban', async (c) => {
 // Days whose stored rows lack meta (an older parser dropped it, or a league was
 // unknown). The VPS travel runner treats them as uncovered and refetches them.
 adminRoutes.get('/travel/missing-meta', async (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const provider = c.req.query('provider');
   if (!provider) return c.json({ error: 'provider required' }, 400);
   const cutoffMs = Date.now() - 86_400_000;
@@ -717,7 +739,7 @@ adminRoutes.get('/travel/missing-meta', async (c) => {
 
 // No moderation/no media — upsert by (provider, external_id), idempotent.
 adminRoutes.post('/travel/ingest', async (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const manifest = (await c.req.json().catch(() => null)) as TravelManifest | null;
   if (!manifest || !Array.isArray(manifest.events) || typeof manifest.provider !== 'string') {
     return c.json({ error: 'Invalid manifest' }, 400);
@@ -737,7 +759,7 @@ adminRoutes.post('/travel/ingest', async (c) => {
 
 // Refresh our copy of the Viator destination catalogue (also runs weekly on cron).
 adminRoutes.post('/travel/viator/refresh', async (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   try {
     const destinations = await refreshViatorDestinations(c.env.DB, c.env);
     return c.json({ ok: true, destinations });
@@ -749,7 +771,7 @@ adminRoutes.post('/travel/viator/refresh', async (c) => {
 // Materialized flight schedule. The VPS fetches (residential egress, Webshare);
 // the Worker only hands out the work-list and stores the result.
 adminRoutes.get('/travel/route-days/due', async (c) => {
-  if (!unitAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await unitAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const requested = Number(c.req.query('limit'));
   const limit = Number.isFinite(requested) && requested > 0 ? Math.min(Math.floor(requested), 400) : 100;
   // The drain saves and immediately asks again. A replica read would still show
@@ -759,7 +781,7 @@ adminRoutes.get('/travel/route-days/due', async (c) => {
 });
 
 adminRoutes.post('/travel/route-days', async (c) => {
-  if (!unitAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await unitAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const body = await c.req.json<{ entries?: unknown }>().catch(() => null);
   const entries = Array.isArray(body?.entries) ? body.entries : null;
   if (!entries || entries.length === 0) return c.json({ error: 'entries[] required' }, 400);
@@ -768,12 +790,12 @@ adminRoutes.post('/travel/route-days', async (c) => {
   return c.json({ ok: true, saved });
 });
 
-adminRoutes.post('/travel/crests/missing', (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+adminRoutes.post('/travel/crests/missing', async (c) => {
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   return c.json({ error: 'R2 crests retired; crests are bundled in iOS' }, 410);
 });
 
-adminRoutes.post('/travel/crests', (c) => {
-  if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+adminRoutes.post('/travel/crests', async (c) => {
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   return c.json({ error: 'R2 crests retired; crests are bundled in iOS' }, 410);
 });

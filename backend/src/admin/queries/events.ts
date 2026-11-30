@@ -2,6 +2,9 @@ import { CONFIG } from '../../config/index';
 // Events query builders + aggregates (category='events').
 import { CITIES, cityBbox } from '../cities';
 import { CATEGORY_EVENTS } from '../../core/models';
+import { addDaysWarsaw, todayWarsaw } from '../../seed/core/dates';
+
+const ACTIVE_WINDOW_PAST_DAYS = 7;
 
 export interface EventFilter {
   cityId: string | null;
@@ -81,20 +84,43 @@ export function eventsCountSql(f: EventFilter): { sql: string; binds: unknown[] 
   return { sql: `SELECT COUNT(*) AS n FROM posts p WHERE ${where}`, binds };
 }
 
-// Event status counts (all-time, category='events') for the doughnut + KPIs.
-export async function eventStatusBreakdown(db: D1Database): Promise<{ approved: number; pending: number; rejected: number }> {
-  const { results } = await db.prepare(
-    `SELECT status, COUNT(*) n FROM posts WHERE category='${CATEGORY_EVENTS}' GROUP BY status`
-  ).all<{ status: string; n: number }>();
+function activeEventsCutoff(): string {
+  return addDaysWarsaw(todayWarsaw(), -ACTIVE_WINDOW_PAST_DAYS);
+}
+
+function assignStatusCount(counts: Record<string, number>, row: { status: string; n: number }): void {
+  if (row.status in counts) counts[row.status] = row.n;
+}
+
+export async function eventStatusBreakdown(
+  db: D1Database,
+  sinceDay: string = activeEventsCutoff(),
+): Promise<{ approved: number; pending: number; rejected: number }> {
+  const { results } = await db
+    .prepare(
+      `SELECT status, COUNT(*) n FROM posts
+       WHERE category='${CATEGORY_EVENTS}' AND event_date >= ?
+       GROUP BY status`,
+    )
+    .bind(sinceDay)
+    .all<{ status: string; n: number }>();
   const r: Record<string, number> = { approved: 0, pending: 0, rejected: 0 };
-  for (const x of results ?? []) if (x.status in r) r[x.status] = x.n;
+  for (const x of results ?? []) assignStatusCount(r, x);
   return r as unknown as { approved: number; pending: number; rejected: number };
 }
 
-// Per-source event counts (source = external_id prefix).
-export async function eventSourceBreakdown(db: D1Database): Promise<{ source: string; n: number }[]> {
-  const { results } = await db.prepare(
-    `SELECT substr(external_id,1,instr(external_id,'-')-1) AS source, COUNT(*) AS n FROM posts WHERE category='${CATEGORY_EVENTS}' GROUP BY source ORDER BY n DESC`
-  ).all<{ source: string; n: number }>();
+export async function eventSourceBreakdown(
+  db: D1Database,
+  sinceDay: string = activeEventsCutoff(),
+): Promise<{ source: string; n: number }[]> {
+  const { results } = await db
+    .prepare(
+      `SELECT substr(external_id,1,instr(external_id,'-')-1) AS source, COUNT(*) AS n
+       FROM posts
+       WHERE category='${CATEGORY_EVENTS}' AND event_date >= ?
+       GROUP BY source ORDER BY n DESC`,
+    )
+    .bind(sinceDay)
+    .all<{ source: string; n: number }>();
   return results ?? [];
 }

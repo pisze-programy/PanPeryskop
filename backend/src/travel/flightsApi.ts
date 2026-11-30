@@ -287,18 +287,12 @@ async function dropCachedJson(db: D1Database, key: string): Promise<void> {
   await db.prepare('DELETE FROM flight_cache WHERE cache_key = ?').bind(key).run().catch(() => { /* best effort */ });
 }
 
-async function wizzairApiBase(db: D1Database, paceMs = 0): Promise<string> {
+// Avoid fetching the 1.9 MB wizzair.com HTML page inside Worker CPU limits.
+async function wizzairApiBase(db: D1Database): Promise<string> {
   const cfg = CONFIG.travel.flights.wizzair;
-  const version = await cachedJson(db, WIZZAIR_VERSION_KEY, cfg.versionTtlMs, async () => {
-    await paceProvider(paceMs);
-    const res = await fetch(cfg.pageUrl, {
-      headers: { 'User-Agent': CONFIG.travel.flights.userAgent, Accept: 'text/html' },
-      signal: AbortSignal.timeout(CONFIG.travel.flights.timeoutMs * 4),
-    });
-    if (!res.ok) throw new Error(`Wizzair site ${res.status}`);
-    return parseWizzairVersion(await res.text());
-  });
-  return `${cfg.apiHost}/${typeof version === 'string' ? version : cfg.apiVersion}/Api`;
+  const cached = await readFlightCache(db, WIZZAIR_VERSION_KEY);
+  const version = typeof cached === 'string' && cached.length > 0 ? cached : cfg.apiVersion;
+  return `${cfg.apiHost}/${version}/Api`;
 }
 
 async function postWizzairTimetable(apiBase: string, origin: string, dest: string, fromDay: string, toDay: string, timeoutMs: number = CONFIG.travel.flights.timeoutMs, paceMs = 0): Promise<Response> {
@@ -327,11 +321,12 @@ async function postWizzairTimetable(apiBase: string, origin: string, dest: strin
 }
 
 async function fetchWizzairTimetable(db: D1Database, origin: string, dest: string, fromDay: string, toDay: string, paceMs = 0): Promise<WizzairTimetable> {
-  const attempt = async (): Promise<Response> => await postWizzairTimetable(await wizzairApiBase(db, paceMs), origin, dest, fromDay, toDay, CONFIG.travel.flights.timeoutMs, paceMs);
-  let res = await attempt();
-  if (res.status === 404 || res.status >= 500) {
+  const primaryBase = await wizzairApiBase(db);
+  let res = await postWizzairTimetable(primaryBase, origin, dest, fromDay, toDay, CONFIG.travel.flights.timeoutMs, paceMs);
+  const fallbackBase = wizzairApiBaseDirect();
+  if ((res.status === 404 || res.status >= 500) && primaryBase !== fallbackBase) {
     await dropCachedJson(db, WIZZAIR_VERSION_KEY);
-    res = await attempt();
+    res = await postWizzairTimetable(fallbackBase, origin, dest, fromDay, toDay, CONFIG.travel.flights.timeoutMs, paceMs);
   }
   if (res.status === 400 || res.status === 404) return { noMarket: true };
   if (!res.ok) throw new Error(`Wizzair timetable ${res.status}`);

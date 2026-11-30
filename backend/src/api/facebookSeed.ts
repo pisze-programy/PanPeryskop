@@ -12,6 +12,8 @@ import { TTL_MS, MAX_LOOKAHEAD_MS, MAX_EXTERNAL_ID_LEN, STATUS_PENDING } from '.
 export const facebookSeedRoutes = new Hono<{ Bindings: Env }>();
 
 const MAX_TITLE_LEN = 200;
+export const FACEBOOK_MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+export const FACEBOOK_PREVIEW_BATCH_CAP = 20;
 
 function requireString(form: ParsedForm, name: string): string | undefined {
   const v = strField(form, name);
@@ -82,9 +84,10 @@ async function parseIngestForm(form: ParsedForm): Promise<FormResult> {
 
   const file = fileField(form, 'file');
   if (!file || file.size === 0) return { ok: false, error: 'file is required' };
-  if (file.size > 100 * 1024 * 1024) return { ok: false, error: 'file too large' };
+  if (file.size > FACEBOOK_MAX_UPLOAD_BYTES) return { ok: false, error: 'file too large' };
 
   const thumb = fileField(form, 'thumb');
+  if (thumb && thumb.size > FACEBOOK_MAX_UPLOAD_BYTES) return { ok: false, error: 'thumb too large' };
 
   return {
     ok: true,
@@ -104,11 +107,13 @@ async function parseIngestForm(form: ParsedForm): Promise<FormResult> {
   };
 }
 
-// Duplicate pre-check: the addon shows "prawdopodobny duplikat" badges before submit.
 facebookSeedRoutes.post('/seed/facebook/preview', async (c) => {
   if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
   const body = await c.req.json<{ events?: unknown }>().catch(() => ({} as { events?: unknown }));
   const raw = Array.isArray(body?.events) ? body.events : [];
+  if (raw.length > FACEBOOK_PREVIEW_BATCH_CAP) {
+    return c.json({ error: `too many events (max ${FACEBOOK_PREVIEW_BATCH_CAP})` }, 400);
+  }
   const events: PreviewInput[] = raw
     .filter((e): e is Record<string, unknown> => !!e && typeof e === 'object')
     .map((e) => ({
@@ -123,12 +128,13 @@ facebookSeedRoutes.post('/seed/facebook/preview', async (c) => {
   return c.json({ results });
 });
 
-// Geo preview: the summary shows a resolved-point badge per event and a refresh
-// button to re-check after a Location edit — before anything hits /seed/facebook.
 facebookSeedRoutes.post('/seed/facebook/geopreview', async (c) => {
   if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
   const body = await c.req.json<{ events?: unknown }>().catch(() => ({} as { events?: unknown }));
   const raw = Array.isArray(body?.events) ? body.events : [];
+  if (raw.length > FACEBOOK_PREVIEW_BATCH_CAP) {
+    return c.json({ error: `too many events (max ${FACEBOOK_PREVIEW_BATCH_CAP})` }, 400);
+  }
   const events: GeoPreviewInput[] = raw
     .filter((e): e is Record<string, unknown> => !!e && typeof e === 'object')
     .map((e) => ({

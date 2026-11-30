@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildWizzairWindow, mergeWizzairMonths, monthsInWindow, parseWizzairVersion, resolveStation, wizzairFlyingDays } from '../src/travel/flightsApi';
+import { CONFIG } from '../src/config/index';
+import { buildWizzairWindow, fetchWizzairMonth, mergeWizzairMonths, monthsInWindow, parseWizzairVersion, resolveStation, wizzairFlyingDays } from '../src/travel/flightsApi';
 
 test('resolveStation: the pair that matches the request wins', () => {
   const flights = [
@@ -132,4 +133,56 @@ test('mergeWizzairMonths: days from both months and the noMarket flag', () => {
 
   assert.equal(mergeWizzairMonths([{ noMarket: true }, { noMarket: true }]).noMarket, true);
   assert.equal(mergeWizzairMonths([{ noMarket: true }, {}]).noMarket, false);
+});
+
+test('fetchWizzairMonth: never fetches wizzair.com HTML and uses D1 cache or configured version', async () => {
+  const originalFetch = globalThis.fetch;
+  const fetchedUrls: string[] = [];
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    fetchedUrls.push(url);
+    if (url.includes('wizzair.com/en-gb')) throw new Error('must not fetch 1.9 MB wizzair HTML');
+    if (url.includes('/28.0.0/Api/')) return new Response('not found', { status: 404 });
+    return new Response(JSON.stringify({
+      outboundFlights: [
+        { departureDate: '2026-11-10T00:00:00', priceType: 'price', price: { amount: 149 }, departureDates: ['2026-11-10T08:00:00'] },
+      ],
+      returnFlights: [],
+    }), { status: 200, headers: { 'content-type': 'application/json' } });
+  }) as typeof fetch;
+
+  const makeCacheDb = (rows: Record<string, string>): D1Database => ({
+    prepare() {
+      let key = '';
+      const stmt = {
+        bind(...args: unknown[]) {
+          key = String(args[0] ?? '');
+          return stmt;
+        },
+        async first() {
+          return rows[key] !== undefined ? { payload: rows[key] } : null;
+        },
+        async run() {
+          return { meta: { changes: 1 } };
+        },
+      };
+      return stmt;
+    },
+  }) as unknown as D1Database;
+
+  try {
+    const fallbackWin = await fetchWizzairMonth('POZ', 'LTN', '2026-11-01', makeCacheDb({}));
+    assert.ok(fallbackWin.outbound.some((c) => c.price === 149));
+    assert.equal(fetchedUrls.some((u) => u.includes('wizzair.com/en-gb')), false);
+    assert.ok(fetchedUrls.some((u) => u.includes(`/${CONFIG.travel.flights.wizzair.apiVersion}/Api/search/timetable`)));
+
+    fetchedUrls.length = 0;
+    const staleWin = await fetchWizzairMonth('POZ', 'LTN', '2026-11-01', makeCacheDb({ 'wizz:version': JSON.stringify('28.0.0') }));
+    assert.ok(staleWin.outbound.some((c) => c.price === 149));
+    assert.equal(fetchedUrls.some((u) => u.includes('wizzair.com/en-gb')), false);
+    assert.ok(fetchedUrls.some((u) => u.includes('/28.0.0/Api/search/timetable')));
+    assert.ok(fetchedUrls.some((u) => u.includes(`/${CONFIG.travel.flights.wizzair.apiVersion}/Api/search/timetable`)));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

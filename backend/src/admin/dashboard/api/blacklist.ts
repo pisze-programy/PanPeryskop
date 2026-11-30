@@ -1,7 +1,3 @@
-// JSON API: event blacklist (cookie-auth dashboard). CRUD + match-count preview.
-// The match count runs the same matcher as seed ingest (seed/core/blacklist)
-// against the CURRENT event posts, so the admin sees exactly what a rule blocks.
-
 import { Hono } from 'hono';
 import { nanoid } from 'nanoid';
 import { api } from '../common';
@@ -10,6 +6,8 @@ import {
 } from '../../../seed/core/blacklist';
 import { ProviderId } from '../../../seed/core/types';
 import { parseEventDescription } from '../../../seed/core/eventFormat';
+import { CATEGORY_EVENTS, STATUS_APPROVED, STATUS_PENDING } from '../../../core/models';
+import { todayWarsaw } from '../../../seed/core/dates';
 
 const apiRoutes = new Hono<{ Bindings: Env }>();
 
@@ -23,7 +21,14 @@ interface PostCand {
   source: string;
 }
 
-// "Tytuł: HH:MM, Lokalizacja" → { title, venue } — the seed description format.
+interface MatchRuleInput {
+  pattern: string;
+  venue: string;
+  partnerId: string;
+  sources: string;
+  matchMode?: string;
+}
+
 function candFromPost(r: { description: string | null; partner_id?: string | null; external_id?: string | null }): PostCand {
   const desc = r.description || '';
   const parsed = parseEventDescription(desc);
@@ -36,23 +41,31 @@ function candFromPost(r: { description: string | null; partner_id?: string | nul
   };
 }
 
-// Match one rule against every current event post (approved + pending — what the
-// app/admin actually sees) and count the hits, split by source so the admin sees
-// exactly which providers a rule would drop.
-async function countMatches(db: D1Database, rule: { pattern: string; venue: string; partnerId: string; sources: string; matchMode?: string }): Promise<{ total: number; bySource: Record<string, number> }> {
-  const { results } = await db.prepare(
-    "SELECT description, partner_id, external_id FROM posts WHERE category='events' AND status IN ('approved','pending')"
-  ).all<{ description: string | null; partner_id: string | null; external_id: string | null }>();
+async function loadActivePostCandidates(db: D1Database): Promise<PostCand[]> {
+  const today = todayWarsaw();
+  const { results } = await db
+    .prepare(
+      `SELECT description, partner_id, external_id FROM posts
+       WHERE category = '${CATEGORY_EVENTS}'
+         AND status IN ('${STATUS_APPROVED}', '${STATUS_PENDING}')
+         AND event_date >= ?`,
+    )
+    .bind(today)
+    .all<{ description: string | null; partner_id: string | null; external_id: string | null }>();
+  return (results ?? []).map(candFromPost);
+}
+
+function countRuleMatches(
+  cands: PostCand[],
+  rule: MatchRuleInput,
+): { total: number; bySource: Record<string, number> } {
+  const matched = cands.filter((cand) => blacklistMatch(rule, cand));
   const bySource: Record<string, number> = {};
-  let total = 0;
-  for (const r of results ?? []) {
-    const c = candFromPost(r);
-    if (blacklistMatch(rule, c)) {
-      total++;
-      bySource[c.source || '(brak)'] = (bySource[c.source || '(brak)'] || 0) + 1;
-    }
+  for (const cand of matched) {
+    const key = cand.source || '(brak)';
+    bySource[key] = (bySource[key] || 0) + 1;
   }
-  return { total, bySource };
+  return { total: matched.length, bySource };
 }
 
 async function loadRules(db: D1Database): Promise<BlacklistRule[]> {
@@ -80,19 +93,23 @@ function parseBody(body: { pattern?: unknown; venue?: unknown; partner_id?: unkn
 }
 
 apiRoutes.get('/blacklist', (c) => api(c, async (env) => {
-  const rules = await loadRules(env.DB);
-  const withCounts = await Promise.all(rules.map(async (r) => ({
+  const [rules, cands] = await Promise.all([
+    loadRules(env.DB),
+    loadActivePostCandidates(env.DB),
+  ]);
+  const withCounts = rules.map((r) => ({
     ...r,
-    ...(await countMatches(env.DB, { pattern: r.pattern, venue: r.venue, partnerId: r.partnerId, sources: r.sources, matchMode: r.matchMode })),
+    ...countRuleMatches(cands, { pattern: r.pattern, venue: r.venue, partnerId: r.partnerId, sources: r.sources, matchMode: r.matchMode }),
     sourceList: ruleSources(r.sources),
-  })));
+  }));
   return { rules: withCounts };
 }));
 
 apiRoutes.post('/blacklist/preview', (c) => api(c, async (env) => {
   const body = await c.req.json<Record<string, unknown>>().catch(() => ({}));
   const rule = parseBody(body);
-  return await countMatches(env.DB, { pattern: rule.pattern, venue: rule.venue, partnerId: rule.partnerId, sources: rule.sources, matchMode: rule.matchMode });
+  const cands = await loadActivePostCandidates(env.DB);
+  return countRuleMatches(cands, { pattern: rule.pattern, venue: rule.venue, partnerId: rule.partnerId, sources: rule.sources, matchMode: rule.matchMode });
 }));
 
 apiRoutes.post('/blacklist', (c) => api(c, async (env) => {
@@ -102,7 +119,8 @@ apiRoutes.post('/blacklist', (c) => api(c, async (env) => {
   await env.DB.prepare(
     'INSERT INTO event_blacklist (id, pattern, venue, partner_id, partner_name, sources, match_mode, note, active, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)'
   ).bind(id, rule.pattern, rule.venue || null, rule.partnerId || null, rule.partnerName || null, rule.sources || null, rule.matchMode, rule.note || null, Date.now(), 'admin').run();
-  return { ok: true, id, ...(await countMatches(env.DB, { pattern: rule.pattern, venue: rule.venue, partnerId: rule.partnerId, sources: rule.sources, matchMode: rule.matchMode })) };
+  const cands = await loadActivePostCandidates(env.DB);
+  return { ok: true, id, ...countRuleMatches(cands, { pattern: rule.pattern, venue: rule.venue, partnerId: rule.partnerId, sources: rule.sources, matchMode: rule.matchMode }) };
 }));
 
 apiRoutes.delete('/blacklist/:id', (c) => api(c, async (env) => {

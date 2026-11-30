@@ -1,8 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CITY_ENTRIES, cityBreakForDay } from '../src/travel/cities';
+import { CITY_ENTRIES, cityBreakForDay, clearCitiesCache, saveCities } from '../src/travel/cities';
 import { epochDay, packMask } from '../src/travel/routeDays';
 import { destinationsFrom } from '../src/travel/airports';
+import { clampPlacesDay, MAX_CITIES_ORIGINS, MAX_EVENTS_ORIGINS, travelRoutes } from '../src/api/travel';
+import { addDaysWarsaw, todayWarsaw } from '../src/seed/core/dates';
 
 test('cities: the generated list is clean', () => {
   assert.ok(CITY_ENTRIES.length > 300, `expected the full European list, got ${CITY_ENTRIES.length}`);
@@ -143,10 +145,161 @@ test('cities: a route outside the horizon day is not reachable', async () => {
 });
 
 test('cities: no origins means nothing is reachable', async () => {
+  clearCitiesCache();
   const start = epochDay('2026-10-01');
   const db = citiesDb([
     { dest: 'ORY', carrier: 'wizzair', horizon_start: start, horizon_days: 90, mask: packMask(['2026-10-15'], start, 90) },
   ]);
   const { cities } = await cityBreakForDay(db, [], '2026-10-15');
   assert.ok(cities.every((c) => !c.reachable));
+  clearCitiesCache();
+});
+
+test('cities: caches travel_cities and city_season in isolate and saveCities has 22 placeholders', async () => {
+  clearCitiesCache();
+  const queries: Array<{ sql: string; binds: unknown[] }> = [];
+  const start = epochDay('2026-10-01');
+  const routes: RouteRow[] = [
+    { dest: 'ORY', carrier: 'wizzair', horizon_start: start, horizon_days: 90, mask: packMask(['2026-10-15'], start, 90) },
+  ];
+  const db = {
+    prepare(sql: string) {
+      let binds: unknown[] = [];
+      const stmt = {
+        sql,
+        bind(...args: unknown[]) {
+          binds = args;
+          return stmt;
+        },
+        async all() {
+          queries.push({ sql, binds });
+          if (sql.includes('FROM route_days')) return { results: routes };
+          if (sql.includes('FROM city_season')) return { results: [] };
+          return {
+            results: [
+              cityRow({ id: 'paris-france', name: 'Paris', name_pl: 'Paryż', airports: JSON.stringify(['ORY']) }),
+            ],
+          };
+        },
+        async run() {
+          queries.push({ sql, binds });
+          return { meta: { changes: 1 } };
+        },
+      };
+      return stmt;
+    },
+    async batch(stmts: Array<{ run: () => Promise<unknown> }>) {
+      return Promise.all(stmts.map((s) => s.run()));
+    },
+  } as unknown as D1Database;
+
+  await cityBreakForDay(db, ['POZ'], '2026-10-15');
+  assert.equal(queries.filter((q) => q.sql.includes('FROM travel_cities')).length, 1);
+  assert.equal(queries.filter((q) => q.sql.includes('FROM city_season')).length, 1);
+
+  queries.length = 0;
+  await cityBreakForDay(db, ['POZ'], '2026-10-15');
+  assert.equal(queries.filter((q) => q.sql.includes('FROM travel_cities')).length, 0);
+  assert.equal(queries.filter((q) => q.sql.includes('FROM city_season')).length, 0);
+  assert.equal(queries.filter((q) => q.sql.includes('FROM route_days')).length, 1);
+
+  queries.length = 0;
+  await saveCities(db, [CITY_ENTRIES[0]]);
+  const insert = queries.find((q) => q.sql.includes('INSERT INTO travel_cities'));
+  assert.ok(insert);
+  const valuesMatch = /VALUES\s*\(([^)]+)\)/.exec(insert.sql);
+  assert.ok(valuesMatch);
+  assert.equal(valuesMatch[1].split('?').length - 1, 22);
+  assert.equal(insert.binds.length, 22);
+
+  queries.length = 0;
+  await cityBreakForDay(db, ['POZ'], '2026-10-15');
+  assert.equal(queries.filter((q) => q.sql.includes('FROM travel_cities')).length, 1);
+  clearCitiesCache();
+});
+
+test('travelRoutes: caps origins on /cities and /events, skips live HTTP fallback, and clamps /places day', async () => {
+  clearCitiesCache();
+  assert.equal(MAX_EVENTS_ORIGINS, 3);
+  assert.equal(MAX_CITIES_ORIGINS, 5);
+  const routeQueries: unknown[][] = [];
+  const db = {
+    prepare(sql: string) {
+      let binds: unknown[] = [];
+      const stmt = {
+        bind(...args: unknown[]) {
+          binds = args;
+          return stmt;
+        },
+        async first() {
+          return null;
+        },
+        async all() {
+          if (sql.includes('FROM route_days')) routeQueries.push(binds);
+          if (sql.includes('FROM travel_events')) {
+            return {
+              results: [{
+                provider: 'espn',
+                external_id: '1',
+                title: 'Match',
+                lat: 48.8566,
+                lng: 2.3522,
+                city: 'Paris',
+                country: 'France',
+                start_ms: Date.UTC(2026, 10, 15, 18, 0, 0),
+                tag: 'pilka-nozna',
+                link: null,
+                meta: null,
+              }],
+            };
+          }
+          return { results: [] };
+        },
+        async run() {
+          return { meta: { changes: 1 } };
+        },
+      };
+      return stmt;
+    },
+  } as unknown as D1Database;
+
+  const originalFetch = globalThis.fetch;
+  let fetchCalls = 0;
+  globalThis.fetch = (async () => {
+    fetchCalls += 1;
+    throw new Error('live HTTP fallback must not run on Worker');
+  }) as typeof fetch;
+  try {
+    const citiesRes = await travelRoutes.request(
+      'http://test/cities?origins=WAW,KRK,POZ,GDN,WRO,KTW,LUZ&day=2026-11-15',
+      {},
+      { DB: db } as unknown as Env,
+    );
+    assert.equal(citiesRes.status, 200);
+    assert.equal(routeQueries.length, 1);
+    assert.equal(routeQueries[0].length, 5);
+
+    routeQueries.length = 0;
+    const from = Date.UTC(2026, 10, 1, 0, 0, 0);
+    const to = Date.UTC(2026, 10, 30, 0, 0, 0);
+    const eventsRes = await travelRoutes.request(
+      `http://test/events?origins=WAW,KRK,POZ,GDN,WRO&from=${from}&to=${to}`,
+      {},
+      { DB: db } as unknown as Env,
+    );
+    assert.equal(eventsRes.status, 200);
+    assert.equal(fetchCalls, 0);
+    const distinctOrigins = new Set(routeQueries.map((args) => args[0]));
+    assert.ok(distinctOrigins.size <= 3);
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearCitiesCache();
+  }
+
+  const today = todayWarsaw();
+  const maxDay = addDaysWarsaw(today, 90);
+  assert.equal(clampPlacesDay(addDaysWarsaw(today, -10)), today);
+  assert.equal(clampPlacesDay(addDaysWarsaw(today, 120)), maxDay);
+  assert.equal(clampPlacesDay(addDaysWarsaw(today, 30)), addDaysWarsaw(today, 30));
+  assert.equal(clampPlacesDay(undefined), today);
 });

@@ -18,8 +18,7 @@
 //   npx wrangler r2 object put panperyskop-media/seed/restaurant/media.jpg \
 //     --file=assets/restaurant/media.jpg --content-type=image/jpeg --remote
 import { nanoid } from 'nanoid';
-import { CATEGORY_FOOD, POST_TYPE_PHOTO, STATUS_APPROVED } from '../../core/models';
-import { doSavePost } from '../../api/posts';
+import { CATEGORY_FOOD, gridCellId, POST_TYPE_PHOTO, STATUS_APPROVED, STATUS_REJECTED } from '../../core/models';
 import { getOrCreateSeedUser } from '../pipeline/queue/state';
 
 export interface RestaurantEntry {
@@ -100,35 +99,113 @@ export interface RestaurantIngestResult {
   reason?: string;
 }
 
-/** Upsert every curated restaurant as an evergreen approved post. Idempotent:
- *  a re-run updates the existing post (external_id = restaurant-<id>). */
+const RESTAURANT_TAGS_JSON = JSON.stringify(['restauracje']);
+const RESTAURANT_LOOKUP_CHUNK = 90;
+const RESTAURANT_BATCH_SIZE = 50;
+
+async function loadExistingChunk(
+  db: D1Database,
+  chunk: string[],
+  existing: Map<string, string>,
+): Promise<void> {
+  const ph = chunk.map(() => '?').join(',');
+  const { results } = await db
+    .prepare(`SELECT id, external_id FROM posts WHERE external_id IN (${ph})`)
+    .bind(...chunk)
+    .all<{ id: string; external_id: string }>();
+  for (const row of results ?? []) existing.set(row.external_id, row.id);
+}
+
+async function findExistingRestaurantIds(
+  db: D1Database,
+  externalIds: string[],
+): Promise<Map<string, string>> {
+  const existing = new Map<string, string>();
+  for (let i = 0; i < externalIds.length; i += RESTAURANT_LOOKUP_CHUNK) {
+    await loadExistingChunk(db, externalIds.slice(i, i + RESTAURANT_LOOKUP_CHUNK), existing);
+  }
+  return existing;
+}
+
+function prepareRestaurantUpsert(
+  db: D1Database,
+  userId: string,
+  r: RestaurantEntry,
+  postId: string,
+  externalId: string,
+  isUpdate: boolean,
+  createdAt: number,
+): D1PreparedStatement {
+  const description = `${r.name} — ${r.cuisine} · ${r.address}`;
+  if (isUpdate) {
+    return db
+      .prepare(
+        `UPDATE posts
+         SET type = ?,
+             lat = CASE WHEN geo_locked = 1 THEN lat ELSE ? END,
+             lng = CASE WHEN geo_locked = 1 THEN lng ELSE ? END,
+             description = CASE WHEN geo_locked = 1 OR time_locked = 1 THEN description ELSE ? END,
+             media_key = COALESCE(?, media_key),
+             thumb_key = COALESCE(?, thumb_key),
+             external_media_url = NULL,
+             external_thumb_url = NULL,
+             is_sponsored = 0,
+             category = ?,
+             link_url = ?,
+             created_at = ?,
+             external_id = ?,
+             status = CASE WHEN status = '${STATUS_REJECTED}' THEN status ELSE ? END,
+             is_sold_out = CASE WHEN sold_out_locked = 1 THEN is_sold_out ELSE 0 END,
+             event_date = NULL,
+             showtimes = CASE WHEN time_locked = 1 THEN showtimes ELSE NULL END,
+             showtime_booking = CASE WHEN time_locked = 1 THEN showtime_booking ELSE NULL END,
+             tags = CASE WHEN tags_locked = 1 THEN tags ELSE ? END,
+             distinction = ?
+         WHERE id = ?`,
+      )
+      .bind(
+        POST_TYPE_PHOTO, r.lat, r.lng, description, MEDIA_KEY, THUMB_KEY,
+        CATEGORY_FOOD, r.website, createdAt, externalId, STATUS_APPROVED,
+        RESTAURANT_TAGS_JSON, r.award, postId,
+      );
+  }
+  return db
+    .prepare(
+      `INSERT INTO posts (
+         id, user_id, type, lat, lng, description, status,
+         media_key, thumb_key, external_media_url, external_thumb_url,
+         created_at, grid_cell_id, is_sponsored, category, link_url,
+         source_url, external_id, is_sold_out, event_date, showtimes,
+         showtime_booking, tags, partner_id, partner_name, price_pln,
+         meta, distinction
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, 0, ?, ?, NULL, ?, 0, NULL, NULL, NULL, ?, NULL, NULL, NULL, NULL, ?)`,
+    )
+    .bind(
+      postId, userId, POST_TYPE_PHOTO, r.lat, r.lng, description, STATUS_APPROVED,
+      MEDIA_KEY, THUMB_KEY, createdAt, gridCellId(r.lat, r.lng), CATEGORY_FOOD,
+      r.website, externalId, RESTAURANT_TAGS_JSON, r.award,
+    );
+}
+
 export async function ingestRestaurants(env: Env): Promise<RestaurantIngestResult[]> {
   const user = await getOrCreateSeedUser(env.DB);
-  const results: RestaurantIngestResult[] = [];
   const createdAt = Date.now();
-  for (const r of RESTAURANTS) {
+  const externalIds = RESTAURANTS.map((r) => `restaurant-${r.id}`);
+  const existingByExt = await findExistingRestaurantIds(env.DB, externalIds);
+
+  const planned = RESTAURANTS.map((r) => {
     const externalId = `restaurant-${r.id}`;
-    try {
-      const existing = await env.DB.prepare('SELECT id FROM posts WHERE external_id=?')
-        .bind(externalId)
-        .first<{ id: string }>();
-      const postId = existing?.id ?? nanoid(24);
-      const isUpdate = Boolean(existing);
-      await doSavePost(
-        env, user, postId, POST_TYPE_PHOTO, r.lat, r.lng,
-        `${r.name} — ${r.cuisine} · ${r.address}`,
-        MEDIA_KEY, THUMB_KEY, createdAt, false, r.website, externalId, isUpdate, false,
-        null, null, JSON.stringify(['restauracje']), STATUS_APPROVED,
-      );
-      // doSavePost classifies any external_id post as a dated 'events' post; a
-      // restaurant is evergreen, so override category + clear the day key here.
-      await env.DB.prepare('UPDATE posts SET category=?, event_date=NULL, distinction=? WHERE id=?')
-        .bind(CATEGORY_FOOD, r.award, postId)
-        .run();
-      results.push({ id: r.id, status: 'ok', postId });
-    } catch (e) {
-      results.push({ id: r.id, status: 'error', reason: (e as Error).message });
-    }
+    const existingId = existingByExt.get(externalId);
+    const postId = existingId ?? nanoid(24);
+    const stmt = prepareRestaurantUpsert(env.DB, user.id, r, postId, externalId, Boolean(existingId), createdAt);
+    return { id: r.id, postId, stmt };
+  });
+
+  const results: RestaurantIngestResult[] = [];
+  for (let i = 0; i < planned.length; i += RESTAURANT_BATCH_SIZE) {
+    const chunk = planned.slice(i, i + RESTAURANT_BATCH_SIZE);
+    await env.DB.batch(chunk.map((item) => item.stmt));
+    results.push(...chunk.map((item) => ({ id: item.id, status: 'ok' as const, postId: item.postId })));
   }
   return results;
 }

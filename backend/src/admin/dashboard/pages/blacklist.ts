@@ -10,9 +10,11 @@ import { requireSession } from '../common';
 import { blacklistMatch, ruleFromRow } from '../../../seed/core/blacklist';
 import { parseEventDescription } from '../../../seed/core/eventFormat';
 import { CATEGORY_EVENTS, STATUS_APPROVED, STATUS_PENDING } from '../../../core/models';
+import { addDaysWarsaw, todayWarsaw } from '../../../seed/core/dates';
 import { renderPage } from './shared';
 
 const pageRoutes = new Hono<{ Bindings: Env }>();
+const ACTIVE_WINDOW_PAST_DAYS = 7;
 
 function candFromPost(r: { description: string | null; partner_id?: string | null }) {
   const desc = r.description || '';
@@ -31,9 +33,16 @@ pageRoutes.get('/blacklist', async (c) => {
   const { results: rules } = await db
     .prepare('SELECT id, pattern, venue, partner_id, partner_name, note, active, created_at FROM event_blacklist ORDER BY created_at DESC')
     .all<{ id: string; pattern: string | null; venue: string | null; partner_id: string | null; partner_name: string | null; note: string | null; active: number | null; created_at: number }>();
-  const { results: posts } = await db.prepare(
-    `SELECT description, partner_id FROM posts WHERE category='${CATEGORY_EVENTS}' AND status IN ('${STATUS_APPROVED}','${STATUS_PENDING}')`
-  ).all<{ description: string | null; partner_id: string | null }>();
+  const cutoff = addDaysWarsaw(todayWarsaw(), -ACTIVE_WINDOW_PAST_DAYS);
+  const { results: posts } = await db
+    .prepare(
+      `SELECT description, partner_id FROM posts
+       WHERE category='${CATEGORY_EVENTS}'
+         AND status IN ('${STATUS_APPROVED}','${STATUS_PENDING}')
+         AND event_date >= ?`,
+    )
+    .bind(cutoff)
+    .all<{ description: string | null; partner_id: string | null }>();
   const postCands = (posts ?? []).map(candFromPost);
 
   const nActive = (rules ?? []).filter((r) => r.active !== 0).length;

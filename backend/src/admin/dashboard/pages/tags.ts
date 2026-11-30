@@ -17,6 +17,7 @@ const pageRoutes = new Hono<{ Bindings: Env }>();
 
 const CINEMA_SOURCES = new Set(['helios', 'cinemacity', 'multikino']);
 const ACTIVE_PAST_DAYS = 7;
+const TAG_SCAN_LIMIT = 5_000;
 
 interface TagPostRow {
   status: string;
@@ -144,23 +145,15 @@ function buildKnownTags(
   return [...known, ...extras];
 }
 
-async function loadEventTagRows(db: D1Database, allHistory: boolean): Promise<TagPostRow[]> {
-  if (allHistory) {
-    const res = await db
-      .prepare(
-        `SELECT status, tags, substr(external_id, 1, instr(external_id, '-') - 1) AS source
-         FROM posts WHERE category = '${CATEGORY_EVENTS}'`,
-      )
-      .all<TagPostRow>();
-    return res.results ?? [];
-  }
+async function loadEventTagRows(db: D1Database): Promise<TagPostRow[]> {
   const cutoff = addDaysWarsaw(todayWarsaw(), -ACTIVE_PAST_DAYS);
   const res = await db
     .prepare(
       `SELECT status, tags, substr(external_id, 1, instr(external_id, '-') - 1) AS source
-       FROM posts WHERE category = '${CATEGORY_EVENTS}' AND event_date >= ?`,
+       FROM posts WHERE category = '${CATEGORY_EVENTS}' AND event_date >= ?
+       LIMIT ?`,
     )
-    .bind(cutoff)
+    .bind(cutoff, TAG_SCAN_LIMIT)
     .all<TagPostRow>();
   return res.results ?? [];
 }
@@ -169,11 +162,10 @@ pageRoutes.get('/tags', async (c) => {
   const db = c.env.DB;
   const q = c.req.query();
   const msg = q.msg ? String(q.msg) : null;
-  const allHistory = q.scope === 'all';
   const [catalog, customTags, eventRows] = await Promise.all([
     tagCatalog(db),
     db.prepare('SELECT id, label, created_at FROM admin_tags ORDER BY created_at DESC').all<{ id: string; label: string; created_at: number }>(),
-    loadEventTagRows(db, allHistory),
+    loadEventTagRows(db),
   ]);
 
   const stats = summarizeTagRows(eventRows);
@@ -279,16 +271,13 @@ pageRoutes.get('/tags', async (c) => {
     : msg === 'dup' ? '<div class="alert alert-warning">Tag już istnieje.</div>'
     : msg === 'invalid' ? '<div class="alert alert-warning">Nieprawidłowa nazwa taga.</div>' : '';
 
-  const scopeLabel = allHistory ? 'cała historia' : `ostatnie ${ACTIVE_PAST_DAYS} dni + nadchodzące`;
-  const scopeToggleHref = allHistory ? '/admin/tags' : '/admin/tags?scope=all';
-  const scopeToggleLabel = allHistory ? 'Tylko aktywne okno' : 'Pokaż całą historię';
+  const scopeLabel = `ostatnie ${ACTIVE_PAST_DAYS} dni + nadchodzące`;
 
   const header = pageHeader({
     pretitle: 'Panel · Taksonomia',
     title: 'Tagi',
     subtitle: `<div class="text-secondary mt-1">${nTotal} eventów · ${nTagged} z tagiem (${pctTagged}%) · ${customRows.length} tagów własnych · zakres: <strong>${scopeLabel}</strong></div>`,
     actions: `<div class="btn-list">
-      <a class="btn btn-outline-secondary" href="${scopeToggleHref}">${icon('clock')} ${scopeToggleLabel}</a>
       <a class="btn btn-outline-secondary" href="/admin/events">${icon('calendar-event')} Moderacja</a>
       <a class="btn btn-primary" href="#ppTagAdd" data-bs-toggle="collapse">${icon('plus')} Dodaj tag</a>
     </div>`,

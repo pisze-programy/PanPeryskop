@@ -24,6 +24,33 @@ function dotColor(ms: number | null | undefined): string {
   return 'status-muted';
 }
 
+async function loadUserActivityCounts(
+  db: D1Database,
+  users: Array<{ id: string; device_id: string }>,
+): Promise<{ posts: Map<string, number>; views: Map<string, number> }> {
+  const posts = new Map<string, number>();
+  const views = new Map<string, number>();
+  if (users.length === 0) return { posts, views };
+
+  // Exclude seed user so its posts are not scanned on every page load.
+  const nonSeedIds = users.filter((u) => u.device_id !== CONFIG.seed.deviceId).map((u) => u.id);
+  const allIds = users.map((u) => u.id);
+  const stmts: D1PreparedStatement[] = [];
+  if (nonSeedIds.length > 0) {
+    const ph = nonSeedIds.map(() => '?').join(',');
+    stmts.push(db.prepare(`SELECT user_id, COUNT(*) AS n FROM posts WHERE user_id IN (${ph}) GROUP BY user_id`).bind(...nonSeedIds));
+  }
+  const vph = allIds.map(() => '?').join(',');
+  stmts.push(db.prepare(`SELECT user_id, COUNT(*) AS n FROM views WHERE user_id IN (${vph}) GROUP BY user_id`).bind(...allIds));
+
+  const res = await db.batch<{ user_id: string; n: number }>(stmts);
+  const postRes = nonSeedIds.length > 0 ? res[0]?.results ?? [] : [];
+  const viewRes = (nonSeedIds.length > 0 ? res[1]?.results : res[0]?.results) ?? [];
+  for (const r of postRes) posts.set(r.user_id, r.n);
+  for (const r of viewRes) views.set(r.user_id, r.n);
+  return { posts, views };
+}
+
 pageRoutes.get('/users', async (c) => {
   const db = c.env.DB;
   const q = c.req.query();
@@ -66,8 +93,6 @@ pageRoutes.get('/users', async (c) => {
 
   const [rows, cnt] = await Promise.all([
     db.prepare(`SELECT u.id, u.device_id, u.username, u.auth_provider, u.role, u.created_at, u.last_seen, u.avatar_key,
-        (SELECT COUNT(*) FROM posts p WHERE p.user_id=u.id) AS post_count,
-        (SELECT COUNT(*) FROM views v WHERE v.user_id=u.id) AS view_count,
         b.reason AS ban_reason, (b.device_id IS NOT NULL) AS banned
       FROM users u LEFT JOIN banned_devices b ON b.device_id=u.device_id
       WHERE 1=1${whereSql}
@@ -76,7 +101,14 @@ pageRoutes.get('/users', async (c) => {
   ]);
   const total = cnt?.n ?? 0;
   const totalPages = Math.max(1, Math.ceil(total / ADMIN_PAGE_SIZE));
-  const results = (rows.results ?? []) as any[];
+  const rawResults = (rows.results ?? []) as any[];
+  const activity = await loadUserActivityCounts(db, rawResults);
+  const results = rawResults.map((u) => ({
+    ...u,
+    is_seed: u.device_id === CONFIG.seed.deviceId,
+    post_count: activity.posts.get(u.id) ?? 0,
+    view_count: activity.views.get(u.id) ?? 0,
+  }));
   const maxPosts = Math.max(1, ...results.map((u) => u.post_count));
   const maxViews = Math.max(1, ...results.map((u) => u.view_count));
 
@@ -158,8 +190,8 @@ pageRoutes.get('/users', async (c) => {
       <td>${fmtDate(u.created_at)}</td>
       <td><span class="status ${dotColor(u.last_seen)}"><span class="status-dot"></span>${relAgo(u.last_seen)}</span></td>
       <td><div class="d-flex flex-column">
-        <span class="fw-semibold">${u.post_count}</span>
-        <div class="progress progress-sm w-100" style="max-width:6rem"><div class="progress-bar" style="width:${Math.round((u.post_count / maxPosts) * 100)}%"></div></div></div></td>
+        <span class="fw-semibold">${u.is_seed ? '—' : u.post_count}</span>
+        <div class="progress progress-sm w-100" style="max-width:6rem"><div class="progress-bar" style="width:${u.is_seed ? 0 : Math.round((u.post_count / maxPosts) * 100)}%"></div></div></div></td>
       <td><div class="d-flex flex-column">
         <span class="fw-semibold">${u.view_count}</span>
         <div class="progress progress-sm w-100" style="max-width:6rem"><div class="progress-bar" style="width:${Math.round((u.view_count / maxViews) * 100)}%"></div></div></div></td>

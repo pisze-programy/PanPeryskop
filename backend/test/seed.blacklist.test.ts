@@ -1,8 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { Hono } from 'hono';
 import {
   blacklistMatch, blacklistReason, findBlacklist, ruleFromRow, type BlacklistRule,
 } from '../src/seed/core/blacklist';
+import { registerApiBlacklist } from '../src/admin/dashboard/api/blacklist';
+import { createSession, COOKIE_NAME } from '../src/admin/auth';
+import { todayWarsaw } from '../src/seed/core/dates';
 
 const rule = (r: Partial<BlacklistRule>): BlacklistRule => ({
   id: 'r', pattern: '', venue: '', partnerId: '', partnerName: '', sources: '', matchMode: 'fuzzy', active: true, ...r,
@@ -157,4 +161,56 @@ test('blacklist: the reason names the source scope', () => {
     blacklistReason({ pattern: 'Chopinowski', partnerName: '', sources: 'kupbilecik,ebilet' }),
     'blacklist: Chopinowski [kupbilecik,ebilet]'
   );
+});
+
+test('dashboard GET /blacklist: scans active-window posts once across all rules', async () => {
+  const queries: Array<{ sql: string; args: unknown[] }> = [];
+  const rules = [
+    { id: 'r1', pattern: 'Chopinowski', venue: null, partner_id: null, partner_name: null, sources: null, match_mode: 'fuzzy', active: 1 },
+    { id: 'r2', pattern: 'przy świecach', venue: null, partner_id: null, partner_name: null, sources: 'ebilet', match_mode: 'fuzzy', active: 1 },
+    { id: 'r3', pattern: 'pij jedz maluj', venue: null, partner_id: '4535', partner_name: 'B3', sources: null, match_mode: 'fuzzy', active: 1 },
+  ];
+  const posts = [
+    { description: 'Koncert Chopinowski: 19:00, Sala Fryderyk', partner_id: '2107', external_id: 'going-1' },
+    { description: 'Koncert przy świecach: 20:00, Sala Biała', partner_id: null, external_id: 'ebilet-2' },
+    { description: 'Koncert przy świecach: 20:00, Klub', partner_id: null, external_id: 'meetup-3' },
+  ];
+  const db = {
+    prepare(sql: string) {
+      let args: unknown[] = [];
+      const stmt = {
+        bind(...b: unknown[]) {
+          args = b;
+          return stmt;
+        },
+        async all() {
+          queries.push({ sql, args });
+          if (sql.includes('FROM event_blacklist')) return { results: rules };
+          if (sql.includes('FROM posts')) return { results: posts };
+          return { results: [] };
+        },
+      };
+      return stmt;
+    },
+  } as unknown as D1Database;
+
+  const env = { DB: db, ADMIN_COOKIE_SECRET: 'test-sec' } as unknown as Env;
+  const cookie = await createSession(env);
+  const app = new Hono<{ Bindings: Env }>();
+  registerApiBlacklist(app);
+
+  const res = await app.request('http://test/blacklist', { headers: { Cookie: `${COOKIE_NAME}=${cookie}` } }, env);
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as { rules: Array<{ id: string; total: number; bySource: Record<string, number> }> };
+  assert.equal(body.rules.length, 3);
+  assert.equal(body.rules[0].total, 1);
+  assert.deepEqual(body.rules[0].bySource, { going: 1 });
+  assert.equal(body.rules[1].total, 1);
+  assert.deepEqual(body.rules[1].bySource, { ebilet: 1 });
+  assert.equal(body.rules[2].total, 0);
+
+  const postQueries = queries.filter((q) => q.sql.includes('FROM posts'));
+  assert.equal(postQueries.length, 1);
+  assert.ok(postQueries[0].sql.includes('event_date >= ?'));
+  assert.deepEqual(postQueries[0].args, [todayWarsaw()]);
 });

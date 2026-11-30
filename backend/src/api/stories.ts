@@ -3,7 +3,7 @@ import { Hono } from 'hono';
 import { authenticate } from './auth';
 import { StoryRow, HeatmapCell, POPULARITY_WEIGHTS, TTL_MS, POST_CATEGORY_SET, STATUS_APPROVED, CATEGORY_EVENTS, CATEGORY_FOOD } from '../core/models';
 import { mediaUrl, originFromRequest, resolvePostMedia } from '../core/media';
-import { tagCatalog, tagIdSet } from '../core/tagCatalog';
+import { tagCatalog, type TagEntry } from '../core/tagCatalog';
 import { cityBbox } from '../admin/cities';
 import { addDaysWarsaw, todayWarsaw, warsawMidnightMs } from '../seed/core/dates';
 
@@ -46,9 +46,23 @@ function applyEventLiveness(row: LivenessRow): boolean {
   return true;
 }
 
-storiesRoutes.get('/tags', async (c) => c.json({
-  tags: (await tagCatalog(c.env.DB)).map((t) => ({ id: t.id, label: t.label })),
-}));
+const TAG_CATALOG_TTL_MS = 10 * 60_000;
+let tagCatalogCache: { storedAt: number; entries: TagEntry[]; ids: Set<string> } | null = null;
+
+async function cachedTagCatalog(db: D1Database): Promise<{ entries: TagEntry[]; ids: Set<string> }> {
+  if (tagCatalogCache && Date.now() - tagCatalogCache.storedAt < TAG_CATALOG_TTL_MS) {
+    return tagCatalogCache;
+  }
+  const entries = await tagCatalog(db);
+  const ids = new Set(entries.map((t) => t.id));
+  tagCatalogCache = { storedAt: Date.now(), entries, ids };
+  return tagCatalogCache;
+}
+
+storiesRoutes.get('/tags', async (c) => {
+  const { entries } = await cachedTagCatalog(c.env.DB);
+  return c.json({ tags: entries.map((t) => ({ id: t.id, label: t.label })) });
+});
 
 interface TagCountRow {
   category: string | null;
@@ -60,10 +74,31 @@ interface TagCountRow {
 const tagCountsCache = new Map<string, { storedAt: number; rows: TagCountRow[] }>();
 let sourcesCache: { storedAt: number; sources: string[] } | null = null;
 const TAG_COUNTS_TTL_MS = 3 * CONFIG.time.hourMs;
+export const TAG_COUNTS_MAX_ENTRIES = 200;
+const TAG_COUNTS_MIN_OFFSET_DAYS = -1;
+const TAG_COUNTS_MAX_OFFSET_DAYS = 14;
 
 export function clearTagCountsCache(): void {
   tagCountsCache.clear();
   sourcesCache = null;
+  tagCatalogCache = null;
+}
+
+function isTagCountsDayInRange(day: string): boolean {
+  const today = todayWarsaw();
+  return day >= addDaysWarsaw(today, TAG_COUNTS_MIN_OFFSET_DAYS)
+    && day <= addDaysWarsaw(today, TAG_COUNTS_MAX_OFFSET_DAYS);
+}
+
+function evictOldestTagCounts(): void {
+  const oldest = tagCountsCache.keys().next().value;
+  if (oldest !== undefined) tagCountsCache.delete(oldest);
+}
+
+function storeTagCounts(key: string, rows: TagCountRow[]): void {
+  tagCountsCache.delete(key);
+  if (tagCountsCache.size >= TAG_COUNTS_MAX_ENTRIES) evictOldestTagCounts();
+  tagCountsCache.set(key, { storedAt: Date.now(), rows });
 }
 
 async function tagCountsRows(
@@ -102,7 +137,7 @@ async function tagCountsRows(
   ]);
 
   const rows = [...(eventsRes.results || []), ...(foodRes.results || [])];
-  tagCountsCache.set(key, { storedAt: Date.now(), rows });
+  storeTagCounts(key, rows);
   return rows.map((row) => ({ ...row }));
 }
 
@@ -120,6 +155,7 @@ storiesRoutes.get('/tag-counts', async (c) => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return c.json({ error: 'Invalid day' }, 400);
   const bbox = cityBbox(city);
   if (!bbox) return c.json({ error: 'Unknown city' }, 404);
+  if (!isTagCountsDayInRange(day)) return c.json({ total: 0, counts: [] });
 
   const rows = await tagCountsRows(db, city + '\n' + day, bbox.swLat, bbox.swLng, bbox.neLat, bbox.neLng, day);
   const live = rows.filter(applyEventLiveness);
@@ -278,7 +314,7 @@ async function resolveTagFilter(db: D1Database, q: Query): Promise<TagFilter> {
     .split(',')
     .map((t) => t.trim())
     .filter(Boolean);
-  const valid = await tagIdSet(db);
+  const { ids: valid } = await cachedTagCatalog(db);
   const tags = requested.filter((t) => valid.has(t));
   if (tags.length === 0) return { empty: true, cond: '', binds: [], tags: [] };
   return {

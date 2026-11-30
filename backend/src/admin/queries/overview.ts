@@ -41,15 +41,29 @@ export interface OverviewData {
   cron: CronInfo;
 }
 
+const ACTIVE_WINDOW_PAST_DAYS = 7;
+
+function accumulateWindowRow(
+  perDay: Map<string, OverviewWindowRow>,
+  r: { event_date: string; status: string; n: number },
+): void {
+  const d = perDay.get(r.event_date) ?? { day: r.event_date, approved: 0, pending: 0, rejected: 0 };
+  if (r.status === STATUS_APPROVED) d.approved += r.n;
+  else if (r.status === STATUS_PENDING) d.pending += r.n;
+  else if (r.status === STATUS_REJECTED) d.rejected += r.n;
+  perDay.set(r.event_date, d);
+}
+
 export async function overviewData(env: Env, seedDaysAhead: number): Promise<OverviewData> {
   const db = env.DB;
   const now = Date.now();
   const today = todayWarsaw();
+  const activeCutoff = addDaysWarsaw(today, -ACTIVE_WINDOW_PAST_DAYS);
   const windowEnd = addDaysWarsaw(today, seedDaysAhead);
   const [users, active7d, status, views14, media14, logins14, seedSeries, batchCounts, failedLogins7d, errors7d, reportsOpen, banned, lastSeed, cron, windowRows] = await Promise.all([
     db.prepare('SELECT COUNT(*) n FROM users').first<{ n: number }>(),
     db.prepare('SELECT COUNT(*) n FROM users WHERE last_seen>=?').bind(now - 7 * CONFIG.time.dayMs).first<{ n: number }>(),
-    eventStatusBreakdown(db),
+    eventStatusBreakdown(db, activeCutoff),
     statsRange(db, 'views', 'created_at', 14),
     statsRange(db, 'posts', 'created_at', 14),
     statsRange(db, 'auth_events', 'created_at', 14, " AND event='login'"),
@@ -67,13 +81,7 @@ export async function overviewData(env: Env, seedDaysAhead: number): Promise<Ove
   ]);
 
   const perDay = new Map<string, OverviewWindowRow>();
-  for (const r of windowRows?.results ?? []) {
-    const d = perDay.get(r.event_date) ?? { day: r.event_date, approved: 0, pending: 0, rejected: 0 };
-    if (r.status === STATUS_APPROVED) d.approved += r.n;
-    else if (r.status === STATUS_PENDING) d.pending += r.n;
-    else if (r.status === STATUS_REJECTED) d.rejected += r.n;
-    perDay.set(r.event_date, d);
-  }
+  for (const r of windowRows?.results ?? []) accumulateWindowRow(perDay, r);
   const windowList: OverviewWindowRow[] = [];
   for (let i = 0; i <= seedDaysAhead; i++) {
     const day = addDaysWarsaw(today, i);

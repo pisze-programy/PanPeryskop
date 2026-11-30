@@ -15,12 +15,13 @@ import { produceProviderWindow } from '../seed/pipeline/queue/produce';
 import { configOf } from '../seed/providers/registry';
 import { ProviderId } from '../seed/core/types';
 import { ingestMtpEvent, MtpEventInput } from '../seed/manual/mtp';
-import { ingestRestaurants } from '../seed/manual/restaurants';import { getLastSeedDay, seedDue } from '../seed/cadence';
+import { ingestRestaurants } from '../seed/manual/restaurants';
+import { getLastSeedDay, seedDue } from '../seed/cadence';
 import { upsertTravelEvents, sanitizeManifest, TravelManifest, TravelEvent } from '../travel/store';
 import { crestKeyForTeamId, validTeamId } from '../travel/espnCrests';
 import { refreshViatorDestinations } from '../travel/viator';
 import { buildDueRoutes, saveRouteDays, routeDaysHorizon } from '../travel/routeDays';
-import { CITY_ENTRIES, saveCities } from '../travel/cities';
+import { CITY_ENTRIES, clearCitiesCache, saveCities } from '../travel/cities';
 import { blacklistMatch, findBlacklist, ruleSources, ruleFromRow } from '../seed/core/blacklist';
 import { parseEventDescription } from '../seed/core/eventFormat';
 
@@ -50,23 +51,22 @@ adminRoutes.get('/posts/by-external/:ext', async (c) => {
   return c.json({ status: row?.status ?? null });
 });
 
-// All rejected external_ids — seed-ingest fetches this ONCE (not per entry) so a
-// 2000+ entry manifest upload does not hammer the API with per-row lookups.
 adminRoutes.get('/seed/rejected', async (c) => {
   if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  const today = todayWarsaw();
   const { results } = await c.env.DB
-    .prepare('SELECT external_id FROM posts WHERE status = ? AND external_id IS NOT NULL')
-    .bind(STATUS_REJECTED)
+    .prepare('SELECT external_id FROM posts WHERE status = ? AND external_id IS NOT NULL AND event_date >= ?')
+    .bind(STATUS_REJECTED, today)
     .all<{ external_id: string }>();
   return c.json({ ids: (results || []).map((r) => r.external_id) });
 });
 
-// All approved event external_ids — seed-ingest resumes a crashed/partial upload
-// by skipping posts that already exist instead of reprocessing every entry.
 adminRoutes.get('/seed/existing', async (c) => {
   if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
+  const today = todayWarsaw();
   const { results } = await c.env.DB
-    .prepare(`SELECT external_id FROM posts WHERE status = '${STATUS_APPROVED}' AND external_id IS NOT NULL`)
+    .prepare(`SELECT external_id FROM posts WHERE status = '${STATUS_APPROVED}' AND external_id IS NOT NULL AND event_date >= ?`)
+    .bind(today)
     .all<{ external_id: string }>();
   return c.json({ ids: (results || []).map((r) => r.external_id) });
 });
@@ -95,9 +95,11 @@ adminRoutes.post('/seed/blacklist/preview', async (c) => {
     sources: (body.sources ?? '').trim(),
     matchMode: body.match_mode === 'exact' ? 'exact' : 'fuzzy',
   };
-  const { results } = await c.env.DB.prepare(
-    "SELECT description, partner_id, external_id FROM posts WHERE category='events' AND status IN ('approved','pending')"
-  ).all<{ description: string | null; partner_id: string | null; external_id: string | null }>();
+  const today = todayWarsaw();
+  const { results } = await c.env.DB
+    .prepare("SELECT description, partner_id, external_id FROM posts WHERE category='events' AND status IN ('approved','pending') AND event_date >= ?")
+    .bind(today)
+    .all<{ description: string | null; partner_id: string | null; external_id: string | null }>();
   const bySource: Record<string, number> = {};
   const titles: Record<string, number> = {};
   for (const r of results ?? []) {
@@ -153,9 +155,11 @@ adminRoutes.get('/seed/blacklist/matches', async (c) => {
     .all<{ id: string; pattern: string; venue: string | null; partner_id: string | null; partner_name: string | null; sources: string | null; match_mode: string | null }>();
   const rules = (ruleRows ?? []).map((r) => ({ id: r.id, active: true, ...ruleFromRow(r) }));
 
-  const { results } = await c.env.DB.prepare(
-    "SELECT id, description, partner_id, external_id, event_date FROM posts WHERE category='events' AND status IN ('approved','pending')"
-  ).all<{ id: string; description: string | null; partner_id: string | null; external_id: string | null; event_date: string | null }>();
+  const today = todayWarsaw();
+  const { results } = await c.env.DB
+    .prepare("SELECT id, description, partner_id, external_id, event_date FROM posts WHERE category='events' AND status IN ('approved','pending') AND event_date >= ?")
+    .bind(today)
+    .all<{ id: string; description: string | null; partner_id: string | null; external_id: string | null; event_date: string | null }>();
 
   const matches: { id: string; title: string; source: string; event_date: string; ruleId: string }[] = [];
   for (const r of results ?? []) {
@@ -193,22 +197,35 @@ adminRoutes.get('/seed/cadence', async (c) => {
   return c.json({ due: seedDue(last, today) || last === today, lastSeedDay: last, today, interval: CONFIG.seed.window.intervalDays });
 });
 
-// Reject posts by external_id (a batch) — used by one-off duplicate cleanups.
+const REJECT_ID_CHUNK = 90;
+
+async function rejectExternalIdChunk(db: D1Database, chunk: string[], reason: string | null): Promise<number> {
+  const ph = chunk.map(() => '?').join(',');
+  const { results } = await db
+    .prepare(`SELECT external_id FROM posts WHERE external_id IN (${ph}) AND status <> '${STATUS_REJECTED}'`)
+    .bind(...chunk)
+    .all<{ external_id: string }>();
+  const matched = (results || []).map((r) => r.external_id);
+  if (matched.length === 0) return 0;
+  const mh = matched.map(() => '?').join(',');
+  await db
+    .prepare(`UPDATE posts SET status = '${STATUS_REJECTED}', rejection_reason = ? WHERE external_id IN (${mh})`)
+    .bind(reason, ...matched)
+    .run();
+  return matched.length;
+}
+
 adminRoutes.post('/seed/reject', async (c) => {
   if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
   const body = await c.req.json<{ ids?: unknown; reason?: unknown }>().catch(() => ({})) as { ids?: unknown; reason?: unknown };
   const ids = Array.isArray(body.ids) ? body.ids.filter((x): x is string => typeof x === 'string' && /^[a-z0-9_-]{1,200}$/i.test(x)) : [];
   if (ids.length === 0) return c.json({ error: 'ids required' }, 400);
   const reason = typeof body.reason === 'string' && body.reason.trim().length > 0 ? body.reason.trim() : null;
-  const ph = ids.map(() => '?').join(',');
-  const db = c.env.DB;
-  const { results } = await db.prepare(`SELECT external_id FROM posts WHERE external_id IN (${ph}) AND status <> '${STATUS_REJECTED}'`).bind(...ids).all<{ external_id: string }>();
-  const matched = (results || []).map((r) => r.external_id);
-  if (matched.length) {
-    const mh = matched.map(() => '?').join(',');
-    await db.prepare(`UPDATE posts SET status = '${STATUS_REJECTED}', rejection_reason = ? WHERE external_id IN (${mh})`).bind(reason, ...matched).run();
+  let rejected = 0;
+  for (let i = 0; i < ids.length; i += REJECT_ID_CHUNK) {
+    rejected += await rejectExternalIdChunk(c.env.DB, ids.slice(i, i + REJECT_ID_CHUNK), reason);
   }
-  return c.json({ rejected: matched.length, requested: ids.length });
+  return c.json({ rejected, requested: ids.length });
 });
 
 // Backfill affiliate links on already-live seed posts (going): swap link_url to
@@ -367,6 +384,7 @@ adminRoutes.post('/seed/cities/media', async (c) => {
        video_url = COALESCE(?, video_url)
      WHERE id = ?`,
   ).bind(image, imageLarge, video, id).run();
+  clearCitiesCache();
   return c.json({ ok: true, id, image, imageLarge, video });
 });
 
@@ -402,8 +420,11 @@ adminRoutes.post('/seed/units/claim', async (c) => {
   return c.json({ unit });
 });
 
-// Matches the VPS consumer RAW_BATCH chunk size.
-export const RAW_HTTP_BATCH_CAP = 300;
+// Free tier 10 ms CPU and 50 D1 query caps require small batches.
+export const RAW_HTTP_BATCH_CAP = 50;
+export const SEED_INGEST_LIMIT_CAP = 20;
+export const TRAVEL_INGEST_CAP = 500;
+export const TRAVEL_CRESTS_CAP = 10;
 
 function addToDayGroup(groups: Map<string, SeedCandidate[]>, day: string, cand: SeedCandidate): void {
   const arr = groups.get(day);
@@ -481,9 +502,6 @@ adminRoutes.post('/seed/units/:id/raw', async (c) => {
   return c.json({ ok: true, rowsWritten, rejected, outOfWindow });
 });
 
-// Mark a claimed unit done (rowsWritten = raw rows staged) or failed with a reason.
-// The claim token (returned by /claim) must be presented — only the owner may
-// finish a unit.
 adminRoutes.post('/seed/units/complete', async (c) => {
   if (!unitAuth(c)) return c.json({ error: 'Forbidden' }, 403);
   const body = await c.req.json<{ unitId?: unknown; token?: unknown; rowsWritten?: unknown; error?: unknown }>()
@@ -505,13 +523,13 @@ adminRoutes.post('/seed/finalize', async (c) => {
   return c.json({ error: 'Queue finalize removed on Free tier; run VPS reconcile instead' }, 410);
 });
 
-// Bounded winner-ingest batch: turns up to `limit` reconciled winners of a day
-// into posts. Call repeatedly until remaining=0 (keeps each request short).
 adminRoutes.post('/seed/ingest', async (c) => {
   if (!unitAuth(c)) return c.json({ error: 'Forbidden' }, 403);
   const body = await c.req.json<{ day?: unknown; limit?: unknown }>().catch(() => ({} as { day?: unknown; limit?: unknown }));
   if (typeof body.day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(body.day)) return c.json({ error: 'day=YYYY-MM-DD required' }, 400);
-  const limit = typeof body.limit === 'number' && Number.isFinite(body.limit) ? Math.min(Math.max(Math.floor(body.limit), 1), 200) : 50;
+  const limit = typeof body.limit === 'number' && Number.isFinite(body.limit)
+    ? Math.min(Math.max(Math.floor(body.limit), 1), SEED_INGEST_LIMIT_CAP)
+    : SEED_INGEST_LIMIT_CAP;
   return c.json(await ingestWinnersForDay(c.env, body.day, limit));
 });
 
@@ -523,13 +541,30 @@ adminRoutes.get('/seed/units/status', async (c) => {
   return c.json({ day, counts: await unitDayStatus(c.env.DB, day) });
 });
 
-// One-off data cleanup: delete all event posts earlier than today (Europe/Warsaw),
-// their R2 media and dependent rows (reports/likes/dislikes/views/shares).
-// Without ?source it removes events earlier than today; with ?source=a,b it
-// removes ALL events from those sources (source = external_id prefix) regardless
-// of date — used to retire a provider.
-// Optional ?before=YYYY-MM-DD narrows the date cutoff to event_date < before
-// (one-off backfills loop over days instead of one giant sweep).
+const R2_BULK_DELETE_CAP = 1000;
+const CLEANUP_ID_CHUNK = 90;
+
+async function deleteMediaKeysBulk(media: R2Bucket, keys: string[]): Promise<number> {
+  let deleted = 0;
+  for (let i = 0; i < keys.length; i += R2_BULK_DELETE_CAP) {
+    const chunk = keys.slice(i, i + R2_BULK_DELETE_CAP);
+    await media.delete(chunk);
+    deleted += chunk.length;
+  }
+  return deleted;
+}
+
+async function deleteCleanupPostChunk(db: D1Database, chunk: string[]): Promise<void> {
+  const ph = chunk.map(() => '?').join(',');
+  await db.batch([
+    db.prepare(`DELETE FROM reports WHERE post_id IN (${ph})`).bind(...chunk),
+    db.prepare(`DELETE FROM likes WHERE post_id IN (${ph})`).bind(...chunk),
+    db.prepare(`DELETE FROM dislikes WHERE post_id IN (${ph})`).bind(...chunk),
+    db.prepare(`DELETE FROM views WHERE post_id IN (${ph})`).bind(...chunk),
+    db.prepare(`DELETE FROM shares WHERE post_id IN (${ph})`).bind(...chunk),
+    db.prepare(`DELETE FROM posts WHERE id IN (${ph})`).bind(...chunk),
+  ]);
+}
 adminRoutes.post('/events/cleanup', async (c) => {
   if (!adminAuth(c)) return c.json({ error: 'Forbidden' }, 403);
   const db = c.env.DB;
@@ -566,28 +601,12 @@ adminRoutes.post('/events/cleanup', async (c) => {
   const rows = results || [];
   if (!rows.length) return c.json({ deleted: 0, mediaDeleted: 0 });
 
-  // Remove R2 objects (media + thumb) for the deleted posts — parallel batches.
   const keys = rows.flatMap((r) => [r.media_key, r.thumb_key]).filter((k): k is string => !!k);
-  let mediaDeleted = 0;
-  const CONCURRENCY = 100;
-  for (let i = 0; i < keys.length; i += CONCURRENCY) {
-    const chunk = keys.slice(i, i + CONCURRENCY);
-    const res = await Promise.allSettled(chunk.map((k) => c.env.MEDIA.delete(k)));
-    mediaDeleted += res.filter((r) => r.status === 'fulfilled').length;
-  }
+  const mediaDeleted = await deleteMediaKeysBulk(c.env.MEDIA, keys);
 
-  // Delete exactly the selected rows (chunked IN-lists) — never more than we
-  // cleaned in R2 above, so no orphaned objects are left behind.
-  // NOTE: D1 caps bound variables at 100 per statement — keep chunks below that.
   const ids = rows.map((r) => r.id);
-  const ID_CHUNK = 90;
-  for (let i = 0; i < ids.length; i += ID_CHUNK) {
-    const chunk = ids.slice(i, i + ID_CHUNK);
-    const ph = chunk.map(() => '?').join(',');
-    for (const table of ['reports', 'likes', 'dislikes', 'views', 'shares']) {
-      await db.prepare(`DELETE FROM ${table} WHERE post_id IN (${ph})`).bind(...chunk).run();
-    }
-    await db.prepare(`DELETE FROM posts WHERE id IN (${ph})`).bind(...chunk).run();
+  for (let i = 0; i < ids.length; i += CLEANUP_ID_CHUNK) {
+    await deleteCleanupPostChunk(db, ids.slice(i, i + CLEANUP_ID_CHUNK));
   }
 
   return c.json({ deleted: rows.length, mediaDeleted });
@@ -699,7 +718,9 @@ adminRoutes.post('/travel/ingest', async (c) => {
   if (!manifest || !Array.isArray(manifest.events) || typeof manifest.provider !== 'string') {
     return c.json({ error: 'Invalid manifest' }, 400);
   }
-  if (manifest.events.length > 100_000) return c.json({ error: 'Manifest too large' }, 400);
+  if (manifest.events.length > TRAVEL_INGEST_CAP) {
+    return c.json({ error: `Manifest too large (max ${TRAVEL_INGEST_CAP})` }, 400);
+  }
   let events: TravelEvent[];
   try {
     events = sanitizeManifest(manifest);
@@ -821,7 +842,9 @@ adminRoutes.post('/travel/crests', async (c) => {
   const body = await c.req.json<{ items?: unknown }>().catch(() => null);
   const items = Array.isArray(body?.items) ? body.items : null;
   if (!items || items.length === 0) return c.json({ error: 'items[] required' }, 400);
-  if (items.length > 30) return c.json({ error: 'too many items' }, 400);
+  if (items.length > TRAVEL_CRESTS_CAP) {
+    return c.json({ error: `too many items (max ${TRAVEL_CRESTS_CAP})` }, 400);
+  }
   const origin = new URL(c.req.url).origin;
   let saved = 0;
   for (const raw of items) {

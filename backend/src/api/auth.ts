@@ -221,6 +221,10 @@ authRoutes.post('/logout', async (c) => {
   return c.json({ ok: true });
 });
 
+const LAST_SEEN_THROTTLE_MS = 3_600_000;
+
+type AuthenticatedUserRow = User & { last_seen?: number | null };
+
 export async function authenticate(
   c: { env: Env; req: { header: (n: string) => string | undefined } }
 ): Promise<User | null> {
@@ -231,14 +235,15 @@ export async function authenticate(
   const user = await db
     .prepare('SELECT * FROM users WHERE session_token = ?')
     .bind(token)
-    .first<User>();
+    .first<AuthenticatedUserRow>();
   if (!user) return null;
   if (await isBanned(db, user.device_id)) return null;
-  // Touch last-seen, throttled (one write per user per 5 min) — powers the admin
-  // "Ostatnia aktywność" column without writing on every request.
-  await db
-    .prepare('UPDATE users SET last_seen = ? WHERE id = ? AND (last_seen IS NULL OR last_seen < ?)')
-    .bind(Date.now(), user.id, Date.now() - 5 * 60 * 1000)
-    .run();
+  const now = Date.now();
+  if (now - (user.last_seen ?? 0) > LAST_SEEN_THROTTLE_MS) {
+    await db
+      .prepare('UPDATE users SET last_seen = ? WHERE id = ? AND (last_seen IS NULL OR last_seen < ?)')
+      .bind(now, user.id, now - LAST_SEEN_THROTTLE_MS)
+      .run();
+  }
   return user;
 }

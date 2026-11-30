@@ -1,11 +1,12 @@
 import { CONFIG, type TravelTag } from '../config/index';
 import { Hono, type Context } from 'hono';
 import { isPlaceKind, type TravelPlace } from '../travel/places';
-import { airportForCity } from '../travel/airports';
+import { airportForCity, destinationsFrom, type Destination } from '../travel/airports';
 import { fetchRyanairMonth, fetchRyanairWindow, fetchWizzairMonth, fetchWizzairWindow, readFlightCache, writeFlightCache } from '../travel/flightsApi';
 import { busBookingUrl, fetchBusDay, resolveBusCity } from '../travel/flixbus';
 import { signRedirect } from '../analytics/redirect';
-import { haversineKm, reachableEvents, type ReachableEvent, type TravelEventRow } from '../travel/reachability';
+import { haversineKm, nearbyCandidates, reachableCarriers, type ReachableEvent, type TravelEventRow } from '../travel/reachability';
+import { loadRouteDays, type RouteDaysEntry } from '../travel/routeDays';
 import { buildCatalogue } from '../travel/catalogue';
 import { cityBreakForDay } from '../travel/cities';
 import { viatorNearestCity, viatorProductsForCity, viatorConfigured, viatorWindowFor } from '../travel/viator';
@@ -13,7 +14,7 @@ import { staysWidgetUrl, type StayTheme, type StayView } from '../travel/stay22'
 import { carRentalPrice, carRentalUrl } from '../travel/qeeq';
 import { cityForAirport, cityIdFor, luggagePrice, luggageSlug, luggageUrl } from '../travel/radical';
 import { alertFlightFailure } from '../travel/alerts';
-import { addDaysWarsaw } from '../seed/core/dates';
+import { addDaysWarsaw, todayWarsaw, warsawDateOf } from '../seed/core/dates';
 import { captureException, isInitialized } from '@sentry/cloudflare';
 
 export const travelRoutes = new Hono<{ Bindings: Env }>();
@@ -60,14 +61,15 @@ travelRoutes.get('/catalogue', (c) => {
   return c.json(CATALOGUE);
 });
 
+export const MAX_EVENTS_ORIGINS = 3;
+export const MAX_CITIES_ORIGINS = 5;
+const PLACES_MAX_DAYS_AHEAD = 90;
+
 // Empty origins is a valid request: every city comes back unreachable, which is
 // the "ignore the day" variant the app can switch to.
 travelRoutes.get('/cities', async (c) => {
   const q = c.req.query();
-  const origins = String(q.origins ?? q.origin ?? '')
-    .split(',')
-    .map((s) => s.trim().toUpperCase())
-    .filter((s) => CONFIG.travel.api.iataPattern.test(s));
+  const origins = parseOrigins(q.origins ?? q.origin, MAX_CITIES_ORIGINS);
   const day = q.day ?? '';
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return c.json({ error: 'day required (YYYY-MM-DD)' }, 400);
   const { cities, airports } = await cityBreakForDay(c.env.DB, origins, day);
@@ -97,7 +99,7 @@ travelRoutes.get('/events', async (c) => {
     tagBinds = tags;
   }
   const limit = parseLimit(q.limit);
-  const origins = parseOrigins(q.origins ?? q.origin);
+  const origins = parseOrigins(q.origins ?? q.origin, MAX_EVENTS_ORIGINS);
 
   const bboxCond = bbox ? 'AND lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?' : '';
   const bboxBinds = bbox ? [bbox.swLat, bbox.neLat, bbox.swLng, bbox.neLng] : [];
@@ -122,23 +124,19 @@ travelRoutes.get('/events', async (c) => {
   return await enrichedEvents(c, events, origins, from, to);
 });
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
 interface Enrichment {
   airports: Record<string, string[]>;
   carriers: Record<string, Record<string, string[]>>;
-  okRoutes: number;
-  failedRoutes: number;
+  knownRoutes: number;
 }
 
-function parseOrigins(raw: string | undefined): string[] {
+function parseOrigins(raw: string | undefined, max: number): string[] {
   if (!raw) return [];
-  const seen = new Set<string>();
-  for (const part of raw.split(',')) {
-    const code = part.trim().toUpperCase();
-    if (CONFIG.travel.api.iataPattern.test(code)) seen.add(code);
-  }
-  return [...seen];
+  const valid = raw
+    .split(',')
+    .map((part) => part.trim().toUpperCase())
+    .filter((code) => CONFIG.travel.api.iataPattern.test(code));
+  return [...new Set(valid)].slice(0, max);
 }
 
 function reachCacheKey(origins: string[], from: number, to: number): string {
@@ -150,6 +148,100 @@ interface ReachCache {
   carriers: Record<string, Record<string, string[]>>;
 }
 
+function recordNearbyEvent(
+  event: TravelEventRow,
+  candidates: Destination[],
+  nearbyByEvent: Map<TravelEventRow, Destination[]>,
+  dests: Set<string>,
+): void {
+  const nearby = nearbyCandidates(candidates, [event]);
+  if (nearby.length === 0) return;
+  nearbyByEvent.set(event, nearby);
+  nearby.forEach((d) => dests.add(d.iata));
+}
+
+function collectNearbyByEvent(
+  origin: string,
+  events: TravelEventRow[],
+): { nearbyByEvent: Map<TravelEventRow, Destination[]>; dests: string[] } {
+  const candidates = destinationsFrom(origin).filter((d) => d.providers.has('ryanair') || d.providers.has('wizzair'));
+  const nearbyByEvent = new Map<TravelEventRow, Destination[]>();
+  const dests = new Set<string>();
+  for (const event of events) recordNearbyEvent(event, candidates, nearbyByEvent, dests);
+  return { nearbyByEvent, dests: [...dests] };
+}
+
+function matchDestinationCarriers(
+  dest: Destination,
+  eventDay: string,
+  table: Map<string, RouteDaysEntry>,
+  reachable: string[],
+  carriers: Record<string, string[]>,
+): void {
+  const entry = table.get(dest.iata);
+  if (!entry) return;
+  const days = {
+    ryanair: entry.ryanair ?? new Set<string>(),
+    wizzair: entry.wizzair ?? new Set<string>(),
+  };
+  const serving = reachableCarriers(days, eventDay);
+  if (serving.length === 0) return;
+  reachable.push(dest.iata);
+  carriers[dest.iata] = serving;
+}
+
+function resolveEventReachability(
+  event: TravelEventRow,
+  nearby: Destination[],
+  table: Map<string, RouteDaysEntry>,
+): ReachableEvent | null {
+  const eventDay = warsawDateOf(event.start_ms);
+  const reachable: string[] = [];
+  const carriers: Record<string, string[]> = {};
+  for (const dest of nearby) {
+    matchDestinationCarriers(dest, eventDay, table, reachable, carriers);
+  }
+  if (reachable.length === 0) return null;
+  return { ...event, reachableAirports: reachable, reachableCarriers: carriers };
+}
+
+// Worker Free tier relies only on VPS-populated route_days to avoid 50-subrequest and 10 ms CPU limits.
+async function reachableEventsFromTable(
+  origin: string,
+  events: TravelEventRow[],
+  db: D1Database,
+): Promise<{ events: ReachableEvent[]; knownRoutes: number }> {
+  const { nearbyByEvent, dests } = collectNearbyByEvent(origin, events);
+  const table = await loadRouteDays(db, origin, dests);
+  const out = [...nearbyByEvent.entries()]
+    .map(([event, nearby]) => resolveEventReachability(event, nearby, table))
+    .filter((resolved): resolved is ReachableEvent => resolved !== null);
+  return { events: out, knownRoutes: table.size };
+}
+
+function mergeEventCarriers(
+  target: Record<string, string[]>,
+  incoming: Record<string, string[]>,
+): void {
+  for (const [iata, list] of Object.entries(incoming)) {
+    target[iata] = [...new Set([...(target[iata] ?? []), ...list])];
+  }
+}
+
+function mergeOriginEvents(
+  airports: Record<string, string[]>,
+  carriers: Record<string, Record<string, string[]>>,
+  events: ReachableEvent[],
+): void {
+  for (const event of events) {
+    const key = `${event.provider}:${event.external_id}`;
+    airports[key] = [...new Set([...(airports[key] ?? []), ...event.reachableAirports])];
+    const merged = carriers[key] ?? {};
+    mergeEventCarriers(merged, event.reachableCarriers);
+    carriers[key] = merged;
+  }
+}
+
 async function enrich(origins: string[], events: TravelEventRow[], db: D1Database): Promise<Enrichment> {
   const airports: Record<string, string[]> = {};
   const carriers: Record<string, Record<string, string[]>> = {};
@@ -158,36 +250,26 @@ async function enrich(origins: string[], events: TravelEventRow[], db: D1Databas
     airports[key] = [];
     carriers[key] = {};
   }
-  let okRoutes = 0;
-  let failedRoutes = 0;
-  // A city has at most a few airports; enrich them together to halve cold latency.
-  const results = await Promise.all(origins.map((origin) => reachableEvents(origin, events, db)));
+  const results = await Promise.all(origins.map((origin) => reachableEventsFromTable(origin, events, db)));
+  let knownRoutes = 0;
   for (const result of results) {
-    okRoutes += result.okRoutes;
-    failedRoutes += result.failedRoutes;
-    for (const event of result.events) {
-      const key = `${event.provider}:${event.external_id}`;
-      airports[key] = [...new Set([...(airports[key] ?? []), ...event.reachableAirports])];
-      const merged = carriers[key] ?? {};
-      for (const [iata, list] of Object.entries(event.reachableCarriers)) {
-        merged[iata] = [...new Set([...(merged[iata] ?? []), ...list])];
-      }
-      carriers[key] = merged;
-    }
+    knownRoutes += result.knownRoutes;
+    mergeOriginEvents(airports, carriers, result.events);
   }
-  return { airports, carriers, okRoutes, failedRoutes };
+  return { airports, carriers, knownRoutes };
+}
+
+function enrichSingleEvent(event: TravelEventRow, cache: ReachCache): ReachableEvent | null {
+  const key = `${event.provider}:${event.external_id}`;
+  const found = cache.airports[key];
+  if (!found || found.length === 0) return null;
+  return { ...event, reachableAirports: found, reachableCarriers: cache.carriers[key] ?? {} };
 }
 
 function applyEnrichment(events: TravelEventRow[], cache: ReachCache): ReachableEvent[] {
-  const out: ReachableEvent[] = [];
-  for (const event of events) {
-    const key = `${event.provider}:${event.external_id}`;
-    const found = cache.airports[key];
-    if (found && found.length > 0) {
-      out.push({ ...event, reachableAirports: found, reachableCarriers: cache.carriers[key] ?? {} });
-    }
-  }
-  return out;
+  return events
+    .map((event) => enrichSingleEvent(event, cache))
+    .filter((event): event is ReachableEvent => event !== null);
 }
 
 async function enrichedEvents(
@@ -202,31 +284,25 @@ async function enrichedEvents(
   const cached = await readFlightCache(db, cacheKey);
   if (cached) return c.json({ events: applyEnrichment(events, cached as ReachCache), enriched: true });
 
-  const pending = enrich(origins, events, db).then(async (result) => {
-    // Cache only a fully confirmed sweep. A partial, failed or cut-off result must
-    // not be served as final for the next 24 h.
-    if (result.okRoutes > 0 && result.failedRoutes === 0) {
-      const payload: ReachCache = { airports: result.airports, carriers: result.carriers };
-      await writeFlightCache(db, cacheKey, payload, CONFIG.travel.flights.enrichTtlMs);
-    }
-    return result;
-  });
-  const settled = await Promise.race([pending, sleep(CONFIG.travel.flights.enrichWaitMs).then(() => null)]);
-
-  if (!settled) {
-    c.executionCtx.waitUntil(pending);
-    return c.json({ events, enriched: false });
+  const result = await enrich(origins, events, db);
+  if (result.knownRoutes > 0) {
+    const payload: ReachCache = { airports: result.airports, carriers: result.carriers };
+    await writeFlightCache(db, cacheKey, payload, CONFIG.travel.flights.enrichTtlMs);
   }
-  if (settled.okRoutes === 0 && settled.failedRoutes > 0) {
-    await alertFlightFailure(c.env, 'all', `every route failed (${settled.failedRoutes})`);
-    return c.json({ error: 'Flight reachability is unavailable' }, 502);
-  }
-  return c.json({ events: applyEnrichment(events, { airports: settled.airports, carriers: settled.carriers }), enriched: true });
+  return c.json({ events: applyEnrichment(events, { airports: result.airports, carriers: result.carriers }), enriched: true });
 }
 
 function parseLimit(raw: string | undefined): number {
   const n = Number(raw);
   return Number.isFinite(n) && n > 0 ? Math.min(Math.floor(n), CONFIG.travel.api.maxLimit) : CONFIG.travel.api.maxLimit;
+}
+
+export function clampPlacesDay(raw: string | undefined): string {
+  const today = todayWarsaw();
+  if (!raw || !/^\d{4}-\d{2}-\d{2}$/.test(raw)) return today;
+  if (raw < today) return today;
+  const maxDay = addDaysWarsaw(today, PLACES_MAX_DAYS_AHEAD);
+  return raw > maxDay ? maxDay : raw;
 }
 
 travelRoutes.get('/places', async (c) => {
@@ -242,7 +318,8 @@ travelRoutes.get('/places', async (c) => {
   }
   const offset = Math.max(0, Number(q.offset) || 0);
   const limit = Number(q.limit) > 0 ? Math.floor(Number(q.limit)) : 15;
-  const viator = await viatorAttractions(c.env, lat, lng, q.day, offset, limit);
+  const day = clampPlacesDay(q.day);
+  const viator = await viatorAttractions(c.env, lat, lng, day, offset, limit);
   return c.json(viator);
 });
 

@@ -1,9 +1,7 @@
 import { CONFIG } from '../../../config/index';
-// Usage page: anonymous totals only — link clicks by kind, top targets, daily
-// clicks. No per-user data exists, so nothing here can identify a person.
-
 import { Hono } from 'hono';
 import { bars, card, cardHeader, cards, esc, pageHeader } from '../../ui';
+import { warsawOffset } from '../../../seed/core/dates';
 import { renderPage } from './shared';
 
 const pageRoutes = new Hono<{ Bindings: Env }>();
@@ -21,6 +19,10 @@ const KIND_LABELS: Record<string, string> = {
 
 const WARSAW_DAY = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Warsaw' });
 
+function warsawBucketHours(): string {
+  return `+${parseInt(warsawOffset(), 10)} hours`;
+}
+
 export function groupClicksByWarsawDay(timestamps: number[]): Array<{ label: string; value: number }> {
   const counts = new Map<string, number>();
   for (const ms of timestamps) {
@@ -37,15 +39,19 @@ pageRoutes.get('/usage', async (c) => {
   const days = 30;
   const since = Date.now() - days * CONFIG.time.dayMs;
 
-  const [total, last24, byKind, topHosts, rawDays] = await Promise.all([
+  const [total, last24, byKind, topHosts, dayRows] = await Promise.all([
     db.prepare('SELECT COUNT(*) n FROM click_events').first<{ n: number }>(),
     db.prepare('SELECT COUNT(*) n FROM click_events WHERE created_at >= ?').bind(Date.now() - CONFIG.time.dayMs).first<{ n: number }>(),
     db.prepare('SELECT kind, COUNT(*) n FROM click_events WHERE created_at >= ? GROUP BY kind ORDER BY n DESC').bind(since).all<{ kind: string; n: number }>(),
     db.prepare('SELECT target_host, COUNT(*) n FROM click_events WHERE created_at >= ? GROUP BY target_host ORDER BY n DESC LIMIT 15').bind(since).all<{ target_host: string; n: number }>(),
-    db.prepare('SELECT created_at FROM click_events WHERE created_at >= ? ORDER BY created_at').bind(since).all<{ created_at: number }>(),
+    db.prepare(
+      `SELECT date(created_at / 1000, 'unixepoch', '${warsawBucketHours()}') AS d, COUNT(*) AS n
+       FROM click_events WHERE created_at >= ?
+       GROUP BY d ORDER BY d`,
+    ).bind(since).all<{ d: string; n: number }>(),
   ]);
 
-  const byDay = groupClicksByWarsawDay((rawDays.results ?? []).map((r) => r.created_at));
+  const byDay = (dayRows.results ?? []).map((r) => ({ label: r.d, value: r.n }));
 
   const statRow = cards([
     { label: 'Kliknięcia · razem', value: total?.n ?? 0, icon: 'cursor-text' },

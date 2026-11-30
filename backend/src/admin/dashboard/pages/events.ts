@@ -11,14 +11,17 @@ import { requireSession } from '../common';
 import { CANONICAL_TAG_SET } from '../../../seed/core/tags';
 import { ProviderId } from '../../../seed/core/types';
 import { tagCatalog, tagIdSet } from '../../../core/tagCatalog';
-import { todayWarsaw } from '../../../seed/core/dates';
+import { addDaysWarsaw, todayWarsaw } from '../../../seed/core/dates';
 import { parseEventDescription } from '../../../seed/core/eventFormat';
-import { STATUS_APPROVED, STATUS_PENDING, STATUS_REJECTED } from '../../../core/models';
+import { CATEGORY_EVENTS, STATUS_APPROVED, STATUS_PENDING, STATUS_REJECTED } from '../../../core/models';
 import { propagationTargets, venueFromDescription } from '../../propagation';
 import { upsertVenue } from '../../../seed/venues/venueStore';
 import { renderPage } from './shared';
 
 const pageRoutes = new Hono<{ Bindings: Env }>();
+const ACTIVE_WINDOW_PAST_DAYS = 7;
+export const CSV_EXPORT_LIMIT = 2_000;
+const GEO_BATCH_CHUNK = 90;
 
 const EVENT_SOURCES = Object.values(ProviderId);
 
@@ -241,7 +244,7 @@ pageRoutes.get('/events', async (c) => {
       q: q.q ? String(q.q) : null,
       sources: q.sources ? String(q.sources).split(',').filter(Boolean) : null,
       time: q.time ? String(q.time) : null,
-      limit: 50_000,
+      limit: CSV_EXPORT_LIMIT,
     };
     const { sql, binds } = eventsSql(f);
     const { results } = await db.prepare(sql).bind(...binds).all();
@@ -279,30 +282,20 @@ pageRoutes.get('/events', async (c) => {
     cityId, source, sources, status, from, to, tag, geo, fromMs, toMs,
     q: search, time, limit: PAGE_SIZE, offset: (page - 1) * PAGE_SIZE,
   };
-  const [{ sql, binds }, cnt, catalog, statusCnt, srcCnt, flagsCnt, untagged] = await Promise.all([
+  const [{ sql, binds }, cnt, catalog, statusCnt, srcCnt, flagCounts] = await Promise.all([
     Promise.resolve(eventsSql(filter)),
     eventsCountSql(filter),
     tagCatalog(db),
     eventStatusBreakdown(db),
     eventSourceBreakdown(db),
-    db.prepare("SELECT geo_locked, tags_locked, is_sold_out, COUNT(*) n FROM posts WHERE category='events' GROUP BY geo_locked, tags_locked, is_sold_out").all<{ geo_locked: number; tags_locked: number; is_sold_out: number; n: number }>(),
-    db.prepare("SELECT COUNT(*) n FROM posts WHERE category='events' AND (tags IS NULL OR tags='[]')").first<{ n: number }>(),
+    activeEventFlagCounts(db),
   ]);
   const { results } = await db.prepare(sql).bind(...binds).all();
   const cntRow = await db.prepare(cnt.sql).bind(...cnt.binds).first<{ n: number }>();
   const total = cntRow?.n ?? 0;
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
-  const [geoLocked, tagsLocked, soldOut] = (() => {
-    let gl = 0, tl = 0, so = 0;
-    for (const r of flagsCnt.results ?? []) {
-      if (r.geo_locked) gl = r.n;
-      if (r.tags_locked) tl = r.n;
-      if (r.is_sold_out) so = r.n;
-    }
-    return [gl, tl, so];
-  })();
-  const nUntagged = untagged?.n ?? 0;
+  const { geoLocked, tagsLocked, soldOut, untagged: nUntagged } = flagCounts;
   const nTotal = statusCnt.approved + statusCnt.pending + statusCnt.rejected;
 
   // ---- Page header ----
@@ -538,25 +531,42 @@ pageRoutes.get('/events', async (c) => {
   return renderPage(c, 'Eventy', '/admin/events', body);
 });
 
+async function activeEventFlagCounts(db: D1Database): Promise<{ geoLocked: number; tagsLocked: number; soldOut: number; untagged: number }> {
+  const cutoff = addDaysWarsaw(todayWarsaw(), -ACTIVE_WINDOW_PAST_DAYS);
+  const row = await db
+    .prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN geo_locked = 1 THEN 1 ELSE 0 END), 0) AS geoLocked,
+         COALESCE(SUM(CASE WHEN tags_locked = 1 THEN 1 ELSE 0 END), 0) AS tagsLocked,
+         COALESCE(SUM(CASE WHEN is_sold_out = 1 THEN 1 ELSE 0 END), 0) AS soldOut,
+         COALESCE(SUM(CASE WHEN tags IS NULL OR tags = '[]' THEN 1 ELSE 0 END), 0) AS untagged
+       FROM posts
+       WHERE category = '${CATEGORY_EVENTS}' AND event_date >= ?`,
+    )
+    .bind(cutoff)
+    .first<{ geoLocked: number; tagsLocked: number; soldOut: number; untagged: number }>();
+  return {
+    geoLocked: row?.geoLocked ?? 0,
+    tagsLocked: row?.tagsLocked ?? 0,
+    soldOut: row?.soldOut ?? 0,
+    untagged: row?.untagged ?? 0,
+  };
+}
+
 async function moderationCounts(db: D1Database) {
-  const [statusCnt, untagged, flagsCnt] = await Promise.all([
+  const [statusCnt, flags] = await Promise.all([
     eventStatusBreakdown(db),
-    db.prepare("SELECT COUNT(*) n FROM posts WHERE category='events' AND (tags IS NULL OR tags='[]')").first<{ n: number }>(),
-    db.prepare("SELECT geo_locked, tags_locked, is_sold_out, COUNT(*) n FROM posts WHERE category='events' GROUP BY geo_locked, tags_locked, is_sold_out").all<{ geo_locked: number; tags_locked: number; is_sold_out: number; n: number }>(),
+    activeEventFlagCounts(db),
   ]);
-  let geoLocked = 0, tagsLocked = 0, sold = 0;
-  for (const r of flagsCnt.results ?? []) {
-    if (r.geo_locked) geoLocked = r.n;
-    if (r.tags_locked) tagsLocked = r.n;
-    if (r.is_sold_out) sold = r.n;
-  }
   return {
     total: statusCnt.approved + statusCnt.pending + statusCnt.rejected,
     approved: statusCnt.approved,
     pending: statusCnt.pending,
     rejected: statusCnt.rejected,
-    untagged: untagged?.n ?? 0,
-    sold, geoLocked, tagsLocked,
+    untagged: flags.untagged,
+    sold: flags.soldOut,
+    geoLocked: flags.geoLocked,
+    tagsLocked: flags.tagsLocked,
   };
 }
 
@@ -595,7 +605,37 @@ pageRoutes.post('/events/:id', async (c) => {
   return c.json({ ok: true, status, tag, counts });
 });
 
-// Set a single event's geo (location name + coords). Geo edits are permanent.
+async function loadGeoPropagationTargets(
+  db: D1Database,
+  id: string,
+  geo: { name: string; lat: number; lng: number },
+): Promise<Array<{ id: string; description: string; lat: number | null; lng: number | null }>> {
+  const cutoff = addDaysWarsaw(todayWarsaw(), -ACTIVE_WINDOW_PAST_DAYS);
+  const { results } = await db
+    .prepare(
+      `SELECT id, description, lat, lng FROM posts
+       WHERE category = '${CATEGORY_EVENTS}' AND event_date >= ? AND id <> ?`,
+    )
+    .bind(cutoff, id)
+    .all<{ id: string; description: string; lat: number | null; lng: number | null }>();
+  return propagationTargets(results ?? [], geo);
+}
+
+async function applyGeoPropagation(
+  db: D1Database,
+  targets: Array<{ id: string }>,
+  lat: number,
+  lng: number,
+): Promise<void> {
+  for (let i = 0; i < targets.length; i += GEO_BATCH_CHUNK) {
+    const chunk = targets.slice(i, i + GEO_BATCH_CHUNK);
+    const stmts = chunk.map((t) =>
+      db.prepare('UPDATE posts SET lat = ?, lng = ?, geo_locked = 1 WHERE id = ?').bind(lat, lng, t.id),
+    );
+    await db.batch(stmts);
+  }
+}
+
 pageRoutes.post('/events/:id/geo', async (c) => {
   const session = await requireSession(c);
   if (!session) return c.redirect('/admin/login');
@@ -615,15 +655,8 @@ pageRoutes.post('/events/:id/geo', async (c) => {
   const propagate = body.propagate === true;
   const dryRun = body.dryRun === true;
 
-  // Propagation matches by venue NAME + CITY (1:1, never by geo proximity) so a
-  // generic name like "Katedra" in one city never touches another city's Katedra.
-  let targets: { id: string; description: string; lat: number | null; lng: number | null }[] = [];
-  if (propagate) {
-    const { results } = await db.prepare("SELECT id, description, lat, lng FROM posts WHERE category='events' AND id <> ?").bind(id).all<{ id: string; description: string; lat: number | null; lng: number | null }>();
-    targets = propagationTargets(results ?? [], { name, lat, lng });
-  }
+  const targets = propagate ? await loadGeoPropagationTargets(db, id, { name, lat, lng }) : [];
 
-  // Dry-run: report what WOULD be updated without writing anything.
   if (dryRun) {
     return c.json({
       ok: true,
@@ -639,15 +672,8 @@ pageRoutes.post('/events/:id/geo', async (c) => {
     await db.prepare('UPDATE posts SET lat = ?, lng = ?, geo_locked = 1 WHERE id = ?').bind(lat, lng, id).run();
   }
 
-  // Upsert the corrected venue into the venues store (city folded) so future
-  // seeds for the same place resolve to this geo instead of bbox/Nominatim drift.
   await upsertVenue(db, { name, lat, lng, city: nearestCity(lat, lng), provider: 'admin' });
-
-  if (targets.length) {
-    for (const t of targets) {
-      await db.prepare('UPDATE posts SET lat = ?, lng = ?, geo_locked = 1 WHERE id = ?').bind(lat, lng, t.id).run();
-    }
-  }
+  await applyGeoPropagation(db, targets, lat, lng);
 
   const loc = desc !== null ? name : (descParts(row?.description ?? '').loc || name);
   return c.json({ ok: true, placeHtml: placeCellHtml(id, lat, lng, loc), geoBtn: geoButtonHtml(id, loc, lat, lng), updated: targets.length });

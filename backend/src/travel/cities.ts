@@ -145,7 +145,7 @@ export async function saveCities(db: D1Database, entries: CityEntry[]): Promise<
             population, airports, image_url, image_large_url,
             image_credit_name, image_credit_url, image_photo_url, video_url,
             nearby, next, similar, facts, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            name=excluded.name, name_pl=excluded.name_pl, country=excluded.country,
            country_code=excluded.country_code, lat=excluded.lat, lng=excluded.lng,
@@ -174,6 +174,7 @@ export async function saveCities(db: D1Database, entries: CityEntry[]): Promise<
   for (let i = 0; i < statements.length; i += 50) {
     await db.batch(statements.slice(i, i + 50));
   }
+  clearCitiesCache();
   return entries.length;
 }
 
@@ -225,8 +226,84 @@ interface CitySeasonRow {
   weather: number;
 }
 
-/** Monthly seasonality per city, grouped by city id for the city page. */
+const CITIES_CACHE_TTL_MS = 3_600_000;
+
+interface ParsedCityStatic {
+  id: string;
+  name: string;
+  namePl: string;
+  country: string;
+  countryCode: string;
+  lat: number;
+  lng: number;
+  bandRank: number;
+  costUsd: number;
+  population: number;
+  imageUrl: string;
+  imageLargeUrl: string;
+  imageCredit: ImageCredit | null;
+  videoUrl: string | null;
+  nearby: string[];
+  next: string[];
+  similar: string[];
+  facts: CityFacts;
+  airports: string[];
+}
+
+let citiesStaticCache: { storedAt: number; rows: ParsedCityStatic[] } | null = null;
+let seasonCache: { storedAt: number; data: Map<string, CitySeasonMonth[]> } | null = null;
+
+export function clearCitiesCache(): void {
+  citiesStaticCache = null;
+  seasonCache = null;
+}
+
+function parseCityStatic(row: CityRow): ParsedCityStatic {
+  return {
+    id: row.id,
+    name: row.name,
+    namePl: row.name_pl,
+    country: row.country,
+    countryCode: row.country_code,
+    lat: row.lat,
+    lng: row.lng,
+    bandRank: row.band_rank,
+    costUsd: row.cost_usd,
+    population: row.population,
+    imageUrl: row.image_url,
+    imageLargeUrl: row.image_large_url,
+    imageCredit: creditFrom(row),
+    videoUrl: row.video_url,
+    nearby: parseList(row.nearby),
+    next: parseList(row.next),
+    similar: parseList(row.similar),
+    facts: parseFacts(row.facts),
+    airports: parseList(row.airports),
+  };
+}
+
+async function cachedCitiesStatic(db: DbReader): Promise<ParsedCityStatic[]> {
+  if (citiesStaticCache && Date.now() - citiesStaticCache.storedAt < CITIES_CACHE_TTL_MS) {
+    return citiesStaticCache.rows;
+  }
+  const { results } = await db
+    .prepare(
+      `SELECT id, name, name_pl, country, country_code, lat, lng, band_rank, cost_usd,
+       population, airports, image_url, image_large_url,
+       image_credit_name, image_credit_url, image_photo_url, video_url,
+              nearby, next, similar, facts
+       FROM travel_cities ORDER BY band_rank, cost_usd DESC`,
+    )
+    .all<CityRow>();
+  const rows = (results ?? []).map(parseCityStatic);
+  citiesStaticCache = { storedAt: Date.now(), rows };
+  return rows;
+}
+
 export async function citySeasonByCity(db: DbReader): Promise<Map<string, CitySeasonMonth[]>> {
+  if (seasonCache && Date.now() - seasonCache.storedAt < CITIES_CACHE_TTL_MS) {
+    return seasonCache.data;
+  }
   const { results } = await db
     .prepare(
       'SELECT city_id, month, nights, idx, temp_c, precip_mm, sun, weather FROM city_season ORDER BY month',
@@ -246,52 +323,35 @@ export async function citySeasonByCity(db: DbReader): Promise<Map<string, CitySe
     });
     out.set(r.city_id, list);
   }
+  seasonCache = { storedAt: Date.now(), data: out };
   return out;
 }
 
+function buildCityView(
+  city: ParsedCityStatic,
+  reachable: Map<string, Set<string>>,
+  season: Map<string, CitySeasonMonth[]>,
+): CityView {
+  const connections = city.airports
+    .filter((iata) => reachable.has(iata))
+    .map((iata) => ({ iata, carriers: [...(reachable.get(iata) ?? [])].sort() }));
+  return {
+    ...city,
+    season: season.get(city.id) ?? [],
+    reachable: connections.length > 0,
+    connections,
+  };
+}
+
 export async function cityBreakForDay(db: DbReader, origins: string[], day: string): Promise<CityBreakView> {
-  const reachable = await reachableDests(db, origins, day);
+  const [reachable, staticCities, season] = await Promise.all([
+    reachableDests(db, origins, day),
+    cachedCitiesStatic(db),
+    citySeasonByCity(db),
+  ]);
   const airports = [...reachable.entries()]
     .map(([iata, carriers]) => ({ iata, carriers: [...carriers].sort() }))
     .sort((a, b) => a.iata.localeCompare(b.iata));
-  const { results } = await db
-    .prepare(
-      `SELECT id, name, name_pl, country, country_code, lat, lng, band_rank, cost_usd,
-       population, airports, image_url, image_large_url,
-       image_credit_name, image_credit_url, image_photo_url, video_url,
-              nearby, next, similar, facts
-       FROM travel_cities ORDER BY band_rank, cost_usd DESC`,
-    )
-    .all<CityRow>();
-  const season = await citySeasonByCity(db);
-  const cities = (results ?? []).map((row) => {
-    const connections = parseList(row.airports)
-      .filter((iata) => reachable.has(iata))
-      .map((iata) => ({ iata, carriers: [...(reachable.get(iata) ?? [])].sort() }));
-    return {
-      season: season.get(row.id) ?? [],
-      id: row.id,
-      name: row.name,
-      namePl: row.name_pl,
-      country: row.country,
-      countryCode: row.country_code,
-      lat: row.lat,
-      lng: row.lng,
-      bandRank: row.band_rank,
-      costUsd: row.cost_usd,
-      population: row.population,
-      imageUrl: row.image_url,
-      imageLargeUrl: row.image_large_url,
-      imageCredit: creditFrom(row),
-      videoUrl: row.video_url,
-      nearby: parseList(row.nearby),
-      next: parseList(row.next),
-      similar: parseList(row.similar),
-      facts: parseFacts(row.facts),
-      airports: parseList(row.airports),
-      reachable: connections.length > 0,
-      connections,
-    };
-  });
+  const cities = staticCities.map((city) => buildCityView(city, reachable, season));
   return { cities, airports };
 }

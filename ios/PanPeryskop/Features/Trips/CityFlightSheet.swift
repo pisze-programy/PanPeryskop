@@ -7,6 +7,7 @@ struct CityFlightSheet: View {
     @Binding var returning: FlightWindowCell?
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.region) private var region
     @State private var detent: PresentationDetent = .large
     @State private var selectedOptionId: String?
     @State private var outboundMonth: Date
@@ -18,7 +19,7 @@ struct CityFlightSheet: View {
     @State private var outboundLoading = true
     @State private var returningLoading = true
 
-    private static let windowMonths = 3
+    private static let windowMonths = AppConstants.flightScheduleWindowMonths
     private static let returningAnchor = "returning-calendar"
 
     init(
@@ -31,7 +32,8 @@ struct CityFlightSheet: View {
         self.city = city
         self._outbound = outbound
         self._returning = returning
-        let start = FlightPickerRules.openingMonth(now: Date())
+        let anchor = max(Date(), viewModel.anchorDate)
+        let start = min(FlightPickerRules.openingMonth(now: anchor), Self.maxMonthDate)
         self._outboundMonth = State(initialValue: start)
         self._returningMonth = State(initialValue: start)
     }
@@ -324,14 +326,46 @@ struct CityFlightSheet: View {
                     isLoading: isLoading,
                     onMonthChange: { month.wrappedValue = $0 }
                 )
+                unpublishedNotice(month: month.wrappedValue, cells: cells, isLoading: isLoading)
             }
         }
     }
 
+    @ViewBuilder
+    private func unpublishedNotice(month: Date, cells: [FlightWindowCell], isLoading: Bool) -> some View {
+        if !isLoading, !cells.contains(where: { $0.price != nil }), isUnreleasedMonth(month) {
+            FlightSchedulePendingView()
+                .padding(.horizontal, Theme.Spacing.l)
+        }
+    }
+
+    private func isUnreleasedMonth(_ month: Date) -> Bool {
+        let calendar = AppConstants.warsawCalendar
+        let today = calendar.startOfDay(for: Date())
+        let monthStart = FlightPickerRules.monthStart(month)
+        let days = calendar.dateComponents([.day], from: today, to: monthStart).day ?? 0
+        if days > AppConstants.unpublishedScheduleHintDays { return true }
+        return city.scheduleConfirmed == false && monthStart >= FlightPickerRules.monthStart(viewModel.anchorDate)
+    }
+
+    private var isBrowsingUnpublishedMonth: Bool {
+        let outboundPending = !outboundLoading && !outboundFailed && !hasOutboundFare && isUnreleasedMonth(outboundMonth)
+        let returningPending = outbound != nil && !returningLoading && !returningFailed && !hasReturningFare && isUnreleasedMonth(returningMonth)
+        return outboundPending || returningPending
+    }
+
+    private var hasOutboundFare: Bool {
+        outboundWindow?.outbound.contains { $0.price != nil } ?? false
+    }
+
+    private var hasReturningFare: Bool {
+        returningWindow?.returning.contains { $0.price != nil } ?? false
+    }
+
     private var buyTrailing: String? {
         guard hasSelection else { return nil }
-        if let nights = nightsLabel { return "\(nights) · \(total) zł" }
-        return "\(total) zł"
+        if let nights = nightsLabel { return "\(nights) · \(total) \(region.currencySymbol)" }
+        return "\(total) \(region.currencySymbol)"
     }
 
     private var nightsLabel: String? {
@@ -366,14 +400,14 @@ struct CityFlightSheet: View {
     private var hasSelection: Bool { outbound != nil }
 
     private var hasAnyFare: Bool {
-        (outboundWindow?.outbound.contains { $0.price != nil } ?? false)
-            || (returningWindow?.returning.contains { $0.price != nil } ?? false)
+        hasOutboundFare || hasReturningFare
     }
 
     private var buyTitle: String {
         if hasSelection { return "Kup w \(selectedOption?.carrier.displayName ?? "")" }
         if isLoadingFares { return "Ładowanie…" }
-        return hasAnyFare ? "Wybierz terminy aby kupić bilet" : "Bilety wyprzedane"
+        if hasAnyFare { return "Wybierz terminy aby kupić bilet" }
+        return isBrowsingUnpublishedMonth ? "Rozkład lotów nie jest jeszcze w sprzedaży" : "Bilety wyprzedane"
     }
 
     private var isLoadingFares: Bool {

@@ -164,4 +164,20 @@ final class StayRangeTests: XCTestCase {
     func testTotalPriceLabelCarriesTheRange() {
         XCTAssertEqual(StayRange.totalPriceLabel(from: "2026-11-11", to: "2026-11-14"), "Za całość (3 noce, 11-14 listopada)")
     }
+
+    func testCrossYearAnd2027LabelsIncludeYear() {
+        let now2026 = AppConstants.isoDayFormatter.date(from: "2026-11-30")!
+        XCTAssertEqual(
+            StayRange.label(from: "2026-12-30", to: "2027-01-02", now: now2026),
+            "3 noce, 30 grudnia 2026 - 2 stycznia 2027"
+        )
+        XCTAssertEqual(
+            StayRange.label(from: "2027-03-15", to: "2027-03-18", now: now2026),
+            "3 noce, 15-18 marca 2027"
+        )
+        XCTAssertEqual(
+            StayRange.label(from: "2027-03-30", to: "2027-04-02", now: now2026),
+            "3 noce, 30 marca - 2 kwietnia 2027"
+        )
+    }
 }

@@ -4,26 +4,26 @@ import Foundation
 final class LocalEventsListViewModel: ObservableObject {
     @Published private(set) var sections: [LocalDaySection] = []
     @Published private(set) var tagCounts: [String: Int] = [:]
+    @Published private(set) var availableDayCounts: [String: Int] = [:]
     @Published private(set) var isInitialLoading = false
     @Published private(set) var isLoadingMore = false
     @Published private(set) var hasMore = false
     @Published private(set) var errorMessage: String?
 
     nonisolated static let restaurantTagId = "restauracje"
-    nonisolated static let maxDayOffset = 7
+    nonisolated static let maxDayOffset = AppConstants.localEventsHorizonDays - 1
 
-    private static let waveSize = 4
+    nonisolated private static let pageLimit = 60
+    nonisolated private static let maxEmptyPagesPerBatch = 5
     nonisolated private static let retryDelaysMs = [0, 180, 400]
     private static let loadErrorText = "Coś poszło nie tak, spróbuj ponownie"
 
-    private static let isoDayFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.calendar = AppConstants.warsawCalendar
-        formatter.timeZone = AppConstants.warsawTimeZone
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter
-    }()
+    private struct BatchFetchResult: Sendable {
+        let posts: [Post]
+        let nextCursor: String?
+        let hasMore: Bool
+        let failed: Bool
+    }
 
     nonisolated static func effectiveTagsParam(_ selectedTagsParam: String?, visibleTags: [TagPill]) -> String? {
         guard let selectedTagsParam, !selectedTagsParam.isEmpty else { return nil }
@@ -46,13 +46,21 @@ final class LocalEventsListViewModel: ObservableObject {
         return remaining
     }
 
-    private var dayCache: [String: [Post]] = [:]
-    private var currentCityId: String?
+    private var loadedPostsByDay: [String: [Post]] = [:]
+    private var seenPostIds: Set<String> = []
+    private var serverTagCounts: [String: Int] = [:]
+    private var nextCursor: String?
+    private var currentCity: City?
     private var currentStartOffset = 0
+    private var currentTagsParam: String?
+    private var currentFromDay = ""
+    private var currentToDay = ""
     private var currentReferenceDate = Date()
     private var filterTagIds: Set<String>?
+    private var hasLoadedScope = false
     private var generation = 0
     private var activeTask: Task<Void, Never>?
+    private var metadataTask: Task<Void, Never>?
 
     func loadIfNeeded(
         city: City,
@@ -61,18 +69,13 @@ final class LocalEventsListViewModel: ObservableObject {
         visibleTags: [TagPill] = []
     ) {
         let start = Self.clampedStart(startDayOffset)
-        filterTagIds = Self.effectiveFilterTagIds(tags, visibleTags: visibleTags)
-        if isSameInFlightScope(cityId: city.id, startOffset: start) {
-            rebuildSections()
+        let nextFilter = Self.effectiveFilterTagIds(tags, visibleTags: visibleTags)
+        let nextTagsParam = Self.serverTagsParam(from: nextFilter)
+        filterTagIds = nextFilter
+        if isSameScopeActiveOrLoaded(cityId: city.id, startOffset: start, tagsParam: nextTagsParam) {
             return
         }
-        if isFullyCachedScope(cityId: city.id, startOffset: start) {
-            currentStartOffset = start
-            rebuildAll()
-            markCompleted()
-            return
-        }
-        startLoad(city: city, startOffset: start, forceRefresh: false)
+        startInitialLoad(city: city, startOffset: start, tagsParam: nextTagsParam, preserveSections: false)
     }
 
     func loadInitial(
@@ -82,14 +85,18 @@ final class LocalEventsListViewModel: ObservableObject {
         visibleTags: [TagPill] = []
     ) {
         let start = Self.clampedStart(startDayOffset)
-        filterTagIds = Self.effectiveFilterTagIds(tags, visibleTags: visibleTags)
-        startLoad(city: city, startOffset: start, forceRefresh: false)
+        let nextFilter = Self.effectiveFilterTagIds(tags, visibleTags: visibleTags)
+        let nextTagsParam = Self.serverTagsParam(from: nextFilter)
+        filterTagIds = nextFilter
+        startInitialLoad(city: city, startOffset: start, tagsParam: nextTagsParam, preserveSections: false)
     }
 
     func syncTags(_ nextFilterTagIds: Set<String>?) {
         guard filterTagIds != nextFilterTagIds else { return }
         filterTagIds = nextFilterTagIds
-        rebuildSections()
+        let nextTagsParam = Self.serverTagsParam(from: nextFilterTagIds)
+        guard let city = currentCity else { return }
+        startInitialLoad(city: city, startOffset: currentStartOffset, tagsParam: nextTagsParam, preserveSections: false)
     }
 
     func refresh(
@@ -99,10 +106,17 @@ final class LocalEventsListViewModel: ObservableObject {
         visibleTags: [TagPill] = []
     ) async {
         let start = Self.clampedStart(startDayOffset)
-        filterTagIds = Self.effectiveFilterTagIds(tags, visibleTags: visibleTags)
+        let nextFilter = Self.effectiveFilterTagIds(tags, visibleTags: visibleTags)
+        let nextTagsParam = Self.serverTagsParam(from: nextFilter)
+        filterTagIds = nextFilter
         activeTask?.cancel()
         let task = Task<Void, Never> { [weak self] in
-            await self?.performLoad(city: city, startOffset: start, forceRefresh: true)
+            await self?.performInitialLoad(
+                city: city,
+                startOffset: start,
+                tagsParam: nextTagsParam,
+                preserveSections: true
+            )
         }
         activeTask = task
         await task.value
@@ -120,185 +134,255 @@ final class LocalEventsListViewModel: ObservableObject {
 
     func loadMore(city: City, tags: String?, startDayOffset: Int = 0) {
         let start = Self.clampedStart(startDayOffset)
-        guard currentCityId == city.id,
+        guard currentCity?.id == city.id,
               currentStartOffset == start,
               hasMore,
+              let cursor = nextCursor,
               !isInitialLoading,
               !isLoadingMore else { return }
-        startLoad(city: city, startOffset: start, forceRefresh: false)
-    }
-
-    private func isSameInFlightScope(cityId: String, startOffset: Int) -> Bool {
-        currentCityId == cityId && currentStartOffset == startOffset && (isInitialLoading || isLoadingMore)
-    }
-
-    private func isFullyCachedScope(cityId: String, startOffset: Int) -> Bool {
-        guard currentCityId == cityId, errorMessage == nil else { return false }
-        return missingOffsets(cityId: cityId, from: startOffset, referenceDate: currentReferenceDate).isEmpty
-    }
-
-    private func startLoad(city: City, startOffset: Int, forceRefresh: Bool) {
-        activeTask?.cancel()
+        let token = generation
+        let fromDay = currentFromDay
+        let toDay = currentToDay
+        let tagsParam = currentTagsParam
         activeTask = Task { [weak self] in
-            await self?.performLoad(city: city, startOffset: startOffset, forceRefresh: forceRefresh)
+            await self?.performLoadMore(
+                cityId: city.id,
+                fromDay: fromDay,
+                toDay: toDay,
+                tagsParam: tagsParam,
+                cursor: cursor,
+                token: token
+            )
         }
     }
 
-    private func performLoad(city: City, startOffset: Int, forceRefresh: Bool) async {
+    private func isSameScopeActiveOrLoaded(cityId: String, startOffset: Int, tagsParam: String?) -> Bool {
+        guard currentCity?.id == cityId,
+              currentStartOffset == startOffset,
+              currentTagsParam == tagsParam,
+              errorMessage == nil else { return false }
+        return hasLoadedScope || isInitialLoading || isLoadingMore
+    }
+
+    private func startInitialLoad(
+        city: City,
+        startOffset: Int,
+        tagsParam: String?,
+        preserveSections: Bool
+    ) {
+        activeTask?.cancel()
+        activeTask = Task { [weak self] in
+            await self?.performInitialLoad(
+                city: city,
+                startOffset: startOffset,
+                tagsParam: tagsParam,
+                preserveSections: preserveSections
+            )
+        }
+    }
+
+    private func performInitialLoad(
+        city: City,
+        startOffset: Int,
+        tagsParam: String?,
+        preserveSections: Bool
+    ) async {
         generation += 1
         let token = generation
         let referenceDate = Date()
-        prepareScope(cityId: city.id, startOffset: startOffset, referenceDate: referenceDate, forceRefresh: forceRefresh)
-        let offsets = offsetsToLoad(cityId: city.id, from: startOffset, referenceDate: referenceDate, forceRefresh: forceRefresh)
-        guard !offsets.isEmpty else {
-            markCompleted()
-            return
-        }
-        await executeWaveLoad(
-            offsets: offsets,
+        let fromDay = Self.dayString(offset: startOffset, from: referenceDate)
+        let toDay = Self.dayString(offset: Self.maxDayOffset, from: referenceDate)
+        let scopeChanged = currentCity?.id != city.id || currentStartOffset != startOffset
+        prepareInitialState(
             city: city,
             startOffset: startOffset,
+            tagsParam: tagsParam,
+            fromDay: fromDay,
+            toDay: toDay,
             referenceDate: referenceDate,
+            scopeChanged: scopeChanged,
+            preserveSections: preserveSections
+        )
+        startMetadataLoad(
+            cityId: city.id,
+            fromDay: fromDay,
+            toDay: toDay,
+            tagsParam: tagsParam,
+            includeTagCounts: scopeChanged || serverTagCounts.isEmpty,
             token: token
         )
+        let result = await Self.fetchPageBatch(
+            cityId: city.id,
+            fromDay: fromDay,
+            toDay: toDay,
+            tagsParam: tagsParam,
+            startCursor: nil
+        )
+        guard !Task.isCancelled, token == generation else { return }
+        applyInitialBatch(result, preserveSections: preserveSections)
     }
 
-    private func prepareScope(
-        cityId: String,
-        startOffset: Int,
-        referenceDate: Date,
-        forceRefresh: Bool
-    ) {
-        let cityChanged = currentCityId != cityId
-        currentCityId = cityId
-        currentStartOffset = startOffset
-        currentReferenceDate = referenceDate
-        errorMessage = nil
-        if cityChanged, !hasAnyCachedDay(cityId: cityId, from: startOffset, referenceDate: referenceDate) {
-            sections = []
-            tagCounts = [:]
-            return
-        }
-        guard !forceRefresh else { return }
-        rebuildAll()
-    }
-
-    private func executeWaveLoad(
-        offsets: [Int],
+    private func prepareInitialState(
         city: City,
         startOffset: Int,
+        tagsParam: String?,
+        fromDay: String,
+        toDay: String,
         referenceDate: Date,
-        token: Int
-    ) async {
-        let bbox = MapViewModel.cityBBox(for: city)
-        let firstWave = Array(offsets.prefix(Self.waveSize))
-        let secondWave = Array(offsets.dropFirst(Self.waveSize))
+        scopeChanged: Bool,
+        preserveSections: Bool
+    ) {
+        currentCity = city
+        currentStartOffset = startOffset
+        currentTagsParam = tagsParam
+        currentFromDay = fromDay
+        currentToDay = toDay
+        currentReferenceDate = referenceDate
+        nextCursor = nil
+        hasLoadedScope = false
+        hasMore = false
+        errorMessage = nil
+        if scopeChanged {
+            serverTagCounts = [:]
+            tagCounts = [:]
+            availableDayCounts = [:]
+        }
+        if !preserveSections {
+            loadedPostsByDay = [:]
+            seenPostIds = []
+            sections = []
+        }
         isInitialLoading = sections.isEmpty
         isLoadingMore = !sections.isEmpty
-        hasMore = true
-        let firstSucceeded = await loadWave(
-            offsets: firstWave,
-            cityId: city.id,
-            bbox: bbox,
-            referenceDate: referenceDate,
-            token: token
-        )
-        guard !Task.isCancelled, token == generation else { return }
-        rebuildAll()
-        isInitialLoading = false
-        guard firstSucceeded > 0 || hasAnyCachedDay(cityId: city.id, from: startOffset, referenceDate: referenceDate) else {
-            finishWithError()
-            return
-        }
-        await finishSecondWave(
-            secondWave,
-            cityId: city.id,
-            bbox: bbox,
-            referenceDate: referenceDate,
-            token: token
-        )
     }
 
-    private func finishSecondWave(
-        _ secondWave: [Int],
+    private func applyInitialBatch(_ result: BatchFetchResult, preserveSections: Bool) {
+        isInitialLoading = false
+        isLoadingMore = false
+        if result.failed && result.posts.isEmpty {
+            handleInitialFailure(preserveSections: preserveSections)
+            return
+        }
+        loadedPostsByDay = [:]
+        seenPostIds = []
+        appendPosts(result.posts)
+        nextCursor = result.nextCursor
+        hasMore = result.hasMore && result.nextCursor != nil
+        hasLoadedScope = true
+        rebuildSections()
+        rebuildTagCounts()
+    }
+
+    private func handleInitialFailure(preserveSections: Bool) {
+        hasMore = false
+        if !preserveSections || sections.isEmpty {
+            errorMessage = Self.loadErrorText
+        }
+    }
+
+    private func performLoadMore(
         cityId: String,
-        bbox: MapBBox,
-        referenceDate: Date,
+        fromDay: String,
+        toDay: String,
+        tagsParam: String?,
+        cursor: String,
         token: Int
     ) async {
-        guard !secondWave.isEmpty else {
-            markCompleted()
-            return
-        }
         isLoadingMore = true
-        _ = await loadWave(
-            offsets: secondWave,
+        let result = await Self.fetchPageBatch(
             cityId: cityId,
-            bbox: bbox,
-            referenceDate: referenceDate,
-            token: token
+            fromDay: fromDay,
+            toDay: toDay,
+            tagsParam: tagsParam,
+            startCursor: cursor
         )
         guard !Task.isCancelled, token == generation else { return }
-        rebuildAll()
-        markCompleted()
-    }
-
-    private func markCompleted() {
-        errorMessage = nil
-        isInitialLoading = false
         isLoadingMore = false
-        hasMore = false
-    }
-
-    private func finishWithError() {
-        isInitialLoading = false
-        isLoadingMore = false
-        hasMore = false
-        errorMessage = Self.loadErrorText
-    }
-
-    private func loadWave(
-        offsets: [Int],
-        cityId: String,
-        bbox: MapBBox,
-        referenceDate: Date,
-        token: Int
-    ) async -> Int {
-        guard !Task.isCancelled, token == generation else { return 0 }
-        let dayPairs = offsets.map { ($0, Self.dayString(offset: $0, from: referenceDate)) }
-        let results = await Self.fetchDays(dayPairs: dayPairs, bbox: bbox)
-        guard !Task.isCancelled, token == generation else { return 0 }
-        return storeDayResults(results, cityId: cityId)
-    }
-
-    private func storeDayResults(_ results: [(Int, String, [Post]?)], cityId: String) -> Int {
-        var succeeded = 0
-        for (_, isoDay, posts) in results {
-            succeeded += storeSingleDay(isoDay: isoDay, posts: posts, cityId: cityId)
-        }
-        return succeeded
-    }
-
-    private func storeSingleDay(isoDay: String, posts: [Post]?, cityId: String) -> Int {
-        guard let posts else { return 0 }
-        dayCache[Self.cacheKey(cityId: cityId, isoDay: isoDay)] = posts
-        return 1
-    }
-
-    private func rebuildAll() {
-        rebuildTagCounts()
+        guard !result.failed else { return }
+        appendPosts(result.posts)
+        nextCursor = result.nextCursor
+        hasMore = result.hasMore && result.nextCursor != nil
         rebuildSections()
+        rebuildTagCounts()
+    }
+
+    private func startMetadataLoad(
+        cityId: String,
+        fromDay: String,
+        toDay: String,
+        tagsParam: String?,
+        includeTagCounts: Bool,
+        token: Int
+    ) {
+        metadataTask?.cancel()
+        metadataTask = Task { [weak self] in
+            async let daysTask = Self.fetchAvailableDays(
+                cityId: cityId,
+                fromDay: fromDay,
+                toDay: toDay,
+                tagsParam: tagsParam
+            )
+            async let countsTask = includeTagCounts
+                ? Self.fetchRangeTagCounts(cityId: cityId, fromDay: fromDay, toDay: toDay)
+                : nil
+            let (days, counts) = await (daysTask, countsTask)
+            guard !Task.isCancelled, let self, token == self.generation else { return }
+            if let days {
+                self.availableDayCounts = days
+            }
+            if let counts, !counts.isEmpty {
+                self.serverTagCounts = counts
+                self.rebuildTagCounts()
+            }
+        }
+    }
+
+    private func appendPosts(_ posts: [Post]) {
+        var touchedDays = Set<String>()
+        for post in posts {
+            appendSinglePost(post, touchedDays: &touchedDays)
+        }
+        for isoDay in touchedDays {
+            loadedPostsByDay[isoDay] = ProviderSortRank.sort(loadedPostsByDay[isoDay] ?? [])
+        }
+    }
+
+    private func appendSinglePost(_ post: Post, touchedDays: inout Set<String>) {
+        guard post.isLocalListEvent, seenPostIds.insert(post.id).inserted else { return }
+        let isoDay = Self.isoDay(for: post)
+        loadedPostsByDay[isoDay, default: []].append(post)
+        touchedDays.insert(isoDay)
+    }
+
+    private func rebuildSections() {
+        let sortedDays = loadedPostsByDay.keys.sorted()
+        let nextSections = sortedDays.compactMap(buildSection(for:))
+        publishSections(nextSections)
+    }
+
+    private func buildSection(for isoDay: String) -> LocalDaySection? {
+        guard let posts = loadedPostsByDay[isoDay], !posts.isEmpty else { return nil }
+        let offset = Self.dayOffset(for: isoDay, from: currentReferenceDate)
+        let title = EventsDateHeaderFormatter.title(isoDay: isoDay, now: currentReferenceDate)
+        return LocalDaySection(dayOffset: offset, isoDay: isoDay, title: title, posts: posts)
+    }
+
+    private func publishSections(_ nextSections: [LocalDaySection]) {
+        guard sections != nextSections else { return }
+        sections = nextSections
     }
 
     private func rebuildTagCounts() {
-        guard let cityId = currentCityId else {
-            publishTagCounts([:])
+        if !serverTagCounts.isEmpty {
+            publishTagCounts(serverTagCounts)
+            return
+        }
+        // Keep existing tag counts when switching filters before server counts arrive.
+        if currentTagsParam != nil && !tagCounts.isEmpty {
             return
         }
         var counts: [String: Int] = [:]
-        for offset in currentStartOffset...Self.maxDayOffset {
-            let isoDay = Self.dayString(offset: offset, from: currentReferenceDate)
-            let posts = dayCache[Self.cacheKey(cityId: cityId, isoDay: isoDay)] ?? []
+        for posts in loadedPostsByDay.values {
             Self.accumulateCounts(&counts, posts: posts)
         }
         publishTagCounts(counts)
@@ -322,100 +406,94 @@ final class LocalEventsListViewModel: ObservableObject {
         tagCounts = counts
     }
 
-    private func rebuildSections() {
-        guard let cityId = currentCityId else {
-            publishSections([])
-            return
-        }
-        let nextSections = (currentStartOffset...Self.maxDayOffset).compactMap { offset in
-            buildSection(cityId: cityId, offset: offset)
-        }
-        publishSections(nextSections)
-    }
-
-    private func buildSection(cityId: String, offset: Int) -> LocalDaySection? {
-        let isoDay = Self.dayString(offset: offset, from: currentReferenceDate)
-        guard let cachedPosts = dayCache[Self.cacheKey(cityId: cityId, isoDay: isoDay)] else { return nil }
-        let filtered = cachedPosts.filter { Self.matchesFilter($0, filterTagIds: filterTagIds) }
-        guard !filtered.isEmpty else { return nil }
-        let title = EventsDateHeaderFormatter.title(isoDay: isoDay, now: currentReferenceDate)
-        return LocalDaySection(dayOffset: offset, isoDay: isoDay, title: title, posts: filtered)
-    }
-
-    private func publishSections(_ nextSections: [LocalDaySection]) {
-        guard sections != nextSections else { return }
-        sections = nextSections
-    }
-
-    private func offsetsToLoad(
-        cityId: String,
-        from startOffset: Int,
-        referenceDate: Date,
-        forceRefresh: Bool
-    ) -> [Int] {
-        guard !forceRefresh else { return Array(startOffset...Self.maxDayOffset) }
-        return missingOffsets(cityId: cityId, from: startOffset, referenceDate: referenceDate)
-    }
-
-    private func missingOffsets(cityId: String, from startOffset: Int, referenceDate: Date) -> [Int] {
-        (startOffset...Self.maxDayOffset).filter { offset in
-            let isoDay = Self.dayString(offset: offset, from: referenceDate)
-            return dayCache[Self.cacheKey(cityId: cityId, isoDay: isoDay)] == nil
-        }
-    }
-
-    private func hasAnyCachedDay(cityId: String, from startOffset: Int, referenceDate: Date) -> Bool {
-        (startOffset...Self.maxDayOffset).contains { offset in
-            let isoDay = Self.dayString(offset: offset, from: referenceDate)
-            return dayCache[Self.cacheKey(cityId: cityId, isoDay: isoDay)] != nil
-        }
-    }
-
-    private static func matchesFilter(_ post: Post, filterTagIds: Set<String>?) -> Bool {
-        guard let filterTagIds else { return true }
-        guard let postTags = post.tags else { return false }
-        return postTags.contains { filterTagIds.contains($0) }
+    private static func serverTagsParam(from filterTagIds: Set<String>?) -> String? {
+        guard let filterTagIds, !filterTagIds.isEmpty else { return nil }
+        return filterTagIds.sorted().joined(separator: ",")
     }
 
     private static func clampedStart(_ startDayOffset: Int) -> Int {
         min(max(0, startDayOffset), maxDayOffset)
     }
 
-    private static func cacheKey(cityId: String, isoDay: String) -> String {
-        "\(cityId)|\(isoDay)"
-    }
-
     private static func dayString(offset: Int, from referenceDate: Date) -> String {
         let calendar = AppConstants.warsawCalendar
         let today = calendar.startOfDay(for: referenceDate)
         let target = calendar.date(byAdding: .day, value: offset, to: today) ?? referenceDate
-        return isoDayFormatter.string(from: target)
+        return AppConstants.isoDayFormatter.string(from: target)
     }
 
-    nonisolated private static func fetchDays(
-        dayPairs: [(Int, String)],
-        bbox: MapBBox
-    ) async -> [(Int, String, [Post]?)] {
-        await withTaskGroup(of: (Int, String, [Post]?).self) { group in
-            for (offset, isoDay) in dayPairs {
-                group.addTask {
-                    let posts = await fetchDayWithRetry(isoDay: isoDay, bbox: bbox, attempt: 0)
-                    return (offset, isoDay, posts)
-                }
-            }
-            var collected: [(Int, String, [Post]?)] = []
-            for await item in group {
-                collected.append(item)
-            }
-            return collected.sorted { $0.0 < $1.0 }
+    private static func isoDay(for post: Post) -> String {
+        let date = Date(timeIntervalSince1970: TimeInterval(post.created_at) / 1000)
+        return AppConstants.isoDayFormatter.string(from: date)
+    }
+
+    private static func dayOffset(for isoDay: String, from referenceDate: Date) -> Int {
+        guard let target = AppConstants.isoDayFormatter.date(from: isoDay) else { return 0 }
+        let calendar = AppConstants.warsawCalendar
+        let today = calendar.startOfDay(for: referenceDate)
+        return calendar.dateComponents([.day], from: today, to: calendar.startOfDay(for: target)).day ?? 0
+    }
+
+    nonisolated private static func fetchPageBatch(
+        cityId: String,
+        fromDay: String,
+        toDay: String,
+        tagsParam: String?,
+        startCursor: String?,
+        pagesFetched: Int = 0,
+        collected: [Post] = []
+    ) async -> BatchFetchResult {
+        let page = await fetchPageWithRetry(
+            cityId: cityId,
+            fromDay: fromDay,
+            toDay: toDay,
+            tagsParam: tagsParam,
+            cursor: startCursor,
+            attempt: 0
+        )
+        guard let page else {
+            return BatchFetchResult(posts: collected, nextCursor: startCursor, hasMore: true, failed: true)
         }
+        let nextCollected = collected + page.stories.filter(\.isLocalListEvent)
+        let nextPagesFetched = pagesFetched + 1
+        let nextHasMore = page.hasMore && page.nextCursor != nil
+        guard shouldContinueEmptyScan(
+            hasMore: nextHasMore,
+            cursor: page.nextCursor,
+            pagesFetched: nextPagesFetched,
+            collected: nextCollected.count
+        ) else {
+            return BatchFetchResult(posts: nextCollected, nextCursor: page.nextCursor, hasMore: nextHasMore, failed: false)
+        }
+        return await fetchPageBatch(
+            cityId: cityId,
+            fromDay: fromDay,
+            toDay: toDay,
+            tagsParam: tagsParam,
+            startCursor: page.nextCursor,
+            pagesFetched: nextPagesFetched,
+            collected: nextCollected
+        )
     }
 
-    nonisolated private static func fetchDayWithRetry(
-        isoDay: String,
-        bbox: MapBBox,
+    nonisolated private static func shouldContinueEmptyScan(
+        hasMore: Bool,
+        cursor: String?,
+        pagesFetched: Int,
+        collected: Int
+    ) -> Bool {
+        guard hasMore, cursor != nil, pagesFetched < maxEmptyPagesPerBatch else { return false }
+        return collected == 0
+    }
+
+    nonisolated private static func fetchPageWithRetry(
+        cityId: String,
+        fromDay: String,
+        toDay: String,
+        tagsParam: String?,
+        cursor: String?,
         attempt: Int
-    ) async -> [Post]? {
+    ) async -> StoriesFeedPage? {
         guard !Task.isCancelled, attempt < retryDelaysMs.count else { return nil }
         let delayMs = retryDelaysMs[attempt]
         if delayMs > 0 {
@@ -423,25 +501,53 @@ final class LocalEventsListViewModel: ObservableObject {
         }
         guard !Task.isCancelled else { return nil }
         do {
-            return try await fetchDayOnce(isoDay: isoDay, bbox: bbox)
+            return try await APIClient.getStoriesFeed(
+                city: cityId,
+                fromDay: fromDay,
+                toDay: toDay,
+                tags: tagsParam,
+                cursor: cursor,
+                limit: pageLimit
+            )
         } catch {
             guard !isCancellation(error) else { return nil }
-            return await fetchDayWithRetry(isoDay: isoDay, bbox: bbox, attempt: attempt + 1)
+            return await fetchPageWithRetry(
+                cityId: cityId,
+                fromDay: fromDay,
+                toDay: toDay,
+                tagsParam: tagsParam,
+                cursor: cursor,
+                attempt: attempt + 1
+            )
         }
     }
 
-    nonisolated private static func fetchDayOnce(isoDay: String, bbox: MapBBox) async throws -> [Post] {
-        let params = [
-            "sw_lat": String(bbox.swLat),
-            "sw_lng": String(bbox.swLng),
-            "ne_lat": String(bbox.neLat),
-            "ne_lng": String(bbox.neLng),
-            "category": AppConstants.categoryEvents,
-            "day": isoDay,
-            "limit": String(AppConstants.apiLimit),
-        ]
-        let response: PostListResponse = try await APIClient.get("/stories", params: params)
-        return ProviderSortRank.sort(deduplicate(response.stories.filter(\.isLocalListEvent)))
+    nonisolated private static func fetchAvailableDays(
+        cityId: String,
+        fromDay: String,
+        toDay: String,
+        tagsParam: String?
+    ) async -> [String: Int]? {
+        try? await APIClient.getAvailableStoryDays(
+            city: cityId,
+            fromDay: fromDay,
+            toDay: toDay,
+            tags: tagsParam
+        )
+    }
+
+    nonisolated private static func fetchRangeTagCounts(
+        cityId: String,
+        fromDay: String,
+        toDay: String
+    ) async -> [String: Int]? {
+        guard let response = try? await APIClient.getTagCounts(city: cityId, from: fromDay, to: toDay) else {
+            return nil
+        }
+        let pairs = response.counts
+            .filter { $0.tag != restaurantTagId }
+            .map { ($0.tag, $0.count) }
+        return Dictionary(pairs, uniquingKeysWith: { _, latest in latest })
     }
 
     nonisolated private static func isCancellation(_ error: Error) -> Bool {
@@ -456,10 +562,5 @@ final class LocalEventsListViewModel: ObservableObject {
             .map(String.init)
             .filter { !$0.isEmpty && $0 != restaurantTagId }
             .sorted()
-    }
-
-    nonisolated private static func deduplicate(_ posts: [Post]) -> [Post] {
-        var seen = Set<String>()
-        return posts.filter { seen.insert($0.id).inserted }
     }
 }

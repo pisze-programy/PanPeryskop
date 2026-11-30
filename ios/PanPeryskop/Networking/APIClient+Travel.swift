@@ -13,16 +13,41 @@ struct LuggageLinkResponse: Decodable {
 // MARK: - Travel (Wycieczki)
 
 extension APIClient {
-    /// Travel events for a day window, optionally reachable from an origin
-    /// airport. `from`/`to` are epoch ms. No bbox: reachability scopes the set.
-    static func getTravelEvents(from: Int64, to: Int64, tags: String? = nil, origins: [String] = []) async throws -> TravelEventsResponse {
+    static func getTravelEvents(
+        from: Int64,
+        to: Int64,
+        tags: String? = nil,
+        origins: [String] = [],
+        cursor: String? = nil,
+        limit: Int = AppConstants.apiLimit
+    ) async throws -> TravelEventsResponse {
         var params = [
             "from": String(from),
             "to": String(to),
-            "limit": "1000",
+            "limit": String(limit),
         ]
-        if let tags { params["tags"] = tags }
+        if let tags, !tags.isEmpty { params["tags"] = tags }
         if !origins.isEmpty { params["origins"] = origins.joined(separator: ",") }
+        if let cursor, !cursor.isEmpty { params["cursor"] = cursor }
+        return try await get("/travel/events", params: params, timeout: AppConstants.travelRequestTimeout)
+    }
+
+    static func getTravelEventsPage(
+        from: Int64,
+        to: Int64,
+        tags: String? = nil,
+        origins: [String] = [],
+        cursor: String? = nil,
+        limit: Int = 100
+    ) async throws -> TravelEventsPage {
+        var params = [
+            "from": String(from),
+            "to": String(to),
+            "limit": String(limit),
+        ]
+        if let tags, !tags.isEmpty { params["tags"] = tags }
+        if !origins.isEmpty { params["origins"] = origins.joined(separator: ",") }
+        if let cursor, !cursor.isEmpty { params["cursor"] = cursor }
         return try await get("/travel/events", params: params, timeout: AppConstants.travelRequestTimeout)
     }
 

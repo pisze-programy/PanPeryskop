@@ -23,6 +23,7 @@ struct TravelCity: Codable, Identifiable, Equatable {
     /// The airports that serve the city, independent of the selected day.
     let airports: [String]
     let reachable: Bool
+    var scheduleConfirmed: Bool? = nil
     let connections: [CityConnection]
     let season: [CitySeasonMonth]?
 
@@ -93,6 +94,7 @@ struct CityImageCredit: Codable, Equatable {
 struct CityConnection: Codable, Equatable {
     let iata: String
     let carriers: [String]
+    var scheduleConfirmed: Bool? = nil
 }
 
 struct TravelCitiesResponse: Codable {

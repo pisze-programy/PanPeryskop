@@ -61,6 +61,7 @@ struct EventsListScreen: View {
                 title: "Wybierz dzień",
                 offsets: MapViewModel.dayOffsets,
                 selected: mapViewModel.selectedDayOffset,
+                availableDayCounts: localAvailableDayCounts,
                 onSelect: { mapViewModel.commitDay($0) }
             )
         }
@@ -120,6 +121,13 @@ struct EventsListScreen: View {
 
     private var sharedCity: City {
         category == .trips ? tripsViewModel.selectedCity : mapViewModel.selectedCity
+    }
+
+    private var localAvailableDayCounts: [String: Int]? {
+        if !localListViewModel.availableDayCounts.isEmpty {
+            return localListViewModel.availableDayCounts
+        }
+        return mapViewModel.availableDayCounts.isEmpty ? nil : mapViewModel.availableDayCounts
     }
 
     private func syncSublistState() {

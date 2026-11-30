@@ -185,6 +185,10 @@ struct EventFlightSection: View {
         await load(option)
     }
 
+    private var isUnpublishedScheduleCandidate: Bool {
+        event.scheduleConfirmed == false || event.isBeyondFlightScheduleHint()
+    }
+
     private func load(_ option: FlightOption) async {
         failed.remove(option.id)
         let day = Date(timeIntervalSince1970: TimeInterval(event.start_ms) / 1000)
@@ -199,7 +203,8 @@ struct EventFlightSection: View {
             failed.insert(option.id)
             return
         }
-        guard !window.outbound.isEmpty || !window.returning.isEmpty else {
+        let hasCells = !window.outbound.isEmpty || !window.returning.isEmpty
+        guard hasCells || isUnpublishedScheduleCandidate else {
             hide(option)
             return
         }

@@ -9,6 +9,7 @@ struct LocalEventsListView: View {
 
     private static let bottomContentInset: CGFloat = 170
     private static let filterTrailingExtraPadding: CGFloat = 6
+    private static let prefetchThreshold = 3
 
     private var rawVisibleTags: [TagPill] {
         mapViewModel.tags.filter { $0.id != LocalEventsListViewModel.restaurantTagId }
@@ -35,6 +36,11 @@ struct LocalEventsListView: View {
 
     private var lastSectionId: String? {
         listViewModel.sections.last?.id
+    }
+
+    private var prefetchPostIds: Set<String> {
+        let allIds = listViewModel.sections.flatMap { $0.posts.map(\.id) }
+        return Set(allIds.suffix(Self.prefetchThreshold))
     }
 
     var body: some View {
@@ -175,6 +181,18 @@ struct LocalEventsListView: View {
     private func eventRow(for post: Post) -> some View {
         EventRowCard(post: post, tags: mapViewModel.tags, onSelect: onSelectPost)
             .padding(.horizontal, Theme.Spacing.l)
+            .onAppear {
+                prefetchIfNeeded(postId: post.id)
+            }
+    }
+
+    private func prefetchIfNeeded(postId: String) {
+        guard prefetchPostIds.contains(postId) else { return }
+        listViewModel.loadMore(
+            city: mapViewModel.selectedCity,
+            tags: mapViewModel.selectedTagsParam,
+            startDayOffset: mapViewModel.selectedDayOffset
+        )
     }
 
     @ViewBuilder

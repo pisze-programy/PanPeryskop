@@ -1,90 +1,51 @@
 import Foundation
 
-// Cached date formatters (DateFormatter creation is expensive — reuse).
+// Reuse DateFormatter instances because creating them per row is expensive.
 extension AppConstants {
-    static let isoDayFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.calendar = warsawCalendar
-        f.timeZone = warsawTimeZone
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "yyyy-MM-dd"
-        return f
-    }()
+    static let isoDayFormatter: DateFormatter = makeFormatter("yyyy-MM-dd", locale: Locale(identifier: "en_US_POSIX"))
+    static let shortDayFormatter: DateFormatter = makeFormatter("dd.MM")
+    static let shortDayYearFormatter: DateFormatter = makeFormatter("dd.MM.yy")
+    static let weekdayFormatter: DateFormatter = makeFormatter("EEE")
+    static let weekdayFullFormatter: DateFormatter = makeFormatter("EEEE")
+    static let dayMonthFormatter: DateFormatter = makeFormatter("d MMMM")
+    static let dayMonthYearFormatter: DateFormatter = makeFormatter("d MMMM yyyy")
+    static let dayShortMonthFormatter: DateFormatter = makeFormatter("d MMM")
+    static let dayOnlyFormatter: DateFormatter = makeFormatter("d")
+    static let fullDateFormatter: DateFormatter = makeFormatter("d MMM yyyy")
+    static let monthFormatter: DateFormatter = makeFormatter("LLLL")
+    static let monthShortFormatter: DateFormatter = makeFormatter("LLL")
+    static let monthShortYearFormatter: DateFormatter = makeFormatter("LLL yyyy")
+    static let monthYearFormatter: DateFormatter = makeFormatter("LLLL yyyy")
+    static let hourFormatter: DateFormatter = makeFormatter("HH:mm", locale: Locale(identifier: "en_US_POSIX"))
 
-    static let shortDayFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.calendar = warsawCalendar
-        f.locale = Locale(identifier: "pl_PL")
-        f.dateFormat = "dd.MM"
-        return f
-    }()
+    static func isSameYear(_ date: Date, as reference: Date = Date()) -> Bool {
+        warsawCalendar.component(.year, from: date) == warsawCalendar.component(.year, from: reference)
+    }
 
-    static let weekdayFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.calendar = warsawCalendar
-        f.locale = Locale(identifier: "pl_PL")
-        f.dateFormat = "EEE"
-        return f
-    }()
+    static func shortDayText(_ date: Date, now: Date = Date()) -> String {
+        isSameYear(date, as: now)
+            ? shortDayFormatter.string(from: date)
+            : shortDayYearFormatter.string(from: date)
+    }
 
-    /// Full weekday name in Polish (e.g. "sobota") — no trailing dot.
-    static let weekdayFullFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.calendar = warsawCalendar
-        f.locale = Locale(identifier: "pl_PL")
-        f.dateFormat = "EEEE"
-        return f
-    }()
+    static func dayMonthText(_ date: Date, now: Date = Date()) -> String {
+        isSameYear(date, as: now)
+            ? dayMonthFormatter.string(from: date)
+            : dayMonthYearFormatter.string(from: date)
+    }
 
-    /// "d MMMM" — day with the month name in the genitive (e.g. "1 listopada").
-    static let dayMonthFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.calendar = warsawCalendar
-        f.locale = Locale(identifier: "pl_PL")
-        f.dateFormat = "d MMMM"
-        return f
-    }()
+    static func shortDayMonthText(_ date: Date, now: Date = Date()) -> String {
+        isSameYear(date, as: now)
+            ? dayShortMonthFormatter.string(from: date)
+            : fullDateFormatter.string(from: date)
+    }
 
-    static let dayOnlyFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.calendar = warsawCalendar
-        f.locale = Locale(identifier: "pl_PL")
-        f.dateFormat = "d"
-        return f
-    }()
-
-    static let fullDateFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.calendar = warsawCalendar
-        f.locale = Locale(identifier: "pl_PL")
-        f.dateFormat = "d MMM yyyy"
-        return f
-    }()
-
-    /// "LLLL" — month name only (e.g. "wrzesień").
-    static let monthFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.calendar = warsawCalendar
-        f.locale = Locale(identifier: "pl_PL")
-        f.dateFormat = "LLLL"
-        return f
-    }()
-
-    /// "LLLL yyyy" — month section header (e.g. "wrzesień 2026").
-    static let monthYearFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.calendar = warsawCalendar
-        f.locale = Locale(identifier: "pl_PL")
-        f.dateFormat = "LLLL yyyy"
-        return f
-    }()
-
-    static let hourFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.calendar = warsawCalendar
-        f.timeZone = warsawTimeZone
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "HH:mm"
-        return f
-    }()
+    private static func makeFormatter(_ format: String, locale: Locale = Region.fallback.locale) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.calendar = warsawCalendar
+        formatter.timeZone = warsawTimeZone
+        formatter.locale = locale
+        formatter.dateFormat = format
+        return formatter
+    }
 }

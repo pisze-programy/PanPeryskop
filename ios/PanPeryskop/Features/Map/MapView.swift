@@ -78,6 +78,9 @@ struct MapScreen: View {
         .onChange(of: category) { _, newCategory in
             handleCategoryChange(newCategory)
         }
+        .onChange(of: mapViewModel.selectedDayOffset) { _, _ in
+            syncPolling()
+        }
         .onChange(of: tripsViewModel.selectionId) { _, _ in
             guard isActiveTab, let coordinate = tripsViewModel.selectionCoordinate else { return }
             cameraController.flyToAboveSheet(coordinate)
@@ -92,6 +95,7 @@ struct MapScreen: View {
                 title: "Wybierz dzień",
                 offsets: MapViewModel.dayOffsets,
                 selected: mapViewModel.selectedDayOffset,
+                availableDayCounts: mapViewModel.availableDayCounts.isEmpty ? nil : mapViewModel.availableDayCounts,
                 onSelect: { mapViewModel.commitDay($0) }
             )
         }
@@ -173,7 +177,7 @@ struct MapScreen: View {
     }
 
     private func syncPolling() {
-        guard isActiveTab, category == .events, scenePhase == .active else {
+        guard isActiveTab, category == .events, scenePhase == .active, mapViewModel.selectedDayOffset == 0 else {
             mapViewModel.stopPolling()
             return
         }

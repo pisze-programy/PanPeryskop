@@ -19,12 +19,20 @@ struct TravelEvent: Codable, Identifiable, Equatable {
     /// Per destination IATA: the carriers with a valid window around the event
     /// day. nil = backend did not send it (unenriched or an older backend).
     let reachableCarriers: [String: [String]]?
-    /// True when the backend had no venue coordinate and used the city airport.
     var venueIsAirport: Bool? = nil
+    var scheduleConfirmed: Bool? = nil
 
     var id: String { "\(provider):\(external_id)" }
 
     var isRun: Bool { tag == AppConstants.runTag }
+
+    func isBeyondFlightScheduleHint(now: Date = Date()) -> Bool {
+        let calendar = AppConstants.warsawCalendar
+        let today = calendar.startOfDay(for: now)
+        let target = calendar.startOfDay(for: displayDate)
+        let days = calendar.dateComponents([.day], from: today, to: target).day ?? 0
+        return days > AppConstants.unpublishedScheduleHintDays
+    }
 
     private static let metaCache = MetaCache(limit: 1024)
 
@@ -122,6 +130,61 @@ struct TravelEvent: Codable, Identifiable, Equatable {
 struct TravelEventsResponse: Codable {
     let events: [TravelEvent]
     let enriched: Bool?
+    let nextCursor: String?
+    let hasMore: Bool?
+
+    init(
+        events: [TravelEvent],
+        enriched: Bool? = nil,
+        nextCursor: String? = nil,
+        hasMore: Bool? = nil
+    ) {
+        self.events = events
+        self.enriched = enriched
+        self.nextCursor = nextCursor
+        self.hasMore = hasMore
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case events
+        case enriched
+        case nextCursor = "next_cursor"
+        case hasMore = "has_more"
+    }
+}
+
+struct TravelEventsPage: Codable, Equatable {
+    let events: [TravelEvent]
+    let enriched: Bool?
+    let nextCursor: String?
+    let hasMore: Bool
+
+    init(
+        events: [TravelEvent],
+        enriched: Bool? = true,
+        nextCursor: String? = nil,
+        hasMore: Bool = false
+    ) {
+        self.events = events
+        self.enriched = enriched
+        self.nextCursor = nextCursor
+        self.hasMore = hasMore
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        events = try container.decode([TravelEvent].self, forKey: .events)
+        enriched = try container.decodeIfPresent(Bool.self, forKey: .enriched)
+        nextCursor = try container.decodeIfPresent(String.self, forKey: .nextCursor)
+        hasMore = try container.decodeIfPresent(Bool.self, forKey: .hasMore) ?? false
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case events
+        case enriched
+        case nextCursor = "next_cursor"
+        case hasMore = "has_more"
+    }
 }
 
 struct TravelEventMeta: Decodable, Equatable {

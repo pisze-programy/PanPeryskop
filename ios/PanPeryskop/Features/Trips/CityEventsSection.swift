@@ -171,7 +171,7 @@ struct CityEventsSection: View {
     }
 
     private func whenLabel(_ event: TravelEvent) -> String {
-        let day = AppConstants.shortDayFormatter.string(from: event.displayDate)
+        let day = AppConstants.shortDayText(event.displayDate)
         let weekday = AppConstants.weekdayFormatter.string(from: event.displayDate)
         guard let time = event.displayTime, time != AppConstants.unknownTime, !time.isEmpty else {
             return "\(weekday) \(day)"

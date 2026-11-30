@@ -42,7 +42,7 @@ struct BusDayStrip: View {
                 Text(AppConstants.weekdayFormatter.string(from: day))
                     .font(.caption2.weight(.semibold))
                     .foregroundColor(isSelected ? .primary : .secondary)
-                Text(AppConstants.shortDayFormatter.string(from: day))
+                Text(AppConstants.shortDayText(day))
                     .font(.subheadline.weight(.semibold))
                     .foregroundColor(isSelected ? .primary : .secondary)
             }

@@ -10,6 +10,7 @@ class MapViewModel: ObservableObject, MapContentProvider, StoryActions {
     @Published private var tagSelection = MultiTagSelection(prefsKey: MapPrefs.selectedTags)
     @Published var selectedDayOffset: Int = 0
     @Published var tagCounts: [String: Int] = [:]
+    @Published private(set) var availableDayCounts: [String: Int] = [:]
 
     private var tagFilterParam: String? {
         tagSelection.param(all: Set(tags.map(\.id)))
@@ -34,6 +35,7 @@ class MapViewModel: ObservableObject, MapContentProvider, StoryActions {
     private var knownPostIds: Set<String> = []
     private var pollingTask: Task<Void, Never>?
     private var tagCountsTask: Task<Void, Never>?
+    private var calendarTask: Task<Void, Never>?
     private var inFlightSquares: [String: InFlightSquare] = [:]
     private var feedGeneration = 0
     private var fetchSequence = 0
@@ -74,6 +76,7 @@ class MapViewModel: ObservableObject, MapContentProvider, StoryActions {
         restoreCachedTags()
         loadTags()
         loadTagCounts()
+        loadAvailableDays()
     }
 
     private static let tagsCacheKey = "tags.cache"
@@ -98,7 +101,9 @@ class MapViewModel: ObservableObject, MapContentProvider, StoryActions {
         tags = response.tags
         tagSelection.sync(all: Set(tags.map(\.id)))
         cacheTags(response)
-        guard previousParam != tagFilterParam, viewport != nil else { return }
+        guard previousParam != tagFilterParam else { return }
+        loadAvailableDays()
+        guard viewport != nil else { return }
         clearFeed()
         refreshCurrentRegion()
     }
@@ -108,7 +113,7 @@ class MapViewModel: ObservableObject, MapContentProvider, StoryActions {
         Task { [weak self] in
             let resp: TagsResponse
             do {
-                resp = try await APIClient.get("/stories/tags")
+                resp = try await APIClient.getTags()
             } catch {
                 print("Failed to load tags:", error)
                 return
@@ -120,6 +125,7 @@ class MapViewModel: ObservableObject, MapContentProvider, StoryActions {
 
     func toggleTag(_ id: String) {
         tagSelection.toggle(id)
+        loadAvailableDays()
         clearFeed()
         guard viewport != nil else { return }
         scheduleVisibleFetch(debounced: true)
@@ -134,15 +140,40 @@ class MapViewModel: ObservableObject, MapContentProvider, StoryActions {
         let dayOffset = selectedDayOffset
         let day = dayString(offset: dayOffset)
         tagCountsTask = Task { [weak self] in
-            struct TagCount: Decodable { let tag: String; let count: Int }
-            struct TagCountsResponse: Decodable { let total: Int; let counts: [TagCount] }
-            guard let resp: TagCountsResponse = try? await APIClient.get(
-                "/stories/tag-counts",
-                params: ["city": cityId, "day": day]
-            ) else { return }
+            guard let resp = try? await APIClient.getTagCounts(city: cityId, day: day) else { return }
             guard !Task.isCancelled, let self else { return }
             guard self.selectedCity.id == cityId, self.selectedDayOffset == dayOffset else { return }
             self.tagCounts = Dictionary(resp.counts.map { ($0.tag, $0.count) }, uniquingKeysWith: { _, latest in latest })
+        }
+    }
+
+    private var calendarTagsParam: String? {
+        guard let raw = tagFilterParam else { return nil }
+        let eventTags = raw
+            .split(separator: ",")
+            .map(String.init)
+            .filter { !$0.isEmpty && $0 != LocalEventsListViewModel.restaurantTagId }
+            .sorted()
+        return eventTags.isEmpty ? nil : eventTags.joined(separator: ",")
+    }
+
+    @MainActor
+    func loadAvailableDays() {
+        calendarTask?.cancel()
+        let cityId = selectedCity.id
+        let tagsParam = calendarTagsParam
+        let fromDay = dayString(offset: Self.minDayOffset)
+        let toDay = dayString(offset: Self.maxDayOffset)
+        calendarTask = Task { [weak self] in
+            guard let counts = try? await APIClient.getAvailableStoryDays(
+                city: cityId,
+                fromDay: fromDay,
+                toDay: toDay,
+                tags: tagsParam
+            ) else { return }
+            guard !Task.isCancelled, let self else { return }
+            guard self.selectedCity.id == cityId, self.calendarTagsParam == tagsParam else { return }
+            self.availableDayCounts = counts
         }
     }
 
@@ -231,12 +262,13 @@ class MapViewModel: ObservableObject, MapContentProvider, StoryActions {
     }
 
     static let minDayOffset = 0
-    static let maxDayOffset = 5
+    static let maxDayOffset = AppConstants.localEventsHorizonDays - 1
     static var dayOffsets: [Int] { Array(minDayOffset...maxDayOffset) }
 
     func commitDay(_ offset: Int) {
         guard selectedDayOffset != offset else { return }
         selectedDayOffset = offset
+        if offset > 0 { stopPolling() }
         StoredDay.save(offset: offset, key: MapPrefs.selectedDay)
         clearFeed()
         refreshCurrentRegion()
@@ -263,6 +295,7 @@ class MapViewModel: ObservableObject, MapContentProvider, StoryActions {
         fetchStories(swLat: box.swLat, swLng: box.swLng, neLat: box.neLat, neLng: box.neLng)
         startCityTransition()
         loadTagCounts()
+        loadAvailableDays()
     }
 
     private func startCityTransition() {
@@ -391,30 +424,21 @@ class MapViewModel: ObservableObject, MapContentProvider, StoryActions {
 
     nonisolated private static func fetchSquare(id: String, day: String?, tags: String?) async -> SquareFetchResult? {
         guard !Task.isCancelled, let box = squareBox(id) else { return nil }
-        let params = squareParams(box: box, day: day, tags: tags)
         let resp: PostListResponse
         do {
-            resp = try await APIClient.get("/stories", params: params)
+            resp = try await APIClient.getStories(
+                bbox: box,
+                day: day,
+                category: AppConstants.categoryEvents,
+                tags: tags,
+                limit: AppConstants.apiLimit
+            )
         } catch {
             handleSquareError(error)
             return nil
         }
         guard !Task.isCancelled else { return nil }
         return SquareFetchResult(id: id, stories: resp.stories)
-    }
-
-    nonisolated private static func squareParams(box: MapBBox, day: String?, tags: String?) -> [String: String] {
-        var params = [
-            "sw_lat": String(box.swLat),
-            "sw_lng": String(box.swLng),
-            "ne_lat": String(box.neLat),
-            "ne_lng": String(box.neLng),
-            "category": AppConstants.categoryEvents,
-            "limit": "1000",
-        ]
-        if let day { params["day"] = day }
-        if let tags { params["tags"] = tags }
-        return params
     }
 
     nonisolated private static func handleSquareError(_ error: Error) {
@@ -506,6 +530,7 @@ class MapViewModel: ObservableObject, MapContentProvider, StoryActions {
 
     func startPolling() {
         stopPolling()
+        guard selectedDayOffset == 0 else { return }
         pollingTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: Self.pollInterval)
@@ -521,7 +546,7 @@ class MapViewModel: ObservableObject, MapContentProvider, StoryActions {
     }
 
     private func pollStories() async {
-        guard viewport != nil, !isRegionFetchPending, !isCityTransitionPending else { return }
+        guard selectedDayOffset == 0, viewport != nil, !isRegionFetchPending, !isCityTransitionPending else { return }
         let fetched = await fetchVisibleSquares(refresh: true, trackLoad: false)
         guard !Task.isCancelled, !fetched.isEmpty else { return }
         let hasNew = fetched.contains {
@@ -552,7 +577,7 @@ class MapViewModel: ObservableObject, MapContentProvider, StoryActions {
 
     func markWatched(_ postId: String) async {
         do {
-            try await APIClient.postEmpty("/actions/\(postId)/watched")
+            try await APIClient.markPostWatched(id: postId)
             applyWatched(postId: postId)
         } catch {
             print("Failed to mark watched:", error)
@@ -566,10 +591,9 @@ class MapViewModel: ObservableObject, MapContentProvider, StoryActions {
 
     func toggleLike(_ postId: String) async -> Bool {
         do {
-            struct LikeResp: Codable { let liked: Bool }
-            let resp: LikeResp = try await APIClient.postEmptyBody("/actions/\(postId)/like")
-            applyLike(postId: postId, liked: resp.liked)
-            return resp.liked
+            let liked = try await APIClient.togglePostLike(id: postId)
+            applyLike(postId: postId, liked: liked)
+            return liked
         } catch {
             print("Failed to toggle like:", error)
             return false
@@ -584,10 +608,9 @@ class MapViewModel: ObservableObject, MapContentProvider, StoryActions {
 
     func toggleDislike(_ postId: String) async -> Bool {
         do {
-            struct DislikeResp: Codable { let disliked: Bool }
-            let resp: DislikeResp = try await APIClient.postEmptyBody("/actions/\(postId)/dislike")
-            applyDislike(postId: postId, disliked: resp.disliked)
-            return resp.disliked
+            let disliked = try await APIClient.togglePostDislike(id: postId)
+            applyDislike(postId: postId, disliked: disliked)
+            return disliked
         } catch {
             print("Failed to toggle dislike:", error)
             return false
@@ -602,7 +625,7 @@ class MapViewModel: ObservableObject, MapContentProvider, StoryActions {
 
     func sharePost(_ postId: String) async {
         do {
-            try await APIClient.postEmpty("/actions/\(postId)/share")
+            try await APIClient.sharePost(id: postId)
         } catch {
             print("Failed to share:", error)
         }
@@ -614,7 +637,7 @@ class MapViewModel: ObservableObject, MapContentProvider, StoryActions {
         }
         let post: Post
         do {
-            post = try await APIClient.get("/posts/\(id)")
+            post = try await APIClient.getPost(id: id)
         } catch {
             print("Failed to fetch post \(id):", error)
             return nil

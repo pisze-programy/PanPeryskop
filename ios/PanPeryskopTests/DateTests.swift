@@ -47,7 +47,44 @@ final class DateTests: XCTestCase {
 
     func testTitleKeepsTheFullDate() {
         let date = DayLabels.date(offset: 5)
-        let expected = "\(AppConstants.dayMonthFormatter.string(from: date)), \(AppConstants.weekdayFullFormatter.string(from: date).capitalized)"
+        let expected = "\(AppConstants.dayMonthText(date)), \(AppConstants.weekdayFullFormatter.string(from: date).capitalized)"
         XCTAssertEqual(DayLabels.title(offset: 5), expected)
+    }
+
+    func testCrossYear2027DayLabelsIncludeYear() {
+        let now = cal.date(from: DateComponents(year: 2026, month: 11, day: 30, hour: 12))!
+        let jan2027 = cal.date(from: DateComponents(year: 2027, month: 1, day: 15, hour: 12))!
+        let offset = cal.dateComponents([.day], from: cal.startOfDay(for: now), to: cal.startOfDay(for: jan2027)).day!
+        XCTAssertEqual(DayLabels.short(offset: offset, now: now), "15.01.27")
+        XCTAssertEqual(DayLabels.pill(offset: offset, now: now), "15.01.27")
+        XCTAssertEqual(DayLabels.title(for: jan2027, now: now), "15 stycznia 2027, Piątek")
+        XCTAssertEqual(DayLabels.monthChipTitle(for: now, now: now), "Lis")
+        XCTAssertEqual(DayLabels.monthChipTitle(for: jan2027, now: now), "Sty 2027")
+    }
+
+    func testEventDateFormatterCoversRelativeWeekdaysSameYearAnd2027() {
+        let now = cal.date(from: DateComponents(year: 2026, month: 11, day: 30, hour: 12))!
+        let dayMs: (Int, Int, Int) -> Int64 = { year, month, day in
+            let date = self.cal.date(from: DateComponents(year: year, month: month, day: day, hour: 18))!
+            return Int64(date.timeIntervalSince1970 * 1000)
+        }
+        XCTAssertEqual(EventDateFormatter.eventDay(dayMs(2026, 11, 30), now: now), "Dziś")
+        XCTAssertEqual(EventDateFormatter.eventDay(dayMs(2026, 12, 1), now: now), "Jutro")
+        XCTAssertEqual(EventDateFormatter.eventDay(dayMs(2026, 12, 2), now: now), "Pojutrze")
+        XCTAssertEqual(EventDateFormatter.eventDay(dayMs(2026, 12, 5), now: now), "sobota")
+        XCTAssertEqual(EventDateFormatter.eventDay(dayMs(2026, 12, 15), now: now), "15 gru")
+        XCTAssertEqual(EventDateFormatter.eventDay(dayMs(2027, 1, 15), now: now), "15 sty 2027")
+    }
+
+    func testDayListSheetBuilds365GroupsAndFiltersAvailableDays() {
+        let now = cal.date(from: DateComponents(year: 2026, month: 11, day: 30, hour: 12))!
+        let offsets = Array(0..<AppConstants.localEventsHorizonDays)
+        let counts = ["2026-12-05": 4, "2027-01-15": 12]
+        let all = DayListSheet.buildGroups(offsets: offsets, availableDayCounts: counts, selected: 0, onlyAvailable: false, now: now)
+        let filtered = DayListSheet.buildGroups(offsets: offsets, availableDayCounts: counts, selected: 0, onlyAvailable: true, now: now)
+        XCTAssertGreaterThanOrEqual(all.count, 12)
+        XCTAssertEqual(filtered.flatMap(\.days).map(\.isoDay), ["2026-11-30", "2026-12-05", "2027-01-15"])
+        XCTAssertEqual(filtered.last?.chipTitle, "Sty 2027")
+        XCTAssertEqual(filtered.last?.days.first?.eventCount, 12)
     }
 }

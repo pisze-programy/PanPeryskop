@@ -1,8 +1,8 @@
 import Foundation
 
 enum DayLabels {
-    static func date(offset: Int) -> Date {
-        AppConstants.warsawCalendar.date(byAdding: .day, value: offset, to: Date()) ?? Date()
+    static func date(offset: Int, now: Date = Date()) -> Date {
+        AppConstants.warsawCalendar.date(byAdding: .day, value: offset, to: now) ?? now
     }
 
     static func relative(offset: Int) -> String? {
@@ -13,32 +13,42 @@ enum DayLabels {
         }
     }
 
-    static func title(offset: Int) -> String {
+    static func title(offset: Int, now: Date = Date()) -> String {
         if let relative = relative(offset: offset) { return relative }
-        return title(for: date(offset: offset))
+        return title(for: date(offset: offset, now: now), now: now)
     }
 
-    static func title(for date: Date) -> String {
-        let day = AppConstants.dayMonthFormatter.string(from: date)
+    static func title(for date: Date, now: Date = Date()) -> String {
+        let day = AppConstants.dayMonthText(date, now: now)
         let weekday = AppConstants.weekdayFullFormatter.string(from: date).capitalized
         return "\(day), \(weekday)"
     }
 
-    static func short(offset: Int) -> String {
-        AppConstants.shortDayFormatter.string(from: date(offset: offset))
+    static func short(offset: Int, now: Date = Date()) -> String {
+        AppConstants.shortDayText(date(offset: offset, now: now), now: now)
     }
 
-    static func pill(offset: Int) -> String {
-        relative(offset: offset) ?? short(offset: offset)
+    static func pill(offset: Int, now: Date = Date()) -> String {
+        relative(offset: offset) ?? short(offset: offset, now: now)
     }
 
-    static func monthTitle(offset: Int) -> String {
-        AppConstants.monthYearFormatter.string(from: date(offset: offset)).capitalized
+    static func monthTitle(offset: Int, now: Date = Date()) -> String {
+        monthTitle(for: date(offset: offset, now: now))
+    }
+
+    static func monthTitle(for date: Date) -> String {
+        AppConstants.monthYearFormatter.string(from: date).capitalized
+    }
+
+    static func monthChipTitle(for date: Date, now: Date = Date()) -> String {
+        let formatter = AppConstants.isSameYear(date, as: now)
+            ? AppConstants.monthShortFormatter
+            : AppConstants.monthShortYearFormatter
+        return formatter.string(from: date).capitalized
     }
 }
 
-/// Persisted day choice: stored as an absolute date so a past day falls back to
-/// today when the app opens on a later day.
+// Store an absolute date so a past selection resets to today on a later launch.
 enum StoredDay {
     static func loadOffset(key: String) -> Int? {
         guard let iso = UserDefaults.standard.string(forKey: key),

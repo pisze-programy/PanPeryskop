@@ -131,4 +131,19 @@ final class FlightPickerRulesTests: XCTestCase {
             outbound: "2026-03-10", returning: nil, maxNights: maxNights
         ))
     }
+
+    func testOpeningMonthFollowsFarFutureAnchorDateBeyond90Days() {
+        let futureAnchor = date("2027-05-10")
+        XCTAssertEqual(
+            FlightPickerRules.openingMonth(now: futureAnchor),
+            FlightPickerRules.monthStart(date("2027-05-01"))
+        )
+        let lateFutureAnchor = date("2027-05-30")
+        XCTAssertEqual(
+            FlightPickerRules.openingMonth(now: lateFutureAnchor),
+            FlightPickerRules.monthStart(date("2027-06-01"))
+        )
+        XCTAssertEqual(AppConstants.flightScheduleWindowMonths, 11)
+        XCTAssertEqual(AppConstants.travelHorizonDays, 365)
+    }
 }

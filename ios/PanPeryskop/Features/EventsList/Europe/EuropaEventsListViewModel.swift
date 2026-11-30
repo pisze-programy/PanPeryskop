@@ -9,20 +9,37 @@ final class EuropaEventsListViewModel: ObservableObject {
     @Published private(set) var hasMore = false
     @Published private(set) var hasFailed = false
 
-    private static let rangeDays = 7
-    private static let firstWaveWindows = 3
-    private static let secondWaveWindows = 5
+    nonisolated private static let pageLimit = 100
+    nonisolated private static let targetBatchCount = 20
+    nonisolated private static let maxSubPagesPerBatch = 10
+    nonisolated private static let refinementAttempts = 12
+    nonisolated private static let refinementDelayMilliseconds = 400
+    nonisolated private static let retryDelayMilliseconds = 200
     private static let eventTagIds = [
         TripsViewModel.TravelTag.football.rawValue,
         TripsViewModel.TravelTag.runs.rawValue,
     ]
 
+    private struct BatchFetchResult: Sendable {
+        let events: [TravelEvent]
+        let nextCursor: String?
+        let hasMore: Bool
+        let failed: Bool
+    }
+
     private weak var tripsViewModel: TripsViewModel?
-    private var eventsByOffset: [Int: [TravelEvent]] = [:]
+    private var eventsByIsoDay: [String: [TravelEvent]] = [:]
+    private var seenEventIds: Set<String> = []
+    private var nextCursor: String?
     private var loadedOriginKey: String?
+    private var loadedTagsParam: String?
     private var currentStartOffset = 0
+    private var currentFromMs: Int64 = 0
+    private var currentToMs: Int64 = 0
+    private var currentReferenceDate = Date()
     private var currentLanguage = "pl"
     private var selectedEventTagIds: Set<String> = Set(eventTagIds)
+    private var hasLoadedScope = false
     private var generation = 0
     private var loadTask: Task<Void, Never>?
 
@@ -35,32 +52,38 @@ final class EuropaEventsListViewModel: ObservableObject {
         let originKey = Self.originKey(from: tripsViewModel)
         let startOffset = Self.clampedStartOffset(from: tripsViewModel)
         let nextTags = Self.selectedEventTags(from: tripsViewModel)
-        resetCacheIfOriginChanged(originKey)
-        currentStartOffset = startOffset
+        let nextTagsParam = Self.serverTagsParam(from: nextTags)
+        let languageChanged = currentLanguage != language
         currentLanguage = language
         selectedEventTagIds = nextTags
-        rebuildAll(using: tripsViewModel)
-        let windows = missingWindows(from: startOffset)
-        guard !windows.isEmpty else {
-            markFullyLoaded()
+        if isSameScopeLoaded(originKey: originKey, startOffset: startOffset, tagsParam: nextTagsParam) {
+            rebuildSectionsIfLanguageChanged(languageChanged)
             return
         }
-        await loadWindows(windows, using: tripsViewModel)
+        await performInitialLoad(
+            using: tripsViewModel,
+            originKey: originKey,
+            startOffset: startOffset,
+            tagsParam: nextTagsParam,
+            preserveScreen: false
+        )
     }
 
     func reload(using tripsViewModel: TripsViewModel, language: String = "pl") async {
         self.tripsViewModel = tripsViewModel
         loadTask?.cancel()
-        loadedOriginKey = Self.originKey(from: tripsViewModel)
-        currentStartOffset = Self.clampedStartOffset(from: tripsViewModel)
+        let originKey = Self.originKey(from: tripsViewModel)
+        let startOffset = Self.clampedStartOffset(from: tripsViewModel)
+        let nextTags = Self.selectedEventTags(from: tripsViewModel)
         currentLanguage = language
-        selectedEventTagIds = Self.selectedEventTags(from: tripsViewModel)
-        eventsByOffset.removeAll()
-        sections = []
-        tagCounts = Self.zeroTagCounts()
-        hasFailed = false
-        let windows = missingWindows(from: currentStartOffset)
-        await loadWindows(windows, using: tripsViewModel)
+        selectedEventTagIds = nextTags
+        await performInitialLoad(
+            using: tripsViewModel,
+            originKey: originKey,
+            startOffset: startOffset,
+            tagsParam: Self.serverTagsParam(from: nextTags),
+            preserveScreen: false
+        )
     }
 
     func refresh(using tripsViewModel: TripsViewModel, language: String = "pl") async {
@@ -75,10 +98,28 @@ final class EuropaEventsListViewModel: ObservableObject {
     func syncTags(using tripsViewModel: TripsViewModel, language: String = "pl") {
         self.tripsViewModel = tripsViewModel
         let nextTags = Self.selectedEventTags(from: tripsViewModel)
-        guard nextTags != selectedEventTagIds || language != currentLanguage else { return }
+        let tagsChanged = nextTags != selectedEventTagIds
+        let languageChanged = language != currentLanguage
+        guard tagsChanged || languageChanged else { return }
         selectedEventTagIds = nextTags
         currentLanguage = language
-        rebuildSections(using: tripsViewModel)
+        let nextTagsParam = Self.serverTagsParam(from: nextTags)
+        if !tagsChanged || (!hasMore && loadedTagsParam == nil && hasLoadedScope) {
+            rebuildSections()
+            return
+        }
+        let originKey = Self.originKey(from: tripsViewModel)
+        let startOffset = Self.clampedStartOffset(from: tripsViewModel)
+        loadTask?.cancel()
+        loadTask = Task { [weak self] in
+            await self?.performInitialLoad(
+                using: tripsViewModel,
+                originKey: originKey,
+                startOffset: startOffset,
+                tagsParam: nextTagsParam,
+                preserveScreen: false
+            )
+        }
     }
 
     func loadMoreIfNeeded(using tripsViewModel: TripsViewModel, language: String = "pl") {
@@ -90,214 +131,239 @@ final class EuropaEventsListViewModel: ObservableObject {
     func loadMoreIfNeeded() {
         guard let tripsViewModel,
               hasMore,
+              let cursor = nextCursor,
               !hasFailed,
               !isInitialLoading,
               !isLoadingMore else { return }
-        startBackgroundMissingLoad(using: tripsViewModel)
+        startLoadMore(cursor: cursor, using: tripsViewModel)
     }
 
     func retry(using tripsViewModel: TripsViewModel, language: String = "pl") {
         self.tripsViewModel = tripsViewModel
         currentLanguage = language
         hasFailed = false
-        startBackgroundMissingLoad(using: tripsViewModel)
-    }
-
-    private func startBackgroundMissingLoad(using tripsViewModel: TripsViewModel) {
-        let windows = missingWindows(from: currentStartOffset)
-        guard !windows.isEmpty else {
-            markFullyLoaded()
+        if let cursor = nextCursor, !sections.isEmpty {
+            startLoadMore(cursor: cursor, using: tripsViewModel)
             return
         }
+        let originKey = Self.originKey(from: tripsViewModel)
+        let startOffset = Self.clampedStartOffset(from: tripsViewModel)
+        let tagsParam = Self.serverTagsParam(from: Self.selectedEventTags(from: tripsViewModel))
         loadTask?.cancel()
         loadTask = Task { [weak self] in
-            await self?.loadWindows(windows, using: tripsViewModel)
+            await self?.performInitialLoad(
+                using: tripsViewModel,
+                originKey: originKey,
+                startOffset: startOffset,
+                tagsParam: tagsParam,
+                preserveScreen: false
+            )
         }
+    }
+
+    private func rebuildSectionsIfLanguageChanged(_ changed: Bool) {
+        guard changed else { return }
+        rebuildSections()
+    }
+
+    private func isSameScopeLoaded(originKey: String, startOffset: Int, tagsParam: String?) -> Bool {
+        guard loadedOriginKey == originKey,
+              currentStartOffset == startOffset,
+              loadedTagsParam == tagsParam,
+              !hasFailed else { return false }
+        return hasLoadedScope || isInitialLoading || isLoadingMore
     }
 
     private func refreshEventsPreservingScreen(using tripsViewModel: TripsViewModel, language: String) async {
-        loadedOriginKey = Self.originKey(from: tripsViewModel)
-        currentStartOffset = Self.clampedStartOffset(from: tripsViewModel)
+        let originKey = Self.originKey(from: tripsViewModel)
+        let startOffset = Self.clampedStartOffset(from: tripsViewModel)
+        let nextTags = Self.selectedEventTags(from: tripsViewModel)
         currentLanguage = language
-        selectedEventTagIds = Self.selectedEventTags(from: tripsViewModel)
-        eventsByOffset.removeAll()
-        hasFailed = false
-        let windows = missingWindows(from: currentStartOffset)
-        await loadWindows(windows, using: tripsViewModel)
+        selectedEventTagIds = nextTags
+        await performInitialLoad(
+            using: tripsViewModel,
+            originKey: originKey,
+            startOffset: startOffset,
+            tagsParam: Self.serverTagsParam(from: nextTags),
+            preserveScreen: true
+        )
     }
 
-    private func resetCacheIfOriginChanged(_ originKey: String) {
-        guard loadedOriginKey != originKey else { return }
-        loadTask?.cancel()
+    private func performInitialLoad(
+        using tripsViewModel: TripsViewModel,
+        originKey: String,
+        startOffset: Int,
+        tagsParam: String?,
+        preserveScreen: Bool
+    ) async {
         generation += 1
+        let token = generation
+        let referenceDate = Date()
+        let (fromMs, toMs) = Self.horizonBounds(startOffset: startOffset, using: tripsViewModel)
+        let origins = tripsViewModel.originIatas
+        prepareInitialState(
+            originKey: originKey,
+            startOffset: startOffset,
+            tagsParam: tagsParam,
+            fromMs: fromMs,
+            toMs: toMs,
+            referenceDate: referenceDate,
+            preserveScreen: preserveScreen
+        )
+        let result = await Self.fetchBatch(
+            from: fromMs,
+            to: toMs,
+            origins: origins,
+            tags: tagsParam,
+            startCursor: nil,
+            existingIds: []
+        )
+        guard generation == token, !Task.isCancelled else { return }
+        applyInitialBatch(result, preserveScreen: preserveScreen)
+    }
+
+    private func prepareInitialState(
+        originKey: String,
+        startOffset: Int,
+        tagsParam: String?,
+        fromMs: Int64,
+        toMs: Int64,
+        referenceDate: Date,
+        preserveScreen: Bool
+    ) {
+        let originChanged = loadedOriginKey != originKey
         loadedOriginKey = originKey
-        eventsByOffset.removeAll()
-        sections = []
-        tagCounts = Self.zeroTagCounts()
+        loadedTagsParam = tagsParam
+        currentStartOffset = startOffset
+        currentFromMs = fromMs
+        currentToMs = toMs
+        currentReferenceDate = referenceDate
+        nextCursor = nil
+        hasLoadedScope = false
         hasFailed = false
         hasMore = false
-        isInitialLoading = false
-        isLoadingMore = false
-    }
-
-    private func markFullyLoaded() {
-        hasMore = false
-        hasFailed = false
-        isInitialLoading = false
-        isLoadingMore = false
-    }
-
-    private func loadWindows(_ windows: [(Int, Int)], using tripsViewModel: TripsViewModel) async {
-        generation += 1
-        let currentGeneration = generation
-        let waves = Self.waveSlices(from: windows)
-        guard let firstWave = waves.first else {
-            markFullyLoaded()
-            return
+        if originChanged || !preserveScreen {
+            eventsByIsoDay.removeAll()
+            seenEventIds.removeAll()
+            sections = []
         }
-        hasFailed = false
-        hasMore = true
+        if originChanged {
+            tagCounts = Self.zeroTagCounts()
+        }
         isInitialLoading = sections.isEmpty
         isLoadingMore = !sections.isEmpty
-        let firstWaveCount = await loadWave(firstWave, generation: currentGeneration, using: tripsViewModel)
-        guard generation == currentGeneration, !Task.isCancelled else { return }
-        rebuildAll(using: tripsViewModel)
-        isInitialLoading = false
-        guard firstWaveCount > 0 || hasAnyCachedOffset(from: currentStartOffset) else {
-            finishWithFailure()
-            return
-        }
-        let remainingWaves = Array(waves.dropFirst())
-        await finishRemainingWaves(
-            remainingWaves,
-            firstWaveAllSucceeded: firstWaveCount == firstWave.count,
-            generation: currentGeneration,
-            using: tripsViewModel
-        )
     }
 
-    private func finishRemainingWaves(
-        _ remainingWaves: [[(Int, Int)]],
-        firstWaveAllSucceeded: Bool,
-        generation currentGeneration: Int,
-        using tripsViewModel: TripsViewModel
+    private func applyInitialBatch(_ result: BatchFetchResult, preserveScreen: Bool) {
+        isInitialLoading = false
+        isLoadingMore = false
+        if result.failed && result.events.isEmpty {
+            handleInitialFailure(preserveScreen: preserveScreen)
+            return
+        }
+        eventsByIsoDay.removeAll()
+        seenEventIds.removeAll()
+        appendEvents(result.events)
+        nextCursor = result.nextCursor
+        hasMore = result.hasMore && result.nextCursor != nil
+        hasFailed = result.failed
+        hasLoadedScope = true
+        rebuildAll()
+    }
+
+    private func handleInitialFailure(preserveScreen: Bool) {
+        hasMore = false
+        if !preserveScreen || sections.isEmpty {
+            hasFailed = true
+        }
+    }
+
+    private func startLoadMore(cursor: String, using tripsViewModel: TripsViewModel) {
+        let token = generation
+        let fromMs = currentFromMs
+        let toMs = currentToMs
+        let origins = tripsViewModel.originIatas
+        let tagsParam = loadedTagsParam
+        let knownIds = seenEventIds
+        loadTask?.cancel()
+        loadTask = Task { [weak self] in
+            await self?.performLoadMore(
+                fromMs: fromMs,
+                toMs: toMs,
+                origins: origins,
+                tagsParam: tagsParam,
+                cursor: cursor,
+                knownIds: knownIds,
+                token: token
+            )
+        }
+    }
+
+    private func performLoadMore(
+        fromMs: Int64,
+        toMs: Int64,
+        origins: [String],
+        tagsParam: String?,
+        cursor: String,
+        knownIds: Set<String>,
+        token: Int
     ) async {
-        guard !remainingWaves.isEmpty else {
-            applyFinalWaveState(allSucceeded: firstWaveAllSucceeded)
-            return
-        }
         isLoadingMore = true
-        let remainingAllSucceeded = await loadWaveSequence(
-            remainingWaves,
-            generation: currentGeneration,
-            using: tripsViewModel
+        hasFailed = false
+        let result = await Self.fetchBatch(
+            from: fromMs,
+            to: toMs,
+            origins: origins,
+            tags: tagsParam,
+            startCursor: cursor,
+            existingIds: knownIds
         )
-        guard generation == currentGeneration, !Task.isCancelled else { return }
-        rebuildAll(using: tripsViewModel)
-        applyFinalWaveState(allSucceeded: firstWaveAllSucceeded && remainingAllSucceeded)
-    }
-
-    private func applyFinalWaveState(allSucceeded: Bool) {
+        guard generation == token, !Task.isCancelled else { return }
         isLoadingMore = false
-        let missing = !missingWindows(from: currentStartOffset).isEmpty
-        hasMore = false
-        hasFailed = !allSucceeded && missing
+        appendEvents(result.events)
+        nextCursor = result.nextCursor
+        hasMore = result.hasMore && result.nextCursor != nil
+        hasFailed = result.failed
+        rebuildAll()
     }
 
-    private func finishWithFailure() {
-        isInitialLoading = false
-        isLoadingMore = false
-        hasMore = false
-        hasFailed = true
-    }
-
-    private func loadWaveSequence(
-        _ waves: [[(Int, Int)]],
-        generation currentGeneration: Int,
-        using tripsViewModel: TripsViewModel
-    ) async -> Bool {
-        var allSucceeded = true
-        for wave in waves {
-            let succeededCount = await loadWave(wave, generation: currentGeneration, using: tripsViewModel)
-            allSucceeded = allSucceeded && (succeededCount == wave.count)
+    private func appendEvents(_ events: [TravelEvent]) {
+        var touchedDays = Set<String>()
+        for event in events {
+            appendSingleEvent(event, touchedDays: &touchedDays)
         }
-        return allSucceeded
-    }
-
-    private func loadWave(
-        _ wave: [(Int, Int)],
-        generation currentGeneration: Int,
-        using tripsViewModel: TripsViewModel
-    ) async -> Int {
-        guard generation == currentGeneration, !Task.isCancelled else { return 0 }
-        let results = await fetchWindows(wave, using: tripsViewModel)
-        guard generation == currentGeneration, !Task.isCancelled else { return 0 }
-        return storeWaveResults(results, using: tripsViewModel)
-    }
-
-    private func fetchWindows(
-        _ windows: [(Int, Int)],
-        using tripsViewModel: TripsViewModel
-    ) async -> [((Int, Int), [TravelEvent]?)] {
-        await withTaskGroup(of: ((Int, Int), [TravelEvent]?).self) { group in
-            for window in windows {
-                group.addTask {
-                    let events = await tripsViewModel.fetchConfirmedRangeEvents(
-                        startOffset: window.0,
-                        endOffset: window.1
-                    )
-                    return (window, events)
-                }
-            }
-            var collected: [((Int, Int), [TravelEvent]?)] = []
-            for await item in group {
-                collected.append(item)
-            }
-            return collected
+        for isoDay in touchedDays {
+            eventsByIsoDay[isoDay] = Self.sortedDayEvents(eventsByIsoDay[isoDay] ?? [])
         }
     }
 
-    private func storeWaveResults(
-        _ results: [((Int, Int), [TravelEvent]?)],
-        using tripsViewModel: TripsViewModel
-    ) -> Int {
-        var succeeded = 0
-        for (window, events) in results {
-            succeeded += storeSingleWindow(window: window, events: events, using: tripsViewModel)
-        }
-        return succeeded
+    private func appendSingleEvent(_ event: TravelEvent, touchedDays: inout Set<String>) {
+        guard seenEventIds.insert(event.id).inserted else { return }
+        let isoDay = Self.warsawIsoDay(for: event)
+        eventsByIsoDay[isoDay, default: []].append(event)
+        touchedDays.insert(isoDay)
     }
 
-    private func storeSingleWindow(
-        window: (Int, Int),
-        events: [TravelEvent]?,
-        using tripsViewModel: TripsViewModel
-    ) -> Int {
-        guard let events else { return 0 }
-        let grouped = Dictionary(grouping: events, by: Self.warsawIsoDay)
-        for offset in window.0...window.1 {
-            let iso = tripsViewModel.dayIso(offset: offset)
-            eventsByOffset[offset] = grouped[iso] ?? []
-        }
-        return 1
-    }
-
-    private func rebuildAll(using tripsViewModel: TripsViewModel) {
+    private func rebuildAll() {
         rebuildTagCounts()
-        rebuildSections(using: tripsViewModel)
+        rebuildSections()
     }
 
     private func rebuildTagCounts() {
-        var counts = Self.zeroTagCounts()
-        let horizon = AppConstants.travelHorizonDays
-        guard currentStartOffset < horizon else {
-            publishTagCounts(counts)
-            return
-        }
-        for offset in currentStartOffset..<horizon {
-            accumulateTagCounts(&counts, events: eventsByOffset[offset] ?? [])
+        var counts = initialCountsForRebuild()
+        for dayEvents in eventsByIsoDay.values {
+            accumulateTagCounts(&counts, events: dayEvents)
         }
         publishTagCounts(counts)
+    }
+
+    private func initialCountsForRebuild() -> [String: Int] {
+        guard loadedTagsParam != nil else { return Self.zeroTagCounts() }
+        var counts = tagCounts
+        for tagId in selectedEventTagIds {
+            counts[tagId] = 0
+        }
+        return counts
     }
 
     private func accumulateTagCounts(_ counts: inout [String: Int], events: [TravelEvent]) {
@@ -311,47 +377,40 @@ final class EuropaEventsListViewModel: ObservableObject {
         tagCounts = counts
     }
 
-    private func rebuildSections(using tripsViewModel: TripsViewModel) {
-        let horizon = AppConstants.travelHorizonDays
-        guard !selectedEventTagIds.isEmpty, currentStartOffset < horizon else {
+    private func rebuildSections() {
+        guard !selectedEventTagIds.isEmpty else {
             publishSections([])
             return
         }
-        let filteredDays = (currentStartOffset..<horizon).compactMap { offset in
-            filteredDayTuple(offset: offset, using: tripsViewModel)
-        }
-        let lastIsoDay = filteredDays.last?.1
+        let sortedDays = eventsByIsoDay.keys.sorted()
+        let filteredDays = sortedDays.compactMap(filteredDayTuple(isoDay:))
+        let lastIsoDay = filteredDays.last?.0
         let nextSections = filteredDays.map { day in
             buildDaySection(
-                offset: day.0,
-                isoDay: day.1,
-                events: day.2,
-                isLastSection: day.1 == lastIsoDay
+                isoDay: day.0,
+                events: day.1,
+                isLastSection: day.0 == lastIsoDay
             )
         }
         publishSections(nextSections)
     }
 
-    private func filteredDayTuple(
-        offset: Int,
-        using tripsViewModel: TripsViewModel
-    ) -> (Int, String, [TravelEvent])? {
-        guard let dayEvents = eventsByOffset[offset] else { return nil }
+    private func filteredDayTuple(isoDay: String) -> (String, [TravelEvent])? {
+        guard let dayEvents = eventsByIsoDay[isoDay] else { return nil }
         let matching = dayEvents.filter { selectedEventTagIds.contains($0.tag) }
         guard !matching.isEmpty else { return nil }
-        return (offset, tripsViewModel.dayIso(offset: offset), matching)
+        return (isoDay, matching)
     }
 
     private func buildDaySection(
-        offset: Int,
         isoDay: String,
         events: [TravelEvent],
         isLastSection: Bool
     ) -> EuropaDaySection {
         EuropaDaySection(
-            dayOffset: offset,
+            dayOffset: Self.dayOffset(for: isoDay, from: currentReferenceDate),
             isoDay: isoDay,
-            title: EventsDateHeaderFormatter.title(isoDay: isoDay),
+            title: EventsDateHeaderFormatter.title(isoDay: isoDay, now: currentReferenceDate),
             events: events,
             items: EuropaEventCountryGroup.sectionItems(
                 from: events,
@@ -367,29 +426,163 @@ final class EuropaEventsListViewModel: ObservableObject {
         sections = nextSections
     }
 
-    private func missingWindows(from startOffset: Int) -> [(Int, Int)] {
-        let horizon = AppConstants.travelHorizonDays
-        guard startOffset < horizon else { return [] }
-        return stride(from: startOffset, to: horizon, by: Self.rangeDays)
-            .map { ($0, min($0 + Self.rangeDays - 1, horizon - 1)) }
-            .filter { windowHasMissingOffset($0) }
+    // Backend applies post-SQL origin filtering, so intermediate pages can be empty while has_more is true.
+    nonisolated private static func fetchBatch(
+        from: Int64,
+        to: Int64,
+        origins: [String],
+        tags: String?,
+        startCursor: String?,
+        existingIds: Set<String>,
+        pagesFetched: Int = 0,
+        collected: [TravelEvent] = []
+    ) async -> BatchFetchResult {
+        let page = await fetchConfirmedPage(
+            from: from,
+            to: to,
+            origins: origins,
+            tags: tags,
+            cursor: startCursor,
+            attempt: 0
+        )
+        guard let page else {
+            return BatchFetchResult(events: collected, nextCursor: startCursor, hasMore: true, failed: true)
+        }
+        var nextCollected = collected
+        var nextSeen = existingIds
+        appendUnique(page.events, into: &nextCollected, seen: &nextSeen)
+        let nextPagesFetched = pagesFetched + 1
+        let nextHasMore = page.hasMore && page.nextCursor != nil
+        guard shouldContinueBatch(
+            hasMore: nextHasMore,
+            cursor: page.nextCursor,
+            pagesFetched: nextPagesFetched,
+            collectedCount: nextCollected.count
+        ) else {
+            return BatchFetchResult(events: nextCollected, nextCursor: page.nextCursor, hasMore: nextHasMore, failed: false)
+        }
+        return await fetchBatch(
+            from: from,
+            to: to,
+            origins: origins,
+            tags: tags,
+            startCursor: page.nextCursor,
+            existingIds: nextSeen,
+            pagesFetched: nextPagesFetched,
+            collected: nextCollected
+        )
     }
 
-    private func windowHasMissingOffset(_ window: (Int, Int)) -> Bool {
-        (window.0...window.1).contains { eventsByOffset[$0] == nil }
+    nonisolated private static func shouldContinueBatch(
+        hasMore: Bool,
+        cursor: String?,
+        pagesFetched: Int,
+        collectedCount: Int
+    ) -> Bool {
+        guard hasMore, cursor != nil, pagesFetched < maxSubPagesPerBatch else { return false }
+        return collectedCount < targetBatchCount
     }
 
-    private func hasAnyCachedOffset(from startOffset: Int) -> Bool {
-        let horizon = AppConstants.travelHorizonDays
-        guard startOffset < horizon else { return false }
-        return (startOffset..<horizon).contains { eventsByOffset[$0] != nil }
+    nonisolated private static func appendUnique(
+        _ incoming: [TravelEvent],
+        into collected: inout [TravelEvent],
+        seen: inout Set<String>
+    ) {
+        for event in incoming where seen.insert(event.id).inserted {
+            collected.append(event)
+        }
     }
 
-    private static func waveSlices(from windows: [(Int, Int)]) -> [[(Int, Int)]] {
-        let first = Array(windows.prefix(firstWaveWindows))
-        let second = Array(windows.dropFirst(firstWaveWindows).prefix(secondWaveWindows))
-        let third = Array(windows.dropFirst(firstWaveWindows + secondWaveWindows))
-        return [first, second, third].filter { !$0.isEmpty }
+    nonisolated private static func fetchConfirmedPage(
+        from: Int64,
+        to: Int64,
+        origins: [String],
+        tags: String?,
+        cursor: String?,
+        attempt: Int
+    ) async -> TravelEventsPage? {
+        guard !Task.isCancelled, attempt < refinementAttempts else { return nil }
+        guard let page = await requestPageWithRetry(
+            from: from,
+            to: to,
+            origins: origins,
+            tags: tags,
+            cursor: cursor
+        ) else { return nil }
+        if page.enriched ?? true { return page }
+        guard attempt + 1 < refinementAttempts else { return nil }
+        try? await Task.sleep(for: .milliseconds(refinementDelayMilliseconds))
+        return await fetchConfirmedPage(
+            from: from,
+            to: to,
+            origins: origins,
+            tags: tags,
+            cursor: cursor,
+            attempt: attempt + 1
+        )
+    }
+
+    nonisolated private static func requestPageWithRetry(
+        from: Int64,
+        to: Int64,
+        origins: [String],
+        tags: String?,
+        cursor: String?
+    ) async -> TravelEventsPage? {
+        if let first = await requestPageOnce(from: from, to: to, origins: origins, tags: tags, cursor: cursor) {
+            return first
+        }
+        guard !Task.isCancelled else { return nil }
+        try? await Task.sleep(for: .milliseconds(retryDelayMilliseconds))
+        guard !Task.isCancelled else { return nil }
+        return await requestPageOnce(from: from, to: to, origins: origins, tags: tags, cursor: cursor)
+    }
+
+    nonisolated private static func requestPageOnce(
+        from: Int64,
+        to: Int64,
+        origins: [String],
+        tags: String?,
+        cursor: String?
+    ) async -> TravelEventsPage? {
+        do {
+            return try await APIClient.getTravelEventsPage(
+                from: from,
+                to: to,
+                tags: tags,
+                origins: origins,
+                cursor: cursor,
+                limit: pageLimit
+            )
+        } catch {
+            return nil
+        }
+    }
+
+    private static func horizonBounds(startOffset: Int, using tripsViewModel: TripsViewModel) -> (Int64, Int64) {
+        let endOffset = max(startOffset, AppConstants.travelHorizonDays - 1)
+        let (fromMs, _) = tripsViewModel.dayRange(offset: startOffset)
+        let (_, toMs) = tripsViewModel.dayRange(offset: endOffset)
+        return (fromMs, toMs)
+    }
+
+    private static func sortedDayEvents(_ events: [TravelEvent]) -> [TravelEvent] {
+        events.sorted {
+            $0.start_ms == $1.start_ms ? $0.id < $1.id : $0.start_ms < $1.start_ms
+        }
+    }
+
+    private static func dayOffset(for isoDay: String, from referenceDate: Date) -> Int {
+        guard let target = AppConstants.isoDayFormatter.date(from: isoDay) else { return 0 }
+        let calendar = AppConstants.warsawCalendar
+        let today = calendar.startOfDay(for: referenceDate)
+        return calendar.dateComponents([.day], from: today, to: calendar.startOfDay(for: target)).day ?? 0
+    }
+
+    private static func serverTagsParam(from tags: Set<String>) -> String? {
+        let allEventTags = Set(eventTagIds)
+        if tags.isEmpty || tags == allEventTags { return nil }
+        return tags.sorted().joined(separator: ",")
     }
 
     private static func zeroTagCounts() -> [String: Int] {

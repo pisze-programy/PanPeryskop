@@ -192,7 +192,7 @@ struct TripsGamestrip: View {
         return TeamCrest.color(for: name ?? "")
     }
 
-    private var shortDate: String { AppConstants.shortDayFormatter.string(from: event.displayDate) }
+    private var shortDate: String { AppConstants.shortDayText(event.displayDate) }
 
     private struct TeamBadge: View {
         let name: String?

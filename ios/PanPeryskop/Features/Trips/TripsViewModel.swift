@@ -882,8 +882,6 @@ final class TripsViewModel: ObservableObject, MapContentProvider {
         return Date(timeIntervalSince1970: TimeInterval(from) / 1000)
     }
 
-    /// (from, to) epoch ms for a day offset (0..89), 0 = today. Per-day fetch —
-    /// same granularity as the Events day slider, full 90-day trips window.
     func dayRange(offset: Int) -> (Int64, Int64) {
         let calendar = AppConstants.warsawCalendar
         let day = calendar.date(byAdding: .day, value: offset, to: calendar.startOfDay(for: Date()))!

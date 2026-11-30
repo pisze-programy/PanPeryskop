@@ -12,6 +12,7 @@ struct EuropaEventsListView: View {
 
     private static let previewCityLimit = 5
     private static let filterTrailingExtraPadding: CGFloat = 6
+    private static let prefetchThreshold = 3
 
     var body: some View {
         VStack(spacing: 0) {
@@ -247,12 +248,25 @@ struct EuropaEventsListView: View {
         }
     }
 
+    private var prefetchEventIds: Set<String> {
+        let allIds = listViewModel.sections.flatMap { $0.events.map(\.id) }
+        return Set(allIds.suffix(Self.prefetchThreshold))
+    }
+
     private func eventRow(_ event: TravelEvent, addsSectionSpacing: Bool) -> some View {
         EuropaEventRowCard(event: event) {
             tripsViewModel.openEventFromList(event)
         }
         .padding(.horizontal, Theme.Spacing.l)
         .padding(.bottom, addsSectionSpacing ? Theme.Spacing.l : 0)
+        .onAppear {
+            prefetchIfNeeded(eventId: event.id)
+        }
+    }
+
+    private func prefetchIfNeeded(eventId: String) {
+        guard prefetchEventIds.contains(eventId) else { return }
+        listViewModel.loadMoreIfNeeded(using: tripsViewModel, language: region.languageCode)
     }
 
     private func toggleEventTag(_ id: String) {

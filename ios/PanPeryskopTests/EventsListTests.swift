@@ -43,6 +43,12 @@ final class EventsListTests: XCTestCase {
         XCTAssertEqual(EventsDateHeaderFormatter.title(isoDay: "bad-date", now: now), "bad-date")
     }
 
+    func testDateHeaderNextYearAppendsYearWhileSameYearOmitsIt() {
+        let now = warsawDate(year: 2026, month: 11, day: 30, hour: 12)
+        XCTAssertEqual(EventsDateHeaderFormatter.title(isoDay: "2026-12-15", now: now), "Wtorek, 15 grudnia")
+        XCTAssertEqual(EventsDateHeaderFormatter.title(isoDay: "2027-01-15", now: now), "Piątek, 15 stycznia 2027")
+    }
+
     func testIsLocalListEventExcludesRestaurantsAndFood() throws {
         let eventPost = try makePost(id: "e1", category: "events", tags: ["muzyka"])
         let nilCategoryEvent = try makePost(id: "e2", category: nil, tags: nil)
@@ -249,52 +255,115 @@ final class EventsListTests: XCTestCase {
         XCTAssertEqual(loaded.count, urls.count)
     }
 
-    func testLocalEventsListViewModelClampsStartDayOffsetAndReloadsOnChange() async throws {
+    func testLocalEventsListViewModelClampsStartDayOffsetAndLazyPaginates() async throws {
         let recorder = RequestRecorder()
         let dayTwoIso = dayIsoString(offset: 2)
-        let samplePayload = try encodePostsJSON([
-            makePostDict(id: "d2-1", description: "Koncert Jazzowy: 19:30, Stodoła", tags: ["muzyka"])
-        ])
-        let emptyPayload = Data("{\"stories\":[]}".utf8)
+        let dayTenIso = dayIsoString(offset: 10)
+        let dayTwoMs = dayRangeStartMs(offset: 2) + 36_000_000
+        let dayTenMs = dayRangeStartMs(offset: 10) + 36_000_000
+        let pageOnePayload = try encodeFeedPageJSON(
+            [makePostDict(id: "d2-1", description: "Koncert Jazzowy: 19:30, Stodoła", createdAtMs: dayTwoMs, tags: ["muzyka"])],
+            nextCursor: "cursor-page-2",
+            hasMore: true
+        )
+        let pageTwoPayload = try encodeFeedPageJSON(
+            [makePostDict(id: "d10-1", description: "Festiwal Kina: 20:00, Kinoteka", createdAtMs: dayTenMs, tags: ["kino"])],
+            nextCursor: nil,
+            hasMore: false
+        )
+        let kinoOnlyPayload = try encodeFeedPageJSON(
+            [makePostDict(id: "d10-1", description: "Festiwal Kina: 20:00, Kinoteka", createdAtMs: dayTenMs, tags: ["kino"])],
+            nextCursor: nil,
+            hasMore: false
+        )
+        let emptyPagePayload = try encodeFeedPageJSON([], nextCursor: nil, hasMore: false)
+        let tagCountsPayload = Data(#"{"total":2,"counts":[{"tag":"muzyka","count":1},{"tag":"kino","count":1}]}"#.utf8)
+        let calendarPayload = Data(#"{"days":[{"day":"\#(dayTwoIso)","count":1},{"day":"\#(dayTenIso)","count":1}]}"#.utf8)
         registerVerifyStub { request in
-            let day = Self.queryParam("day", in: request)
-            recorder.record(path: request.url?.path ?? "", day: day)
-            let body = day == dayTwoIso ? samplePayload : emptyPayload
-            return (Self.okResponse(for: request), body)
+            Self.routeLocalLazyStub(
+                request: request,
+                recorder: recorder,
+                dayTwoIso: dayTwoIso,
+                pageOnePayload: pageOnePayload,
+                pageTwoPayload: pageTwoPayload,
+                kinoOnlyPayload: kinoOnlyPayload,
+                emptyPagePayload: emptyPagePayload,
+                tagCountsPayload: tagCountsPayload,
+                calendarPayload: calendarPayload
+            )
         }
         let vm = LocalEventsListViewModel()
         let city = CatalogueStore.shared.defaultCity
         vm.loadIfNeeded(city: city, tags: nil, startDayOffset: -5)
-        await waitUntil { !vm.isInitialLoading && !vm.isLoadingMore }
-        let countAfterInitial = recorder.days(for: "/stories").count
-        XCTAssertTrue(recorder.days(for: "/stories").contains(dayIsoString(offset: 0)))
-        XCTAssertTrue(recorder.days(for: "/stories").contains(dayIsoString(offset: LocalEventsListViewModel.maxDayOffset)))
-        XCTAssertEqual(vm.tagCounts["muzyka"], 1)
-        vm.loadIfNeeded(city: city, tags: nil, startDayOffset: 0)
-        XCTAssertEqual(recorder.days(for: "/stories").count, countAfterInitial)
-        vm.loadIfNeeded(city: city, tags: nil, startDayOffset: 99)
-        await waitUntil { !vm.isInitialLoading && !vm.isLoadingMore }
-        XCTAssertEqual(recorder.days(for: "/stories").count, countAfterInitial)
-        vm.loadIfNeeded(city: city, tags: nil, startDayOffset: 2)
         await waitUntil { !vm.isInitialLoading && !vm.isLoadingMore && !vm.sections.isEmpty }
-        XCTAssertEqual(vm.sections.first?.dayOffset, 2)
-        XCTAssertEqual(vm.sections.first?.isoDay, dayTwoIso)
+        XCTAssertEqual(recorder.count(for: "/stories"), 1)
+        XCTAssertEqual(recorder.fromDays(for: "/stories").first, dayIsoString(offset: 0))
+        XCTAssertEqual(recorder.toDays(for: "/stories").first, dayIsoString(offset: LocalEventsListViewModel.maxDayOffset))
+        XCTAssertTrue(vm.hasMore)
+        XCTAssertEqual(vm.sections.map(\.isoDay), [dayTwoIso])
+        await waitUntil { vm.availableDayCounts[dayTenIso] == 1 && vm.tagCounts["muzyka"] == 1 }
+        XCTAssertEqual(vm.availableDayCounts[dayTwoIso], 1)
+        vm.loadIfNeeded(city: city, tags: nil, startDayOffset: 0)
+        XCTAssertEqual(recorder.count(for: "/stories"), 1)
+        vm.loadMore(city: city, tags: nil, startDayOffset: 0)
+        await waitUntil { !vm.isLoadingMore && !vm.hasMore }
+        XCTAssertEqual(recorder.count(for: "/stories"), 2)
+        XCTAssertEqual(recorder.cursors(for: "/stories"), ["cursor-page-2"])
+        XCTAssertEqual(vm.sections.map(\.isoDay), [dayTwoIso, dayTenIso])
         vm.syncTags(["kino"])
-        XCTAssertTrue(vm.sections.isEmpty)
+        await waitUntil { !vm.isInitialLoading && !vm.isLoadingMore && vm.sections.map(\.isoDay) == [dayTenIso] }
+        XCTAssertEqual(recorder.tags(for: "/stories").last, "kino")
         XCTAssertEqual(vm.tagCounts["muzyka"], 1)
-        vm.syncTags(["muzyka"])
-        XCTAssertEqual(vm.sections.first?.isoDay, dayTwoIso)
-        XCTAssertEqual(recorder.days(for: "/stories").count, countAfterInitial)
+        vm.loadIfNeeded(city: city, tags: "kino", startDayOffset: 999)
+        await waitUntil { !vm.isInitialLoading && !vm.isLoadingMore }
+        XCTAssertEqual(recorder.fromDays(for: "/stories").last, dayIsoString(offset: LocalEventsListViewModel.maxDayOffset))
+    }
+
+    func testEuropaEventsListLazyCursorHandlesSparseEmptyPagesAndLoadsMore() async throws {
+        clearPrefs(Self.tripsPrefsKeys)
+        let recorder = RequestRecorder()
+        let page1Events = makeSyntheticTravelEvents(prefix: "p1", count: 12, startDayOffset: 3)
+        let page2Events = makeSyntheticTravelEvents(prefix: "p2", count: 10, startDayOffset: 20)
+        let page3Events = makeSyntheticTravelEvents(prefix: "p3", count: 8, startDayOffset: 180)
+        let emptyIntermediate = try encodeEventsPageJSON([], nextCursor: "cur-1", hasMore: true)
+        let batch1PartA = try encodeEventsPageJSON(page1Events, nextCursor: "cur-2", hasMore: true)
+        let batch1PartB = try encodeEventsPageJSON(page2Events, nextCursor: "cur-3", hasMore: true)
+        let batch2Tail = try encodeEventsPageJSON(page3Events, nextCursor: nil, hasMore: false)
+        registerVerifyStub { request in
+            Self.routeSparseEuropaStub(
+                request: request,
+                recorder: recorder,
+                emptyIntermediate: emptyIntermediate,
+                batch1PartA: batch1PartA,
+                batch1PartB: batch1PartB,
+                batch2Tail: batch2Tail
+            )
+        }
+        let tripsVM = TripsViewModel()
+        let listVM = EuropaEventsListViewModel()
+        await listVM.loadIfNeeded(using: tripsVM, language: "pl")
+        XCTAssertEqual(recorder.count(for: "/travel/events"), 3)
+        XCTAssertTrue(listVM.hasMore)
+        XCTAssertEqual(listVM.sections.flatMap(\.events).count, 22)
+        listVM.loadMoreIfNeeded(using: tripsVM, language: "pl")
+        await waitUntil { !listVM.isLoadingMore && !listVM.hasMore }
+        XCTAssertEqual(recorder.count(for: "/travel/events"), 4)
+        XCTAssertEqual(recorder.cursors(for: "/travel/events").last, "cur-3")
+        XCTAssertEqual(listVM.sections.flatMap(\.events).count, 30)
+        XCTAssertFalse(listVM.hasMore)
     }
 
     func testLocalEventsListViewStickyFilterAndFullWidthMultiShowtimeCards() async throws {
         clearPrefs(Self.mapPrefsKeys)
         let day0 = dayIsoString(offset: 0)
         let day1 = dayIsoString(offset: 1)
-        let day0Payload = try encodePostsJSON([
+        let day0Ms = dayRangeStartMs(offset: 0) + 43_200_000
+        let day1Ms = dayRangeStartMs(offset: 1) + 43_200_000
+        let feedPayload = try encodeFeedPageJSON([
             makePostDict(
                 id: "multi-1",
                 description: "Festiwal Kina: 18:30, Kinoteka",
+                createdAtMs: day0Ms,
                 tags: ["kino"],
                 source: "cinemacity",
                 showtimes: ["18:30", "21:00"]
@@ -302,6 +371,7 @@ final class EventsListTests: XCTestCase {
             makePostDict(
                 id: "single-1",
                 description: "Dawid Podsiadło na żywo: 20:00, PGE Narodowy",
+                createdAtMs: day0Ms,
                 tags: ["muzyka"],
                 isSponsored: true,
                 source: "ebilet"
@@ -309,20 +379,20 @@ final class EventsListTests: XCTestCase {
             makePostDict(
                 id: "sold-1",
                 description: "Gala Stand-up: 21:30, Teatr Palladium",
+                createdAtMs: day0Ms,
                 tags: ["imprezy"],
                 isSoldOut: true,
                 source: "going"
             ),
-        ])
-        let day1Payload = try encodePostsJSON([
             makePostDict(
                 id: "day1-1",
                 description: "Noc Muzeów w Warszawie: 00:00, Centrum",
+                createdAtMs: day1Ms,
                 tags: ["kultura"],
                 source: "facebook"
-            )
-        ])
-        let emptyPayload = Data("{\"stories\":[]}".utf8)
+            ),
+        ], nextCursor: nil, hasMore: false)
+        let emptyPayload = Data("{\"stories\":[],\"next_cursor\":null,\"has_more\":false}".utf8)
         let tagsPayload = Data("""
         {"tags":[
           {"id":"muzyka","label":"Koncerty"},
@@ -339,8 +409,7 @@ final class EventsListTests: XCTestCase {
                 tagsPayload: tagsPayload,
                 day0: day0,
                 day1: day1,
-                day0Payload: day0Payload,
-                day1Payload: day1Payload,
+                feedPayload: feedPayload,
                 emptyPayload: emptyPayload
             )
         }
@@ -818,16 +887,78 @@ final class EventsListTests: XCTestCase {
         tagsPayload: Data,
         day0: String,
         day1: String,
-        day0Payload: Data,
-        day1Payload: Data,
+        feedPayload: Data,
         emptyPayload: Data
     ) -> (HTTPURLResponse, Data) {
         let path = request.url?.path ?? ""
         if path == "/stories/tags" || path == "/tags" { return (okResponse(for: request), tagsPayload) }
         if path == "/stories/tag-counts" { return (okResponse(for: request), Data("{\"total\":4,\"counts\":[]}".utf8)) }
-        let day = queryParam("day", in: request)
-        let body = day == day0 ? day0Payload : (day == day1 ? day1Payload : emptyPayload)
-        return (okResponse(for: request), body)
+        if path == "/stories/calendar" {
+            return (okResponse(for: request), Data("{\"days\":[{\"day\":\"\(day0)\",\"count\":3},{\"day\":\"\(day1)\",\"count\":1}]}".utf8))
+        }
+        if queryParam("from", in: request) != nil {
+            return (okResponse(for: request), feedPayload)
+        }
+        return (okResponse(for: request), emptyPayload)
+    }
+
+    private nonisolated static func routeLocalLazyStub(
+        request: URLRequest,
+        recorder: RequestRecorder,
+        dayTwoIso: String,
+        pageOnePayload: Data,
+        pageTwoPayload: Data,
+        kinoOnlyPayload: Data,
+        emptyPagePayload: Data,
+        tagCountsPayload: Data,
+        calendarPayload: Data
+    ) -> (HTTPURLResponse, Data) {
+        let path = request.url?.path ?? ""
+        recorder.record(
+            path: path,
+            fromDay: queryParam("from", in: request),
+            toDay: queryParam("to", in: request),
+            cursor: queryParam("cursor", in: request),
+            tags: queryParam("tags", in: request)
+        )
+        if path == "/stories/tag-counts" { return (okResponse(for: request), tagCountsPayload) }
+        if path == "/stories/calendar" { return (okResponse(for: request), calendarPayload) }
+        guard path == "/stories" else { return (okResponse(for: request), Data("{}".utf8)) }
+        if queryParam("tags", in: request) == "kino" {
+            let fromDay = queryParam("from", in: request) ?? ""
+            return (okResponse(for: request), fromDay > dayTwoIso ? emptyPagePayload : kinoOnlyPayload)
+        }
+        if queryParam("cursor", in: request) == "cursor-page-2" {
+            return (okResponse(for: request), pageTwoPayload)
+        }
+        return (okResponse(for: request), pageOnePayload)
+    }
+
+    private nonisolated static func routeSparseEuropaStub(
+        request: URLRequest,
+        recorder: RequestRecorder,
+        emptyIntermediate: Data,
+        batch1PartA: Data,
+        batch1PartB: Data,
+        batch2Tail: Data
+    ) -> (HTTPURLResponse, Data) {
+        let path = request.url?.path ?? ""
+        recorder.record(
+            path: path,
+            fromDay: queryParam("from", in: request),
+            toDay: queryParam("to", in: request),
+            cursor: queryParam("cursor", in: request),
+            tags: queryParam("tags", in: request)
+        )
+        if path == "/travel/cities" { return (okResponse(for: request), Data(#"{"cities":[]}"#.utf8)) }
+        guard path == "/travel/events" else { return (okResponse(for: request), Data("{}".utf8)) }
+        switch queryParam("cursor", in: request) {
+        case nil: return (okResponse(for: request), emptyIntermediate)
+        case "cur-1": return (okResponse(for: request), batch1PartA)
+        case "cur-2": return (okResponse(for: request), batch1PartB)
+        case "cur-3": return (okResponse(for: request), batch2Tail)
+        default: return (okResponse(for: request), Data(#"{"events":[],"enriched":true,"next_cursor":null,"has_more":false}"#.utf8))
+        }
     }
 
     private nonisolated static func routeEuropaStub(
@@ -945,6 +1076,7 @@ final class EventsListTests: XCTestCase {
     private func makePostDict(
         id: String,
         description: String,
+        createdAtMs: Int64? = nil,
         tags: [String]? = nil,
         isSponsored: Bool? = nil,
         isSoldOut: Bool? = nil,
@@ -958,7 +1090,7 @@ final class EventsListTests: XCTestCase {
             "lat": 52.2297,
             "lng": 21.0122,
             "description": description,
-            "created_at": Int64(Date().timeIntervalSince1970 * 1000),
+            "created_at": createdAtMs ?? Int64(Date().timeIntervalSince1970 * 1000),
             "likes_count": 0,
             "views_count": 0,
             "shares_count": 0,
@@ -977,14 +1109,65 @@ final class EventsListTests: XCTestCase {
         return raw.compactMapValues { $0 }
     }
 
-    private func encodePostsJSON(_ items: [[String: Any]]) throws -> Data {
-        try JSONSerialization.data(withJSONObject: ["stories": items])
+    private func encodeFeedPageJSON(
+        _ items: [[String: Any]],
+        nextCursor: String?,
+        hasMore: Bool
+    ) throws -> Data {
+        var payload: [String: Any] = [
+            "stories": items,
+            "has_more": hasMore,
+        ]
+        if let nextCursor { payload["next_cursor"] = nextCursor }
+        return try JSONSerialization.data(withJSONObject: payload)
     }
 
     private func encodeEventsJSON(_ events: [TravelEvent]) throws -> Data {
+        try encodeEventsPageJSON(events, nextCursor: nil, hasMore: false)
+    }
+
+    private func encodeEventsPageJSON(
+        _ events: [TravelEvent],
+        nextCursor: String?,
+        hasMore: Bool
+    ) throws -> Data {
         let encoded = try JSONEncoder().encode(events)
         let raw = try JSONSerialization.jsonObject(with: encoded)
-        return try JSONSerialization.data(withJSONObject: ["events": raw, "enriched": true])
+        var payload: [String: Any] = [
+            "events": raw,
+            "enriched": true,
+            "has_more": hasMore,
+        ]
+        if let nextCursor { payload["next_cursor"] = nextCursor }
+        return try JSONSerialization.data(withJSONObject: payload)
+    }
+
+    private func makeSyntheticTravelEvents(
+        prefix: String,
+        count: Int,
+        startDayOffset: Int
+    ) -> [TravelEvent] {
+        (0..<count).map { idx in
+            let offset = startDayOffset + idx
+            let iso = dayIsoString(offset: offset)
+            return TravelEvent(
+                provider: "worldsmarathons",
+                external_id: "\(prefix)-\(idx)",
+                title: "Race \(prefix) \(idx)",
+                lat: 41.3874,
+                lng: 2.1686,
+                city: "Barcelona",
+                country: "Spain",
+                start_ms: dayRangeStartMs(offset: offset) + 32_400_000,
+                tag: TripsViewModel.TravelTag.runs.rawValue,
+                link: "https://example.com/\(prefix)-\(idx)",
+                meta: #"{"time":"09:00","date":"\#(iso)","countryCode":"ES"}"#,
+                reachableAirports: ["BCN"],
+                reachableCarriers: ["BCN": ["ryanair"]],
+                venueIsAirport: false,
+                scheduleConfirmed: offset < 150
+            )
+        }
     }
 
     private func makePost(
@@ -1086,19 +1269,51 @@ final class EventsListTests: XCTestCase {
 }
 
 private final class RequestRecorder: @unchecked Sendable {
-    private let lock = NSLock()
-    private var entries: [(String, String?)] = []
-
-    func record(path: String, day: String?) {
-        lock.lock()
-        defer { lock.unlock() }
-        entries.append((path, day))
+    private struct Entry {
+        let path: String
+        let fromDay: String?
+        let toDay: String?
+        let cursor: String?
+        let tags: String?
     }
 
-    func days(for path: String) -> [String] {
+    private let lock = NSLock()
+    private var entries: [Entry] = []
+
+    func record(path: String, fromDay: String?, toDay: String?, cursor: String?, tags: String?) {
         lock.lock()
         defer { lock.unlock() }
-        return entries.filter { $0.0 == path }.compactMap(\.1)
+        entries.append(Entry(path: path, fromDay: fromDay, toDay: toDay, cursor: cursor, tags: tags))
+    }
+
+    func count(for path: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.filter { $0.path == path }.count
+    }
+
+    func fromDays(for path: String) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.filter { $0.path == path }.compactMap(\.fromDay)
+    }
+
+    func toDays(for path: String) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.filter { $0.path == path }.compactMap(\.toDay)
+    }
+
+    func cursors(for path: String) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.filter { $0.path == path }.compactMap(\.cursor)
+    }
+
+    func tags(for path: String) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.filter { $0.path == path }.compactMap(\.tags)
     }
 }
 

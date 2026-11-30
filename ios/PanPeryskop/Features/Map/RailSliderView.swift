@@ -20,6 +20,7 @@ struct RailSliderView: View {
 
     private static let spacing: CGFloat = 72
     private static let railHeight: CGFloat = 150
+    private static let visibleTickMargin: CGFloat = 3
 
     private var upperBound: Int { max(minIndex, maxIndex) }
 
@@ -29,13 +30,28 @@ struct RailSliderView: View {
     private var selectedIndex: Int { Int(clampedOffset.rounded()) }
     private var labelIndex: Int { isScrubbing ? selectedIndex : currentIndex }
 
-    private var majorRange: ClosedRange<Int> { minIndex...upperBound }
+    private var visibleMajorBounds: ClosedRange<Int>? {
+        let low = max(minIndex, Int(floor(offset - Self.visibleTickMargin)))
+        let high = min(upperBound, Int(ceil(offset + Self.visibleTickMargin)))
+        guard low <= high else { return nil }
+        return low...high
+    }
+
+    private var majorIndices: [Int] {
+        guard let bounds = visibleMajorBounds else { return [] }
+        return Array(bounds)
+    }
+
     private var minorPositions: [CGFloat] {
-        guard upperBound > minIndex, minorDivisions > 0 else { return [] }
-        return (minIndex..<upperBound).flatMap { major in
-            (1...minorDivisions).map { step in
-                CGFloat(major) + CGFloat(step) / CGFloat(minorDivisions + 1)
-            }
+        guard let bounds = visibleMajorBounds,
+              bounds.upperBound > bounds.lowerBound,
+              minorDivisions > 0 else { return [] }
+        return (bounds.lowerBound..<bounds.upperBound).flatMap(minorSteps(after:))
+    }
+
+    private func minorSteps(after major: Int) -> [CGFloat] {
+        (1...minorDivisions).map { step in
+            CGFloat(major) + CGFloat(step) / CGFloat(minorDivisions + 1)
         }
     }
 
@@ -107,7 +123,7 @@ struct RailSliderView: View {
                         .position(x: geo.size.width / 2, y: y(for: pos, centerY: centerY))
                 }
 
-                ForEach(majorRange, id: \.self) { index in
+                ForEach(majorIndices, id: \.self) { index in
                     majorTick(for: index)
                         .frame(width: tickWidth(for: index), height: 2)
                         .position(x: geo.size.width / 2, y: y(for: CGFloat(index), centerY: centerY))

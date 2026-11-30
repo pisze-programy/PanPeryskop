@@ -10,6 +10,8 @@ struct FlightTimeline: View {
     @Binding var selectedReturn: FlightWindowCell?
     let best: FlightPair?
 
+    @Environment(\.region) private var region
+
     private static let markerId = "flight-event-marker"
     static let cellWidth: CGFloat = 56
     static let cellHeight: CGFloat = 66
@@ -172,7 +174,7 @@ struct FlightTimeline: View {
 
     private func priceLabel(_ cell: FlightWindowCell) -> String {
         guard let price = cell.price else { return "brak" }
-        return "\(Int(price)) zł"
+        return "\(Int(price)) \(region.currencySymbol)"
     }
 
     static func dayKey(_ ms: Int64) -> String {
@@ -185,7 +187,7 @@ struct FlightTimeline: View {
 
     static func shortDay(_ dateString: String) -> String {
         guard let date = date(from: dateString) else { return dateString }
-        return AppConstants.shortDayFormatter.string(from: date)
+        return AppConstants.shortDayText(date)
     }
 
     static func weekday(_ dateString: String) -> String {

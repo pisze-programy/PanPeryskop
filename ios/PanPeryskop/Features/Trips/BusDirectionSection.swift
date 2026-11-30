@@ -14,11 +14,20 @@ struct BusDirectionSection: View {
     let defaultOffset: Int
     let isActive: Bool
 
+    @Environment(\.region) private var region
     @State private var selectedDay: Date?
     @State private var window: BusWindowResponse?
     @State private var failed = false
 
     private var selected: Date { selectedDay ?? defaultDay }
+
+    private var isFarFuture: Bool {
+        let calendar = AppConstants.warsawCalendar
+        let today = calendar.startOfDay(for: Date())
+        let target = calendar.startOfDay(for: selected)
+        let days = calendar.dateComponents([.day], from: today, to: target).day ?? 0
+        return days > AppConstants.busScheduleHorizonDays
+    }
 
     private var defaultDay: Date {
         AppConstants.warsawCalendar.date(byAdding: .day, value: defaultOffset, to: eventDay) ?? eventDay
@@ -77,7 +86,7 @@ struct BusDirectionSection: View {
     @ViewBuilder
     private func loadedContent(for window: BusWindowResponse) -> some View {
         if window.offers.isEmpty {
-            BusEmptyState(from: fromCity, to: toCity)
+            BusEmptyState(from: fromCity, to: toCity, isFarFuture: isFarFuture)
                 .padding(.horizontal, Theme.Spacing.l)
         } else {
             card(window)
@@ -117,7 +126,7 @@ struct BusDirectionSection: View {
                 badge(offer, isFastest: isFastest, isCheapest: isCheapest)
             }
             Spacer(minLength: 0)
-            Text("\(offer.price) zł")
+            Text("\(offer.price) \(region.currencySymbol)")
                 .font(.headline)
                 .foregroundColor(isCheapest ? Theme.Palette.partnerGreen : .primary)
         }

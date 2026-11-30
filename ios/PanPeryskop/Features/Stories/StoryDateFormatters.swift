@@ -1,22 +1,21 @@
 import Foundation
 
 enum EventDateFormatter {
-    private static let weekdayFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "pl_PL")
-        f.timeZone = AppConstants.warsawTimeZone
-        f.dateFormat = "EEEE"
-        return f
-    }()
-
-    static func eventDay(_ ms: Int64) -> String {
+    static func eventDay(_ ms: Int64, now: Date = Date()) -> String {
         let date = Date(timeIntervalSince1970: TimeInterval(ms) / 1000)
         let calendar = AppConstants.warsawCalendar
         let day = calendar.startOfDay(for: date)
-        let today = calendar.startOfDay(for: Date())
+        let today = calendar.startOfDay(for: now)
         let diff = calendar.dateComponents([.day], from: today, to: day).day ?? 0
+        return label(for: date, diff: diff, now: now)
+    }
+
+    private static func label(for date: Date, diff: Int, now: Date) -> String {
         if let relative = DayLabels.relative(offset: diff) { return relative }
-        guard diff != 2 else { return "Pojutrze" }
-        return weekdayFormatter.string(from: date)
+        if diff == 2 { return "Pojutrze" }
+        if (3...6).contains(diff) {
+            return AppConstants.weekdayFullFormatter.string(from: date)
+        }
+        return AppConstants.shortDayMonthText(date, now: now)
     }
 }

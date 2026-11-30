@@ -18,17 +18,16 @@ import {buildNextStale, docUrls, storeOriginBundle} from './travel/content';
 import {submitIndexNow} from './travel/indexnow';
 import {ORIGIN_PAGES, PUBLIC_BASE} from './travel/webpage';
 import {usageObserver} from './analytics/observer';
-import {redirectRoutes, pruneRedirectTokens} from './analytics/redirect';
+import {redirectRoutes} from './analytics/redirect';
 import {metaRoutes} from './api/meta';
 import {withSentry} from '@sentry/cloudflare';
 import {sentryOptions} from './analytics/sentry';
 import {tomorrowWarsaw, todayWarsaw, addDaysWarsaw} from './seed';
 import {produceSeedWindow, runQueue, SeedQueueMessage, watchdogUnits} from './seed/pipeline/queue';
-import {pruneExpiredPosts, pruneSeedData, pruneSeedManifests, pruneViatorCache} from './seed/pipeline/cleanup';
+import {drainCleanupTask, isCleanupTaskName, runCleanupCron} from './seed/pipeline/cleanupRunner';
 import {alertFailedUnits, daysReadyToReconcile, sweepStuckRaw} from './seed/reconcile';
 import {getLastSeedDay, setLastSeedDay, seedDue} from './seed/cadence';
 import {refreshViatorDestinations} from './travel/viator';
-import {pruneFlightCache} from './travel/flightsApi';
 // Nominatim pace per executor: the Worker egresses from Cloudflare's shared
 // datacenter IPs — the OSM policy caps regular (daily cron) bulk geocoding at
 // 4 req/min (the VPS rotates residential IPs via Webshare and keeps 1/s).
@@ -36,9 +35,9 @@ import {configureNominatimPace} from './seed/core/geo';
 configureNominatimPace(15_000);
 
 const SEED_CRON = '0 2 * * *';        // 02:00 UTC daily — roll the seed window one day forward
-const CLEANUP_CRON = '0 4 * * *';     // 04:00 UTC daily — audit cleanup (4-day retention)
+const CLEANUP_CRON = '0 4 * * *';
 const WATCHDOG_CRON = '0 * * * *';    // hourly — mark stuck batches failed
-const CONTENT_CRON = '*/15 * * * *';  // every 15 min — rebuild one stale origin page (paced)
+const CONTENT_CRON = '*/30 * * * *';
 const VIATOR_CRON = '0 3 * * 1';      // Monday 03:00 UTC — refresh the Viator destination catalogue
 // The app browses [today, today+SEED_DAYS_AHEAD]; the morning cron seeds the
 // new far edge (today+SEED_DAYS_AHEAD). Single-flight skips already-active days.
@@ -157,6 +156,20 @@ app.all('/media/*', async (c) => {
   return response;
 });
 
+async function tokenMatches(a: string | undefined, b: string | undefined): Promise<boolean> {
+  if (!a || !b) return false;
+  const enc = new TextEncoder();
+  const [da, db] = await Promise.all([
+    crypto.subtle.digest('SHA-256', enc.encode(a)),
+    crypto.subtle.digest('SHA-256', enc.encode(b)),
+  ]);
+  const ba = new Uint8Array(da);
+  const bb = new Uint8Array(db);
+  let diff = 0;
+  for (let i = 0; i < ba.length; i++) diff |= ba[i] ^ bb[i];
+  return diff === 0;
+}
+
 app.get('/health', (c) => c.json({ ok: true, ts: Date.now() }));
 
 // Manual seed trigger (admin-only). day = YYYY-MM-DD (default: tomorrow).
@@ -164,7 +177,7 @@ app.get('/health', (c) => c.json({ ok: true, ts: Date.now() }));
 // drain is asynchronous (same path as the cron). Admin-only.
 app.post('/admin/seed', async (c) => {
   const token = c.req.header('Authorization')?.replace('Bearer ', '');
-  if (!c.env.ADMIN_SECRET || token !== c.env.ADMIN_SECRET) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await tokenMatches(token, c.env.ADMIN_SECRET))) return c.json({ error: 'Forbidden' }, 403);
   const body = (await c.req.json<{ day?: string }>().catch(() => ({}))) as { day?: string };
   const day = body?.day;
   if (day !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(day)) {
@@ -183,21 +196,34 @@ app.post('/admin/seed', async (c) => {
 // No origin = build the next stale origin. Paced: one page per call.
 app.post('/admin/content/build', async (c) => {
   const token = c.req.header('Authorization')?.replace('Bearer ', '');
-  if (!c.env.ADMIN_SECRET || token !== c.env.ADMIN_SECRET) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await tokenMatches(token, c.env.ADMIN_SECRET))) return c.json({ error: 'Forbidden' }, 403);
   const body = (await c.req.json<{ origin?: string }>().catch(() => ({}))) as { origin?: string };
-  if (body.origin) {
-    const origin = ORIGIN_PAGES.find((page) => page.id === body.origin || page.slug === body.origin);
-    if (!origin) return c.json({ error: 'Unknown origin' }, 400);
-    const result = await storeOriginBundle(c.env, origin);
-    return c.json(result);
+  if (!body.origin) {
+    const built = await buildNextStale(c.env);
+    return c.json({ built: built?.slug ?? null });
   }
-  const built = await buildNextStale(c.env);
-  return c.json({ built: built?.slug ?? null });
+  const origin = ORIGIN_PAGES.find((page) => page.id === body.origin || page.slug === body.origin);
+  if (!origin) return c.json({ error: 'Unknown origin' }, 400);
+  const result = await storeOriginBundle(c.env, origin);
+  return c.json(result);
+});
+
+app.post('/admin/cleanup/drain', async (c) => {
+  const token = c.req.header('Authorization')?.replace('Bearer ', '');
+  if (!(await tokenMatches(token, c.env.ADMIN_SECRET))) return c.json({ error: 'Forbidden' }, 403);
+  const body = (await c.req.json<{ task?: unknown; batchSize?: number; maxBatches?: number }>().catch(() => ({}))) as {
+    task?: unknown;
+    batchSize?: number;
+    maxBatches?: number;
+  };
+  if (!isCleanupTaskName(body.task)) return c.json({ error: 'Invalid task' }, 400);
+  const result = await drainCleanupTask(c.env, body.task, body.batchSize, body.maxBatches);
+  return c.json(result);
 });
 
 app.post('/admin/content/indexnow', async (c) => {
   const token = c.req.header('Authorization')?.replace('Bearer ', '');
-  if (!c.env.ADMIN_SECRET || token !== c.env.ADMIN_SECRET) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await tokenMatches(token, c.env.ADMIN_SECRET))) return c.json({ error: 'Forbidden' }, 403);
   const subs = await docUrls(c.env, PUBLIC_BASE);
   const urlList = [PUBLIC_BASE, ...subs];
   let submitted = 0;
@@ -241,16 +267,7 @@ export default withSentry<Env, SeedQueueMessage>(
       return;
     }
     if (controller.cron === CLEANUP_CRON) {
-      ctx.waitUntil(
-        pruneSeedData(env, 'cron')
-          .then(() => pruneSeedManifests(env))
-          .then(() => pruneFlightCache(env.DB))
-          .then(() => pruneRedirectTokens(env))
-          .then(() => pruneExpiredPosts(env.DB))
-          .then(() => pruneViatorCache(env.DB))
-          .then(() => console.log('seed cleanup cron done'))
-          .catch((e) => console.error(`seed cleanup cron failed: ${(e as Error).message}`))
-      );
+      ctx.waitUntil(runCleanupCron(env));
       return;
     }
     if (controller.cron === WATCHDOG_CRON) {

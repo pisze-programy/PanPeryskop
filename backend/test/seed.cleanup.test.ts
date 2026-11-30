@@ -1,105 +1,320 @@
 import { CONFIG } from '../src/config/index';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { pruneExpiredPosts, pruneSeedData, pruneViatorCache } from '../src/seed/pipeline/cleanup';
+import {
+  POST_DELETE_CHUNK,
+  deleteInBatches,
+  deleteInBatchesResult,
+  pruneExpiredPosts,
+  pruneSeedData,
+  pruneSeedManifests,
+  pruneStayCache,
+  pruneStayCacheResult,
+  pruneViatorCache,
+} from '../src/seed/pipeline/cleanup';
+import { drainCleanupTask } from '../src/seed/pipeline/cleanupRunner';
+import { pruneFlightCache, pruneFlightCacheResult } from '../src/travel/flightsApi';
+
+interface SqlCall {
+  sql: string;
+  binds: unknown[];
+}
+
+function deleteBucket(sql: string): string {
+  if (sql.includes('FROM seed_raw WHERE created_at')) return 'raw_old';
+  if (sql.includes('FROM seed_raw WHERE day <')) return 'raw_past';
+  if (sql.includes('FROM seed_raw WHERE day >')) return 'raw_future';
+  if (sql.includes('DELETE FROM reconciliation_failures')) return 'recon_fail';
+  if (sql.includes('DELETE FROM seed_units')) return 'seed_units';
+  if (sql.includes('DELETE FROM seed_days')) return 'seed_days';
+  if (sql.includes('DELETE FROM seed_batches')) return 'seed_batches';
+  if (sql.includes('DELETE FROM seed_runs')) return 'seed_runs';
+  if (sql.includes('DELETE FROM stay_cache')) return 'stay_cache';
+  if (sql.includes('DELETE FROM flight_cache')) return 'flight_cache';
+  if (sql.includes('DELETE FROM redirect_tokens')) return 'redirect_tokens';
+  return 'other';
+}
+
+function makeRemainingDb(counts: Record<string, number>): { db: D1Database; calls: SqlCall[] } {
+  const remaining: Record<string, number> = { ...counts };
+  const calls: SqlCall[] = [];
+  const db = {
+    prepare: (sql: string) => ({
+      bind: (...binds: unknown[]) => ({
+        run: async () => {
+          calls.push({ sql, binds });
+          const bucket = deleteBucket(sql);
+          const left = remaining[bucket] ?? 0;
+          const limit = binds.length > 1 ? Number(binds[binds.length - 1]) : left;
+          const changes = Math.min(left, limit);
+          remaining[bucket] = left - changes;
+          return { meta: { changes } };
+        },
+      }),
+    }),
+  } as unknown as D1Database;
+  return { db, calls };
+}
+
+function makeSelectBatchDb(
+  tableFragment: string,
+  rows: Record<string, string>[],
+): { db: D1Database; deletedCalls: SqlCall[]; batchCount: () => number } {
+  const deletedCalls: SqlCall[] = [];
+  let batches = 0;
+  const runStmt = async (stmt: { run?: () => Promise<unknown> }) => {
+    if (stmt.run) await stmt.run();
+  };
+  const db = {
+    prepare: (sql: string) => ({
+      bind: (...binds: unknown[]) => ({
+        all: async () => ({ results: sql.includes(tableFragment) ? rows : [] }),
+        run: async () => {
+          deletedCalls.push({ sql, binds });
+          return { meta: { changes: binds.length } };
+        },
+      }),
+    }),
+    batch: async (stmts: Array<{ run?: () => Promise<unknown> }>) => {
+      batches += 1;
+      for (const stmt of stmts) await runStmt(stmt);
+      return [];
+    },
+  } as unknown as D1Database;
+  return { db, deletedCalls, batchCount: () => batches };
+}
 
 test('cleanup: pruneSeedData keeps window + audit, skips open units/reconciling days', async () => {
-  // Fake D1 recording DELETE statements and their WHERE bindings.
-  const deletes: { sql: string; cutoff: number }[] = [];
+  const deletes: SqlCall[] = [];
   const db = {
-    prepare: (sql: string) => {
-      const record = (cutoff?: number) => ({
+    prepare: (sql: string) => ({
+      bind: (...binds: unknown[]) => ({
         run: async () => {
-          deletes.push({ sql, cutoff: cutoff ?? NaN });
+          deletes.push({ sql, binds });
           return { meta: { changes: 5 } };
         },
-      });
-      return {
-        bind: (cutoff: number) => record(cutoff),
-        run: async () => { deletes.push({ sql, cutoff: NaN }); return { meta: { changes: 42 } }; },
-      };
-    },
+      }),
+    }),
   } as unknown as D1Database;
 
   const env = { DB: db } as unknown as Env;
-  await pruneSeedData(env, 'manual');
+  const result = await pruneSeedData(env, 'manual');
 
-  const raw = deletes.find((d) => d.sql.includes('seed_raw'));
-  const units = deletes.find((d) => d.sql.includes('seed_units'));
-  const days = deletes.find((d) => d.sql.includes('seed_days'));
-  const batches = deletes.find((d) => d.sql.includes('seed_batches'));
-  const runs = deletes.find((d) => d.sql.includes('seed_runs'));
-  // Retention must exceed the live refill window.
+  const raw = deletes.find((d) => d.sql.includes('DELETE FROM seed_raw') && d.sql.includes('created_at < ?'));
+  const units = deletes.find((d) => d.sql.includes('DELETE FROM seed_units'));
+  const days = deletes.find((d) => d.sql.includes('DELETE FROM seed_days'));
+  const batches = deletes.find((d) => d.sql.includes('DELETE FROM seed_batches'));
+  const runs = deletes.find((d) => d.sql.includes('DELETE FROM seed_runs'));
   const retention = (CONFIG.seed.window.refillAhead + 6) * CONFIG.time.dayMs;
-  assert.ok(retention > (CONFIG.seed.window.refillAhead + 1) * CONFIG.time.dayMs, 'retention exceeds the window');
-  assert.ok(raw && raw.cutoff <= Date.now() - retention, 'raw pruned');
-  assert.ok(units && units.cutoff <= Date.now() - retention, 'units pruned');
-  assert.ok(units!.sql.includes("status IN ('done','failed')"), 'open units never pruned');
-  assert.ok(days && days.sql.includes('reconciling=0'), 'reconciling days never pruned');
-  assert.ok(batches && batches.sql.includes('NOT IN (SELECT DISTINCT batch_id FROM seed_units)'), 'batches with live units kept');
-  assert.ok(runs, 'runs pruned');
-  // The persistent venues store must never be pruned.
-  assert.ok(!deletes.some((d) => d.sql.includes('FROM venues')), 'venues untouched');
+
+  assert.equal(result.hasMore, false);
+  assert.ok(retention > (CONFIG.seed.window.refillAhead + 1) * CONFIG.time.dayMs);
+  assert.ok(raw && Number(raw.binds[0]) <= Date.now() - retention);
+  assert.ok(units && Number(units.binds[0]) <= Date.now() - retention);
+  assert.ok(units!.sql.includes("status IN ('done','failed')"));
+  assert.ok(units!.sql.includes('NOT EXISTS (SELECT 1 FROM seed_raw'));
+  assert.ok(units!.sql.includes('LIMIT ?'));
+  assert.ok(days && days.sql.includes('reconciling = 0'));
+  assert.ok(batches && batches.sql.includes('NOT EXISTS (SELECT 1 FROM seed_units'));
+  assert.ok(batches!.sql.includes('NOT EXISTS (SELECT 1 FROM seed_raw'));
+  assert.ok(batches!.sql.includes('NOT EXISTS (SELECT 1 FROM reconciliation_failures'));
+  assert.ok(batches!.sql.includes('LIMIT ?'));
+  assert.ok(runs && runs.sql.includes('LIMIT ?'));
+  assert.ok(!deletes.some((d) => d.sql.includes('FROM venues')));
 });
 
-test('cleanup: pruneExpiredPosts deletes non-locked past posts and child rows', async () => {
-  const deletedSqls: string[] = [];
-  const db = {
-    prepare: (sql: string) => ({
-      bind: () => ({
-        all: async () => {
-          if (sql.includes('FROM posts')) {
-            return { results: [{ id: 'p1' }, { id: 'p2' }] };
-          }
-          return { results: [] };
-        },
-        run: async () => {
-          deletedSqls.push(sql);
-          return { meta: { changes: 1 } };
-        },
-      }),
-    }),
-    batch: async (stmts: Array<{ run?: () => Promise<unknown> }>) => {
-      for (const s of stmts) {
-        if (s.run) await s.run();
-      }
-      return [];
-    },
-  } as unknown as D1Database;
+test('cleanup: deleteInBatchesResult reports hasMore iff maxBatches full batches ran', async () => {
+  const sql = 'DELETE FROM stay_cache WHERE cache_key IN (SELECT cache_key FROM stay_cache WHERE expires_at < ? LIMIT ?)';
 
-  const count = await pruneExpiredPosts(db, 7);
-  assert.equal(count, 2);
-  assert.ok(deletedSqls.some((s) => s.includes('DELETE FROM views')));
-  assert.ok(deletedSqls.some((s) => s.includes('DELETE FROM posts')));
+  const full = await deleteInBatchesResult(makeRemainingDb({ stay_cache: 35 }).db, sql, [1], 10, 3);
+  assert.deepEqual(full, { deleted: 30, hasMore: true });
+
+  const exact = await deleteInBatchesResult(makeRemainingDb({ stay_cache: 30 }).db, sql, [1], 10, 3);
+  assert.deepEqual(exact, { deleted: 30, hasMore: true });
+
+  const partial = await deleteInBatchesResult(makeRemainingDb({ stay_cache: 25 }).db, sql, [1], 10, 3);
+  assert.deepEqual(partial, { deleted: 25, hasMore: false });
+
+  const empty = await deleteInBatchesResult(makeRemainingDb({ stay_cache: 0 }).db, sql, [1], 10, 3);
+  assert.deepEqual(empty, { deleted: 0, hasMore: false });
+
+  const zeroBatches = await deleteInBatchesResult(makeRemainingDb({ stay_cache: 50 }).db, sql, [1], 10, 0);
+  assert.deepEqual(zeroBatches, { deleted: 0, hasMore: false });
+
+  const count = await deleteInBatches(makeRemainingDb({ stay_cache: 25 }).db, sql, [1], 10, 3);
+  assert.equal(count, 25);
+});
+
+test('cleanup: pruneSeedData batches delUnits, delBatches, delRuns and tracks hasMore', async () => {
+  const unitsMock = makeRemainingDb({ seed_units: 25 });
+  const unitsRes = await pruneSeedData({ DB: unitsMock.db } as unknown as Env, 'manual', 10, 2);
+  assert.equal(unitsRes.removedUnits, 20);
+  assert.equal(unitsRes.hasMore, true);
+  assert.equal(unitsMock.calls.filter((c) => c.sql.includes('DELETE FROM seed_units')).length, 2);
+
+  const batchesMock = makeRemainingDb({ seed_batches: 25 });
+  const batchesRes = await pruneSeedData({ DB: batchesMock.db } as unknown as Env, 'manual', 10, 2);
+  assert.equal(batchesRes.removedBatches, 20);
+  assert.equal(batchesRes.hasMore, true);
+  assert.equal(batchesMock.calls.filter((c) => c.sql.includes('DELETE FROM seed_batches')).length, 2);
+
+  const runsMock = makeRemainingDb({ seed_runs: 25 });
+  const runsRes = await pruneSeedData({ DB: runsMock.db } as unknown as Env, 'manual', 10, 2);
+  assert.equal(runsRes.removedRuns, 20);
+  assert.equal(runsRes.hasMore, true);
+  assert.equal(runsMock.calls.filter((c) => c.sql.includes('DELETE FROM seed_runs')).length, 2);
+
+  const doneMock = makeRemainingDb({
+    raw_old: 15,
+    raw_past: 15,
+    raw_future: 15,
+    recon_fail: 15,
+    seed_units: 12,
+    seed_batches: 11,
+    seed_runs: 4,
+  });
+  const doneRes = await pruneSeedData({ DB: doneMock.db } as unknown as Env, 'manual', 10, 2);
+  assert.equal(doneRes.removedRaw, 60);
+  assert.equal(doneRes.removedUnits, 12);
+  assert.equal(doneRes.removedBatches, 11);
+  assert.equal(doneRes.removedRuns, 4);
+  assert.equal(doneRes.hasMore, false);
+});
+
+test('cleanup: pruneSeedManifests bulk-deletes expired keys per page', async () => {
+  const deletedBatches: Array<string | string[]> = [];
+  const freshDay = new Date().toISOString().slice(0, 10);
+  const pages = [
+    {
+      objects: [
+        { key: 'seed/kupbilecik/2020-01-01.json' },
+        { key: 'seed/kupbilecik/2020-01-02.json' },
+        { key: `seed/kupbilecik/${freshDay}.json` },
+        { key: 'seed/kupbilecik/readme.txt' },
+      ],
+      truncated: true,
+      cursor: 'page-2',
+    },
+    {
+      objects: [{ key: `seed/kupbilecik/${freshDay}.json` }],
+      truncated: true,
+      cursor: 'page-3',
+    },
+    {
+      objects: [{ key: 'seed/kupbilecik/2020-01-03.json' }],
+      truncated: false,
+    },
+  ];
+  let pageIndex = 0;
+  const media = {
+    list: async () => pages[pageIndex++],
+    delete: async (keys: string | string[]) => {
+      deletedBatches.push(keys);
+    },
+  } as unknown as R2Bucket;
+
+  const removed = await pruneSeedManifests({ MEDIA: media } as unknown as Env, 10);
+  assert.equal(removed, 3);
+  assert.deepEqual(deletedBatches, [
+    ['seed/kupbilecik/2020-01-01.json', 'seed/kupbilecik/2020-01-02.json'],
+    ['seed/kupbilecik/2020-01-03.json'],
+  ]);
+});
+
+test('cleanup: pruneStayCache and pruneStayCacheResult delete expired rows in batches', async () => {
+  const full = makeRemainingDb({ stay_cache: 250 });
+  const removed = await pruneStayCache(full.db, 100, 10);
+  assert.equal(removed, 250);
+  assert.equal(full.calls.length, 3);
+  assert.ok(full.calls[0].sql.includes('DELETE FROM stay_cache'));
+
+  const capped = makeRemainingDb({ stay_cache: 250 });
+  const res = await pruneStayCacheResult(capped.db, 100, 2);
+  assert.deepEqual(res, { deleted: 200, hasMore: true });
+});
+
+test('cleanup: pruneFlightCache reuses batched delete and reports hasMore', async () => {
+  const full = makeRemainingDb({ flight_cache: 250 });
+  assert.equal(await pruneFlightCache(full.db, 100, 10), 250);
+  assert.equal(full.calls.length, 3);
+
+  const capped = makeRemainingDb({ flight_cache: 250 });
+  assert.deepEqual(await pruneFlightCacheResult(capped.db, 100, 2), { deleted: 200, hasMore: true });
+});
+
+test('cleanup: pruneExpiredPosts chunks deletes at POST_DELETE_CHUNK (90)', async () => {
+  assert.equal(POST_DELETE_CHUNK, 90);
+  const rows = Array.from({ length: 185 }, (_, i) => ({ id: `p${i}` }));
+  const mock = makeSelectBatchDb('FROM posts', rows);
+
+  const count = await pruneExpiredPosts(mock.db, 7);
+  assert.equal(count, 185);
+  assert.equal(mock.batchCount(), 3);
+  const postChunkSizes = mock.deletedCalls
+    .filter((c) => c.sql.includes('DELETE FROM posts'))
+    .map((c) => c.binds.length);
+  assert.deepEqual(postChunkSizes, [90, 90, 5]);
+  assert.ok(mock.deletedCalls.some((c) => c.sql.includes('DELETE FROM views')));
+  assert.ok(mock.deletedCalls.some((c) => c.sql.includes('DELETE FROM likes')));
+  assert.ok(mock.deletedCalls.some((c) => c.sql.includes('DELETE FROM dislikes')));
 });
 
 test('cleanup: pruneViatorCache deletes expired products and city cache', async () => {
-  const deletedSqls: string[] = [];
-  const db = {
-    prepare: (sql: string) => ({
-      bind: () => ({
-        all: async () => {
-          if (sql.includes('FROM viator_city_cache')) {
-            return { results: [{ cache_key: 'k1' }] };
-          }
-          return { results: [] };
-        },
-        run: async () => {
-          deletedSqls.push(sql);
-          return { meta: { changes: 1 } };
-        },
-      }),
-    }),
-    batch: async (stmts: Array<{ run?: () => Promise<unknown> }>) => {
-      for (const s of stmts) {
-        if (s.run) await s.run();
-      }
-      return [];
-    },
-  } as unknown as D1Database;
-
-  const count = await pruneViatorCache(db, 3);
+  const mock = makeSelectBatchDb('FROM viator_city_cache', [{ cache_key: 'k1' }]);
+  const count = await pruneViatorCache(mock.db, 3);
   assert.equal(count, 1);
-  assert.ok(deletedSqls.some((s) => s.includes('DELETE FROM viator_products')));
-  assert.ok(deletedSqls.some((s) => s.includes('DELETE FROM viator_city_cache')));
+  assert.ok(mock.deletedCalls.some((c) => c.sql.includes('DELETE FROM viator_products')));
+  assert.ok(mock.deletedCalls.some((c) => c.sql.includes('DELETE FROM viator_city_cache')));
+});
+
+test('cleanup: drainCleanupTask uses explicit hasMore across tasks', async () => {
+  const seedDoneDb = makeRemainingDb({ raw_old: 150, raw_past: 150, raw_future: 150 });
+  const seedDone = await drainCleanupTask({ DB: seedDoneDb.db } as unknown as Env, 'seed', 100, 2);
+  assert.deepEqual(seedDone, { task: 'seed', deleted: 450, done: true });
+
+  const seedMoreDb = makeRemainingDb({ seed_units: 250 });
+  const seedMore = await drainCleanupTask({ DB: seedMoreDb.db } as unknown as Env, 'seed', 100, 2);
+  assert.deepEqual(seedMore, { task: 'seed', deleted: 200, done: false });
+
+  const staysMore = await drainCleanupTask({ DB: makeRemainingDb({ stay_cache: 250 }).db } as unknown as Env, 'stays', 100, 2);
+  assert.deepEqual(staysMore, { task: 'stays', deleted: 200, done: false });
+
+  const staysDone = await drainCleanupTask({ DB: makeRemainingDb({ stay_cache: 150 }).db } as unknown as Env, 'stays', 100, 2);
+  assert.deepEqual(staysDone, { task: 'stays', deleted: 150, done: true });
+
+  const flightsMore = await drainCleanupTask({ DB: makeRemainingDb({ flight_cache: 250 }).db } as unknown as Env, 'flights', 100, 2);
+  assert.deepEqual(flightsMore, { task: 'flights', deleted: 200, done: false });
+
+  const flightsDone = await drainCleanupTask({ DB: makeRemainingDb({ flight_cache: 150 }).db } as unknown as Env, 'flights', 100, 2);
+  assert.deepEqual(flightsDone, { task: 'flights', deleted: 150, done: true });
+
+  const redirectsMore = await drainCleanupTask({ DB: makeRemainingDb({ redirect_tokens: 250 }).db } as unknown as Env, 'redirects', 100, 2);
+  assert.deepEqual(redirectsMore, { task: 'redirects', deleted: 200, done: false });
+
+  const manifests = await drainCleanupTask(
+    { MEDIA: { list: async () => ({ objects: [], truncated: false }), delete: async () => {} } } as unknown as Env,
+    'manifests',
+  );
+  assert.deepEqual(manifests, { task: 'manifests', deleted: 0, done: true });
+
+  const postsFull = makeSelectBatchDb('FROM posts', Array.from({ length: 100 }, (_, i) => ({ id: `p${i}` })));
+  assert.deepEqual(await drainCleanupTask({ DB: postsFull.db } as unknown as Env, 'posts', 100), {
+    task: 'posts',
+    deleted: 100,
+    done: false,
+  });
+
+  const postsDone = makeSelectBatchDb('FROM posts', [{ id: 'p1' }]);
+  assert.deepEqual(await drainCleanupTask({ DB: postsDone.db } as unknown as Env, 'posts', 100), {
+    task: 'posts',
+    deleted: 1,
+    done: true,
+  });
+
+  const viatorDone = makeSelectBatchDb('FROM viator_city_cache', [{ cache_key: 'k1' }]);
+  assert.deepEqual(await drainCleanupTask({ DB: viatorDone.db } as unknown as Env, 'viator', 50), {
+    task: 'viator',
+    deleted: 1,
+    done: true,
+  });
 });

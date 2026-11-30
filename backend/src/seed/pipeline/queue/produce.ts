@@ -75,11 +75,10 @@ export async function produceSeedWindow(
   // Insert new units. UNIQUE(day, provider, slice, kind) keeps re-runs idempotent.
   await writeDayUnits(env.DB, units, t, CONFIG.queue.d1BatchCap);
 
-  // Wake CF consumers for worker units only; the VPS consumer pulls its own.
   const workerMsgs: MessageSendRequest<SeedQueueMessage>[] = units
     .filter((u) => u.executor === 'worker')
     .map((u) => ({ body: { type: 'unit' as const, unitId: u.id } }));
-  if (workerMsgs.length) await sendChunked(env, env.SEED_FETCH_QUEUE, workerMsgs);
+  if (workerMsgs.length && env.SEED_FETCH_QUEUE) await sendChunked(env, env.SEED_FETCH_QUEUE, workerMsgs);
 
   return { batchId, generation, units: units.length };
 }
@@ -153,7 +152,7 @@ export async function produceProviderWindow(
     .bind(provider, ...days)
     .all<{ id: string }>();
   const msgs: MessageSendRequest<SeedQueueMessage>[] = (results || []).map((r) => ({ body: { type: 'unit' as const, unitId: r.id } }));
-  if (msgs.length) await sendChunked(env, env.SEED_FETCH_QUEUE, msgs);
+  if (msgs.length && env.SEED_FETCH_QUEUE) await sendChunked(env, env.SEED_FETCH_QUEUE, msgs);
 
   return { batchId, generation, units: msgs.length };
 }

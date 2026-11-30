@@ -3,14 +3,8 @@ main = "src/index.ts"
 
 # workers.dev is intentionally disabled (no `workers_dev` key) — the only entrypoint
 # is the custom domain api.panperyskop.app.
-# 2026-03-24+: required by Browser Run binding's .quickAction() (kupbilecik scraping).
 compatibility_date = "2026-03-24"
 compatibility_flags = ["nodejs_compat"]
-
-# Raise the CPU limit to the paid max (5 min) — kupbilecik Browser Run scraping and
-# the parallel seed queue consumers need headroom past the 30s default.
-[limits]
-cpu_ms = 300_000
 
 # Emit source maps so Sentry stack traces are readable (not minified).
 upload_source_maps = true
@@ -20,47 +14,18 @@ upload_source_maps = true
 [version_metadata]
 binding = "CF_VERSION_METADATA"
 
-
+# Sample logs and disable traces to stay under the Free 0.5 GB/day observability cap.
 [observability.logs]
 enabled = true
 invocation_logs = true
+head_sampling_rate = 0.1
 
 [observability.traces]
-enabled = true
+enabled = false
 
-# Daily event seed: load next day's events early morning Europe/Warsaw.
-# 02:00 UTC = 04:00 CEST (summer) / 03:00 CET (winter).
-# CRON_SCHEDULE is the single source of truth — mirrored into the dashboard via env.
-# 02:00 daily seed; 04:00 daily audit cleanup (4-day retention); hourly liveness
-# watchdog (marks batches stuck in created/fetching/ingesting as failed).
+# VPS frog runs all scheduled jobs; empty list clears legacy Cloudflare crons on deploy.
 [triggers]
-crons = [ "0 2 * * *", "0 4 * * *", "0 * * * *", "0 3 * * 1", "*/30 * * * *" ]
-
-# Queue wake-ups for the v2 seed pipeline. The queue is NOT the state: seed_units
-# (D1) is the durable work-list. A { type:'unit' } message drains the pending
-# WORKER units; VPS units are claimed over HTTP by the VPS consumer.
-#   pp-seed-fetch-jobs → worker unit wake-ups
-#   panperyskop-dlq    → dead-lettered wake-ups
-[[queues.producers]]
-binding = "SEED_FETCH_QUEUE"
-queue = "pp-seed-fetch-jobs"
-
-[[queues.consumers]]
-queue = "pp-seed-fetch-jobs"
-max_batch_size = 10
-max_batch_timeout = 30
-max_retries = 3
-retry_delay = 30
-dead_letter_queue = "panperyskop-dlq"
-max_concurrency = 10
-
-[[queues.consumers]]
-queue = "panperyskop-dlq"
-max_batch_size = 10
-max_batch_timeout = 30
-max_retries = 2
-retry_delay = 30
-max_concurrency = 1
+crons = []
 
 [[d1_databases]]
 binding = "DB"

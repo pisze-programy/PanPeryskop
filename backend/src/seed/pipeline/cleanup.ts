@@ -4,11 +4,21 @@ import { todayWarsaw, addDaysWarsaw } from '../core/dates';
 
 const SEED_RETENTION_DAYS = CONFIG.seed.window.refillAhead + 6;
 const SEED_RETENTION_MS = SEED_RETENTION_DAYS * CONFIG.time.dayMs;
-const DEFAULT_BATCH_SIZE = 2000;
-const DEFAULT_MAX_BATCHES = 10;
+const TELEMETRY_LONG_RETENTION_MS = 90 * CONFIG.time.dayMs;
+const TELEMETRY_SHORT_RETENTION_MS = 30 * CONFIG.time.dayMs;
+const VENUE_STUB_RETENTION_MS = 60 * CONFIG.time.dayMs;
+const TRAVEL_EVENTS_RETENTION_MS = 7 * CONFIG.time.dayMs;
+const DIGEST_INCOMPLETE_RETENTION_DAYS = 30;
+const DEFAULT_BATCH_SIZE = 1000;
+const DEFAULT_MAX_BATCHES = 5;
 export const POST_DELETE_CHUNK = 90;
+const CONTENT_DOC_DELETE_CHUNK = 90;
 const VIATOR_DELETE_CHUNK = 50;
 const MANIFEST_KEY_RE = /seed\/kupbilecik\/(\d{4}-\d{2}-\d{2})\.json$/;
+const POLISH_MONTHS = [
+  'styczen', 'luty', 'marzec', 'kwiecien', 'maj', 'czerwiec',
+  'lipiec', 'sierpien', 'wrzesien', 'pazdziernik', 'listopad', 'grudzien',
+];
 
 export interface BatchDeleteResult {
   deleted: number;
@@ -22,6 +32,13 @@ export interface PruneResult {
   removedRuns: number;
   hasMore: boolean;
   runType: RunType;
+}
+
+function combineResults(results: BatchDeleteResult[]): BatchDeleteResult {
+  return {
+    deleted: results.reduce((sum, item) => sum + item.deleted, 0),
+    hasMore: results.some((item) => item.hasMore),
+  };
 }
 
 async function runDeleteBatch(
@@ -68,7 +85,7 @@ export async function pruneSeedData(
   env: Env,
   runType: RunType = 'cron',
   batchSize = DEFAULT_BATCH_SIZE,
-  maxBatches = DEFAULT_MAX_BATCHES,
+  maxBatches = 2,
 ): Promise<PruneResult> {
   const cutoff = Date.now() - SEED_RETENTION_MS;
   const today = todayWarsaw();
@@ -230,7 +247,7 @@ async function deletePostChunk(db: D1Database, chunk: string[]): Promise<void> {
   ]);
 }
 
-export async function pruneExpiredPosts(db: D1Database, keepPastDays = 7, limit = 5000): Promise<number> {
+export async function pruneExpiredPosts(db: D1Database, keepPastDays = 7, limit = 900): Promise<number> {
   const cutoffDate = addDaysWarsaw(todayWarsaw(), -keepPastDays);
   const rows = await db
     .prepare(
@@ -257,7 +274,7 @@ async function deleteViatorChunk(db: D1Database, chunk: string[]): Promise<void>
   ]);
 }
 
-export async function pruneViatorCache(db: D1Database, keepPastDays = 3, limit = 500): Promise<number> {
+export async function pruneViatorCache(db: D1Database, keepPastDays = 3, limit = 100): Promise<number> {
   const cutoffDate = addDaysWarsaw(todayWarsaw(), -keepPastDays);
   const expired = await db
     .prepare('SELECT cache_key FROM viator_city_cache WHERE window_end < ? LIMIT ?')
@@ -269,4 +286,146 @@ export async function pruneViatorCache(db: D1Database, keepPastDays = 3, limit =
     await deleteViatorChunk(db, keys.slice(i, i + VIATOR_DELETE_CHUNK));
   }
   return keys.length;
+}
+
+export async function pruneStaleVenueStubs(
+  db: D1Database,
+  batchSize = DEFAULT_BATCH_SIZE,
+  maxBatches = 3,
+  now = Date.now(),
+): Promise<BatchDeleteResult> {
+  return deleteInBatchesResult(
+    db,
+    `DELETE FROM venues
+      WHERE id IN (
+        SELECT id FROM venues
+        WHERE lat IS NULL AND lng IS NULL AND hit_count = 0 AND last_seen < ?
+        LIMIT ?
+      )`,
+    [now - VENUE_STUB_RETENTION_MS],
+    batchSize,
+    maxBatches,
+  );
+}
+
+export async function pruneTelemetryData(
+  db: D1Database,
+  batchSize = DEFAULT_BATCH_SIZE,
+  maxBatches = 3,
+  includeVenueStubs = true,
+  now = Date.now(),
+): Promise<BatchDeleteResult> {
+  const cutoff90d = now - TELEMETRY_LONG_RETENTION_MS;
+  const cutoff30d = now - TELEMETRY_SHORT_RETENTION_MS;
+  const digestCutoffDay = addDaysWarsaw(todayWarsaw(), -DIGEST_INCOMPLETE_RETENTION_DAYS);
+
+  const clicks = await deleteInBatchesResult(
+    db,
+    'DELETE FROM click_events WHERE id IN (SELECT id FROM click_events WHERE created_at < ? LIMIT ?)',
+    [cutoff90d],
+    batchSize,
+    maxBatches,
+  );
+  const auth = await deleteInBatchesResult(
+    db,
+    'DELETE FROM auth_events WHERE id IN (SELECT id FROM auth_events WHERE created_at < ? LIMIT ?)',
+    [cutoff90d],
+    batchSize,
+    maxBatches,
+  );
+  const clientErrors = await deleteInBatchesResult(
+    db,
+    'DELETE FROM client_errors WHERE id IN (SELECT id FROM client_errors WHERE created_at < ? LIMIT ?)',
+    [cutoff30d],
+    batchSize,
+    maxBatches,
+  );
+  const loginAttempts = await deleteInBatchesResult(
+    db,
+    'DELETE FROM admin_login_attempts WHERE rowid IN (SELECT rowid FROM admin_login_attempts WHERE attempted_at < ? LIMIT ?)',
+    [cutoff30d],
+    batchSize,
+    maxBatches,
+  );
+  const digestIncomplete = await deleteInBatchesResult(
+    db,
+    'DELETE FROM seed_digest_incomplete WHERE day IN (SELECT day FROM seed_digest_incomplete WHERE day < ? LIMIT ?)',
+    [digestCutoffDay],
+    batchSize,
+    maxBatches,
+  );
+  const venueStubs = includeVenueStubs
+    ? await pruneStaleVenueStubs(db, batchSize, maxBatches, now)
+    : { deleted: 0, hasMore: false };
+
+  return combineResults([clicks, auth, clientErrors, loginAttempts, digestIncomplete, venueStubs]);
+}
+
+export function contentDocMonthKey(slug: string): string | null {
+  const tail = slug.split('/').pop() ?? '';
+  const match = /^([a-z]+)-(\d{4})$/.exec(tail);
+  if (!match) return null;
+  const monthIndex = POLISH_MONTHS.indexOf(match[1]);
+  if (monthIndex < 0) return null;
+  return `${match[2]}-${String(monthIndex + 1).padStart(2, '0')}`;
+}
+
+function isExpiredContentDocSlug(slug: string, currentMonth: string): boolean {
+  const monthKey = contentDocMonthKey(slug);
+  return monthKey !== null && monthKey < currentMonth;
+}
+
+async function deleteContentDocChunk(db: D1Database, slugs: string[], media?: R2Bucket): Promise<void> {
+  const ph = slugs.map(() => '?').join(',');
+  await db.prepare(`DELETE FROM content_docs WHERE slug IN (${ph})`).bind(...slugs).run();
+  if (!media) return;
+  await media.delete(slugs.map((slug) => `plan/${slug}.html`)).catch(() => {});
+}
+
+export async function pruneExpiredContentDocs(
+  db: D1Database,
+  limit = 200,
+  media?: R2Bucket,
+  currentMonth = todayWarsaw().slice(0, 7),
+): Promise<BatchDeleteResult> {
+  if (limit <= 0) return { deleted: 0, hasMore: false };
+  const rows = await db
+    .prepare("SELECT slug FROM content_docs WHERE kind IN ('month', 'deal')")
+    .all<{ slug: string }>();
+  const expired = (rows.results || [])
+    .map((r) => r.slug)
+    .filter((slug) => isExpiredContentDocSlug(slug, currentMonth));
+  const target = expired.slice(0, limit);
+  if (target.length === 0) return { deleted: 0, hasMore: false };
+  for (let i = 0; i < target.length; i += CONTENT_DOC_DELETE_CHUNK) {
+    await deleteContentDocChunk(db, target.slice(i, i + CONTENT_DOC_DELETE_CHUNK), media);
+  }
+  return { deleted: target.length, hasMore: expired.length > target.length };
+}
+
+export async function pruneContentData(
+  db: D1Database,
+  batchSize = 500,
+  maxBatches = 3,
+  media?: R2Bucket,
+  now = Date.now(),
+): Promise<BatchDeleteResult> {
+  const imageCache = await deleteInBatchesResult(
+    db,
+    'DELETE FROM image_cache WHERE cache_key IN (SELECT cache_key FROM image_cache WHERE expires_at < ? LIMIT ?)',
+    [now],
+    batchSize,
+    maxBatches,
+  );
+  const travelEvents = await deleteInBatchesResult(
+    db,
+    'DELETE FROM travel_events WHERE rowid IN (SELECT rowid FROM travel_events WHERE start_ms < ? LIMIT ?)',
+    [now - TRAVEL_EVENTS_RETENTION_MS],
+    batchSize,
+    maxBatches,
+  );
+  const docLimit = Math.min(batchSize, CONTENT_DOC_DELETE_CHUNK * 5);
+  const contentDocs = await pruneExpiredContentDocs(db, docLimit, media);
+
+  return combineResults([imageCache, travelEvents, contentDocs]);
 }

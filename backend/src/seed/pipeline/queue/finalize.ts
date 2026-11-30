@@ -11,5 +11,7 @@ export const INGEST_CHUNK = 100;
 export async function handleFinalizeWake(env: EnvQ, day: string, batchId: string): Promise<void> {
   await reconcileIfReady(env, day, batchId);
   const { processed, remaining } = await ingestWinnersForDay(env, day, INGEST_CHUNK);
-  if (remaining > 0 && processed > 0) await env.SEED_FETCH_QUEUE.send({ type: 'finalize', day, batchId });
+  if (remaining > 0 && processed > 0 && env.SEED_FETCH_QUEUE) {
+    await env.SEED_FETCH_QUEUE.send({ type: 'finalize', day, batchId });
+  }
 }

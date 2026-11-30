@@ -514,3 +514,316 @@ test('integration: cleanup enforces FK safety when seed_raw points to old unit/b
   assert.equal(stats.nonCinemaCounts.get('filmy'), undefined);
   assert.equal(stats.nonCinemaCounts.get('muzyka'), 1);
 });
+
+test('integration: unauthenticated /admin SSR pages redirect before touching D1', async () => {
+  const { dashboardRoutes } = await import('../src/admin/dashboard');
+  const { verifyPassword } = await import('../src/admin/auth');
+
+  let dbCalls = 0;
+  const countingDb = {
+    prepare: () => {
+      dbCalls += 1;
+      throw new Error('D1 should not be queried before auth');
+    },
+  } as unknown as D1Database;
+  const env = { DB: countingDb, ADMIN_COOKIE_SECRET: 'secret-key' } as unknown as Env;
+
+  for (const path of ['/', '/events', '/blacklist', '/users', '/tags', '/stats', '/seed']) {
+    const res = await dashboardRoutes.request(path, {}, env);
+    assert.equal(res.status, 302, `expected 302 for ${path}`);
+    assert.equal(res.headers.get('location'), '/admin/login');
+  }
+  assert.equal(dbCalls, 0);
+
+  const apiRes = await dashboardRoutes.request('/api/overview', {}, env);
+  assert.equal(apiRes.status, 401);
+  assert.equal(dbCalls, 0);
+
+  const loginRes = await dashboardRoutes.request('/login', {}, env);
+  assert.equal(loginRes.status, 200);
+  assert.equal(dbCalls, 0);
+
+  const salt = '0123456789abcdef0123456789abcdef';
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode('free-tier-pass'), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt: new TextEncoder().encode(salt), iterations: 10_000, hash: 'SHA-256' },
+    key,
+    256,
+  );
+  const digest = [...new Uint8Array(bits)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  assert.equal(await verifyPassword('free-tier-pass', `${salt}:10000:${digest}`), true);
+  assert.equal(await verifyPassword('free-tier-pass', `${salt}:9999:${digest}`), false);
+  assert.equal(await verifyPassword('free-tier-pass', `${salt}:200000:${digest}`), false);
+});
+
+test('integration: plan routes return 404 on R2 miss and cache sitemap, llms, and coverage for 1h', async () => {
+  const { contentRoutes, planRoutes, resetPlanCache } = await import('../src/api/plan');
+  resetPlanCache();
+
+  let dbQueries = 0;
+  const sqlite = new DatabaseSync(':memory:');
+  applyMigrations(sqlite);
+  sqlite
+    .prepare("INSERT INTO content_docs (slug, origin_id, kind, bytes, hash, updated_at) VALUES ('tanie-loty-z-poznania', 'poznan', 'origin', 100, 'h1', ?)")
+    .run(Date.now());
+  const baseDb = d1(sqlite);
+  const countingDb = {
+    ...baseDb,
+    prepare: (sql: string) => {
+      dbQueries += 1;
+      return baseDb.prepare(sql);
+    },
+  } as unknown as D1Database;
+  const emptyMedia = { get: async () => null } as unknown as R2Bucket;
+  const env = { DB: countingDb, MEDIA: emptyMedia } as unknown as Env;
+
+  const missPage = await contentRoutes.request('/tanie-loty-z-poznania', {}, env);
+  assert.equal(missPage.status, 404);
+  const missJson = await planRoutes.request('/json/poznan', {}, env);
+  assert.equal(missJson.status, 404);
+  assert.equal(dbQueries, 0);
+
+  const sm1 = await contentRoutes.request('/sitemap.xml', {}, env);
+  assert.equal(sm1.status, 200);
+  assert.equal(sm1.headers.get('cache-control'), 'public, max-age=3600');
+  const afterSm1 = dbQueries;
+  const sm2 = await planRoutes.request('/sitemap.xml', {}, env);
+  assert.equal(sm2.status, 200);
+  assert.equal(dbQueries, afterSm1);
+
+  const llms1 = await contentRoutes.request('/llms.txt', {}, env);
+  assert.equal(llms1.status, 200);
+  assert.equal(llms1.headers.get('cache-control'), 'public, max-age=3600');
+  const afterLlms1 = dbQueries;
+  const llms2 = await contentRoutes.request('/llms.txt', {}, env);
+  assert.equal(llms2.status, 200);
+  assert.equal(dbQueries, afterLlms1);
+
+  const cov1 = await contentRoutes.request('/coverage.json', {}, env);
+  assert.equal(cov1.status, 200);
+  assert.equal(cov1.headers.get('cache-control'), 'public, max-age=3600');
+  const afterCov1 = dbQueries;
+  const cov2 = await planRoutes.request('/coverage.json', {}, env);
+  assert.equal(cov2.status, 200);
+  assert.equal(dbQueries, afterCov1);
+  resetPlanCache();
+});
+
+test('integration: POST /client/errors enforces per-IP rate limits and validates payload', async () => {
+  const { clientErrorRoutes, resetClientErrorRateLimit } = await import('../src/api/clientErrors');
+  resetClientErrorRateLimit();
+
+  const sqlite = new DatabaseSync(':memory:');
+  applyMigrations(sqlite);
+  const env = { DB: d1(sqlite), META_CLIENT_TOKEN: 'ios-tok' } as unknown as Env;
+
+  const badRes = await clientErrorRoutes.request(
+    '/errors',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'cf-connecting-ip': '203.0.113.1' },
+      body: JSON.stringify({ device_id: 'd1' }),
+    },
+    env,
+  );
+  assert.equal(badRes.status, 400);
+
+  for (let i = 0; i < 4; i++) {
+    const okRes = await clientErrorRoutes.request(
+      '/errors',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'cf-connecting-ip': '203.0.113.1' },
+        body: JSON.stringify({ device_id: 'd1', error_type: 'upload_failed', message: `err ${i}` }),
+      },
+      env,
+    );
+    assert.equal(okRes.status, 200);
+  }
+
+  const limitedRes = await clientErrorRoutes.request(
+    '/errors',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'cf-connecting-ip': '203.0.113.1' },
+      body: JSON.stringify({ device_id: 'd1', error_type: 'upload_failed' }),
+    },
+    env,
+  );
+  assert.equal(limitedRes.status, 429);
+
+  const count = sqlite.prepare('SELECT COUNT(*) AS n FROM client_errors').get() as { n: number };
+  assert.equal(count.n, 4);
+  resetClientErrorRateLimit();
+});
+
+test('integration: deleteUserAccount batches deletes with reports and media_requests FKs and bulk-deletes R2', async () => {
+  const { deleteUserAccount } = await import('../src/api/users');
+  const sqlite = new DatabaseSync(':memory:');
+  applyMigrations(sqlite);
+  sqlite.exec('PRAGMA foreign_keys = ON');
+
+  const now = Date.now();
+  sqlite
+    .prepare("INSERT INTO users (id, device_id, session_token, role, avatar_key, created_at) VALUES ('u_del', 'dev_del', 't1', 'user', 'users/u_del/avatar.jpg', ?), ('u_keep', 'dev_keep', 't2', 'user', NULL, ?)")
+    .run(now, now);
+  sqlite
+    .prepare("INSERT INTO posts (id, user_id, type, media_key, thumb_key, lat, lng, description, status, created_at) VALUES ('p_del', 'u_del', 'photo', 'posts/p_del.jpg', 'posts/p_del_t.jpg', 52.2, 21.0, 'x', 'approved', ?), ('p_keep', 'u_keep', 'photo', NULL, NULL, 52.2, 21.0, 'y', 'approved', ?)")
+    .run(now, now);
+  sqlite.prepare("INSERT INTO likes (user_id, post_id, created_at) VALUES ('u_keep', 'p_del', ?)").run(now);
+  sqlite
+    .prepare("INSERT INTO reports (id, post_id, reporter_user_id, reason, status, created_at) VALUES ('r1', 'p_del', 'u_keep', 'spam', 'open', ?), ('r2', 'p_keep', 'u_del', 'other', 'open', ?)")
+    .run(now, now);
+  sqlite
+    .prepare("INSERT INTO media_requests (id, user_id, lat, lng, created_at) VALUES ('mr1', 'u_del', 52.2, 21.0, ?)")
+    .run(now);
+  sqlite
+    .prepare("INSERT INTO auth_events (id, user_id, device_id, event, provider, success, created_at) VALUES ('ae1', 'u_del', 'dev_del', 'login', 'apple', 1, ?)")
+    .run(now);
+  sqlite
+    .prepare("INSERT INTO client_errors (id, device_id, error_type, message, meta, created_at) VALUES ('ce1', 'dev_del', 'err', 'm', NULL, ?)")
+    .run(now);
+
+  let batchCalls = 0;
+  const baseDb = d1(sqlite);
+  const wrappedDb = {
+    ...baseDb,
+    batch: async (stmts: D1PreparedStatement[]) => {
+      batchCalls += 1;
+      return baseDb.batch(stmts);
+    },
+  } as unknown as D1Database;
+  const r2Deleted: Array<string | string[]> = [];
+  const media = {
+    delete: async (keys: string | string[]) => {
+      r2Deleted.push(keys);
+    },
+  } as unknown as R2Bucket;
+
+  await deleteUserAccount(
+    { DB: wrappedDb, MEDIA: media },
+    {
+      id: 'u_del',
+      device_id: 'dev_del',
+      session_token: 't1',
+      role: 'user',
+      username: null,
+      avatar_key: 'users/u_del/avatar.jpg',
+      apple_id: null,
+      google_id: null,
+      auth_provider: 'device',
+      created_at: now,
+    },
+  );
+
+  assert.equal(batchCalls, 1);
+  assert.deepEqual(r2Deleted, [['posts/p_del.jpg', 'posts/p_del_t.jpg', 'users/u_del/avatar.jpg']]);
+  assert.deepEqual(sqlite.prepare('PRAGMA foreign_key_check').all(), []);
+  assert.deepEqual((sqlite.prepare('SELECT id FROM users').all() as { id: string }[]).map((r) => r.id), ['u_keep']);
+  assert.deepEqual((sqlite.prepare('SELECT id FROM posts').all() as { id: string }[]).map((r) => r.id), ['p_keep']);
+  assert.equal((sqlite.prepare('SELECT COUNT(*) AS n FROM reports').get() as { n: number }).n, 0);
+  assert.equal((sqlite.prepare('SELECT COUNT(*) AS n FROM media_requests').get() as { n: number }).n, 0);
+
+  sqlite.exec('DROP TABLE media_requests');
+  await deleteUserAccount(
+    { DB: baseDb, MEDIA: media },
+    {
+      id: 'u_keep',
+      device_id: 'dev_keep',
+      session_token: 't2',
+      role: 'user',
+      username: null,
+      avatar_key: null,
+      apple_id: null,
+      google_id: null,
+      auth_provider: 'device',
+      created_at: now,
+    },
+  );
+  assert.equal((sqlite.prepare('SELECT COUNT(*) AS n FROM users').get() as { n: number }).n, 0);
+});
+
+test('integration: telemetry and content drain tasks prune all 9 retention tables accurately', async () => {
+  const { drainCleanupTask } = await import('../src/seed/pipeline/cleanupRunner');
+  const sqlite = new DatabaseSync(':memory:');
+  applyMigrations(sqlite);
+  sqlite.exec('PRAGMA foreign_keys = ON');
+
+  const now = Date.now();
+  const dayMs = CONFIG.time.dayMs;
+  const today = todayWarsaw();
+
+  sqlite.prepare("INSERT INTO click_events (id, token, kind, target_host, created_at) VALUES ('c_old', 't', 'flight', 'ryanair.com', ?), ('c_new', 't', 'flight', 'ryanair.com', ?)")
+    .run(now - 95 * dayMs, now - 5 * dayMs);
+  sqlite.prepare("INSERT INTO auth_events (id, user_id, device_id, event, provider, success, created_at) VALUES ('a_old', 'u1', 'd1', 'login', 'apple', 1, ?), ('a_new', 'u1', 'd1', 'login', 'apple', 1, ?)")
+    .run(now - 95 * dayMs, now - 5 * dayMs);
+  sqlite.prepare("INSERT INTO client_errors (id, device_id, error_type, message, meta, created_at) VALUES ('e_old', 'd1', 'x', 'm', NULL, ?), ('e_new', 'd1', 'x', 'm', NULL, ?)")
+    .run(now - 35 * dayMs, now - 5 * dayMs);
+  sqlite.prepare("INSERT INTO admin_login_attempts (ip, attempted_at, success) VALUES ('1.1.1.1', ?, 0), ('1.1.1.1', ?, 1)")
+    .run(now - 35 * dayMs, now - 5 * dayMs);
+  sqlite.prepare('INSERT INTO seed_digest_incomplete (day, sent_at) VALUES (?, ?), (?, ?)')
+    .run(addDaysWarsaw(today, -35), now - 35 * dayMs, addDaysWarsaw(today, -5), now - 5 * dayMs);
+  sqlite.prepare(
+    `INSERT INTO venues (id, name, aliases, lat, lng, city, sources, hit_count, first_seen, last_seen, created_at)
+     VALUES ('v_stub_old', 'Old', '[]', NULL, NULL, 'Warszawa', '{}', 0, ?, ?, ?),
+            ('v_stub_fresh', 'Fresh', '[]', NULL, NULL, 'Warszawa', '{}', 0, ?, ?, ?),
+            ('v_geo_old', 'Geo', '[]', 52.2, 21.0, 'Warszawa', '{}', 0, ?, ?, ?),
+            ('v_hit_old', 'Hit', '[]', NULL, NULL, 'Warszawa', '{}', 2, ?, ?, ?)`,
+  ).run(
+    now - 70 * dayMs, now - 70 * dayMs, now - 70 * dayMs,
+    now - 10 * dayMs, now - 10 * dayMs, now - 10 * dayMs,
+    now - 70 * dayMs, now - 70 * dayMs, now - 70 * dayMs,
+    now - 70 * dayMs, now - 70 * dayMs, now - 70 * dayMs,
+  );
+  sqlite.prepare("INSERT INTO image_cache (cache_key, payload, expires_at) VALUES ('img_exp', '{}', ?), ('img_ok', '{}', ?)")
+    .run(now - 1000, now + 60_000);
+  sqlite.prepare(
+    `INSERT INTO travel_events (provider, external_id, title, lat, lng, city, country, start_ms, tag, link, created_at, updated_at)
+     VALUES ('espn', 'te_old', 'Old Match', 48.8, 2.3, 'Paris', 'FR', ?, 'pilka-nozna', NULL, ?, ?),
+            ('espn', 'te_new', 'New Match', 48.8, 2.3, 'Paris', 'FR', ?, 'pilka-nozna', NULL, ?, ?)`,
+  ).run(now - 10 * dayMs, now, now, now + 10 * dayMs, now, now);
+  sqlite.prepare(
+    `INSERT INTO content_docs (slug, origin_id, kind, bytes, hash, updated_at)
+     VALUES ('tanie-loty-z-poznania/styczen-2020', 'poznan', 'month', 10, 'h1', ?),
+            ('tanie-loty-do-rzym-z-poznania/luty-2020', 'poznan', 'deal', 10, 'h2', ?),
+            ('tanie-loty-z-poznania/grudzien-2099', 'poznan', 'month', 10, 'h3', ?),
+            ('tanie-loty-z-poznania', 'poznan', 'origin', 10, 'h4', ?)`,
+  ).run(now, now, now, now);
+
+  const deletedR2: Array<string | string[]> = [];
+  const env = {
+    DB: d1(sqlite),
+    MEDIA: {
+      delete: async (keys: string | string[]) => {
+        deletedR2.push(keys);
+      },
+    },
+  } as unknown as Env;
+
+  const telemetryRes = await drainCleanupTask(env, 'telemetry');
+  assert.deepEqual(telemetryRes, { task: 'telemetry', deleted: 6, done: true });
+
+  const contentRes = await drainCleanupTask(env, 'content');
+  assert.deepEqual(contentRes, { task: 'content', deleted: 4, done: true });
+
+  assert.deepEqual((sqlite.prepare('SELECT id FROM click_events').all() as { id: string }[]).map((r) => r.id), ['c_new']);
+  assert.deepEqual((sqlite.prepare('SELECT id FROM auth_events').all() as { id: string }[]).map((r) => r.id), ['a_new']);
+  assert.deepEqual((sqlite.prepare('SELECT id FROM client_errors').all() as { id: string }[]).map((r) => r.id), ['e_new']);
+  assert.equal((sqlite.prepare('SELECT COUNT(*) AS n FROM admin_login_attempts').get() as { n: number }).n, 1);
+  assert.equal((sqlite.prepare('SELECT COUNT(*) AS n FROM seed_digest_incomplete').get() as { n: number }).n, 1);
+  assert.deepEqual(
+    (sqlite.prepare('SELECT id FROM venues ORDER BY id').all() as { id: string }[]).map((r) => r.id),
+    ['v_geo_old', 'v_hit_old', 'v_stub_fresh'],
+  );
+  assert.deepEqual((sqlite.prepare('SELECT cache_key FROM image_cache').all() as { cache_key: string }[]).map((r) => r.cache_key), ['img_ok']);
+  assert.deepEqual((sqlite.prepare('SELECT external_id FROM travel_events').all() as { external_id: string }[]).map((r) => r.external_id), ['te_new']);
+  assert.deepEqual(
+    (sqlite.prepare('SELECT slug FROM content_docs ORDER BY slug').all() as { slug: string }[]).map((r) => r.slug),
+    ['tanie-loty-z-poznania', 'tanie-loty-z-poznania/grudzien-2099'],
+  );
+  assert.equal(deletedR2.length, 1);
+  assert.deepEqual([...(deletedR2[0] as string[])].sort(), [
+    'plan/tanie-loty-do-rzym-z-poznania/luty-2020.html',
+    'plan/tanie-loty-z-poznania/styczen-2020.html',
+  ]);
+});

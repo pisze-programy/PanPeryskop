@@ -3,16 +3,20 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   POST_DELETE_CHUNK,
+  contentDocMonthKey,
   deleteInBatches,
   deleteInBatchesResult,
+  pruneContentData,
+  pruneExpiredContentDocs,
   pruneExpiredPosts,
   pruneSeedData,
   pruneSeedManifests,
   pruneStayCache,
   pruneStayCacheResult,
+  pruneTelemetryData,
   pruneViatorCache,
 } from '../src/seed/pipeline/cleanup';
-import { drainCleanupTask } from '../src/seed/pipeline/cleanupRunner';
+import { drainCleanupTask, isCleanupTaskName } from '../src/seed/pipeline/cleanupRunner';
 import { pruneFlightCache, pruneFlightCacheResult } from '../src/travel/flightsApi';
 
 interface SqlCall {
@@ -32,24 +36,36 @@ function deleteBucket(sql: string): string {
   if (sql.includes('DELETE FROM stay_cache')) return 'stay_cache';
   if (sql.includes('DELETE FROM flight_cache')) return 'flight_cache';
   if (sql.includes('DELETE FROM redirect_tokens')) return 'redirect_tokens';
+  if (sql.includes('DELETE FROM click_events')) return 'click_events';
+  if (sql.includes('DELETE FROM auth_events')) return 'auth_events';
+  if (sql.includes('DELETE FROM client_errors')) return 'client_errors';
+  if (sql.includes('DELETE FROM admin_login_attempts')) return 'admin_login_attempts';
+  if (sql.includes('DELETE FROM seed_digest_incomplete')) return 'seed_digest_incomplete';
+  if (sql.includes('DELETE FROM venues')) return 'venues';
+  if (sql.includes('DELETE FROM image_cache')) return 'image_cache';
+  if (sql.includes('DELETE FROM travel_events')) return 'travel_events';
+  if (sql.includes('DELETE FROM content_docs')) return 'content_docs';
   return 'other';
 }
 
-function makeRemainingDb(counts: Record<string, number>): { db: D1Database; calls: SqlCall[] } {
+function makeRemainingDb(counts: Record<string, number>, contentSlugs: string[] = []): { db: D1Database; calls: SqlCall[] } {
   const remaining: Record<string, number> = { ...counts };
   const calls: SqlCall[] = [];
+  const runDelete = async (sql: string, binds: unknown[]) => {
+    calls.push({ sql, binds });
+    const bucket = deleteBucket(sql);
+    const left = remaining[bucket] ?? 0;
+    const limit = binds.length > 1 ? Number(binds[binds.length - 1]) : left;
+    const changes = Math.min(left, limit);
+    remaining[bucket] = left - changes;
+    return { meta: { changes } };
+  };
   const db = {
     prepare: (sql: string) => ({
+      all: async () => ({ results: contentSlugs.map((slug) => ({ slug })) }),
       bind: (...binds: unknown[]) => ({
-        run: async () => {
-          calls.push({ sql, binds });
-          const bucket = deleteBucket(sql);
-          const left = remaining[bucket] ?? 0;
-          const limit = binds.length > 1 ? Number(binds[binds.length - 1]) : left;
-          const changes = Math.min(left, limit);
-          remaining[bucket] = left - changes;
-          return { meta: { changes } };
-        },
+        run: () => runDelete(sql, binds),
+        all: async () => ({ results: contentSlugs.map((slug) => ({ slug })) }),
       }),
     }),
   } as unknown as D1Database;
@@ -317,4 +333,133 @@ test('cleanup: drainCleanupTask uses explicit hasMore across tasks', async () =>
     deleted: 1,
     done: true,
   });
+
+  assert.equal(isCleanupTaskName('telemetry'), true);
+  assert.equal(isCleanupTaskName('content'), true);
+  assert.equal(isCleanupTaskName('unknown'), false);
+});
+
+test('cleanup: drainCleanupTask enforces Free-tier query and batch caps', async () => {
+  let postLimitBound = 0;
+  const postsDb = {
+    prepare: () => ({
+      bind: (...binds: unknown[]) => ({
+        all: async () => {
+          postLimitBound = Number(binds[1]);
+          return { results: [] };
+        },
+      }),
+    }),
+  } as unknown as D1Database;
+  await drainCleanupTask({ DB: postsDb } as unknown as Env, 'posts');
+  assert.equal(postLimitBound, 900);
+  await drainCleanupTask({ DB: postsDb } as unknown as Env, 'posts', 9999);
+  assert.equal(postLimitBound, 1800);
+
+  let viatorLimitBound = 0;
+  const viatorDb = {
+    prepare: () => ({
+      bind: (...binds: unknown[]) => ({
+        all: async () => {
+          viatorLimitBound = Number(binds[1]);
+          return { results: [] };
+        },
+      }),
+    }),
+  } as unknown as D1Database;
+  await drainCleanupTask({ DB: viatorDb } as unknown as Env, 'viator');
+  assert.equal(viatorLimitBound, 100);
+  await drainCleanupTask({ DB: viatorDb } as unknown as Env, 'viator', 5000);
+  assert.equal(viatorLimitBound, 150);
+
+  const seedMock = makeRemainingDb({ seed_units: 100_000 });
+  const seedRes = await drainCleanupTask({ DB: seedMock.db } as unknown as Env, 'seed', 5000, 25);
+  assert.equal(seedRes.deleted, 6000);
+  assert.equal(seedRes.done, false);
+  assert.equal(seedMock.calls.filter((c) => c.sql.includes('DELETE FROM seed_units')).length, 3);
+
+  const staysMock = makeRemainingDb({ stay_cache: 100_000 });
+  const staysRes = await drainCleanupTask({ DB: staysMock.db } as unknown as Env, 'stays', 5000, 25);
+  assert.equal(staysRes.deleted, 10_000);
+  assert.equal(staysRes.done, false);
+  assert.equal(staysMock.calls.length, 5);
+
+  const redirectsMock = makeRemainingDb({ redirect_tokens: 100_000 });
+  const redirectsRes = await drainCleanupTask({ DB: redirectsMock.db } as unknown as Env, 'redirects', 5000, 25);
+  assert.equal(redirectsRes.deleted, 10_000);
+  assert.equal(redirectsRes.done, false);
+  assert.equal(redirectsMock.calls.length, 5);
+});
+
+test('cleanup: pruneTelemetryData and pruneContentData prune all 9 retention tables in batches', async () => {
+  const telemetryMock = makeRemainingDb({
+    click_events: 150,
+    auth_events: 120,
+    client_errors: 80,
+    admin_login_attempts: 40,
+    seed_digest_incomplete: 15,
+    venues: 25,
+  });
+  const telemetryRes = await pruneTelemetryData(telemetryMock.db, 100, 3);
+  assert.deepEqual(telemetryRes, { deleted: 430, hasMore: false });
+  assert.ok(telemetryMock.calls.some((c) => c.sql.includes('DELETE FROM click_events')));
+  assert.ok(telemetryMock.calls.some((c) => c.sql.includes('DELETE FROM auth_events')));
+  assert.ok(telemetryMock.calls.some((c) => c.sql.includes('DELETE FROM client_errors')));
+  assert.ok(telemetryMock.calls.some((c) => c.sql.includes('DELETE FROM admin_login_attempts')));
+  assert.ok(telemetryMock.calls.some((c) => c.sql.includes('DELETE FROM seed_digest_incomplete')));
+  assert.ok(telemetryMock.calls.some((c) => c.sql.includes('DELETE FROM venues')));
+
+  const noVenuesMock = makeRemainingDb({ click_events: 50, venues: 25 });
+  const noVenuesRes = await pruneTelemetryData(noVenuesMock.db, 100, 3, false);
+  assert.deepEqual(noVenuesRes, { deleted: 50, hasMore: false });
+  assert.ok(!noVenuesMock.calls.some((c) => c.sql.includes('DELETE FROM venues')));
+
+  assert.equal(contentDocMonthKey('tanie-loty-z-poznania/styczen-2026'), '2026-01');
+  assert.equal(contentDocMonthKey('tanie-loty-do-paryz-z-poznania/pazdziernik-2026'), '2026-10');
+  assert.equal(contentDocMonthKey('tanie-loty-z-poznania/polaczenia'), null);
+
+  const r2Deletes: Array<string | string[]> = [];
+  const media = {
+    delete: async (keys: string | string[]) => {
+      r2Deletes.push(keys);
+    },
+  } as unknown as R2Bucket;
+
+  const docsMock = makeRemainingDb(
+    { content_docs: 10 },
+    [
+      'tanie-loty-z-poznania/styczen-2026',
+      'tanie-loty-do-rzym-z-poznania/luty-2026',
+      'tanie-loty-z-poznania/grudzien-2026',
+      'tanie-loty-z-poznania/polaczenia',
+    ],
+  );
+  const docsRes = await pruneExpiredContentDocs(docsMock.db, 10, media, '2026-11');
+  assert.deepEqual(docsRes, { deleted: 2, hasMore: false });
+  assert.deepEqual(r2Deletes, [
+    ['plan/tanie-loty-z-poznania/styczen-2026.html', 'plan/tanie-loty-do-rzym-z-poznania/luty-2026.html'],
+  ]);
+
+  const contentMock = makeRemainingDb(
+    { image_cache: 70, travel_events: 30, content_docs: 5 },
+    ['tanie-loty-z-poznania/styczen-2025'],
+  );
+  const contentRes = await pruneContentData(contentMock.db, 100, 3);
+  assert.deepEqual(contentRes, { deleted: 101, hasMore: false });
+
+  const drainTelemetry = await drainCleanupTask(
+    { DB: makeRemainingDb({ click_events: 4000 }).db } as unknown as Env,
+    'telemetry',
+    1000,
+    10,
+  );
+  assert.deepEqual(drainTelemetry, { task: 'telemetry', deleted: 3000, done: false });
+
+  const drainContent = await drainCleanupTask(
+    { DB: makeRemainingDb({ image_cache: 4000 }).db } as unknown as Env,
+    'content',
+    500,
+    10,
+  );
+  assert.deepEqual(drainContent, { task: 'content', deleted: 1500, done: false });
 });

@@ -3,7 +3,7 @@ import { Hono } from 'hono';
 import { STATUS_APPROVED, STATUS_REJECTED, CATEGORY_EVENTS } from '../core/models';
 import { todayWarsaw, addDaysWarsaw } from '../seed/core/dates';
 import { CANONICAL_TAG_SET } from '../seed/core/tags';
-import { claimUnit, completeUnit, countOpenUnitsForDay, failUnit, unitDayStatus, unitWindowDays } from '../seed/pipeline/queue/units';
+import { claimUnit, completeUnit, failUnit, unitDayStatus, unitWindowDays } from '../seed/pipeline/queue/units';
 import { writeRawRows } from '../seed/pipeline/queue/raw';
 import { VenueSession } from '../seed/venues/venueStore';
 import { warsawDateOf } from '../seed/core/dates';
@@ -497,51 +497,12 @@ adminRoutes.post('/seed/units/complete', async (c) => {
   const rows = typeof body.rowsWritten === 'number' && Number.isFinite(body.rowsWritten) ? Math.max(0, Math.floor(body.rowsWritten)) : 0;
   const ok = await completeUnit(c.env.DB, body.unitId, body.token, rows);
   if (!ok) return c.json({ error: 'unit not claimed by this token' }, 409);
-  // Wake the finalize consumer for every day this unit can write. Reconcile +
-  // ingest run there (queue, retryable) — never in this request, so a slow
-  // reconcile cannot block the executor or blow the request's budget.
-  const unit = await c.env.DB
-    .prepare('SELECT day, kind, batch_id FROM seed_units WHERE id=?')
-    .bind(body.unitId)
-    .first<{ day: string; kind: string; batch_id: string }>();
-  if (unit) {
-    const days = unit.kind === 'window'
-      ? Array.from({ length: CONFIG.seed.window.refillAhead + 1 }, (_, i) => addDaysWarsaw(unit.day, i))
-      : [unit.day];
-    try {
-      for (const d of days) {
-        const open = await countOpenUnitsForDay(c.env.DB, d);
-        if (open === 0) {
-          await c.env.SEED_FETCH_QUEUE.send({ type: 'finalize', day: d, batchId: unit.batch_id });
-        }
-      }
-    } catch (e) {
-      console.error(`finalize wake failed for unit ${body.unitId}: ${(e as Error).message}`);
-    }
-  }
   return c.json({ ok: true, status: 'done' });
 });
 
-// Manual finalize sweep: enqueue the finalize consumer for every window day
-// (or one ?day=). The repair path when a completion happened before the deploy
-// that wired the trigger, or for a watchdog sweep. Non-blocking.
 adminRoutes.post('/seed/finalize', async (c) => {
   if (!unitAuth(c)) return c.json({ error: 'Forbidden' }, 403);
-  const body = await c.req.json<{ day?: unknown }>().catch(() => ({} as { day?: unknown }));
-  const one = typeof body.day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.day) ? body.day : null;
-  const today = todayWarsaw();
-  const days = one === null ? Array.from({ length: CONFIG.seed.window.refillAhead + 1 }, (_, i) => addDaysWarsaw(today, i)) : [one];
-  const queued: string[] = [];
-  for (const d of days) {
-    // batchId is only used for reconciliation_failures provenance; use the day's
-    // latest unit's batch if present.
-    const u = await c.env.DB.prepare('SELECT batch_id FROM seed_units WHERE day IN (?, ?) ORDER BY created_at DESC LIMIT 1')
-      .bind(d, today).first<{ batch_id: string }>();
-    if (!u) continue;
-    await c.env.SEED_FETCH_QUEUE.send({ type: 'finalize', day: d, batchId: u.batch_id });
-    queued.push(d);
-  }
-  return c.json({ ok: true, queued });
+  return c.json({ error: 'Queue finalize removed on Free tier; run VPS reconcile instead' }, 410);
 });
 
 // Bounded winner-ingest batch: turns up to `limit` reconciled winners of a day

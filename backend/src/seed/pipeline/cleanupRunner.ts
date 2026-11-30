@@ -2,11 +2,13 @@ import { captureException, isInitialized } from '@sentry/cloudflare';
 import { pruneRedirectTokens } from '../../analytics/redirect';
 import { pruneFlightCache, pruneFlightCacheResult } from '../../travel/flightsApi';
 import {
+  pruneContentData,
   pruneExpiredPosts,
   pruneSeedData,
   pruneSeedManifests,
   pruneStayCache,
   pruneStayCacheResult,
+  pruneTelemetryData,
   pruneViatorCache,
 } from './cleanup';
 
@@ -17,7 +19,9 @@ export type CleanupTaskName =
   | 'stays'
   | 'redirects'
   | 'posts'
-  | 'viator';
+  | 'viator'
+  | 'telemetry'
+  | 'content';
 
 export interface CleanupTaskReport {
   task: CleanupTaskName;
@@ -51,6 +55,8 @@ const VALID_DRAIN_TASKS = new Set<CleanupTaskName>([
   'redirects',
   'posts',
   'viator',
+  'telemetry',
+  'content',
 ]);
 
 export function isCleanupTaskName(value: unknown): value is CleanupTaskName {
@@ -97,13 +103,15 @@ async function optimizeIfNeeded(db: D1Database, totalDeleted: number): Promise<v
 
 export async function runCleanupCron(env: Env): Promise<CleanupCronReport> {
   const tasks: TaskEntry[] = [
-    { name: 'seed', run: async () => seedTotal(await pruneSeedData(env, 'cron')) },
+    { name: 'seed', run: async () => seedTotal(await pruneSeedData(env, 'cron', 1000, 2)) },
     { name: 'manifests', run: () => pruneSeedManifests(env) },
-    { name: 'flights', run: () => pruneFlightCache(env.DB) },
-    { name: 'stays', run: () => pruneStayCache(env.DB) },
-    { name: 'redirects', run: () => pruneRedirectTokens(env) },
-    { name: 'posts', run: () => pruneExpiredPosts(env.DB) },
-    { name: 'viator', run: () => pruneViatorCache(env.DB) },
+    { name: 'flights', run: () => pruneFlightCache(env.DB, 1000, 5) },
+    { name: 'stays', run: () => pruneStayCache(env.DB, 1000, 5) },
+    { name: 'redirects', run: () => pruneRedirectTokens(env, Date.now(), 1000, 5) },
+    { name: 'posts', run: () => pruneExpiredPosts(env.DB, 7, 900) },
+    { name: 'viator', run: () => pruneViatorCache(env.DB, 3, 100) },
+    { name: 'telemetry', run: async () => (await pruneTelemetryData(env.DB, 1000, 3)).deleted },
+    { name: 'content', run: async () => (await pruneContentData(env.DB, 500, 3, env.MEDIA)).deleted },
   ];
 
   const results: CleanupTaskReport[] = [];
@@ -128,16 +136,16 @@ function clampInt(value: number | undefined, fallback: number, min: number, max:
   return Math.max(min, Math.min(max, Math.floor(value)));
 }
 
+// Per-task caps keep every /admin/cleanup/drain call under Free's 50 D1 query and 10 ms CPU limits.
 export async function drainCleanupTask(
   env: Env,
   task: CleanupTaskName,
   rawBatchSize?: number,
   rawMaxBatches?: number,
 ): Promise<DrainTaskResult> {
-  const batchSize = clampInt(rawBatchSize, 2000, 100, 5000);
-  const maxBatches = clampInt(rawMaxBatches, 10, 1, 25);
-
   if (task === 'seed') {
+    const batchSize = clampInt(rawBatchSize, 1000, 100, 2000);
+    const maxBatches = clampInt(rawMaxBatches, 2, 1, 3);
     const res = await pruneSeedData(env, 'manual', batchSize, maxBatches);
     return { task, deleted: seedTotal(res), done: !res.hasMore };
   }
@@ -146,23 +154,41 @@ export async function drainCleanupTask(
     return { task, deleted, done: true };
   }
   if (task === 'flights') {
+    const batchSize = clampInt(rawBatchSize, 1000, 100, 2000);
+    const maxBatches = clampInt(rawMaxBatches, 5, 1, 5);
     const res = await pruneFlightCacheResult(env.DB, batchSize, maxBatches);
     return { task, deleted: res.deleted, done: !res.hasMore };
   }
   if (task === 'stays') {
+    const batchSize = clampInt(rawBatchSize, 1000, 100, 2000);
+    const maxBatches = clampInt(rawMaxBatches, 5, 1, 5);
     const res = await pruneStayCacheResult(env.DB, batchSize, maxBatches);
     return { task, deleted: res.deleted, done: !res.hasMore };
   }
   if (task === 'redirects') {
+    const batchSize = clampInt(rawBatchSize, 1000, 100, 2000);
+    const maxBatches = clampInt(rawMaxBatches, 5, 1, 5);
     const deleted = await pruneRedirectTokens(env, Date.now(), batchSize, maxBatches);
     return { task, deleted, done: deleted < batchSize * maxBatches };
   }
   if (task === 'posts') {
-    const limit = clampInt(rawBatchSize, 5000, 100, 10000);
+    const limit = clampInt(rawBatchSize, 900, 90, 1800);
     const deleted = await pruneExpiredPosts(env.DB, 7, limit);
     return { task, deleted, done: deleted < limit };
   }
-  const limit = clampInt(rawBatchSize, 500, 50, 2000);
+  if (task === 'telemetry') {
+    const batchSize = clampInt(rawBatchSize, 1000, 100, 2000);
+    const maxBatches = clampInt(rawMaxBatches, 3, 1, 3);
+    const res = await pruneTelemetryData(env.DB, batchSize, maxBatches);
+    return { task, deleted: res.deleted, done: !res.hasMore };
+  }
+  if (task === 'content') {
+    const batchSize = clampInt(rawBatchSize, 500, 90, 1000);
+    const maxBatches = clampInt(rawMaxBatches, 3, 1, 3);
+    const res = await pruneContentData(env.DB, batchSize, maxBatches, env.MEDIA);
+    return { task, deleted: res.deleted, done: !res.hasMore };
+  }
+  const limit = clampInt(rawBatchSize, 100, 50, 150);
   const deleted = await pruneViatorCache(env.DB, 3, limit);
   return { task, deleted, done: deleted < limit };
 }

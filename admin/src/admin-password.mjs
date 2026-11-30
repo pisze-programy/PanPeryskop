@@ -5,7 +5,8 @@
 import { webcrypto as crypto } from 'node:crypto';
 import { randomBytes } from 'node:crypto';
 
-const ITERATIONS = 100_000;
+// 10k iterations keeps PBKDF2 under the 10 ms Cloudflare Workers Free CPU limit.
+const ITERATIONS = 10_000;
 
 function hex(buffer) {
   return [...new Uint8Array(buffer)].map((b) => b.toString(16).padStart(2, '0')).join('');

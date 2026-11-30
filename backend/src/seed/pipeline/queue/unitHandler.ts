@@ -1,38 +1,117 @@
 import { CONFIG } from '../../../config/index';
-// CF consumer for the v2 work-list: drain pending WORKER units, fetch each
-// provider scope, stage normalized rows into seed_raw, complete the unit with
-// its claim token, then reconcile any day whose fetch work is now complete.
-// The unit row (D1) is the source of truth; the queue message is only a wake-up.
 import { enabledProviders } from '../../providers';
-import { SeedContext, SeedCandidate } from '../../core/types';
-import { warsawMidnightMs, warsawDateOf, eventCreatedAtMs, eventDayEndMs, addDaysWarsaw } from '../../core/dates';
+import { ProviderId, SeedContext, SeedCandidate } from '../../core/types';
+import { warsawMidnightMs, warsawDateOf, eventCreatedAtMs, eventDayEndMs } from '../../core/dates';
 import { ClaimedUnit, claimUnit, completeUnit, countOpenUnitsForDay, failUnit, unitWindowDays } from './units';
 import { writeRawRows } from './raw';
 import { VenueSession } from '../../venues/venueStore';
 import { parseCandidate } from '../../core/candidate';
 
-// Bound the work per invocation (CF CPU). If more remain, one extra wake-up is
-// enqueued so the next invocation continues; the watchdog also retries stragglers.
+// Cap work per invocation so one wake cannot exceed Worker execution budgets.
 const MAX_UNITS_PER_INVOCATION = 25;
+
+async function runUnitSafely(env: Env, unit: ClaimedUnit): Promise<void> {
+  try {
+    await runUnit(env, unit);
+  } catch (e) {
+    await failUnit(env.DB, unit.id, unit.token, (e as Error).message);
+    console.error(`unit ${unit.provider}/${unit.slice} (${unit.day}) failed: ${(e as Error).message}`);
+  }
+}
+
+async function wakePendingWorkers(env: Env): Promise<void> {
+  if (!env.SEED_FETCH_QUEUE) return;
+  const pending = await env.DB
+    .prepare(`SELECT COUNT(*) AS n FROM seed_units WHERE executor='worker' AND status='pending'`)
+    .first<{ n: number }>();
+  if ((pending?.n ?? 0) > 0) await env.SEED_FETCH_QUEUE.send({ type: 'unit' });
+}
+
+async function claimAndRunOne(env: Env): Promise<boolean> {
+  const unit = await claimUnit(env.DB, 'worker');
+  if (!unit) return false;
+  await runUnitSafely(env, unit);
+  return true;
+}
 
 export async function handleUnitWake(env: Env): Promise<void> {
   let processed = 0;
-  for (;;) {
-    const unit = await claimUnit(env.DB, 'worker');
-    if (!unit) break;
-    try {
-      await runUnit(env, unit);
-    } catch (e) {
-      await failUnit(env.DB, unit.id, unit.token, (e as Error).message);
-      console.error(`unit ${unit.provider}/${unit.slice} (${unit.day}) failed: ${(e as Error).message}`);
-    }
-    if (++processed >= MAX_UNITS_PER_INVOCATION) {
-      const pending = await env.DB
-        .prepare(`SELECT COUNT(*) AS n FROM seed_units WHERE executor='worker' AND status='pending'`)
-        .first<{ n: number }>();
-      if ((pending?.n ?? 0) > 0) await env.SEED_FETCH_QUEUE.send({ type: 'unit' });
-      break;
-    }
+  let ran = true;
+  while (ran && processed < MAX_UNITS_PER_INVOCATION) {
+    ran = await claimAndRunOne(env);
+    processed += ran ? 1 : 0;
+  }
+  if (processed >= MAX_UNITS_PER_INVOCATION) await wakePendingWorkers(env);
+}
+
+interface GroupedCandidates {
+  byDay: Map<string, SeedCandidate[]>;
+  rejected: number;
+  outOfWindow: number;
+}
+
+function appendCandidate(byDay: Map<string, SeedCandidate[]>, day: string, cand: SeedCandidate): void {
+  const existing = byDay.get(day);
+  if (existing) {
+    existing.push(cand);
+    return;
+  }
+  byDay.set(day, [cand]);
+}
+
+function classifyCandidate(
+  raw: unknown,
+  index: number,
+  providerId: ProviderId,
+  needsImage: boolean,
+  unitDay: string,
+  allowed: Set<string>,
+  acc: GroupedCandidates,
+): void {
+  const parsed = parseCandidate(raw, providerId, index, needsImage);
+  if (!parsed.ok) {
+    acc.rejected += 1;
+    return;
+  }
+  const eventDay = parsed.cand.startMs > 0 ? warsawDateOf(parsed.cand.startMs) : unitDay;
+  if (!allowed.has(eventDay)) {
+    acc.outOfWindow += 1;
+    return;
+  }
+  appendCandidate(acc.byDay, eventDay, parsed.cand);
+}
+
+function groupCandidatesByDay(
+  candidates: unknown[],
+  unit: ClaimedUnit,
+  providerId: ProviderId,
+  needsImage: boolean,
+): GroupedCandidates {
+  const allowed = new Set(unitWindowDays(unit));
+  const acc: GroupedCandidates = { byDay: new Map(), rejected: 0, outOfWindow: 0 };
+  for (let i = 0; i < candidates.length; i++) {
+    classifyCandidate(candidates[i], i, providerId, needsImage, unit.day, allowed, acc);
+  }
+  return acc;
+}
+
+async function wakeFinalizeForDay(env: Env, eventDay: string, batchId: string): Promise<void> {
+  if (!env.SEED_FETCH_QUEUE) return;
+  const open = await countOpenUnitsForDay(env.DB, eventDay);
+  if (open === 0) await env.SEED_FETCH_QUEUE.send({ type: 'finalize', day: eventDay, batchId });
+}
+
+async function wakeFinalizeDays(env: Env, unit: ClaimedUnit): Promise<void> {
+  for (const eventDay of unitWindowDays(unit)) {
+    await wakeFinalizeForDay(env, eventDay, unit.batch_id);
+  }
+}
+
+async function tryWakeFinalizeDays(env: Env, unit: ClaimedUnit): Promise<void> {
+  try {
+    await wakeFinalizeDays(env, unit);
+  } catch (e) {
+    console.error(`finalize wake failed for unit ${unit.id}: ${(e as Error).message}`);
   }
 }
 
@@ -42,35 +121,22 @@ async function runUnit(env: Env, unit: ClaimedUnit): Promise<void> {
   if (!provider.scopes.includes(unit.slice)) throw new Error(`unknown scope ${unit.slice} for ${unit.provider}`);
 
   const day = unit.day;
-  const dayStart = warsawMidnightMs(day);
   const ctx: SeedContext = {
     env,
     day,
-    dayStart,
+    dayStart: warsawMidnightMs(day),
     dayEnd: eventDayEndMs(day),
     createdAt: eventCreatedAtMs(day),
     recordBrowserMs: () => {},
   };
 
   const candidates = await provider.fetchScope(ctx, unit.slice);
-
-  // Validate + group by event day. Keep ONLY the unit's window days (window
-  // providers return extra days — those would otherwise never finalize). A
-  // candidate with no date is filed under the unit's day as PENDING.
-  const allowed = new Set(unitWindowDays(unit));
-  const byDay = new Map<string, SeedCandidate[]>();
-  let rejected = 0;
-  let outOfWindow = 0;
-  for (let i = 0; i < candidates.length; i++) {
-    const r = parseCandidate(candidates[i], provider.id, i, provider.needsImage !== false);
-    if (!r.ok) { rejected += 1; continue; }
-    const c = r.cand;
-    const d = c.startMs > 0 ? warsawDateOf(c.startMs) : unit.day;
-    if (!allowed.has(d)) { outOfWindow += 1; continue; }
-    const arr = byDay.get(d);
-    if (arr) arr.push(c);
-    else byDay.set(d, [c]);
-  }
+  const { byDay, rejected, outOfWindow } = groupCandidatesByDay(
+    candidates,
+    unit,
+    provider.id,
+    provider.needsImage !== false,
+  );
   if (rejected || outOfWindow) {
     console.log(`unit ${unit.provider}/${unit.slice}: rejected=${rejected} outOfWindow=${outOfWindow}`);
   }
@@ -89,14 +155,5 @@ async function runUnit(env: Env, unit: ClaimedUnit): Promise<void> {
   const ok = await completeUnit(env.DB, unit.id, unit.token, rowsWritten);
   if (!ok) throw new Error('completeUnit failed (lost lease?)');
 
-  try {
-    for (const eventDay of unitWindowDays(unit)) {
-      const open = await countOpenUnitsForDay(env.DB, eventDay);
-      if (open === 0) {
-        await env.SEED_FETCH_QUEUE.send({ type: 'finalize', day: eventDay, batchId: unit.batch_id });
-      }
-    }
-  } catch (e) {
-    console.error(`finalize wake failed for unit ${unit.id}: ${(e as Error).message}`);
-  }
+  await tryWakeFinalizeDays(env, unit);
 }

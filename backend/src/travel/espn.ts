@@ -5,9 +5,15 @@ import espnLeaguesJson from './data/espn-leagues.json';
 import { resolveTravelGeo } from './geo';
 import { localDateTime } from './localTime';
 import { googleAiSearchUrl, matchSearchQuery } from './searchLink';
-import { validTeamId } from './espnCrests';
 import { TravelEvent } from './store';
 import type { TravelSource } from './run';
+
+const VALID_TEAM_ID = /^[a-zA-Z0-9_-]+$/;
+
+export function validTeamId(raw: string | undefined): string | null {
+  if (!raw || !VALID_TEAM_ID.test(raw)) return null;
+  return raw;
+}
 
 interface EspnTeam {
   id?: string;
@@ -109,16 +115,6 @@ function teamCrestId(team: EspnTeam | undefined): string | null {
   return validTeamId(team.id);
 }
 
-function recordTeamCrest(team: EspnTeam | undefined, crests: Map<string, string>): void {
-  const id = teamCrestId(team);
-  if (id && team?.logo) crests.set(id, team.logo);
-}
-
-function collectEventCrests(raw: EspnEvent, crests: Map<string, string> | undefined): void {
-  if (!crests) return;
-  for (const competitor of raw.competitions?.[0]?.competitors ?? []) recordTeamCrest(competitor.team, crests);
-}
-
 /** Parse one fixture into a geo-less TravelEvent; null when not a European
  *  airport-city event or when the start time is missing. */
 export function parseEspnEvent(e: EspnEvent): Omit<TravelEvent, 'lat' | 'lng'> | null {
@@ -161,14 +157,12 @@ export function parseEspnEvent(e: EspnEvent): Omit<TravelEvent, 'lat' | 'lng'> |
   };
 }
 
-/** Fetch one day, keep European airport-city events, resolve geo. */
-export async function fetchEspnDay(day: string, opts: EspnFetchOptions & { store?: GeoStore; crests?: Map<string, string> }): Promise<TravelEvent[]> {
+export async function fetchEspnDay(day: string, opts: EspnFetchOptions & { store?: GeoStore }): Promise<TravelEvent[]> {
   const events = await fetchScoreboard(day, opts);
   const out: TravelEvent[] = [];
   for (const raw of events) {
     const parsed = parseEspnEvent(raw);
     if (!parsed) continue;
-    collectEventCrests(raw, opts.crests);
     const geo = await resolveTravelGeo({
       name: raw.competitions?.[0]?.venue?.fullName ?? parsed.city,
       city: parsed.city,
@@ -180,8 +174,8 @@ export async function fetchEspnDay(day: string, opts: EspnFetchOptions & { store
   }
   return out;
 }
-/** ESPN travel source — soccer matches (tag `pilka-nozna`). */
+
 export const ESPN_SOURCE: TravelSource = {
   id: CONFIG.travel.provider,
-  fetchDay: (day, opts) => fetchEspnDay(day, { store: opts.store, crests: opts.crests }),
+  fetchDay: (day, opts) => fetchEspnDay(day, { store: opts.store }),
 };

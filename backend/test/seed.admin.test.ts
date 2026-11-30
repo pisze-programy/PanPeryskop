@@ -14,7 +14,7 @@ import { registerUsage } from '../src/admin/dashboard/pages/usage';
 import { registerUsers } from '../src/admin/dashboard/pages/users';
 import { registerTags } from '../src/admin/dashboard/pages/tags';
 import { ProviderId } from '../src/seed/core/types';
-import { adminRoutes, RAW_HTTP_BATCH_CAP, SEED_INGEST_LIMIT_CAP, TRAVEL_INGEST_CAP, TRAVEL_CRESTS_CAP } from '../src/api/admin';
+import { adminRoutes, RAW_HTTP_BATCH_CAP, SEED_INGEST_LIMIT_CAP, TRAVEL_INGEST_CAP } from '../src/api/admin';
 import { facebookSeedRoutes, FACEBOOK_MAX_UPLOAD_BYTES, FACEBOOK_PREVIEW_BATCH_CAP } from '../src/api/facebookSeed';
 import { ingestRestaurants, RESTAURANTS } from '../src/seed/manual/restaurants';
 import { CONFIG } from '../src/config/index';
@@ -218,7 +218,7 @@ function makeRecordingAdminDb(opts: {
   return { db, queries, batches };
 }
 
-test('admin Free-tier caps: travel ingest (500), crests (10), finalize (410), units complete without queue', async () => {
+test('admin Free-tier caps: travel ingest (500), retired crests (410), finalize (410), units complete without queue', async () => {
   const rec = makeRecordingAdminDb({
     firstResult: () => null,
   });
@@ -238,13 +238,19 @@ test('admin Free-tier caps: travel ingest (500), crests (10), finalize (410), un
   );
   assert.equal(ingestRes.status, 400);
 
-  assert.equal(TRAVEL_CRESTS_CAP, 10);
   const crestsRes = await adminRoutes.request(
     'http://test/travel/crests',
-    { method: 'POST', headers: { Authorization: 'Bearer adm', 'Content-Type': 'application/json' }, body: JSON.stringify({ items: Array.from({ length: 11 }, () => ({})) }) },
+    { method: 'POST', headers: { Authorization: 'Bearer adm', 'Content-Type': 'application/json' }, body: JSON.stringify({ items: [] }) },
     env,
   );
-  assert.equal(crestsRes.status, 400);
+  assert.equal(crestsRes.status, 410);
+
+  const crestsMissingRes = await adminRoutes.request(
+    'http://test/travel/crests/missing',
+    { method: 'POST', headers: { Authorization: 'Bearer adm', 'Content-Type': 'application/json' }, body: JSON.stringify({ ids: ['359'] }) },
+    env,
+  );
+  assert.equal(crestsMissingRes.status, 410);
 
   const finalizeRes = await adminRoutes.request(
     'http://test/seed/finalize',

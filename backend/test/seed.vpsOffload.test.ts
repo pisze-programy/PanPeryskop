@@ -42,8 +42,7 @@ import {
   pushViatorDestinations,
   VIATOR_UPLOAD_CHUNK,
 } from '../src/seed/executors/vps/viatorJob';
-import { CONFIG } from '../src/config/index';
-import { TRAVEL_CRESTS_CAP, TRAVEL_INGEST_CAP } from '../src/api/admin';
+import { TRAVEL_INGEST_CAP } from '../src/api/admin';
 import { postTravelManifestChunked, TRAVEL_INGEST_CHUNK } from '../src/seed/executors/vps/travelCli';
 import { buildCleanupPlan } from '../src/seed/executors/vps/cleanupJob';
 import { todayWarsaw, warsawMidnightMs } from '../src/seed/core/dates';
@@ -783,9 +782,7 @@ test('applyVpsEnvToProcess skips proxy variables for non-proxy seed modes', () =
   }
 });
 
-test('travelCli and travel config align with Free-tier admin ingest and crest caps', async () => {
-  assert.ok(CONFIG.travel.espn.crests.uploadBatchSize <= TRAVEL_CRESTS_CAP);
-  assert.equal(CONFIG.travel.espn.crests.uploadBatchSize, 10);
+test('travelCli aligns with Free-tier admin ingest cap', async () => {
   assert.equal(TRAVEL_INGEST_CHUNK, TRAVEL_INGEST_CAP);
 
   const sentSizes: number[] = [];

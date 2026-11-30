@@ -129,7 +129,7 @@ function edgeCache(): Cache | null {
 }
 
 function isStaticMediaKey(key: string): boolean {
-  return key.startsWith('partners/') || key.startsWith('crests/');
+  return key.startsWith('partners/');
 }
 
 interface WaitUntilContext {
@@ -146,13 +146,12 @@ function storeInEdgeCache(c: WaitUntilContext, req: Request | null, res: Respons
   }
 }
 
-function cachedCrestNotFound(c: WaitUntilContext, cacheReq: Request): Response {
-  const res = new Response('404 Not Found', {
+function retiredCrestNotFound(): Response {
+  // Crests are bundled in iOS; cached 404 lets older apps fall back to shields without R2 calls.
+  return new Response('404 Not Found', {
     status: 404,
-    headers: { 'Cache-Control': 'public, max-age=3600', 'Access-Control-Allow-Origin': '*' },
+    headers: { 'Cache-Control': 'public, max-age=86400', 'Access-Control-Allow-Origin': '*' },
   });
-  storeInEdgeCache(c, cacheReq, res.clone());
-  return res;
 }
 
 function rangeNotSatisfiable(size: number, headers: Headers): Response {
@@ -183,6 +182,7 @@ async function serveMediaRange(
 
 app.all('/media/*', async (c) => {
   const key = c.req.path.replace(/^\/media\//, '');
+  if (key.startsWith('crests/')) return retiredCrestNotFound();
   const staticAsset = isStaticMediaKey(key);
   const cacheReq = staticAsset && c.req.method === 'GET' && !c.req.header('Range')
     ? new Request(c.req.url, { method: 'GET' })
@@ -191,7 +191,7 @@ app.all('/media/*', async (c) => {
   if (edgeHit) return edgeHit;
 
   const object = await c.env.MEDIA.get(key);
-  if (!object) return cacheReq && key.startsWith('crests/') ? cachedCrestNotFound(c, cacheReq) : c.notFound();
+  if (!object) return c.notFound();
 
   const headers = new Headers();
   object.writeHttpMetadata(headers);

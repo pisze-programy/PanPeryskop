@@ -66,32 +66,27 @@ struct TeamCrest: View {
         return trimmed
     }
 
-    private var crestURL: URL? {
-        guard let id = normalizedTeamId else { return nil }
-        return URL(string: "\(APIClient.baseURL)/media/crests/espn/\(id).png")
-    }
-
     private var displayedImage: Image? {
         if let id = normalizedTeamId, loadedTeamId == id, let loadedImage {
             return Image(uiImage: loadedImage)
         }
-        guard let url = crestURL, let cached = RemoteImageStore.shared.cached(url) else {
+        guard let id = normalizedTeamId, let cached = TeamCrestStore.cached(id) else {
             return nil
         }
         return Image(uiImage: cached)
     }
 
     private func loadCrest() async {
-        guard let targetId = normalizedTeamId, let url = crestURL else {
+        guard let targetId = normalizedTeamId else {
             apply(nil, for: nil)
             return
         }
-        if let hit = RemoteImageStore.shared.cached(url) {
+        if let hit = TeamCrestStore.cached(targetId) {
             apply(hit, for: targetId)
             return
         }
         apply(nil, for: nil)
-        let image = await RemoteImageStore.shared.load(url)
+        let image = await TeamCrestStore.load(targetId)
         guard !Task.isCancelled else { return }
         apply(image, for: targetId)
     }

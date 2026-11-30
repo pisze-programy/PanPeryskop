@@ -3,19 +3,15 @@ import { GeoStore } from '../seed/core/geo';
 import { todayWarsaw, addDaysWarsaw } from '../seed/core/dates';
 import { TravelManifest, TravelEvent } from './store';
 
-/** A travel data source (ESPN soccer, worldsmarathons runs, …). One `fetchDay`
- *  call returns that day's events already mapped to `TravelEvent`. */
 export interface TravelSource {
   id: string;
-  fetchDay(day: string, opts: { store?: GeoStore; crests?: Map<string, string> }): Promise<TravelEvent[]>;
+  fetchDay(day: string, opts: { store?: GeoStore }): Promise<TravelEvent[]>;
 }
 
 export interface TravelRunOptions {
   runType: TravelRunType;
   store?: GeoStore;
-  /** Days already covered (e.g. from a checkpoint) — skipped to close gaps. */
   coveredDays?: Set<string>;
-  crests?: Map<string, string>;
 }
 
 /**
@@ -37,17 +33,15 @@ function travelDays(runType: TravelRunType, coveredDays?: Set<string>): string[]
   return out;
 }
 
-/** Fetch a source's travel window day-by-day, skipping already-covered days.
- *  Returns a manifest ready for POST /admin/travel/ingest. */
 export async function runTravelProvider(source: TravelSource, opts: TravelRunOptions): Promise<TravelManifest> {
-  const { runType, store, coveredDays, crests } = opts;
+  const { runType, store, coveredDays } = opts;
   const days = travelDays(runType, coveredDays);
   const refresh = runType === 'replenish' ? refreshWindow() : null;
   const events: TravelEvent[] = [];
   const seen = new Set<string>();
   for (const day of days) {
     if (coveredDays?.has(day) && !refresh?.has(day)) continue;
-    for (const e of await source.fetchDay(day, { store, crests })) {
+    for (const e of await source.fetchDay(day, { store })) {
       if (seen.has(e.externalId)) continue;
       seen.add(e.externalId);
       events.push(e);

@@ -1,7 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseEspnEvent } from '../src/travel/espn';
-import { crestKeyForTeamId, crestThumbnailUrl, validTeamId } from '../src/travel/espnCrests';
+import { CONFIG } from '../src/config/index';
+import worker from '../src/index';
+import { parseEspnEvent, validTeamId } from '../src/travel/espn';
+import { crestCombinerUrl, isEuropeanLeagueSlug, isValidWebp } from '../src/travel/gen-crests';
 import { resolveZone, localParts } from '../src/travel/localTime';
 
 const row = (over: Record<string, unknown> = {}) => ({
@@ -69,13 +71,43 @@ test('parseEspnEvent: stores homeId and awayId only when id and logo exist', () 
   assert.equal(meta.awayId, null);
 });
 
-test('espnCrests: teamId validation and 138x138 thumbnail URL', () => {
+test('gen-crests: teamId validation, 128x128 combiner URL, WebP check, and European slugs', () => {
   assert.equal(validTeamId('359'), '359');
   assert.equal(validTeamId('../bad'), null);
-  assert.equal(crestKeyForTeamId('359'), 'crests/espn/359.png');
-  assert.equal(crestKeyForTeamId('../bad'), null);
+  assert.equal(validTeamId(''), null);
   assert.equal(
-    crestThumbnailUrl('https://a.espncdn.com/i/teamlogos/soccer/500/359.png'),
-    'https://a.espncdn.com/combiner/i?img=%2Fi%2Fteamlogos%2Fsoccer%2F500%2F359.png&w=138&h=138',
+    crestCombinerUrl('https://a.espncdn.com/i/teamlogos/soccer/500/359.png'),
+    'https://a.espncdn.com/combiner/i?img=%2Fi%2Fteamlogos%2Fsoccer%2F500%2F359.png&w=128&h=128',
   );
+  assert.equal(isValidWebp(Buffer.from('RIFF\x10\x00\x00\x00WEBPVP8 ')), true);
+  assert.equal(isValidWebp(Buffer.from('GIF89a\x00\x00\x00\x00\x00\x00')), false);
+  assert.equal(isEuropeanLeagueSlug('eng.1'), true);
+  assert.equal(isEuropeanLeagueSlug('fifa.world'), true);
+  assert.equal(isEuropeanLeagueSlug('pol.1'), false);
+  assert.equal(isEuropeanLeagueSlug('usa.1'), false);
+  assert.equal(CONFIG.travel.espn.crests.europeanLeagueSlugs.includes('pol.1' as never), false);
+});
+
+test('Worker GET /media/crests/* returns cached 404 without calling R2 MEDIA.get', async () => {
+  let mediaGetCalls = 0;
+  const env = {
+    MEDIA: {
+      async get() {
+        mediaGetCalls += 1;
+        throw new Error('R2 MEDIA.get must not be called for retired crests');
+      },
+    },
+  } as unknown as Env;
+  const ctx = {
+    waitUntil: () => {},
+    passThroughOnException: () => {},
+  } as unknown as ExecutionContext;
+  const res = await worker.fetch!(
+    new Request('https://api.panperyskop.app/media/crests/espn/359.png'),
+    env,
+    ctx,
+  );
+  assert.equal(res.status, 404);
+  assert.equal(res.headers.get('Cache-Control'), 'public, max-age=86400');
+  assert.equal(mediaGetCalls, 0);
 });

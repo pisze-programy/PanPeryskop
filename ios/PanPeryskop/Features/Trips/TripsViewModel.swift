@@ -877,8 +877,14 @@ final class TripsViewModel: ObservableObject, MapContentProvider {
         return loaded.filter { seen.insert($0.id).inserted }
     }
 
+    nonisolated static func shouldLogLoadError(_ error: Error) -> Bool {
+        if error is CancellationError { return false }
+        guard let urlError = error as? URLError else { return true }
+        return urlError.code != .cancelled
+    }
+
     private func logCityLoadError(_ error: Error) {
-        guard !(error is CancellationError) else { return }
+        guard Self.shouldLogLoadError(error) else { return }
         print("Failed to load cities:", error)
     }
 

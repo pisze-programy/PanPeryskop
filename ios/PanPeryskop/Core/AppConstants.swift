@@ -32,6 +32,7 @@ enum AppConstants {
     /// Content categories — mirror backend `POST_CATEGORIES`.
     static let categoryEvents = "events"
     static let categoryFood = "food"
+    static let categoryLive = "live"
 
     /// Flight availability cache TTL (seconds) — mirrors backend 30-min cache.
     static let flightCacheTTL: TimeInterval = 30 * 60

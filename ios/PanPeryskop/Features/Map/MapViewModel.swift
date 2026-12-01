@@ -11,6 +11,7 @@ class MapViewModel: ObservableObject, MapContentProvider, StoryActions {
     @Published var selectedDayOffset: Int = 0
     @Published var tagCounts: [String: Int] = [:]
     @Published private(set) var availableDayCounts: [String: Int] = [:]
+    @Published private(set) var loadedCalendarScope: String?
 
     private var tagFilterParam: String? {
         tagSelection.param(all: Set(tags.map(\.id)))
@@ -36,12 +37,14 @@ class MapViewModel: ObservableObject, MapContentProvider, StoryActions {
     private var pollingTask: Task<Void, Never>?
     private var tagCountsTask: Task<Void, Never>?
     private var calendarTask: Task<Void, Never>?
+    private var calendarGeneration = 0
     private var inFlightSquares: [String: InFlightSquare] = [:]
     private var feedGeneration = 0
     private var fetchSequence = 0
     private var isRegionFetchPending = false
     private var isCityTransitionPending = false
     private var cityTransitionTask: Task<Void, Never>?
+    private let nowProvider: @Sendable () -> Date
     private nonisolated static let squareSize = 0.45
     // Visible squares are never evicted, so zoom-out needs a high cache cap.
     private static let maxSquares = 64
@@ -69,7 +72,8 @@ class MapViewModel: ObservableObject, MapContentProvider, StoryActions {
         static var viewportKeys: [String] { [vpLat, vpLng, vpSpanLat, vpSpanLng, vpCityId] }
     }
 
-    init() {
+    init(nowProvider: @escaping @Sendable () -> Date = { Date() }) {
+        self.nowProvider = nowProvider
         let savedCityId = UserDefaults.standard.string(forKey: MapPrefs.cityId)
         selectedCity = CatalogueStore.shared.city(id: savedCityId ?? "") ?? CatalogueStore.shared.defaultCity
         selectedDayOffset = min(StoredDay.loadOffset(key: MapPrefs.selectedDay) ?? 0, Self.maxDayOffset)
@@ -98,12 +102,14 @@ class MapViewModel: ObservableObject, MapContentProvider, StoryActions {
 
     private func applyTags(_ response: TagsResponse) {
         let previousParam = tagFilterParam
+        let previousCalendarParam = calendarTagsParam
         tags = response.tags
         tagSelection.sync(all: Set(tags.map(\.id)))
         cacheTags(response)
-        guard previousParam != tagFilterParam else { return }
-        loadAvailableDays()
-        guard viewport != nil else { return }
+        if previousCalendarParam != calendarTagsParam {
+            loadAvailableDays()
+        }
+        guard previousParam != tagFilterParam, viewport != nil else { return }
         clearFeed()
         refreshCurrentRegion()
     }
@@ -147,34 +153,69 @@ class MapViewModel: ObservableObject, MapContentProvider, StoryActions {
         }
     }
 
-    private var calendarTagsParam: String? {
-        guard let raw = tagFilterParam else { return nil }
-        let eventTags = raw
-            .split(separator: ",")
-            .map(String.init)
-            .filter { !$0.isEmpty && $0 != LocalEventsListViewModel.restaurantTagId }
-            .sorted()
-        return eventTags.isEmpty ? nil : eventTags.joined(separator: ",")
+    private var nonRestaurantTags: [TagPill] {
+        tags.filter { $0.id != LocalEventsListViewModel.restaurantTagId }
+    }
+
+    var calendarTagsParam: String? {
+        let filterIds = LocalEventsListViewModel.effectiveFilterTagIds(
+            tagFilterParam,
+            visibleTags: nonRestaurantTags
+        )
+        return LocalEventsListViewModel.serverTagsParam(from: filterIds)
+    }
+
+    nonisolated static func calendarScope(cityId: String, tagsParam: String?) -> String {
+        "\(cityId)|\(tagsParam ?? "")"
+    }
+
+    var currentCalendarScope: String {
+        Self.calendarScope(cityId: selectedCity.id, tagsParam: calendarTagsParam)
+    }
+
+    var currentAvailableDayCounts: [String: Int]? {
+        guard loadedCalendarScope == currentCalendarScope, !availableDayCounts.isEmpty else { return nil }
+        return availableDayCounts
     }
 
     @MainActor
     func loadAvailableDays() {
         calendarTask?.cancel()
+        calendarGeneration += 1
+        let generation = calendarGeneration
         let cityId = selectedCity.id
         let tagsParam = calendarTagsParam
+        let scope = Self.calendarScope(cityId: cityId, tagsParam: tagsParam)
         let fromDay = dayString(offset: Self.minDayOffset)
         let toDay = dayString(offset: Self.maxDayOffset)
+        resetCalendarIfScopeChanged(scope)
         calendarTask = Task { [weak self] in
-            guard let counts = try? await APIClient.getAvailableStoryDays(
+            let counts = try? await APIClient.getAvailableStoryDays(
                 city: cityId,
                 fromDay: fromDay,
                 toDay: toDay,
                 tags: tagsParam
-            ) else { return }
-            guard !Task.isCancelled, let self else { return }
+            )
+            guard !Task.isCancelled, let self, self.calendarGeneration == generation else { return }
             guard self.selectedCity.id == cityId, self.calendarTagsParam == tagsParam else { return }
-            self.availableDayCounts = counts
+            self.applyAvailableDayCounts(counts, scope: scope)
         }
+    }
+
+    private func resetCalendarIfScopeChanged(_ scope: String) {
+        guard loadedCalendarScope != scope else { return }
+        availableDayCounts = [:]
+        loadedCalendarScope = nil
+    }
+
+    private func applyAvailableDayCounts(_ counts: [String: Int]?, scope: String) {
+        guard let counts else {
+            availableDayCounts = [:]
+            loadedCalendarScope = nil
+            return
+        }
+        availableDayCounts = counts
+        loadedCalendarScope = scope
     }
 
     var sortedTags: [TagPill] {
@@ -227,11 +268,22 @@ class MapViewModel: ObservableObject, MapContentProvider, StoryActions {
     }
 
     var allPosts: [Post] {
-        // Future day queries use future created_at, so skip client TTL checks.
-        let dayBrowse = selectedDayOffset > 0
+        allPosts(at: nowProvider())
+    }
+
+    func allPosts(at now: Date) -> [Post] {
+        let todayIso = dayString(offset: 0, now: now)
         return mergedPostsById().values
-            .filter { ($0.isRestaurant || dayBrowse || $0.isStillValid) && Self.isMapCategory($0.category) }
+            .filter { isPostVisibleOnCurrentDay($0, now: now, todayIso: todayIso) }
             .sorted { $0.id < $1.id }
+    }
+
+    func isPostVisibleOnCurrentDay(_ post: Post, now: Date? = nil, todayIso: String? = nil) -> Bool {
+        guard Self.isMapCategory(post.category) else { return false }
+        if post.isRestaurant || selectedDayOffset > 0 { return true }
+        let current = now ?? nowProvider()
+        if extraPosts[post.id] != nil { return !post.isExpired(at: current) }
+        return post.isValidForTodayMap(now: current, todayIso: todayIso ?? dayString(offset: 0, now: current))
     }
 
     private func mergedPostsById() -> [String: Post] {
@@ -243,9 +295,11 @@ class MapViewModel: ObservableObject, MapContentProvider, StoryActions {
         return byId
     }
 
-    private static func isMapCategory(_ category: String?) -> Bool {
+    static func isMapCategory(_ category: String?) -> Bool {
         let value = category ?? AppConstants.categoryEvents
-        return value == AppConstants.categoryEvents || value == AppConstants.categoryFood
+        return value == AppConstants.categoryEvents
+            || value == AppConstants.categoryFood
+            || value == AppConstants.categoryLive
     }
 
     var maxZoomOutDistance: CLLocationDistance { 100_000 }
@@ -256,8 +310,9 @@ class MapViewModel: ObservableObject, MapContentProvider, StoryActions {
         allPosts.map { .pin(MapPin(post: $0)) }
     }
 
-    func dayString(offset: Int) -> String {
-        let date = AppConstants.warsawCalendar.date(byAdding: .day, value: offset, to: Date()) ?? Date()
+    func dayString(offset: Int, now: Date? = nil) -> String {
+        let reference = now ?? nowProvider()
+        let date = AppConstants.warsawCalendar.date(byAdding: .day, value: offset, to: reference) ?? reference
         return AppConstants.isoDayFormatter.string(from: date)
     }
 
@@ -585,7 +640,7 @@ class MapViewModel: ObservableObject, MapContentProvider, StoryActions {
     }
 
     private func applyWatched(postId: String) {
-        guard let post = posts.first(where: { $0.id == postId }) else { return }
+        guard let post = mergedPostsById()[postId] else { return }
         replacePost(post.with(watched: true))
     }
 
@@ -601,7 +656,7 @@ class MapViewModel: ObservableObject, MapContentProvider, StoryActions {
     }
 
     private func applyLike(postId: String, liked: Bool) {
-        guard let post = posts.first(where: { $0.id == postId }) else { return }
+        guard let post = mergedPostsById()[postId] else { return }
         let count = liked ? post.likes_count + 1 : max(0, post.likes_count - 1)
         replacePost(post.with(liked: liked, likesCount: count))
     }
@@ -618,7 +673,7 @@ class MapViewModel: ObservableObject, MapContentProvider, StoryActions {
     }
 
     private func applyDislike(postId: String, disliked: Bool) {
-        guard let post = posts.first(where: { $0.id == postId }) else { return }
+        guard let post = mergedPostsById()[postId] else { return }
         let count = disliked ? post.dislikes_count + 1 : max(0, post.dislikes_count - 1)
         replacePost(post.with(disliked: disliked, dislikesCount: count))
     }

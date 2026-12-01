@@ -124,10 +124,29 @@ struct EventsListScreen: View {
     }
 
     private var localAvailableDayCounts: [String: Int]? {
-        if !localListViewModel.availableDayCounts.isEmpty {
-            return localListViewModel.availableDayCounts
+        Self.resolvedLocalAvailableDayCounts(
+            currentScope: mapViewModel.currentCalendarScope,
+            localCounts: localListViewModel.availableDayCounts,
+            localHasLoadedScope: localListViewModel.hasLoadedCalendarScope,
+            localLoadedScope: localListViewModel.loadedCalendarScope,
+            mapCounts: mapViewModel.availableDayCounts,
+            mapLoadedScope: mapViewModel.loadedCalendarScope
+        )
+    }
+
+    static func resolvedLocalAvailableDayCounts(
+        currentScope: String,
+        localCounts: [String: Int],
+        localHasLoadedScope: Bool,
+        localLoadedScope: String?,
+        mapCounts: [String: Int],
+        mapLoadedScope: String?
+    ) -> [String: Int]? {
+        if localHasLoadedScope && localLoadedScope == currentScope {
+            return localCounts.isEmpty ? nil : localCounts
         }
-        return mapViewModel.availableDayCounts.isEmpty ? nil : mapViewModel.availableDayCounts
+        guard mapLoadedScope == currentScope, !mapCounts.isEmpty else { return nil }
+        return mapCounts
     }
 
     private func syncSublistState() {

@@ -1,6 +1,7 @@
 import XCTest
 @testable import PanPeryskop
 
+@MainActor
 final class CityPhotoRatioTests: XCTestCase {
     func testNearbyCardPhotoIsTwoToOne() {
         let ratio = CityNearbySection.cardWidth / CityNearbySection.photoHeight

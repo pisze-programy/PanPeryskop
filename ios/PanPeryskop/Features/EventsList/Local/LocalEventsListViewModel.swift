@@ -5,6 +5,8 @@ final class LocalEventsListViewModel: ObservableObject {
     @Published private(set) var sections: [LocalDaySection] = []
     @Published private(set) var tagCounts: [String: Int] = [:]
     @Published private(set) var availableDayCounts: [String: Int] = [:]
+    @Published private(set) var hasLoadedCalendarScope = false
+    @Published private(set) var loadedCalendarScope: String?
     @Published private(set) var isInitialLoading = false
     @Published private(set) var isLoadingMore = false
     @Published private(set) var hasMore = false
@@ -61,7 +63,6 @@ final class LocalEventsListViewModel: ObservableObject {
     private var loadedCalendarCityId: String?
     private var loadedCalendarTagsParam: String?
     private var loadedCalendarDay = ""
-    private var hasLoadedCalendarScope = false
     private var hasLoadedScope = false
     private var generation = 0
     private var calendarGeneration = 0
@@ -316,6 +317,7 @@ final class LocalEventsListViewModel: ObservableObject {
         loadedCalendarTagsParam = tagsParam
         loadedCalendarDay = calendarFromDay
         hasLoadedCalendarScope = false
+        loadedCalendarScope = nil
         availableDayCounts = [:]
     }
 
@@ -410,6 +412,7 @@ final class LocalEventsListViewModel: ObservableObject {
     ) {
         calendarGeneration += 1
         let calToken = calendarGeneration
+        let scope = MapViewModel.calendarScope(cityId: cityId, tagsParam: tagsParam)
         calendarTask?.cancel()
         calendarTask = Task { [weak self] in
             let days = await Self.fetchAvailableDays(
@@ -422,6 +425,7 @@ final class LocalEventsListViewModel: ObservableObject {
             self.calendarTask = nil
             guard let days else { return }
             self.availableDayCounts = days
+            self.loadedCalendarScope = scope
             self.hasLoadedCalendarScope = true
         }
     }
@@ -509,7 +513,7 @@ final class LocalEventsListViewModel: ObservableObject {
         tagCounts = counts
     }
 
-    private static func serverTagsParam(from filterTagIds: Set<String>?) -> String? {
+    nonisolated static func serverTagsParam(from filterTagIds: Set<String>?) -> String? {
         guard let filterTagIds, !filterTagIds.isEmpty else { return nil }
         return filterTagIds.sorted().joined(separator: ",")
     }

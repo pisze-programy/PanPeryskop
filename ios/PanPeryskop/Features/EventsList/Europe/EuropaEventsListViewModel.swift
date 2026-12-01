@@ -277,6 +277,7 @@ final class EuropaEventsListViewModel: ObservableObject {
         preserveScreen: Bool
     ) {
         let originChanged = loadedOriginKey != originKey
+        let dayChanged = currentStartOffset != startOffset || currentFromMs != fromMs
         loadedOriginKey = originKey
         loadedTagsParam = tagsParam
         currentStartOffset = startOffset
@@ -292,7 +293,7 @@ final class EuropaEventsListViewModel: ObservableObject {
             seenEventIds.removeAll()
             sections = []
         }
-        if originChanged {
+        if originChanged || dayChanged {
             tagCounts = Self.zeroTagCounts()
         }
         isInitialLoading = sections.isEmpty

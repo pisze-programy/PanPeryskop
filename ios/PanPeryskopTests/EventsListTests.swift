@@ -1060,6 +1060,71 @@ final class EventsListTests: XCTestCase {
         HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
     }
 
+    private nonisolated static func routeMapNightStub(
+        request: URLRequest,
+        storiesPayload: Data
+    ) -> (HTTPURLResponse, Data) {
+        let path = request.url?.path ?? ""
+        if path == "/stories/tags" { return (okResponse(for: request), Data(#"{"tags":[]}"#.utf8)) }
+        if path == "/stories/tag-counts" { return (okResponse(for: request), Data(#"{"total":0,"counts":[]}"#.utf8)) }
+        if path == "/stories/calendar" { return (okResponse(for: request), Data(#"{"days":[]}"#.utf8)) }
+        if path == "/stories" { return (okResponse(for: request), storiesPayload) }
+        return (okResponse(for: request), Data("{}".utf8))
+    }
+
+    private nonisolated static func routeDeepLinkStub(
+        request: URLRequest,
+        recorder: RequestRecorder,
+        cat2027Payload: Data,
+        livePayload: Data
+    ) -> (HTTPURLResponse, Data) {
+        let path = request.url?.path ?? ""
+        recorder.record(path: path, fromDay: nil, toDay: nil, cursor: nil, tags: nil)
+        if path == "/posts/cat-2027-06-15-waw" { return (okResponse(for: request), cat2027Payload) }
+        if path == "/posts/live-story-1" { return (okResponse(for: request), livePayload) }
+        if path.hasSuffix("/like") { return (okResponse(for: request), Data(#"{"liked":true}"#.utf8)) }
+        if path.hasSuffix("/dislike") { return (okResponse(for: request), Data(#"{"disliked":true}"#.utf8)) }
+        if path.hasSuffix("/watched") { return (okResponse(for: request), Data(#"{"ok":true}"#.utf8)) }
+        if path == "/stories/tags" { return (okResponse(for: request), Data(#"{"tags":[]}"#.utf8)) }
+        if path == "/stories/tag-counts" { return (okResponse(for: request), Data(#"{"total":0,"counts":[]}"#.utf8)) }
+        if path == "/stories/calendar" { return (okResponse(for: request), Data(#"{"days":[]}"#.utf8)) }
+        return (okResponse(for: request), Data(#"{"stories":[]}"#.utf8))
+    }
+
+    private nonisolated static func routeCalendarSwitchStub(
+        request: URLRequest,
+        wawCalendarPayload: Data
+    ) -> (HTTPURLResponse, Data) {
+        let path = request.url?.path ?? ""
+        if path == "/stories/calendar" && queryParam("city", in: request) == "warszawa" {
+            return (okResponse(for: request), wawCalendarPayload)
+        }
+        if path == "/stories/calendar" {
+            return (errorResponse(for: request), Data(#"{"error":"failed"}"#.utf8))
+        }
+        if path == "/stories/tags" { return (okResponse(for: request), Data(#"{"tags":[]}"#.utf8)) }
+        if path == "/stories/tag-counts" { return (okResponse(for: request), Data(#"{"total":0,"counts":[]}"#.utf8)) }
+        return (okResponse(for: request), Data(#"{"stories":[]}"#.utf8))
+    }
+
+    private nonisolated static func routeEuropaDayJumpStub(
+        request: URLRequest,
+        day364FromMs: Int64,
+        day0BothPayload: Data,
+        day0RunsPayload: Data,
+        day364EmptyPayload: Data
+    ) -> (HTTPURLResponse, Data) {
+        let path = request.url?.path ?? ""
+        if path == "/travel/cities" { return (okResponse(for: request), Data(#"{"cities":[]}"#.utf8)) }
+        guard path == "/travel/events" else { return (okResponse(for: request), Data("{}".utf8)) }
+        let fromMs = Int64(queryParam("from", in: request) ?? "") ?? 0
+        if fromMs >= day364FromMs { return (okResponse(for: request), day364EmptyPayload) }
+        if queryParam("tags", in: request) == TripsViewModel.TravelTag.runs.rawValue {
+            return (okResponse(for: request), day0RunsPayload)
+        }
+        return (okResponse(for: request), day0BothPayload)
+    }
+
     private nonisolated static func routeBurstStub(
         request: URLRequest,
         recorder: RequestRecorder,
@@ -1341,6 +1406,7 @@ final class EventsListTests: XCTestCase {
         id: String,
         description: String,
         createdAtMs: Int64? = nil,
+        category: String = "events",
         tags: [String]? = nil,
         isSponsored: Bool? = nil,
         isSoldOut: Bool? = nil,
@@ -1363,7 +1429,7 @@ final class EventsListTests: XCTestCase {
             "disliked": false,
             "watched": false,
             "author_name": "seed",
-            "category": "events",
+            "category": category,
             "tags": tags,
             "is_sponsored": isSponsored,
             "is_sold_out": isSoldOut,
@@ -1409,7 +1475,8 @@ final class EventsListTests: XCTestCase {
     private func makeSyntheticTravelEvents(
         prefix: String,
         count: Int,
-        startDayOffset: Int
+        startDayOffset: Int,
+        tag: String = TripsViewModel.TravelTag.runs.rawValue
     ) -> [TravelEvent] {
         (0..<count).map { idx in
             let offset = startDayOffset + idx
@@ -1423,7 +1490,7 @@ final class EventsListTests: XCTestCase {
                 city: "Barcelona",
                 country: "Spain",
                 start_ms: dayRangeStartMs(offset: offset) + 32_400_000,
-                tag: TripsViewModel.TravelTag.runs.rawValue,
+                tag: tag,
                 link: "https://example.com/\(prefix)-\(idx)",
                 meta: #"{"time":"09:00","date":"\#(iso)","countryCode":"ES"}"#,
                 reachableAirports: ["BCN"],
@@ -1498,6 +1565,170 @@ final class EventsListTests: XCTestCase {
         XCTAssertTrue(EuropaEventsListView.showsEmptyBadge(for: "biegi", selectedTagIds: ["biegi"]))
         XCTAssertFalse(EuropaEventsListView.showsEmptyBadge(for: "pilka-nozna", selectedTagIds: ["biegi"]))
         XCTAssertTrue(EuropaEventsListView.showsEmptyBadge(for: "pilka-nozna", selectedTagIds: ["biegi", "pilka-nozna"]))
+    }
+
+    func testMapViewModelKeepsTodayEventsAt0430Warsaw() async throws {
+        clearPrefs(Self.mapPrefsKeys)
+        let nowAt0430 = warsawDate(year: 2026, month: 12, day: 1, hour: 4, minute: 30)
+        let todaySixAMMs = Int64(warsawDate(year: 2026, month: 12, day: 1, hour: 6, minute: 0).timeIntervalSince1970 * 1000)
+        let tomorrowSixAMMs = Int64(warsawDate(year: 2026, month: 12, day: 2, hour: 6, minute: 0).timeIntervalSince1970 * 1000)
+        let expiredMs = Int64(warsawDate(year: 2026, month: 11, day: 29, hour: 6, minute: 0).timeIntervalSince1970 * 1000)
+        let todayEvents = (0..<16).map { index in
+            makePostDict(id: "today-\(index)", description: "Koncert \(index): 19:00, Klub", createdAtMs: todaySixAMMs, tags: ["muzyka"])
+        }
+        let extra = [
+            makePostDict(id: "tomorrow-1", description: "Jutro: 19:00, Klub", createdAtMs: tomorrowSixAMMs, tags: ["muzyka"]),
+            makePostDict(id: "expired-1", description: "Wygasłe: 19:00, Klub", createdAtMs: expiredMs, tags: ["muzyka"]),
+        ]
+        let storiesPayload = try JSONSerialization.data(withJSONObject: ["stories": todayEvents + extra])
+        registerVerifyStub { request in
+            Self.routeMapNightStub(request: request, storiesPayload: storiesPayload)
+        }
+        let mapVM = MapViewModel(nowProvider: { nowAt0430 })
+        mapVM.fetchStories(swLat: 52.1, swLng: 20.9, neLat: 52.3, neLng: 21.1)
+        await waitUntil { mapVM.posts.count == 16 }
+        XCTAssertEqual(mapVM.posts.count, 16)
+        XCTAssertTrue(mapVM.posts.allSatisfy { $0.id.hasPrefix("today-") })
+        XCTAssertEqual(mapVM.allPosts(at: nowAt0430).count, 16)
+    }
+
+    func testMapViewModelDeepLinksKeep2027AndLivePostsWithEngagementState() async throws {
+        clearPrefs(Self.mapPrefsKeys)
+        let recorder = RequestRecorder()
+        let now = warsawDate(year: 2026, month: 12, day: 1, hour: 12, minute: 0)
+        let future2027Ms = Int64(warsawDate(year: 2027, month: 6, day: 15, hour: 6, minute: 0).timeIntervalSince1970 * 1000)
+        let liveRecentMs = Int64(warsawDate(year: 2026, month: 12, day: 1, hour: 10, minute: 0).timeIntervalSince1970 * 1000)
+        let cat2027Payload = try JSONSerialization.data(
+            withJSONObject: makePostDict(id: "cat-2027-06-15-waw", description: "Koncert 2027: 20:00, Stadion", createdAtMs: future2027Ms, tags: ["muzyka"])
+        )
+        let livePayload = try JSONSerialization.data(
+            withJSONObject: makePostDict(id: "live-story-1", description: "Relacja na żywo", createdAtMs: liveRecentMs, category: "live")
+        )
+        registerVerifyStub { request in
+            Self.routeDeepLinkStub(
+                request: request,
+                recorder: recorder,
+                cat2027Payload: cat2027Payload,
+                livePayload: livePayload
+            )
+        }
+        let mapVM = MapViewModel(nowProvider: { now })
+        let fetched2027 = await mapVM.ensurePost(id: "cat-2027-06-15-waw")
+        XCTAssertNotNil(fetched2027)
+        XCTAssertTrue(mapVM.posts.contains(where: { $0.id == "cat-2027-06-15-waw" }))
+        let liked2027 = await mapVM.toggleLike("cat-2027-06-15-waw")
+        XCTAssertTrue(liked2027)
+        await mapVM.markWatched("cat-2027-06-15-waw")
+        let saved2027 = mapVM.posts.first(where: { $0.id == "cat-2027-06-15-waw" })
+        XCTAssertEqual(saved2027?.liked, true)
+        XCTAssertEqual(saved2027?.likes_count, 1)
+        XCTAssertEqual(saved2027?.watched, true)
+        let cached2027 = await mapVM.ensurePost(id: "cat-2027-06-15-waw")
+        XCTAssertEqual(cached2027?.liked, true)
+        XCTAssertEqual(recorder.count(for: "/posts/cat-2027-06-15-waw"), 1)
+        let fetchedLive = await mapVM.ensurePost(id: "live-story-1")
+        XCTAssertNotNil(fetchedLive)
+        XCTAssertTrue(mapVM.posts.contains(where: { $0.id == "live-story-1" }))
+        let likedLive = await mapVM.toggleLike("live-story-1")
+        let dislikedLive = await mapVM.toggleDislike("live-story-1")
+        await mapVM.markWatched("live-story-1")
+        XCTAssertTrue(likedLive)
+        XCTAssertTrue(dislikedLive)
+        let savedLive = mapVM.posts.first(where: { $0.id == "live-story-1" })
+        XCTAssertEqual(savedLive?.liked, true)
+        XCTAssertEqual(savedLive?.disliked, true)
+        XCTAssertEqual(savedLive?.watched, true)
+    }
+
+    func testCalendarScopeGuardPreventsCrossCityAndFailedLoadLeaks() async throws {
+        clearPrefs(Self.mapPrefsKeys)
+        let todayIso = dayIsoString(offset: 0)
+        let wawCounts = [todayIso: 16]
+        let krkCounts = [todayIso: 9]
+        XCTAssertNil(
+            EventsListScreen.resolvedLocalAvailableDayCounts(
+                currentScope: "krakow|",
+                localCounts: [:],
+                localHasLoadedScope: false,
+                localLoadedScope: nil,
+                mapCounts: wawCounts,
+                mapLoadedScope: "warszawa|"
+            )
+        )
+        XCTAssertNil(
+            EventsListScreen.resolvedLocalAvailableDayCounts(
+                currentScope: "warszawa|teatr",
+                localCounts: [:],
+                localHasLoadedScope: true,
+                localLoadedScope: "warszawa|teatr",
+                mapCounts: wawCounts,
+                mapLoadedScope: "warszawa|teatr"
+            )
+        )
+        XCTAssertEqual(
+            EventsListScreen.resolvedLocalAvailableDayCounts(
+                currentScope: "krakow|",
+                localCounts: [:],
+                localHasLoadedScope: false,
+                localLoadedScope: nil,
+                mapCounts: krkCounts,
+                mapLoadedScope: "krakow|"
+            ),
+            krkCounts
+        )
+        let calendarPayload = Data(#"{"days":[{"day":"\#(todayIso)","count":16}]}"#.utf8)
+        registerVerifyStub { request in
+            Self.routeCalendarSwitchStub(request: request, wawCalendarPayload: calendarPayload)
+        }
+        let mapVM = MapViewModel()
+        await waitUntil { mapVM.loadedCalendarScope == "warszawa|" && mapVM.availableDayCounts[todayIso] == 16 }
+        XCTAssertEqual(mapVM.currentAvailableDayCounts?[todayIso], 16)
+        let krakow = CatalogueStore.shared.city(id: "krakow") ?? City(id: "krakow", name: "Kraków", lat: 50.0647, lng: 19.9450)
+        mapVM.selectCity(krakow)
+        XCTAssertTrue(mapVM.availableDayCounts.isEmpty)
+        XCTAssertNil(mapVM.loadedCalendarScope)
+        XCTAssertNil(mapVM.currentAvailableDayCounts)
+        try? await Task.sleep(for: .milliseconds(150))
+        XCTAssertTrue(mapVM.availableDayCounts.isEmpty)
+        XCTAssertNil(mapVM.loadedCalendarScope)
+    }
+
+    func testEuropaEventsListResetsUnselectedTagCountWhenDayOffsetChanges() async throws {
+        clearPrefs(Self.tripsPrefsKeys)
+        let matchEvent = makeSyntheticTravelEvents(prefix: "match", count: 1, startDayOffset: 1, tag: TripsViewModel.TravelTag.football.rawValue)[0]
+        let runEvent = makeSyntheticTravelEvents(prefix: "run", count: 1, startDayOffset: 1, tag: TripsViewModel.TravelTag.runs.rawValue)[0]
+        let day0BothPayload = try encodeEventsPageJSON([matchEvent, runEvent], nextCursor: nil, hasMore: false)
+        let day0RunsPayload = try encodeEventsPageJSON([runEvent], nextCursor: nil, hasMore: false)
+        let day364EmptyPayload = try encodeEventsPageJSON([], nextCursor: nil, hasMore: false)
+        let day364FromMs = dayRangeStartMs(offset: 364)
+        registerVerifyStub { request in
+            Self.routeEuropaDayJumpStub(
+                request: request,
+                day364FromMs: day364FromMs,
+                day0BothPayload: day0BothPayload,
+                day0RunsPayload: day0RunsPayload,
+                day364EmptyPayload: day364EmptyPayload
+            )
+        }
+        let tripsVM = TripsViewModel()
+        let listVM = EuropaEventsListViewModel()
+        await listVM.loadIfNeeded(using: tripsVM, language: "pl")
+        XCTAssertEqual(listVM.tagCounts[TripsViewModel.TravelTag.football.rawValue], 1)
+        XCTAssertEqual(listVM.tagCounts[TripsViewModel.TravelTag.runs.rawValue], 1)
+        tripsVM.toggleTag(TripsViewModel.TravelTag.football.rawValue)
+        listVM.syncTags(using: tripsVM, language: "pl")
+        tripsVM.commitDay(364)
+        await listVM.loadIfNeeded(using: tripsVM, language: "pl")
+        XCTAssertEqual(listVM.tagCounts[TripsViewModel.TravelTag.football.rawValue], 0)
+        XCTAssertEqual(listVM.tagCounts[TripsViewModel.TravelTag.runs.rawValue], 0)
+    }
+
+    func testShouldLogLoadErrorIgnoresCancellationAndURLErrorCancelled() {
+        XCTAssertFalse(TripsViewModel.shouldLogLoadError(CancellationError()))
+        XCTAssertFalse(TripsViewModel.shouldLogLoadError(URLError(.cancelled)))
+        XCTAssertFalse(TripsViewModel.shouldLogLoadError(NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)))
+        XCTAssertTrue(TripsViewModel.shouldLogLoadError(URLError(.timedOut)))
+        XCTAssertTrue(TripsViewModel.shouldLogLoadError(APIError.server(statusCode: 500, message: "boom")))
     }
 
     private func makePost(

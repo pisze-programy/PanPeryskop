@@ -91,4 +91,44 @@ final class DateTests: XCTestCase {
         XCTAssertFalse(DayListSheet.shouldAutoEnableOnlyAvailable(oldCounts: counts, newCounts: ["2026-12-05": 9]))
         XCTAssertFalse(DayListSheet.shouldAutoEnableOnlyAvailable(oldCounts: nil, newCounts: [:]))
     }
+
+    func testPostValidForTodayMapAllowsSameWarsawDayBeforeSixAM() throws {
+        let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 4, minute: 30))!
+        let todaySixAM = cal.date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 6, minute: 0))!
+        let yesterdayLate = cal.date(from: DateComponents(year: 2026, month: 11, day: 30, hour: 22, minute: 0))!
+        let tomorrowSixAM = cal.date(from: DateComponents(year: 2026, month: 12, day: 2, hour: 6, minute: 0))!
+        let expiredDate = cal.date(from: DateComponents(year: 2026, month: 11, day: 29, hour: 6, minute: 0))!
+        let todayPost = try makePost(createdAt: todaySixAM)
+        let yesterdayPost = try makePost(createdAt: yesterdayLate)
+        let tomorrowPost = try makePost(createdAt: tomorrowSixAM)
+        let expiredPost = try makePost(createdAt: expiredDate)
+        XCTAssertTrue(todayPost.isFutureDated(at: now))
+        XCTAssertTrue(todayPost.isValidForTodayMap(now: now, todayIso: "2026-12-01"))
+        XCTAssertTrue(yesterdayPost.isValidForTodayMap(now: now, todayIso: "2026-12-01"))
+        XCTAssertFalse(tomorrowPost.isValidForTodayMap(now: now, todayIso: "2026-12-01"))
+        XCTAssertFalse(expiredPost.isValidForTodayMap(now: now, todayIso: "2026-12-01"))
+    }
+
+    private func makePost(createdAt: Date) throws -> Post {
+        let payload: [String: Any] = [
+            "id": "p-\(Int64(createdAt.timeIntervalSince1970 * 1000))",
+            "user_id": "seed",
+            "type": "photo",
+            "lat": 52.2297,
+            "lng": 21.0122,
+            "description": "Koncert: 19:00, Klub",
+            "created_at": Int64(createdAt.timeIntervalSince1970 * 1000),
+            "likes_count": 0,
+            "views_count": 0,
+            "shares_count": 0,
+            "dislikes_count": 0,
+            "liked": false,
+            "disliked": false,
+            "watched": false,
+            "author_name": "seed",
+            "category": "events",
+        ]
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        return try JSONDecoder().decode(Post.self, from: data)
+    }
 }

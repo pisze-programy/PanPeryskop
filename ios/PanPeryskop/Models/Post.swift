@@ -107,16 +107,37 @@ struct Post: Codable, Identifiable, Equatable {
     static let ttlMs: Int64 = AppConstants.postTTLMs
 
     /// Server-side visibility window: [created_at, created_at + 24h].
+    func isExpired(at now: Date) -> Bool {
+        created_at < Int64(now.timeIntervalSince1970 * 1000) - Self.ttlMs
+    }
+
     var isExpired: Bool {
-        created_at < Int64(Date().timeIntervalSince1970 * 1000) - Self.ttlMs
+        isExpired(at: Date())
+    }
+
+    func isFutureDated(at now: Date) -> Bool {
+        created_at > Int64(now.timeIntervalSince1970 * 1000)
     }
 
     var isFutureDated: Bool {
-        created_at > Int64(Date().timeIntervalSince1970 * 1000)
+        isFutureDated(at: Date())
+    }
+
+    func isStillValid(at now: Date) -> Bool {
+        !isExpired(at: now) && !isFutureDated(at: now)
     }
 
     var isStillValid: Bool {
-        !isExpired && !isFutureDated
+        isStillValid(at: Date())
+    }
+
+    // Seeded events use 06:00 Warsaw created_at, so allow same-day posts from 00:00.
+    func isValidForTodayMap(now: Date = Date(), todayIso: String? = nil) -> Bool {
+        guard !isExpired(at: now) else { return false }
+        if !isFutureDated(at: now) { return true }
+        let targetIso = todayIso ?? AppConstants.isoDayFormatter.string(from: now)
+        let postDate = Date(timeIntervalSince1970: TimeInterval(created_at) / 1000)
+        return AppConstants.isoDayFormatter.string(from: postDate) == targetIso
     }
 
     var resolvedMediaURL: URL? {

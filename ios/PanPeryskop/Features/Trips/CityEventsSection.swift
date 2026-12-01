@@ -225,8 +225,12 @@ struct CityEventsSection: View {
                 .filter { Double(distanceKm(to: $0)) <= Self.radiusKm }
                 .sorted { $0.start_ms < $1.start_ms }
         } catch {
-            guard !(error is CancellationError) else { return }
-            print("Failed to load city events:", error)
+            logLoadError(error)
         }
+    }
+
+    private func logLoadError(_ error: Error) {
+        guard TripsViewModel.shouldLogLoadError(error) else { return }
+        print("Failed to load city events:", error)
     }
 }

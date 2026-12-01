@@ -11,7 +11,10 @@ if [ -f "$ENV_FILE" ] && [ ! -r "$ENV_FILE" ]; then
 fi
 set -a
 if [ -r "$ENV_FILE" ]; then
-  . "$ENV_FILE"
+  case "$ENV_FILE" in
+    */*) . "$ENV_FILE" ;;
+    *) . "./$ENV_FILE" ;;
+  esac
 fi
 set +a
 

@@ -12,6 +12,7 @@ import {
   type LocalDbHandle,
   type LocalViatorDestInput,
 } from './localDb';
+import { assertDirectNoProxy } from './proxyGuard';
 import { findRepoDir, sleep } from './runtime';
 
 export const VIATOR_UPLOAD_CHUNK = 500;
@@ -44,8 +45,7 @@ function argValue(argv: string[], name: string): string | null {
 }
 
 function assertNoProxy(): void {
-  if (!process.env.HTTPS_PROXY && !process.env.NODE_USE_ENV_PROXY) return;
-  throw new Error('proxy env must not be set for viator-job; launch via no-proxy.sh');
+  assertDirectNoProxy('viator-job');
 }
 
 function viatorCredentials(env: Record<string, string>): { base: string; key: string } {

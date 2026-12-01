@@ -107,7 +107,7 @@ async function loadRawRows(db: D1Database, day: string): Promise<RawRow[]> {
     .prepare(
       `SELECT id, provider, external_id, title, raw_venue, city, canonical_venue_id,
               start_min, showtimes, showtime_booking, price_pln, is_sold_out, link_url, booking_key, status
-         FROM seed_raw WHERE day=? AND status IN ('raw','done')`,
+         FROM seed_raw WHERE day=? AND status IN ('raw','winner','done')`,
     )
     .bind(day)
     .all<{
@@ -161,7 +161,7 @@ export function sameEvent(a: RawRow, tokensA: Set<string>, b: RawRow, tokensB: S
  *  two separate showings (the time guard already kept them apart). */
 function ambiguousPair(a: RawRow, tokensA: Set<string>, b: RawRow, tokensB: Set<string>): boolean {
   if (a.provider !== b.provider) return false;
-  if (a.status !== 'raw' || b.status !== 'raw') return false; // never strand a live post
+  if (a.status === 'done' || b.status === 'done') return false;
   if (isCinemaSource(a.provider as ProviderId)) return false;
   if (!venuesAgree(a, b)) return false;
   if (sameEvent(a, tokensA, b, tokensB)) return false; // merges cleanly, not ambiguous
@@ -346,7 +346,7 @@ export async function reconcileDay(db: D1Database, day: string, batchId: string)
     if (clean.length === 0) continue;
     if (clean.length === 1) {
       const solo = clean[0];
-      if (solo.status === 'done') continue;
+      if (solo.status === 'done' || solo.status === 'winner') continue;
       updateStmts.push(db.prepare(`UPDATE seed_raw SET status='winner', updated_at=? WHERE id=?`).bind(t, solo.id));
       summary.winners += 1;
       continue;

@@ -42,6 +42,7 @@ import {
   markLocalRawSeen,
   openLocalDb,
   recordCleanCatalogSweep,
+  setLocalMeta,
 } from '../src/seed/executors/vps/localDb';
 import { lumaSource } from '../src/seed/executors/vps/runners/luma';
 import { meetupSource } from '../src/seed/executors/vps/runners/meetup';
@@ -978,6 +979,20 @@ test('hasDeferredReconcileWork and runModeWithHandle drain capped pushes on non-
     assert.equal(hasDeferredReconcileWork(handle, '2026-11-30'), false);
 
     await stageDistinctTicketmasterDays(handle, venueSession, '2026-12-05', 6, 10);
+    setLocalMeta(
+      handle.sqlite,
+      'seed_run:2026-11-30',
+      JSON.stringify({
+        batchId: 'b0',
+        day: '2026-11-30',
+        runType: 'cron',
+        providersTotal: 1,
+        providersDone: 1,
+        scopesTotal: 1,
+        scopesDone: 1,
+        errors: [],
+      }),
+    );
 
     assert.equal(hasDeferredReconcileWork(handle, '2026-11-30'), true);
     assert.equal(hasDeferredReconcileWork(handle, '2027-01-01'), false);

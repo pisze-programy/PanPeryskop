@@ -57,20 +57,12 @@ import { heliosSource } from './runners/helios';
 import { lumaSource } from './runners/luma';
 import { meetupSource } from './runners/meetup';
 import { multikinoSource } from './runners/multikino';
+import { assertDirectNoProxy, PROXY_ENV_KEY_SET } from './proxyGuard';
 import { fetchWithRetry, findRepoDir, gcNow, logLoad, resourcesOk, SEED_DIR, type ScopeCtx, type ScopeSource } from './runtime';
 
 export const VPS_UPSERT_BATCH = 35;
 
 const DEFAULT_AWIN_FEED_ID = '99885';
-const PROXY_ENV_KEYS = new Set([
-  'HTTPS_PROXY',
-  'HTTP_PROXY',
-  'ALL_PROXY',
-  'https_proxy',
-  'http_proxy',
-  'all_proxy',
-  'NODE_USE_ENV_PROXY',
-]);
 const AWIN_COLUMNS =
   'aw_deep_link,aw_product_id,aw_image_url,merchant_deep_link,Tickets%3Aevent_name,Tickets%3Aevent_date,' +
   'Tickets%3Avenue_name,Tickets%3Avenue_address,Tickets%3Alatitude,Tickets%3Alongitude,Tickets%3Agenre,' +
@@ -359,14 +351,13 @@ async function isSeedDayDue(handle: LocalDbHandle, base: string, adminSecret: st
   return seedDue(lastDay, today);
 }
 
-function ensureNoProxyForDirect(mode: SeedMode): void {
+export function ensureNoProxyForDirect(mode: SeedMode): void {
   if (mode === 'proxy') return;
-  if (!process.env.HTTPS_PROXY && !process.env.NODE_USE_ENV_PROXY) return;
-  throw new Error(`proxy env is set during --mode=${mode}; launch via no-proxy.sh`);
+  assertDirectNoProxy(`seed-job --mode=${mode}`);
 }
 
 function setProcessEnvIfAllowed(key: string, val: string, allowProxy: boolean): void {
-  if (!allowProxy && PROXY_ENV_KEYS.has(key)) return;
+  if (!allowProxy && PROXY_ENV_KEY_SET.has(key)) return;
   if (process.env[key] === undefined) process.env[key] = val;
 }
 
@@ -1298,10 +1289,19 @@ export function parseMaxPushArg(argv: string[]): number {
   return parsed;
 }
 
+export function shouldAdvanceCadenceDay(
+  markCadenceDay: string | undefined,
+  state: Pick<SeedRunState, 'day' | 'providersDone'>,
+  today: string,
+): markCadenceDay is string {
+  return Boolean(markCadenceDay) && state.day === today && state.providersDone > 0;
+}
+
 async function recordCappedReconcileSkip(
   handle: LocalDbHandle,
   base: string,
   token: string,
+  today: string,
   utcDay: string,
   effectiveCap: number,
   state: SeedRunState,
@@ -1309,7 +1309,7 @@ async function recordCappedReconcileSkip(
 ): Promise<void> {
   const pushedToday = getReconcilePushedOnUtcDay(handle, utcDay);
   log(`daily reconcile push cap reached (${pushedToday}/${effectiveCap} on ${utcDay} UTC) — skip reconcile push`);
-  if (!markCadenceDay) return;
+  if (!shouldAdvanceCadenceDay(markCadenceDay, state, today)) return;
   await postSeedReport(base, token, state, [], markCadenceDay);
   setLocalMeta(handle.sqlite, 'last_seed_day', markCadenceDay);
 }
@@ -1327,10 +1327,14 @@ async function runReconcileMode(
   state: SeedRunState,
   markCadenceDay?: string,
 ): Promise<void> {
+  const cadenceDayToMark = shouldAdvanceCadenceDay(markCadenceDay, state, today) ? markCadenceDay : undefined;
+  if (markCadenceDay && !cadenceDayToMark) {
+    log(`withholding cadence advance for ${today}: providersDone=${state.providersDone}`);
+  }
   const effectiveCap = ignoreDailyCap ? maxPush : effectiveDailyReconcileCap(handle, maxPush, utcDay);
   const pushBudget = ignoreDailyCap ? maxPush : remainingDailyReconcileBudget(handle, maxPush, utcDay);
   if (!ignoreDailyCap && pushBudget <= 0) {
-    await recordCappedReconcileSkip(handle, base, token, utcDay, effectiveCap, state, markCadenceDay);
+    await recordCappedReconcileSkip(handle, base, token, today, utcDay, effectiveCap, state, cadenceDayToMark);
     return;
   }
 
@@ -1363,8 +1367,8 @@ async function runReconcileMode(
   const rejected = await pushRejectsInBatches(handle, base, token, allRejects, allDisplacedIds);
   const deferred = countDeferredWinners(handle, today);
   const failures = await loadBatchFailures(handle, state.batchId);
-  await postSeedReport(base, token, state, failures, markCadenceDay);
-  if (markCadenceDay) setLocalMeta(handle.sqlite, 'last_seed_day', markCadenceDay);
+  await postSeedReport(base, token, state, failures, cadenceDayToMark);
+  if (cadenceDayToMark) setLocalMeta(handle.sqlite, 'last_seed_day', cadenceDayToMark);
   const pushedToday = getReconcilePushedOnUtcDay(handle, utcDay);
   log(
     `reconcile done: inserted=${pushTotals.inserted} updated=${pushTotals.updated} unchanged=${unchanged} rejected=${rejected} deferred=${deferred} pushedToday=${pushedToday}/${effectiveCap} failures=${failures.length}`,

@@ -13,6 +13,7 @@ import {
   pruneLocalDb,
   type LocalDbHandle,
 } from './localDb';
+import { assertDirectNoProxy } from './proxyGuard';
 import { findRepoDir, sleep } from './runtime';
 
 export interface CleanupStep {
@@ -68,8 +69,7 @@ function argValue(argv: string[], name: string): string | null {
 }
 
 function assertNoProxy(): void {
-  if (!process.env.HTTPS_PROXY && !process.env.NODE_USE_ENV_PROXY) return;
-  throw new Error('proxy env must not be set for cleanup-job; launch via no-proxy.sh');
+  assertDirectNoProxy('cleanup-job');
 }
 
 async function readRemoteCadenceDay(base: string, secret: string): Promise<string | null | undefined> {

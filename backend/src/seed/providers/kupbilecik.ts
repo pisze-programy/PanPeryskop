@@ -180,6 +180,7 @@ const DEFAULT_KUP_CHUNK_SIZE = 500;
 interface KupScannerState {
   probe: number[];
   inArray: boolean;
+  arrayClosed: boolean;
   depth: number;
   inString: boolean;
   escaped: boolean;
@@ -267,8 +268,24 @@ function stepScannerCloseBrace(st: KupScannerState): boolean {
   return st.depth === 0 ? closeScannerEvent(st) : false;
 }
 
+function isArrayGapByte(b: number): boolean {
+  return b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d || b === 0x2c;
+}
+
+function stepArrayLevelByte(st: KupScannerState, b: number): boolean {
+  if (b === 0x7b) return stepScannerOpenBrace(st, b);
+  if (b === 0x5d) {
+    st.arrayClosed = true;
+    return false;
+  }
+  if (isArrayGapByte(b)) return false;
+  throw new SourceShapeError('kupbilecik', 'truncated events array');
+}
+
 function stepScannerByte(st: KupScannerState, b: number): boolean {
+  if (st.arrayClosed) return false;
   if (!st.inArray) return stepScannerProbe(st, b);
+  if (st.depth === 0) return stepArrayLevelByte(st, b);
   if (st.active) pushScannerByte(st, b);
   if (st.inString) return stepScannerStringByte(st, b);
   if (b === 0x22) {
@@ -345,6 +362,7 @@ export async function scanKupEvents(
   const st: KupScannerState = {
     probe: [],
     inArray: false,
+    arrayClosed: false,
     depth: 0,
     inString: false,
     escaped: false,
@@ -362,9 +380,12 @@ export async function scanKupEvents(
   };
 
   await readKupStreamLoop(st, body.getReader(), onChunk);
-  await flushScannerPending(st, onChunk, true);
   if (!st.inArray) throw new SourceShapeError('kupbilecik', 'events array not found in body');
+  if (!st.arrayClosed || st.depth !== 0 || st.inString) {
+    throw new SourceShapeError('kupbilecik', 'truncated events array');
+  }
   if (st.total === 0) throw new SourceShapeError('kupbilecik', 'zero events — catalog empty or shape changed');
+  await flushScannerPending(st, onChunk, true);
   return { byDay: st.byDay, total: st.total };
 }
 

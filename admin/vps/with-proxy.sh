@@ -11,7 +11,10 @@ if [ -f "$ENV_FILE" ] && [ ! -r "$ENV_FILE" ]; then
 fi
 set -a
 if [ -r "$ENV_FILE" ]; then
-  . "$ENV_FILE"
+  case "$ENV_FILE" in
+    */*) . "$ENV_FILE" ;;
+    *) . "./$ENV_FILE" ;;
+  esac
 fi
 set +a
 
@@ -38,8 +41,10 @@ check_mem_headroom() {
 
 check_mem_headroom "$1"
 
+# Undici gives lowercase proxy vars precedence over uppercase ones.
+unset https_proxy http_proxy HTTP_PROXY ALL_PROXY all_proxy no_proxy
 export HTTPS_PROXY="$WEBSHARE_URL"
-export NO_PROXY="api.panperyskop.app"
+export NO_PROXY="api.panperyskop.app,.algolia.net,.algolianet.com"
 export NODE_USE_ENV_PROXY="1"
 export VPS_STATE_DIR="${VPS_STATE_DIR:-/var/lib/panperyskop}"
 

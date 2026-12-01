@@ -1,5 +1,5 @@
 #!/bin/sh
-set -u
+set -eu
 
 DEPLOY_USER="${DEPLOY_USER:-frog}"
 REPO_DIR=/opt/panperyskop
@@ -21,6 +21,7 @@ else
 fi
 say "packages ready (node=$(node -v 2>/dev/null || echo '?'))"
 
+mkdir -p /etc/sudoers.d
 if ! grep -qs "$DEPLOY_USER" /etc/sudoers.d/10-panperyskop 2>/dev/null; then
   echo "$DEPLOY_USER ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/10-panperyskop
   chmod 440 /etc/sudoers.d/10-panperyskop
@@ -29,7 +30,7 @@ else
   say "sudoers already configured"
 fi
 
-SRC_TMP="/tmp"
+SRC_TMP="${SRC_TMP:-/tmp}"
 mkdir -p "$REPO_DIR/backend/dist" "$REPO_DIR/admin/vps" "$REPO_DIR/admin/seed" "$LOGS_DIR" "$STATE_DIR" /var/lock
 
 install -m 0644 "$SRC_TMP/seed-job.mjs"    "$REPO_DIR/backend/dist/seed-job.mjs"
@@ -42,6 +43,18 @@ install -m 0755 "$SRC_TMP/no-proxy.sh"     "$REPO_DIR/admin/vps/no-proxy.sh"
 install -m 0755 "$SRC_TMP/route-days.sh"   "$REPO_DIR/admin/vps/route-days.sh"
 install -m 0755 "$SRC_TMP/setup-vps.sh"    "$REPO_DIR/admin/vps/setup-vps.sh"
 install -m 0644 "$SRC_TMP/ipv4-proxy.mjs"  "$REPO_DIR/admin/vps/ipv4-proxy.mjs"
+# Free tmpfs RAM on the 256 MB host right after install.
+rm -f \
+  "$SRC_TMP/seed-job.mjs" \
+  "$SRC_TMP/content-job.mjs" \
+  "$SRC_TMP/viator-job.mjs" \
+  "$SRC_TMP/cleanup-job.mjs" \
+  "$SRC_TMP/travel.mjs" \
+  "$SRC_TMP/with-proxy.sh" \
+  "$SRC_TMP/no-proxy.sh" \
+  "$SRC_TMP/route-days.sh" \
+  "$SRC_TMP/setup-vps.sh" \
+  "$SRC_TMP/ipv4-proxy.mjs"
 say "bundles and scripts installed in $REPO_DIR"
 
 # Stop the retired 24/7 seed consumer daemon so it does not hold RAM on the 256 MB host.

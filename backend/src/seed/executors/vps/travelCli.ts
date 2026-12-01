@@ -28,6 +28,7 @@ import {
   recordLocalTravelPushed,
   type LocalDbHandle,
 } from './localDb';
+import { assertDirectNoProxy } from './proxyGuard';
 import { runRouteDaysJob } from './routeDaysJob';
 import { checkpointGeoStore, findRepoDir, loadCp, saveCp } from './runtime';
 
@@ -54,8 +55,7 @@ function log(provider: string, msg: string): void {
 }
 
 function assertNoProxy(provider: string): void {
-  if (!process.env.HTTPS_PROXY && !process.env.NODE_USE_ENV_PROXY) return;
-  throw new Error(`proxy env must not be set for ${provider}; launch via no-proxy.sh`);
+  assertDirectNoProxy(`travel --provider=${provider}`);
 }
 
 function safeRealpath(target: string): string {
@@ -235,10 +235,11 @@ async function runRouteDaysProvider(argv: string[], base: string, secret: string
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
+  const provider = argValue(argv, 'provider') || 'espn';
+  if (provider !== 'route-days') assertNoProxy(provider);
   const env = loadVpsEnv(join(ROOT, 'admin', 'vps', '.env'));
   const base = env.BASE_URL || 'https://api.panperyskop.app';
   const secret = env.ADMIN_SECRET;
-  const provider = argValue(argv, 'provider') || 'espn';
   if (!secret) {
     log(provider, 'ADMIN_SECRET missing — abort');
     process.exit(1);
@@ -252,7 +253,6 @@ async function main(): Promise<void> {
     console.error(`[travel] unknown provider '${provider}' (expected ${Object.keys(SOURCES).join('|')}|all|route-days)`);
     process.exit(1);
   }
-  assertNoProxy(provider);
 
   const explicitStateDir = argValue(argv, 'state-dir');
   const stateDir = explicitStateDir || env.VPS_STATE_DIR || DEFAULT_VPS_STATE_DIR;

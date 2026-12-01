@@ -26,9 +26,9 @@ Only changed final results go to the Worker over thin batch endpoints:
 
 Node 24 reads `NODE_USE_ENV_PROXY` only at process startup. Two launcher scripts separate proxy traffic from direct traffic at the OS process boundary.
 
-Both scripts acquire the same mutex (`/var/lock/panperyskop.lock` via `flock`) and cap the Node heap at 160 MB. Only one Node job can run at a time.
+Both scripts acquire the same mutex (`/var/lock/panperyskop.lock` via `flock`) and cap the Node heap at 96 MB. Only one Node job can run at a time.
 
-- `with-proxy.sh`: exports `HTTPS_PROXY=$WEBSHARE_URL`, `NO_PROXY=api.panperyskop.app`, and `NODE_USE_ENV_PROXY=1`. Use it only for the six Cloudflare-blocked seed sources (`going`, `helios`, `multikino`, `cinemacity`, `luma`, `meetup`) and `route-days`.
+- `with-proxy.sh`: unsets competing proxy vars and exports `HTTPS_PROXY=$WEBSHARE_URL`, `NO_PROXY=api.panperyskop.app,.algolia.net,.algolianet.com`, and `NODE_USE_ENV_PROXY=1`. Use it only for the six Cloudflare-blocked seed sources (`going`, `helios`, `multikino`, `cinemacity`, `luma`, `meetup`) and `route-days`.
 - `no-proxy.sh`: runs `unset HTTPS_PROXY HTTP_PROXY ALL_PROXY https_proxy http_proxy all_proxy NODE_USE_ENV_PROXY`. Use it for the six direct seed sources (`kupbilecik`, `eventim`, `ebilet`, `ticketmaster`, `residentadvisor`, `maratonypolskie`), `reconcile`, `content-job` (Stay22 must never use Webshare), `viator-job`, `cleanup-job`, `espn`, and `worldsmarathons`.
 
 ## Schedule

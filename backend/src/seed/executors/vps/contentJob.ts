@@ -37,6 +37,7 @@ import {
   type LocalDbHandle,
   type LocalTravelEventInput,
 } from './localDb';
+import { assertDirectNoProxy } from './proxyGuard';
 import { findRepoDir } from './runtime';
 
 export const CONTENT_UPLOAD_CHUNK = 12;
@@ -79,8 +80,7 @@ function argValue(argv: string[], name: string): string | null {
 }
 
 function assertNoProxy(): void {
-  if (!process.env.HTTPS_PROXY && !process.env.NODE_USE_ENV_PROXY) return;
-  throw new Error('proxy env must not be set for content-job; launch via no-proxy.sh');
+  assertDirectNoProxy('content-job');
 }
 
 function makeUploadPage(slug: string, originId: string, kind: string, html: string): ContentPageUpload {

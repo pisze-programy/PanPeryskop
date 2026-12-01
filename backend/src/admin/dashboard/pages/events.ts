@@ -23,6 +23,7 @@ import { addDaysWarsaw, todayWarsaw } from '../../../seed/core/dates';
 import { parseEventDescription } from '../../../seed/core/eventFormat';
 import { CATEGORY_EVENTS, geoTileId, STATUS_APPROVED, STATUS_PENDING, STATUS_REJECTED } from '../../../core/models';
 import { clearStoriesCache } from '../../../api/stories';
+import { invalidateBlacklistCandidateCache } from '../api/blacklist';
 import { propagationTargets, venueFromDescription } from '../../propagation';
 import { upsertVenue } from '../../../seed/venues/venueStore';
 import { renderPage } from './shared';
@@ -609,6 +610,7 @@ pageRoutes.post('/events/:id', async (c) => {
 
   clearStoriesCache();
   clearEventSummaryCache();
+  invalidateBlacklistCandidateCache(db);
   const counts = await moderationCounts(db);
   return c.json({ ok: true, status, tag, counts });
 });
@@ -690,6 +692,7 @@ pageRoutes.post('/events/:id/geo', async (c) => {
   await applyGeoPropagation(db, targets, lat, lng);
   clearStoriesCache();
   clearEventSummaryCache();
+  invalidateBlacklistCandidateCache(db);
 
   const loc = desc !== null ? name : (descParts(row?.description ?? '').loc || name);
   return c.json({ ok: true, placeHtml: placeCellHtml(id, lat, lng, loc), geoBtn: geoButtonHtml(id, loc, lat, lng), updated: targets.length });
@@ -707,6 +710,7 @@ pageRoutes.post('/events/:id/sold', async (c) => {
   await db.prepare('UPDATE posts SET is_sold_out = ?, sold_out_locked = 1 WHERE id = ?').bind(on, id).run();
   clearStoriesCache();
   clearEventSummaryCache();
+  invalidateBlacklistCandidateCache(db);
   const counts = await moderationCounts(db);
   return c.json({ ok: true, soldHtml: soldOutBadge({ id, is_sold_out: on, sold_out_locked: 1 }), counts });
 });
@@ -733,6 +737,7 @@ pageRoutes.post('/events/:id/time', async (c) => {
   }
   clearStoriesCache();
   clearEventSummaryCache();
+  invalidateBlacklistCandidateCache(db);
   const counts = await moderationCounts(db);
   return c.json({ ok: true, dateHtml: dateCell({ id, event_date: row?.event_date ?? null, showtimes, time_locked: 1 }), counts });
 });

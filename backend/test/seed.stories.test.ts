@@ -253,15 +253,22 @@ function makeCategorySplitDb(
   foodRows: Array<Record<string, unknown>>,
 ): { db: D1Database; queries: string[] } {
   const queries: string[] = [];
+  const eventsById = new Map(eventRows.map((r) => [String(r.id), r]));
   const db = {
     prepare(sql: string) {
+      let args: unknown[] = [];
       const stmt = {
         sql,
-        bind() {
+        bind(...b: unknown[]) {
+          args = b;
           return stmt;
         },
         async all() {
           queries.push(sql);
+          if (sql.includes('WHERE p.id IN (')) {
+            const matched = args.map((id) => eventsById.get(String(id))).filter(Boolean);
+            return { results: matched };
+          }
           if (sql.includes("p.category = 'events'")) return { results: eventRows };
           if (sql.includes("p.category = 'live'")) return { results: liveRows };
           if (sql.includes("p.category = 'food'")) return { results: foodRows };
@@ -310,28 +317,43 @@ test('GET /stories: rejects >16 tiles on range and /calendar, quantizes bbox cac
   clearStoriesCache();
 });
 
-test('GET /stories: 23:59 Warsaw keeps late-night events, live, and food even when 60 earlier events expired', async () => {
+test('GET /stories: 23:59 Warsaw keeps late-night events, live, and food even when 325 earlier events expired', async () => {
   clearStoriesCache();
   const day = '2026-12-05';
   const lateNowMs = Date.parse('2026-12-05T23:59:00+01:00');
-  const expiredEvents = Array.from({ length: 60 }, (_, i) => ({
+  const expiredEvents = Array.from({ length: 325 }, (_, i) => ({
     ...row,
     id: `exp-${i}`,
     event_date: day,
-    showtimes: '["12:00"]',
-    views_count: 500 - i,
+    showtimes: '["18:00"]',
+    views_count: 1000 - i,
   }));
-  const liveEvent = { ...row, id: 'late-ev', event_date: day, showtimes: '["23:30"]', views_count: 10 };
+  const liveEvents = Array.from({ length: 25 }, (_, i) => ({
+    ...row,
+    id: `late-ev-${i}`,
+    event_date: day,
+    showtimes: '["23:30"]',
+    views_count: 50 - i,
+  }));
   const livePost = { ...row, id: 'live-1', category: 'live', event_date: null, created_at: lateNowMs - 60_000, views_count: 5 };
   const foodPost = { ...row, id: 'food-1', category: 'food', event_date: null, created_at: lateNowMs - 60_000, views_count: 5 };
 
-  const { db } = makeCategorySplitDb([...expiredEvents, liveEvent], [livePost], [foodPost]);
+  const { db } = makeCategorySplitDb([...expiredEvents, ...liveEvents], [livePost], [foodPost]);
   await withMockedNow(lateNowMs, async () => {
-    const res = await storiesRoutes.request('/?city=warszawa&limit=50', {}, { DB: db } as unknown as Env);
-    assert.equal(res.status, 200);
-    const body = (await res.json()) as { stories: Array<{ id: string }> };
-    const ids = body.stories.map((s) => s.id);
-    assert.deepEqual(ids.sort(), ['food-1', 'late-ev', 'live-1']);
+    const res50 = await storiesRoutes.request('/?city=warszawa&limit=50', {}, { DB: db } as unknown as Env);
+    assert.equal(res50.status, 200);
+    const body50 = (await res50.json()) as { stories: Array<{ id: string }> };
+    const lateIds50 = body50.stories.map((s) => s.id).filter((id) => id.startsWith('late-ev-'));
+    assert.equal(lateIds50.length, 25);
+    assert.ok(body50.stories.some((s) => s.id === 'live-1'));
+    assert.ok(body50.stories.some((s) => s.id === 'food-1'));
+
+    clearStoriesCache();
+    const res1000 = await storiesRoutes.request('/?city=warszawa&limit=1000', {}, { DB: db } as unknown as Env);
+    assert.equal(res1000.status, 200);
+    const body1000 = (await res1000.json()) as { stories: Array<{ id: string }> };
+    const lateIds1000 = body1000.stories.map((s) => s.id).filter((id) => id.startsWith('late-ev-'));
+    assert.equal(lateIds1000.length, 25);
   });
   clearStoriesCache();
 });

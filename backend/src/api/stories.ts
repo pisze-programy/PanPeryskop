@@ -37,6 +37,7 @@ const LIVE_STORIES_TTL_MS = 60_000;
 const STATIC_STORIES_TTL_MS = 300_000;
 const USER_OVERLAY_CHUNK = 90;
 const STORIES_MAX_LIMIT = 300;
+const TODAY_EVENTS_PREFILTER_LIMIT = 800;
 const ZOOMED_OUT_STORIES_LIMIT = 150;
 const RANGE_DEFAULT_LIMIT = 40;
 const RANGE_MAX_LIMIT = 100;
@@ -692,10 +693,57 @@ interface StoryQueryInput {
   limit: number;
 }
 
-function eventsFetchLimit(limit: number, targetDay: string, today: string, zoomedOut: boolean): number {
+interface TodayEventCandidateRow {
+  id: string;
+  event_date: string | null;
+  showtimes: string | null;
+  rk: number;
+}
+
+function eventsFetchLimit(limit: number, zoomedOut: boolean): number {
   if (zoomedOut) return Math.min(ZOOMED_OUT_STORIES_LIMIT, Math.max(limit * 2, 100));
-  if (targetDay === today) return Math.min(STORIES_MAX_LIMIT, Math.max(limit * 4, 200));
   return limit;
+}
+
+function buildTodayEventsPrefilterStmt(
+  db: D1Database,
+  input: StoryQueryInput,
+  tiles: string[],
+): D1PreparedStatement {
+  const tileSql = geoTileSqlFromTiles(tiles, 'p');
+  // Prefilter today without users JOIN so late-night events survive heavy daytime expiry.
+  const sql = `SELECT p.id, p.event_date, p.showtimes, ${popularityExpr()} AS rk
+    FROM posts p
+    WHERE p.status = '${STATUS_APPROVED}'
+      AND p.category = '${CATEGORY_EVENTS}'
+      ${tileSql.cond}
+      AND p.event_date >= ? AND p.event_date <= ?
+      AND p.lat BETWEEN ? AND ?
+      AND p.lng BETWEEN ? AND ?
+      ${input.tagCond}
+    ORDER BY rk DESC
+    LIMIT ${TODAY_EVENTS_PREFILTER_LIMIT}`;
+  return db
+    .prepare(sql)
+    .bind(...tileSql.binds, input.today, input.today, input.bbox.swLat, input.bbox.neLat, input.bbox.swLng, input.bbox.neLng, ...input.tagBinds);
+}
+
+function isTodayCandidateLive(row: TodayEventCandidateRow, today: string): boolean {
+  return applyEventLiveness(
+    { category: CATEGORY_EVENTS, event_date: row.event_date, showtimes: row.showtimes },
+    today,
+  );
+}
+
+function selectLiveTodayEventIds(
+  candidates: TodayEventCandidateRow[],
+  today: string,
+  limit: number,
+): string[] {
+  return candidates
+    .filter((row) => isTodayCandidateLive(row, today))
+    .slice(0, limit)
+    .map((row) => row.id);
 }
 
 function buildEventsStoriesStmt(
@@ -706,7 +754,7 @@ function buildEventsStoriesStmt(
 ): D1PreparedStatement {
   const zoomedOut = tiles === null;
   const tileSql = geoTileSqlFromTiles(tiles, 'p');
-  const fetchLimit = eventsFetchLimit(input.limit, targetDay, input.today, zoomedOut);
+  const fetchLimit = eventsFetchLimit(input.limit, zoomedOut);
   // Skip SQL sort on zoomed-out map so SQLite stops at LIMIT instead of sorting all of Poland.
   const orderClause = zoomedOut ? '' : `ORDER BY ${popularityExpr()} DESC`;
   // Range bounds keep SQLite on idx_posts_approved_events_tile_day when geo_tile uses IN (...) without ANALYZE.
@@ -763,6 +811,49 @@ function shouldIncludeFood(category: string | null, tags: string[] | null): bool
   return tags === null || tags.includes(TAG_RESTAURANTS);
 }
 
+async function fetchTodayBoundedStoriesRows(
+  db: D1Database,
+  input: StoryQueryInput,
+  tiles: string[],
+  includeLive: boolean,
+  includeFood: boolean,
+  rowLimit: number,
+): Promise<HydratedStoryRow[]> {
+  const stmts: D1PreparedStatement[] = [buildTodayEventsPrefilterStmt(db, input, tiles)];
+  if (includeLive) stmts.push(buildLiveStoriesStmt(db, input, rowLimit));
+  if (includeFood) stmts.push(buildFoodStoriesStmt(db, input, rowLimit));
+  const batchResults = stmts.length === 1
+    ? [await stmts[0].all<Record<string, unknown>>()]
+    : await db.batch<Record<string, unknown>>(stmts);
+  const candidates = (batchResults[0].results ?? []) as unknown as TodayEventCandidateRow[];
+  const otherRows = batchResults
+    .slice(1)
+    .flatMap((res) => (res.results ?? []) as unknown as HydratedStoryRow[]);
+  const liveIds = selectLiveTodayEventIds(candidates, input.today, rowLimit);
+  const eventRows = await hydrateStoriesByIds(db, liveIds);
+  return [...eventRows, ...otherRows];
+}
+
+async function fetchStandardStoriesRows(
+  db: D1Database,
+  input: StoryQueryInput,
+  targetDay: string,
+  tiles: string[] | null,
+  includeEvents: boolean,
+  includeLive: boolean,
+  includeFood: boolean,
+  rowLimit: number,
+): Promise<HydratedStoryRow[]> {
+  const stmts: D1PreparedStatement[] = [];
+  if (includeEvents) stmts.push(buildEventsStoriesStmt(db, input, targetDay, tiles));
+  if (includeLive) stmts.push(buildLiveStoriesStmt(db, input, rowLimit));
+  if (includeFood) stmts.push(buildFoodStoriesStmt(db, input, rowLimit));
+  if (stmts.length === 0) return [];
+  return stmts.length === 1
+    ? ((await stmts[0].all<HydratedStoryRow>()).results || [])
+    : (await db.batch<HydratedStoryRow>(stmts)).flatMap((res) => res.results || []);
+}
+
 async function fetchStoriesRows(db: D1Database, input: StoryQueryInput): Promise<HydratedStoryRow[]> {
   const includeEvents = input.category === null || input.category === CATEGORY_EVENTS;
   const includeLive = input.category === CATEGORY_LIVE || (input.day === null && input.category === null);
@@ -770,14 +861,10 @@ async function fetchStoriesRows(db: D1Database, input: StoryQueryInput): Promise
   const targetDay = input.day ?? input.today;
   const tiles = bboxGeoTiles(input.bbox);
   const rowLimit = tiles === null ? Math.min(input.limit, ZOOMED_OUT_STORIES_LIMIT) : input.limit;
-  const stmts: D1PreparedStatement[] = [];
-  if (includeEvents) stmts.push(buildEventsStoriesStmt(db, input, targetDay, tiles));
-  if (includeLive) stmts.push(buildLiveStoriesStmt(db, input, rowLimit));
-  if (includeFood) stmts.push(buildFoodStoriesStmt(db, input, rowLimit));
-  if (stmts.length === 0) return [];
-  const rawRows = stmts.length === 1
-    ? ((await stmts[0].all<HydratedStoryRow>()).results || [])
-    : (await db.batch<HydratedStoryRow>(stmts)).flatMap((res) => res.results || []);
+  const useTodayPrefilter = includeEvents && targetDay === input.today && tiles !== null;
+  const rawRows = useTodayPrefilter
+    ? await fetchTodayBoundedStoriesRows(db, input, tiles, includeLive, includeFood, rowLimit)
+    : await fetchStandardStoriesRows(db, input, targetDay, tiles, includeEvents, includeLive, includeFood, rowLimit);
   const liveRows = rawRows.filter((row) => applyEventLiveness(row, input.today));
   liveRows.sort((a, b) => storyRank(b) - storyRank(a));
   return liveRows.slice(0, rowLimit);
@@ -946,9 +1033,8 @@ function buildHydrateChunkStmt(db: D1Database, chunk: string[]): D1PreparedState
   return db.prepare(`${STORY_SELECT_PUBLIC} WHERE p.id IN (${ph})`).bind(...chunk);
 }
 
-async function hydrateRangeStories(db: D1Database, refs: RangeIdRef[]): Promise<HydratedStoryRow[]> {
-  if (refs.length === 0) return [];
-  const ids = refs.map((r) => r.id);
+async function hydrateStoriesByIds(db: D1Database, ids: string[]): Promise<HydratedStoryRow[]> {
+  if (ids.length === 0) return [];
   const stmts: D1PreparedStatement[] = [];
   for (let i = 0; i < ids.length; i += USER_OVERLAY_CHUNK) {
     stmts.push(buildHydrateChunkStmt(db, ids.slice(i, i + USER_OVERLAY_CHUNK)));
@@ -957,8 +1043,8 @@ async function hydrateRangeStories(db: D1Database, refs: RangeIdRef[]): Promise<
     ? ((await stmts[0].all<HydratedStoryRow>()).results ?? [])
     : (await db.batch<HydratedStoryRow>(stmts)).flatMap((res) => res.results ?? []);
   const byId = new Map(rows.map((row) => [row.id, row]));
-  return refs
-    .map((ref) => byId.get(ref.id))
+  return ids
+    .map((id) => byId.get(id))
     .filter((row): row is HydratedStoryRow => row !== undefined);
 }
 
@@ -981,7 +1067,7 @@ async function fetchRangeEventBatch(
   const merged = mergeSortedTileRefs(lists, fetchLimit + 1);
   const rawHasMore = merged.length > fetchLimit;
   const selected = rawHasMore ? merged.slice(0, fetchLimit) : merged;
-  const batch = await hydrateRangeStories(db, selected);
+  const batch = await hydrateStoriesByIds(db, selected.map((r) => r.id));
   return { batch, rawHasMore };
 }
 

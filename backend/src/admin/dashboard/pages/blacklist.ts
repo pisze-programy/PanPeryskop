@@ -6,9 +6,9 @@ import { requireSession } from '../common';
 import { ruleFromRow } from '../../../seed/core/blacklist';
 import { addDaysWarsaw, todayWarsaw } from '../../../seed/core/dates';
 import {
-  buildBlacklistCandidateIndex,
   countIndexedRuleMatches,
-  loadGroupedBlacklistCandidates,
+  invalidateBlacklistCandidateCache,
+  loadCachedBlacklistCandidateIndex,
 } from '../api/blacklist';
 import { renderPage } from './shared';
 
@@ -23,13 +23,13 @@ pageRoutes.get('/blacklist', async (c) => {
   const today = todayWarsaw();
   const cutoff = addDaysWarsaw(today, -ACTIVE_WINDOW_PAST_DAYS);
   const maxDay = addDaysWarsaw(today, ACTIVE_WINDOW_FUTURE_DAYS);
-  const [{ results: rules }, groupedItems] = await Promise.all([
+  const [{ results: rules }, candIndex] = await Promise.all([
     db
       .prepare('SELECT id, pattern, venue, partner_id, partner_name, sources, match_mode, note, active, created_at FROM event_blacklist ORDER BY created_at DESC')
       .all<{ id: string; pattern: string | null; venue: string | null; partner_id: string | null; partner_name: string | null; sources: string | null; match_mode: string | null; note: string | null; active: number | null; created_at: number }>(),
-    loadGroupedBlacklistCandidates(db, cutoff, maxDay, false),
+    loadCachedBlacklistCandidateIndex(db, cutoff, maxDay),
   ]);
-  const candIndex = buildBlacklistCandidateIndex(groupedItems);
+  const groupedItems = candIndex.all;
 
   const nActive = (rules ?? []).filter((r) => r.active !== 0).length;
   const header = pageHeader({
@@ -116,6 +116,7 @@ pageRoutes.post('/blacklist/:id/delete', async (c) => {
   const session = await requireSession(c);
   if (!session) return c.redirect('/admin/login');
   await c.env.DB.prepare('DELETE FROM event_blacklist WHERE id = ?').bind(c.req.param('id')).run();
+  invalidateBlacklistCandidateCache(c.env.DB);
   return c.json({ ok: true });
 });
 
@@ -124,6 +125,7 @@ pageRoutes.post('/blacklist/:id/toggle', async (c) => {
   if (!session) return c.redirect('/admin/login');
   const body = await c.req.json<{ active?: unknown }>().catch(() => ({})) as { active?: unknown };
   await c.env.DB.prepare('UPDATE event_blacklist SET active = ? WHERE id = ?').bind(body.active === true ? 1 : 0, c.req.param('id')).run();
+  invalidateBlacklistCandidateCache(c.env.DB);
   return c.json({ ok: true });
 });
 

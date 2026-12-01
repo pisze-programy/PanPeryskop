@@ -4,7 +4,7 @@ import { Hono } from 'hono';
 import {
   blacklistMatch, blacklistReason, findBlacklist, ruleFromRow, type BlacklistRule,
 } from '../src/seed/core/blacklist';
-import { registerApiBlacklist } from '../src/admin/dashboard/api/blacklist';
+import { invalidateBlacklistCandidateCache, registerApiBlacklist } from '../src/admin/dashboard/api/blacklist';
 import { createSession, COOKIE_NAME } from '../src/admin/auth';
 import { addDaysWarsaw, todayWarsaw } from '../src/seed/core/dates';
 
@@ -164,6 +164,7 @@ test('blacklist: the reason names the source scope', () => {
 });
 
 test('dashboard GET /blacklist: scans active-window posts once across all rules', async () => {
+  invalidateBlacklistCandidateCache();
   const queries: Array<{ sql: string; args: unknown[] }> = [];
   const rules = [
     { id: 'r1', pattern: 'Chopinowski', venue: null, partner_id: null, partner_name: null, sources: null, match_mode: 'fuzzy', active: 1 },
@@ -213,17 +214,50 @@ test('dashboard GET /blacklist: scans active-window posts once across all rules'
   assert.equal(postQueries.length, 1);
   assert.ok(postQueries[0].sql.includes('event_date >= ?'));
   assert.ok(postQueries[0].sql.includes('event_date <= ?'));
-  assert.ok(postQueries[0].sql.includes('GROUP BY description, partner_id, partner_name, source'));
-  assert.ok(postQueries[0].sql.includes('LIMIT 500'));
+  assert.equal(postQueries[0].sql.includes('GROUP BY'), false);
+  assert.ok(postQueries[0].sql.includes('ORDER BY event_date ASC'));
+  assert.ok(postQueries[0].sql.includes('LIMIT 2000'));
   assert.deepEqual(postQueries[0].args, [todayWarsaw(), addDaysWarsaw(todayWarsaw(), 30)]);
+
+  const previewRes = await app.request(
+    'http://test/blacklist/preview',
+    { method: 'POST', headers: { Cookie: `${COOKIE_NAME}=${cookie}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ pattern: 'Chopinowski' }) },
+    env,
+  );
+  assert.equal(previewRes.status, 200);
+  const previewBody = (await previewRes.json()) as { total: number; bySource: Record<string, number> };
+  assert.equal(previewBody.total, 1);
+  assert.deepEqual(previewBody.bySource, { going: 1 });
+  assert.equal(queries.filter((q) => q.sql.includes('FROM posts')).length, 1);
 });
 
-test('GET /blacklist aggregates grouped counts across rules with inverted index', async () => {
+test('GET /blacklist aggregates grouped counts across rules with inverted index and invalidates on mutation', async () => {
+  invalidateBlacklistCandidateCache();
+  let postScans = 0;
+  const repeatedPosts = [
+    ...Array.from({ length: 7 }, (_, i) => ({
+      id: `g-${i}`,
+      description: 'Noc Muzeów: 18:00, Zamek, Warszawa',
+      partner_id: null,
+      partner_name: null,
+      external_id: `going-${i}`,
+    })),
+    ...Array.from({ length: 4 }, (_, i) => ({
+      id: `e-${i}`,
+      description: 'Wystawa Malarstwa: 10:00, Muzeum, Kraków',
+      partner_id: 'org-99',
+      partner_name: 'Galeria',
+      external_id: `ebilet-${i}`,
+    })),
+  ];
   const db = {
     prepare(sql: string) {
       const stmt = {
         bind() {
           return stmt;
+        },
+        async run() {
+          return { meta: { changes: 1 } };
         },
         async all() {
           if (sql.includes('FROM event_blacklist')) {
@@ -236,12 +270,8 @@ test('GET /blacklist aggregates grouped counts across rules with inverted index'
             };
           }
           if (sql.includes('FROM posts')) {
-            return {
-              results: [
-                { description: 'Noc Muzeów: 18:00, Zamek, Warszawa', partner_id: null, partner_name: null, source: 'going', cnt: 7 },
-                { description: 'Wystawa Malarstwa: 10:00, Muzeum, Kraków', partner_id: 'org-99', partner_name: 'Galeria', source: 'ebilet', cnt: 4 },
-              ],
-            };
+            postScans += 1;
+            return { results: repeatedPosts };
           }
           return { results: [] };
         },
@@ -264,4 +294,9 @@ test('GET /blacklist aggregates grouped counts across rules with inverted index'
   assert.deepEqual(body.rules[1].bySource, { ebilet: 4 });
   assert.equal(body.rules[2].total, 4);
   assert.deepEqual(body.rules[2].bySource, { ebilet: 4 });
+  assert.equal(postScans, 1);
+
+  await app.request('http://test/blacklist/r-exact', { method: 'DELETE', headers: { Cookie: `${COOKIE_NAME}=${cookie}` } }, env);
+  await app.request('http://test/blacklist', { headers: { Cookie: `${COOKIE_NAME}=${cookie}` } }, env);
+  assert.equal(postScans, 2);
 });

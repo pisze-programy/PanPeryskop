@@ -9,6 +9,7 @@ import { nextCronRunMs, cronSummary } from '../src/admin/cron';
 import { cityBbox, nearestCity } from '../src/admin/cities';
 import { eventsSql, eventStatusBreakdown, eventSourceBreakdown } from '../src/admin/queries';
 import { registerBlacklist } from '../src/admin/dashboard/pages/blacklist';
+import { invalidateBlacklistCandidateCache } from '../src/admin/dashboard/api/blacklist';
 import { registerEvents, CSV_EXPORT_LIMIT } from '../src/admin/dashboard/pages/events';
 import { registerUsage } from '../src/admin/dashboard/pages/usage';
 import { registerUsers } from '../src/admin/dashboard/pages/users';
@@ -283,6 +284,7 @@ test('admin POST /seed/ingest caps limit to 20', async () => {
 });
 
 test('admin GET /seed/existing, /seed/rejected, /seed/blacklist/* filter event_date >= today', async () => {
+  invalidateBlacklistCandidateCache();
   const rec = makeRecordingAdminDb();
   const env = { DB: rec.db, ADMIN_SECRET: 'adm' } as unknown as Env;
   const headers = { Authorization: 'Bearer adm', 'Content-Type': 'application/json' };
@@ -294,7 +296,7 @@ test('admin GET /seed/existing, /seed/rejected, /seed/blacklist/* filter event_d
   await adminRoutes.request('http://test/seed/blacklist/preview', { method: 'POST', headers, body: JSON.stringify({ pattern: 'chopin' }) }, env);
 
   const postQueries = rec.queries.filter((q) => q.sql.includes('FROM posts'));
-  assert.equal(postQueries.length, 4);
+  assert.equal(postQueries.length, 3);
   for (const q of postQueries) {
     assert.ok(q.sql.includes('event_date >= ?'), `missing event_date filter in ${q.sql}`);
     assert.ok(q.args.includes(today));

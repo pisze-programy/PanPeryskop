@@ -10,6 +10,9 @@ import { jsStr } from '../../utils/esc';
 import { truncate } from '../../utils/fmt';
 import { renderPage } from './shared';
 import { ADMIN_PAGE_SIZE_COMPACT } from '../../config';
+import { clearStoriesCache } from '../../../api/stories';
+import { clearEventSummaryCache } from '../../queries/events';
+import { invalidateBlacklistCandidateCache } from '../api/blacklist';
 
 const pageRoutes = new Hono<{ Bindings: Env }>();
 
@@ -224,6 +227,9 @@ pageRoutes.post('/reports/:id/reject', async (c) => {
   await db.prepare('UPDATE posts SET status=?, rejection_reason=? WHERE id=?').bind(STATUS_REJECTED, label, report.post_id).run();
   await db.prepare("UPDATE reports SET status='rejected', resolved_at=?, resolved_by=? WHERE id=?")
     .bind(Date.now(), 'admin', id).run();
+  clearStoriesCache();
+  clearEventSummaryCache();
+  invalidateBlacklistCandidateCache(db);
   return c.json({ ok: true });
 });
 
@@ -244,6 +250,9 @@ pageRoutes.post('/reports/:id/ban', async (c) => {
   await db.prepare('UPDATE posts SET status=?, rejection_reason=? WHERE id=?').bind(STATUS_REJECTED, label, report.post_id).run();
   await db.prepare("UPDATE reports SET status='banned', resolved_at=?, resolved_by=? WHERE id=?")
     .bind(Date.now(), 'admin', id).run();
+  clearStoriesCache();
+  clearEventSummaryCache();
+  invalidateBlacklistCandidateCache(db);
   return c.json({ ok: true });
 });
 

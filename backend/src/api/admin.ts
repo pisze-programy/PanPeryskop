@@ -24,9 +24,9 @@ import { CITY_ENTRIES, clearCitiesCache, saveCities } from '../travel/cities';
 import { ruleSources, ruleFromRow } from '../seed/core/blacklist';
 import {
   BLACKLIST_WINDOW_DAYS,
-  buildBlacklistCandidateIndex,
   findMatchingBlacklistGroups,
-  loadGroupedBlacklistCandidates,
+  invalidateBlacklistCandidateCache,
+  loadCachedBlacklistCandidateIndex,
   matchIndexedRule,
 } from '../admin/dashboard/api/blacklist';
 import { extractBearerToken, hasBearerSecret, tokenMatches } from '../core/bearerAuth';
@@ -122,8 +122,8 @@ adminRoutes.post('/seed/blacklist/preview', async (c) => {
   };
   const today = todayWarsaw();
   const maxDay = addDaysWarsaw(today, BLACKLIST_WINDOW_DAYS);
-  const items = await loadGroupedBlacklistCandidates(c.env.DB, today, maxDay, false);
-  const matched = matchIndexedRule(buildBlacklistCandidateIndex(items), rule);
+  const candIndex = await loadCachedBlacklistCandidateIndex(c.env.DB, today, maxDay);
+  const matched = matchIndexedRule(candIndex, rule);
   const bySource: Record<string, number> = {};
   const titles: Record<string, number> = {};
   let total = 0;
@@ -162,6 +162,7 @@ adminRoutes.post('/seed/blacklist', async (c) => {
   await c.env.DB.prepare(
     'INSERT INTO event_blacklist (id, pattern, venue, partner_id, partner_name, sources, match_mode, note, active, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)'
   ).bind(id, pattern, rule.venue || null, partnerId || null, (body.partner_name ?? '').trim() || null, rule.sources || null, matchMode, (body.note ?? '').trim() || null, Date.now(), 'admin').run();
+  invalidateBlacklistCandidateCache(c.env.DB);
   return c.json({ ok: true, id, rule }, 201);
 });
 
@@ -169,14 +170,14 @@ adminRoutes.get('/seed/blacklist/matches', async (c) => {
   if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const today = todayWarsaw();
   const maxDay = addDaysWarsaw(today, BLACKLIST_WINDOW_DAYS);
-  const [{ results: ruleRows }, items] = await Promise.all([
+  const [{ results: ruleRows }, candIndex] = await Promise.all([
     c.env.DB
       .prepare('SELECT id, pattern, venue, partner_id, partner_name, sources, match_mode FROM event_blacklist WHERE active = 1')
       .all<{ id: string; pattern: string; venue: string | null; partner_id: string | null; partner_name: string | null; sources: string | null; match_mode: string | null }>(),
-    loadGroupedBlacklistCandidates(c.env.DB, today, maxDay, true),
+    loadCachedBlacklistCandidateIndex(c.env.DB, today, maxDay),
   ]);
   const rules = (ruleRows ?? []).map((r) => ({ id: r.id, active: true, ...ruleFromRow(r) }));
-  const matched = findMatchingBlacklistGroups(buildBlacklistCandidateIndex(items), rules);
+  const matched = findMatchingBlacklistGroups(candIndex, rules);
 
   const byTitle: Record<string, number> = {};
   const bySource: Record<string, number> = {};
@@ -239,6 +240,7 @@ adminRoutes.post('/seed/reject', async (c) => {
   if (rejected > 0) {
     clearStoriesCache();
     clearEventSummaryCache();
+    invalidateBlacklistCandidateCache(c.env.DB);
   }
   return c.json({ rejected, requested: ids.length });
 });
@@ -332,6 +334,7 @@ adminRoutes.post('/seed/mtp', async (c) => {
   }
   clearStoriesCache();
   clearEventSummaryCache();
+  invalidateBlacklistCandidateCache(c.env.DB);
   return c.json({ ok: true, results });
 });
 
@@ -633,6 +636,7 @@ adminRoutes.post('/events/cleanup', async (c) => {
   }
   clearStoriesCache();
   clearEventSummaryCache();
+  invalidateBlacklistCandidateCache(db);
 
   return c.json({ deleted: rows.length, mediaDeleted });
 });
@@ -645,6 +649,7 @@ adminRoutes.post('/posts/:id/approve', async (c) => {
   await db.prepare('UPDATE posts SET status = ?, rejection_reason = NULL WHERE id = ?').bind(STATUS_APPROVED, postId).run();
   clearStoriesCache();
   clearEventSummaryCache();
+  invalidateBlacklistCandidateCache(db);
   return c.json({ ok: true });
 });
 
@@ -666,6 +671,7 @@ adminRoutes.post('/posts/:id/reject', async (c) => {
     .run();
   clearStoriesCache();
   clearEventSummaryCache();
+  invalidateBlacklistCandidateCache(db);
   return c.json({ ok: true, rejection_reason: reason });
 });
 

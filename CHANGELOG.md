@@ -4,6 +4,38 @@ All notable changes to PanPeryskop. Format based on
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/); versions follow
 [SemVer](https://semver.org/).
 
+## [1.4.0] — build 119, 2026-12-01
+
+### Added
+
+- 365-day date filters in the local and Europa event lists. Users can browse
+  events up to one year ahead.
+- Cursor-paginated lazy loading in the local and Europa event lists. Each scroll
+  fetches the next page instead of loading the full year at once.
+- 365-day sports and running event coverage into 2027 across World's Marathons,
+  MaratonyPolskie, and ESPN.
+- 1,170 local sports team crests bundled in the iOS app. Team badges load from
+  the app bundle without network calls.
+- Bundled Michelin restaurant photo and thumbnail in the iOS app. Restaurant
+  cards and story views load the image from the app bundle without R2 calls.
+
+### Changed
+
+- Moved Cloudflare Worker configuration to the Free Tier and offloaded scheduled
+  seeding, content refresh, travel sync, and cleanup jobs to the VPS runner.
+- Replaced R2 media storage in the Worker with external hotlinks and bundled iOS
+  assets.
+- Added bounded geo-tile D1 queries, HMAC travel redirects, and daily D1 read
+  and write ceilings.
+
+### Fixed
+
+- Night-window map visibility (`00:00–06:00` Warsaw time) and late-evening story
+  filtering so same-day events stay visible until their last showtime ends.
+- Deep link handling, conditional `ETag` caching, and lazy list pagination edge
+  cases on iOS.
+- Admin blacklist queries, session token validation, and VPS seed deduplication.
+
 ## [1.3.5] — build 118, 2026-11-26
 
 ### Added

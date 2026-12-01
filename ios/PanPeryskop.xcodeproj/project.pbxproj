@@ -83,6 +83,7 @@
 		447CB9B6E33F985A796FD83B /* MapCategory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 823DAF3FECAD28727A4D487F /* MapCategory.swift */; };
 		480F368395D72342AE04F978 /* TravelPinStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = EAC527F0F11A426976042BDB /* TravelPinStyle.swift */; };
 		49397EF796E57CD651510C23 /* StoryBrowserOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = D29D6330C75C194FF4322E01 /* StoryBrowserOverlay.swift */; };
+		4A1EAF5C32C803E76503B082 /* BundledMediaStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A1E847F8073999F38057375 /* BundledMediaStoreTests.swift */; };
 		4A3A6010EE56F94F3C925D32 /* DestinationMapPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37AB53DA95A6D6FBE3DDD950 /* DestinationMapPage.swift */; };
 		4A6E4B698DEC1FF55B22C531 /* PlaceRowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A583A3FD1B86291E17FDEAF /* PlaceRowView.swift */; };
 		4AFF7326979C9CE023B4FE20 /* EventRowCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9140253224B092D6883D4760 /* EventRowCard.swift */; };
@@ -141,6 +142,7 @@
 		7F032AA75243C9DC471A771D /* PlaceSlider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50862340B8C3F217D19CE888 /* PlaceSlider.swift */; };
 		7F057E350C86565718BC4D8F /* MapView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5AEC0301C06FDC8E6D0BD73E /* MapView.swift */; };
 		7F238B082D1A7DCC36C93E43 /* FlightSchedulePendingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 281231DBD75138B1E2CD859F /* FlightSchedulePendingView.swift */; };
+		7F8875BD4E0813197B8F3C01 /* BundledMediaStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = E0D397AA0FFD65F39074DE92 /* BundledMediaStore.swift */; };
 		807CB83EDA9FEB456F9B4D2C /* CityBreakListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3ADFDBB3CC502EFFB93B108E /* CityBreakListView.swift */; };
 		8176661F98C26C88995151C9 /* EuropaGamestripCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE5975D9C65C38B9561DBD76 /* EuropaGamestripCard.swift */; };
 		8300E0BE741D17D30E6D869B /* DateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 44E2600CD901D47BDA2BB05D /* DateTests.swift */; };
@@ -254,6 +256,7 @@
 		F9E76319DD9CC30B5C6AE502 /* AppPolicyView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CCECC19CB8529B859971E395 /* AppPolicyView.swift */; };
 		FAE01515AE976CBE1B98A47D /* CityFactsSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 932716EFC504ED6183921C7E /* CityFactsSheet.swift */; };
 		FB01EE53002D2CF3BB4CFC22 /* ScreenTracking.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F30B3BF2CF5F275638F0D24 /* ScreenTracking.swift */; };
+		FC21EE4A012C3E317E0328F5 /* Restaurant in Resources */ = {isa = PBXBuildFile; fileRef = 02B8357CF3916EB0891F6FC1 /* Restaurant */; };
 		FD41E687AF5118BF41C0EFAC /* CountryNames.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37A73C93318FD5E646D8B2FF /* CountryNames.swift */; };
 		FD86D9856A2EF7AD350E4C45 /* FilterButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = 18A29AFA7C9AA7901EC14037 /* FilterButton.swift */; };
 		FD9113D70FBCF86E952A2B10 /* CarrierFlightCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7804B40F897EB064C34DF64 /* CarrierFlightCard.swift */; };
@@ -274,6 +277,7 @@
 /* Begin PBXFileReference section */
 		00F40BE570D7ED784BC23D9D /* APIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = APIClient.swift; sourceTree = "<group>"; };
 		01C97C23CEA293CE185B95EE /* LocalEventsListViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalEventsListViewModel.swift; sourceTree = "<group>"; };
+		02B8357CF3916EB0891F6FC1 /* Restaurant */ = {isa = PBXFileReference; lastKnownFileType = folder; name = Restaurant; path = PanPeryskop/Resources/Restaurant; sourceTree = SOURCE_ROOT; };
 		02F7017F19C4FAA126B9E9B9 /* StoryDateFormatters.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StoryDateFormatters.swift; sourceTree = "<group>"; };
 		0305307ED2743DD230586C16 /* AppDates.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDates.swift; sourceTree = "<group>"; };
 		03EB1D0B4C1C1BAE8A7A9B61 /* EventsListTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EventsListTests.swift; sourceTree = "<group>"; };
@@ -305,6 +309,7 @@
 		257801165D569F3B62213BF1 /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
 		259F31AC0D0EAFCDA98D8E24 /* TripsViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TripsViewModel.swift; sourceTree = "<group>"; };
 		281231DBD75138B1E2CD859F /* FlightSchedulePendingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FlightSchedulePendingView.swift; sourceTree = "<group>"; };
+		2A1E847F8073999F38057375 /* BundledMediaStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BundledMediaStoreTests.swift; sourceTree = "<group>"; };
 		2B2BBA19A943333213A5054A /* FlightPricesService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FlightPricesService.swift; sourceTree = "<group>"; };
 		2B3C63A3820150B18EE2110C /* CatalogueStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CatalogueStore.swift; sourceTree = "<group>"; };
 		2C740357BF0D4C2010C53000 /* MapViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MapViewModel.swift; sourceTree = "<group>"; };
@@ -489,6 +494,7 @@
 		DE29E582EABB5B2FB291846E /* PlacesListModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlacesListModel.swift; sourceTree = "<group>"; };
 		DF71EEE52842B6BA52064030 /* Vocabulary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Vocabulary.swift; sourceTree = "<group>"; };
 		E012ED21D7AB0E1DD1B4B056 /* MapClusterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MapClusterTests.swift; sourceTree = "<group>"; };
+		E0D397AA0FFD65F39074DE92 /* BundledMediaStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BundledMediaStore.swift; sourceTree = "<group>"; };
 		E2576064A0730F213CBEAAB8 /* OnboardingGradient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingGradient.swift; sourceTree = "<group>"; };
 		E2CC218C25CE581CC5E20D9E /* CityFactTile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CityFactTile.swift; sourceTree = "<group>"; };
 		E347A53F6B6F4E0A89EA4C6E /* PlaceRowSkeleton.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaceRowSkeleton.swift; sourceTree = "<group>"; };
@@ -554,6 +560,7 @@
 			children = (
 				64D8FF569D3B7CFFCC657D54 /* CityThumbs */,
 				50BADF1B75F3721B458DC92B /* Crests */,
+				02B8357CF3916EB0891F6FC1 /* Restaurant */,
 				47474A9108ACCDF7E2C4B210 /* Packages */,
 				E5C7870980264F060A5E9A86 /* PanPeryskop */,
 				62BAA249E65A777D3BFEA247 /* PanPeryskopTests */,
@@ -836,6 +843,7 @@
 			children = (
 				A15B840C3F12E7E21C3B859D /* AppleSignIn.swift */,
 				702099485B19214D722CB2AB /* AuthManager.swift */,
+				E0D397AA0FFD65F39074DE92 /* BundledMediaStore.swift */,
 				A4673D5D4BF3758D53AD9C4D /* BusPricesService.swift */,
 				2B3C63A3820150B18EE2110C /* CatalogueStore.swift */,
 				BF9BD12ADF7FF4864CC5D301 /* CityThumbStore.swift */,
@@ -855,6 +863,7 @@
 			children = (
 				1CCEA9B764EBB4C374184582 /* AirportDirectionsTests.swift */,
 				FE51F539CAB5E7E9E94B8224 /* ArcBuilderTests.swift */,
+				2A1E847F8073999F38057375 /* BundledMediaStoreTests.swift */,
 				11E809F59619A854A20553D0 /* CityAirportTests.swift */,
 				F9003D598F2C35E6233A523E /* CityPhotoRatioTests.swift */,
 				44E2600CD901D47BDA2BB05D /* DateTests.swift */,
@@ -1092,6 +1101,7 @@
 				FE64D63516463C698E60E754 /* GoogleService-Info.plist in Resources */,
 				F45978C7EBDE8E545CBADE21 /* Localizable.strings in Resources */,
 				71CDADC5D9F533CDA1AF553A /* PrivacyInfo.xcprivacy in Resources */,
+				FC21EE4A012C3E317E0328F5 /* Restaurant in Resources */,
 				7A32C8AA192F3F1D43D9EA1A /* catalogue.json in Resources */,
 				5B221ECE16461D449A77D4B2 /* onboarding-background.mp4 in Resources */,
 			);
@@ -1145,6 +1155,7 @@
 				F83DB2EE1C81C2E3A19B19B9 /* AppleSignIn.swift in Sources */,
 				D5333482B921092CA0D0ECDC /* ArcBuilder.swift in Sources */,
 				704C836CCC1B68D39D5F8B29 /* AuthManager.swift in Sources */,
+				7F8875BD4E0813197B8F3C01 /* BundledMediaStore.swift in Sources */,
 				B74D6FA1CD2E0F713682F96E /* BusDayStrip.swift in Sources */,
 				865B30B4758B9A2B6B009B45 /* BusDirectionSection.swift in Sources */,
 				D5813308B30ACE5D6638F855 /* BusEmptyState.swift in Sources */,
@@ -1360,6 +1371,7 @@
 			files = (
 				BE62FFC601918AAB716C4DA0 /* AirportDirectionsTests.swift in Sources */,
 				86BD8A6F871DB769FEFE8CF3 /* ArcBuilderTests.swift in Sources */,
+				4A1EAF5C32C803E76503B082 /* BundledMediaStoreTests.swift in Sources */,
 				C2215E64A96E77D4665D4254 /* CityAirportTests.swift in Sources */,
 				14053C01632042D5C661F173 /* CityPhotoRatioTests.swift in Sources */,
 				8300E0BE741D17D30E6D869B /* DateTests.swift in Sources */,
@@ -1506,7 +1518,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 118;
+				CURRENT_PROJECT_VERSION = 119;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = 3UKH2QRFKZ;
 				ENABLE_NS_ASSERTIONS = NO;
@@ -1521,7 +1533,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "Pan Peryskop";
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
-				MARKETING_VERSION = 1.3.5;
+				MARKETING_VERSION = 1.4.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -1566,7 +1578,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 118;
+				CURRENT_PROJECT_VERSION = 119;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEVELOPMENT_TEAM = 3UKH2QRFKZ;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -1587,7 +1599,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "Pan Peryskop";
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
-				MARKETING_VERSION = 1.3.5;
+				MARKETING_VERSION = 1.4.0;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;

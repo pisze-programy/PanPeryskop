@@ -16,7 +16,8 @@ final class RemoteImageStore {
     }
 
     func cached(_ url: URL) -> UIImage? {
-        cache.object(forKey: url as NSURL)
+        if let hit = cache.object(forKey: url as NSURL) { return hit }
+        return BundledMediaStore.cached(url)
     }
 
     func load(_ url: URL) async -> UIImage? {
@@ -74,6 +75,7 @@ final class RemoteImageStore {
     }
 
     private func store(_ image: UIImage, for url: URL) {
+        BundledMediaStore.store(image, for: url)
         cache.setObject(image, forKey: url as NSURL, cost: Self.imageCost(image))
     }
 
@@ -85,6 +87,13 @@ final class RemoteImageStore {
 
     nonisolated private static func fetchAndDecode(_ url: URL) async -> UIImage? {
         guard !Task.isCancelled else { return nil }
+        if BundledMediaStore.matches(url) {
+            return await BundledMediaStore.decode(url)
+        }
+        return await fetchRemoteAndDecode(url)
+    }
+
+    nonisolated private static func fetchRemoteAndDecode(_ url: URL) async -> UIImage? {
         guard let (data, response) = try? await URLSession.shared.data(from: url) else { return nil }
         guard isValidResponse(response), !Task.isCancelled else { return nil }
         guard let raw = UIImage(data: data) else { return nil }

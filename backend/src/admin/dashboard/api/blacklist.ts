@@ -9,6 +9,7 @@ import {
   ruleSources,
   type BlacklistRule,
   type PreparedBlacklistCand,
+  type PreparedBlacklistRule,
 } from '../../../seed/core/blacklist';
 import { ProviderId } from '../../../seed/core/types';
 import { parseEventDescription } from '../../../seed/core/eventFormat';
@@ -18,10 +19,10 @@ import { addDaysWarsaw, todayWarsaw } from '../../../seed/core/dates';
 const apiRoutes = new Hono<{ Bindings: Env }>();
 
 const PROVIDER_IDS: ReadonlySet<string> = new Set(Object.values(ProviderId));
-const BLACKLIST_WINDOW_DAYS = 30;
-const BLACKLIST_SCAN_LIMIT = 3_000;
+export const BLACKLIST_WINDOW_DAYS = 30;
+export const BLACKLIST_GROUP_LIMIT = 500;
 
-interface MatchRuleInput {
+export interface MatchRuleInput {
   pattern: string;
   venue: string;
   partnerId: string;
@@ -29,46 +30,203 @@ interface MatchRuleInput {
   matchMode?: string;
 }
 
-function candFromPost(r: { description: string | null; partner_id?: string | null; external_id?: string | null }): PreparedBlacklistCand {
+interface RawGroupedPostRow {
+  id?: string | null;
+  ids?: string | null;
+  description: string | null;
+  partner_id?: string | null;
+  partner_name?: string | null;
+  external_id?: string | null;
+  source?: string | null;
+  cnt?: number | null;
+}
+
+export interface GroupedBlacklistCandidate {
+  cand: PreparedBlacklistCand;
+  count: number;
+  ids: string[];
+}
+
+export interface BlacklistCandidateIndex {
+  all: GroupedBlacklistCandidate[];
+  byPartner: Map<string, GroupedBlacklistCandidate[]>;
+  byFlatTitle: Map<string, GroupedBlacklistCandidate[]>;
+  byToken: Map<string, GroupedBlacklistCandidate[]>;
+}
+
+function resolveGroupSource(r: RawGroupedPostRow): string {
+  if (typeof r.source === 'string') return r.source.trim();
+  return ((r.external_id || '').split('-')[0] || '').trim();
+}
+
+function resolveGroupIds(r: RawGroupedPostRow): string[] {
+  if (typeof r.ids === 'string' && r.ids.length > 0) return r.ids.split('\n').filter(Boolean);
+  if (typeof r.id === 'string' && r.id.length > 0) return [r.id];
+  return [];
+}
+
+function groupedCandidateFromRow(r: RawGroupedPostRow): GroupedBlacklistCandidate {
   const desc = r.description || '';
   const parsed = parseEventDescription(desc);
-  return prepareBlacklistCand({
+  const cand = prepareBlacklistCand({
     title: parsed ? parsed.title : desc.trim(),
     venue: parsed ? (parsed.loc.split(',')[0] || '').trim() : '',
     partnerId: r.partner_id || null,
-    source: ((r.external_id || '').split('-')[0] || '').trim(),
+    source: resolveGroupSource(r),
   });
+  const count = typeof r.cnt === 'number' && Number.isFinite(r.cnt) ? r.cnt : 1;
+  return { cand, count, ids: resolveGroupIds(r) };
 }
 
-async function loadActivePostCandidates(db: D1Database): Promise<PreparedBlacklistCand[]> {
-  const today = todayWarsaw();
-  const maxDay = addDaysWarsaw(today, BLACKLIST_WINDOW_DAYS);
-  // Bound fuzzy blacklist scan so 40k future catalog posts stay inside Worker 10 ms CPU.
+export async function loadGroupedBlacklistCandidates(
+  db: D1Database,
+  fromDay: string,
+  toDay: string,
+  includeIds = false,
+): Promise<GroupedBlacklistCandidate[]> {
+  const idsCol = includeIds ? 'GROUP_CONCAT(id, char(10)) AS ids,' : '';
+  // Group identical active-window events in SQL so Worker JS stays under 10 ms CPU.
   const { results } = await db
     .prepare(
-      `SELECT description, partner_id, external_id FROM posts
+      `SELECT description, partner_id, partner_name,
+              CASE WHEN instr(external_id, '-') > 0 THEN substr(external_id, 1, instr(external_id, '-') - 1) ELSE COALESCE(external_id, '') END AS source,
+              ${idsCol}
+              COUNT(*) AS cnt
+       FROM posts
        WHERE category = '${CATEGORY_EVENTS}'
          AND status IN ('${STATUS_APPROVED}', '${STATUS_PENDING}')
          AND event_date >= ? AND event_date <= ?
-       LIMIT ${BLACKLIST_SCAN_LIMIT}`,
+       GROUP BY description, partner_id, partner_name, source
+       ORDER BY cnt DESC
+       LIMIT ${BLACKLIST_GROUP_LIMIT}`,
     )
-    .bind(today, maxDay)
-    .all<{ description: string | null; partner_id: string | null; external_id: string | null }>();
-  return (results ?? []).map(candFromPost);
+    .bind(fromDay, toDay)
+    .all<RawGroupedPostRow>();
+  return (results ?? []).map(groupedCandidateFromRow);
 }
 
-function countRuleMatches(
-  cands: PreparedBlacklistCand[],
+function pushMapEntry<V>(map: Map<string, V[]>, key: string, value: V): void {
+  if (!key) return;
+  const list = map.get(key);
+  if (list) {
+    list.push(value);
+    return;
+  }
+  map.set(key, [value]);
+}
+
+function indexSingleCandidate(index: BlacklistCandidateIndex, item: GroupedBlacklistCandidate): void {
+  pushMapEntry(index.byPartner, item.cand.partnerId, item);
+  pushMapEntry(index.byFlatTitle, item.cand.flatTitle, item);
+  for (const token of item.cand.tokens) {
+    pushMapEntry(index.byToken, token, item);
+  }
+}
+
+export function buildBlacklistCandidateIndex(items: GroupedBlacklistCandidate[]): BlacklistCandidateIndex {
+  const index: BlacklistCandidateIndex = {
+    all: items,
+    byPartner: new Map(),
+    byFlatTitle: new Map(),
+    byToken: new Map(),
+  };
+  for (const item of items) {
+    indexSingleCandidate(index, item);
+  }
+  return index;
+}
+
+function collectTokenMatches(
+  byToken: Map<string, GroupedBlacklistCandidate[]>,
+  token: string,
+  out: Set<GroupedBlacklistCandidate>,
+): void {
+  const bucket = byToken.get(token);
+  if (!bucket) return;
+  for (const item of bucket) out.add(item);
+}
+
+function candidatesForCompiledRule(
+  index: BlacklistCandidateIndex,
+  compiled: PreparedBlacklistRule,
+): Iterable<GroupedBlacklistCandidate> {
+  if (!compiled.hasPattern && !compiled.hasPartner) return [];
+  if (compiled.hasPartner) return index.byPartner.get(compiled.partnerId) ?? [];
+  if (compiled.matchMode === 'exact') return index.byFlatTitle.get(compiled.patternFlat) ?? [];
+  const narrowed = new Set<GroupedBlacklistCandidate>();
+  for (const token of compiled.patternTokens) {
+    collectTokenMatches(index.byToken, token, narrowed);
+  }
+  return narrowed;
+}
+
+export function matchIndexedRule(
+  index: BlacklistCandidateIndex,
+  rule: MatchRuleInput,
+): GroupedBlacklistCandidate[] {
+  const compiled = prepareBlacklistRule(rule);
+  return [...candidatesForCompiledRule(index, compiled)].filter((item) =>
+    matchPreparedBlacklist(compiled, item.cand),
+  );
+}
+
+export function countIndexedRuleMatches(
+  index: BlacklistCandidateIndex,
   rule: MatchRuleInput,
 ): { total: number; bySource: Record<string, number> } {
-  const compiled = prepareBlacklistRule(rule);
-  const matched = cands.filter((cand) => matchPreparedBlacklist(compiled, cand));
+  const matched = matchIndexedRule(index, rule);
   const bySource: Record<string, number> = {};
-  for (const cand of matched) {
-    const key = cand.source || '(brak)';
-    bySource[key] = (bySource[key] || 0) + 1;
+  let total = 0;
+  for (const item of matched) {
+    const key = item.cand.source || '(brak)';
+    bySource[key] = (bySource[key] || 0) + item.count;
+    total += item.count;
   }
-  return { total: matched.length, bySource };
+  return { total, bySource };
+}
+
+function recordMatchedGroup(
+  matched: Map<GroupedBlacklistCandidate, string>,
+  item: GroupedBlacklistCandidate,
+  ruleId: string,
+): void {
+  if (!matched.has(item)) matched.set(item, ruleId);
+}
+
+function recordRuleMatches(
+  index: BlacklistCandidateIndex,
+  rule: BlacklistRule,
+  matched: Map<GroupedBlacklistCandidate, string>,
+): void {
+  if (!rule.active) return;
+  const hits = matchIndexedRule(index, {
+    pattern: rule.pattern,
+    venue: rule.venue,
+    partnerId: rule.partnerId,
+    sources: rule.sources,
+    matchMode: rule.matchMode,
+  });
+  for (const item of hits) {
+    recordMatchedGroup(matched, item, rule.id);
+  }
+}
+
+export function findMatchingBlacklistGroups(
+  index: BlacklistCandidateIndex,
+  rules: BlacklistRule[],
+): Map<GroupedBlacklistCandidate, string> {
+  const matched = new Map<GroupedBlacklistCandidate, string>();
+  for (const rule of rules) {
+    recordRuleMatches(index, rule, matched);
+  }
+  return matched;
+}
+
+async function loadActiveCandidateIndex(db: D1Database): Promise<BlacklistCandidateIndex> {
+  const today = todayWarsaw();
+  const maxDay = addDaysWarsaw(today, BLACKLIST_WINDOW_DAYS);
+  const items = await loadGroupedBlacklistCandidates(db, today, maxDay, false);
+  return buildBlacklistCandidateIndex(items);
 }
 
 async function loadRules(db: D1Database): Promise<BlacklistRule[]> {
@@ -96,13 +254,13 @@ function parseBody(body: { pattern?: unknown; venue?: unknown; partner_id?: unkn
 }
 
 apiRoutes.get('/blacklist', (c) => api(c, async (env) => {
-  const [rules, cands] = await Promise.all([
+  const [rules, candIndex] = await Promise.all([
     loadRules(env.DB),
-    loadActivePostCandidates(env.DB),
+    loadActiveCandidateIndex(env.DB),
   ]);
   const withCounts = rules.map((r) => ({
     ...r,
-    ...countRuleMatches(cands, { pattern: r.pattern, venue: r.venue, partnerId: r.partnerId, sources: r.sources, matchMode: r.matchMode }),
+    ...countIndexedRuleMatches(candIndex, { pattern: r.pattern, venue: r.venue, partnerId: r.partnerId, sources: r.sources, matchMode: r.matchMode }),
     sourceList: ruleSources(r.sources),
   }));
   return { rules: withCounts };
@@ -111,8 +269,8 @@ apiRoutes.get('/blacklist', (c) => api(c, async (env) => {
 apiRoutes.post('/blacklist/preview', (c) => api(c, async (env) => {
   const body = await c.req.json<Record<string, unknown>>().catch(() => ({}));
   const rule = parseBody(body);
-  const cands = await loadActivePostCandidates(env.DB);
-  return countRuleMatches(cands, { pattern: rule.pattern, venue: rule.venue, partnerId: rule.partnerId, sources: rule.sources, matchMode: rule.matchMode });
+  const candIndex = await loadActiveCandidateIndex(env.DB);
+  return countIndexedRuleMatches(candIndex, { pattern: rule.pattern, venue: rule.venue, partnerId: rule.partnerId, sources: rule.sources, matchMode: rule.matchMode });
 }));
 
 apiRoutes.post('/blacklist', (c) => api(c, async (env) => {
@@ -122,8 +280,8 @@ apiRoutes.post('/blacklist', (c) => api(c, async (env) => {
   await env.DB.prepare(
     'INSERT INTO event_blacklist (id, pattern, venue, partner_id, partner_name, sources, match_mode, note, active, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)'
   ).bind(id, rule.pattern, rule.venue || null, rule.partnerId || null, rule.partnerName || null, rule.sources || null, rule.matchMode, rule.note || null, Date.now(), 'admin').run();
-  const cands = await loadActivePostCandidates(env.DB);
-  return { ok: true, id, ...countRuleMatches(cands, { pattern: rule.pattern, venue: rule.venue, partnerId: rule.partnerId, sources: rule.sources, matchMode: rule.matchMode }) };
+  const candIndex = await loadActiveCandidateIndex(env.DB);
+  return { ok: true, id, ...countIndexedRuleMatches(candIndex, { pattern: rule.pattern, venue: rule.venue, partnerId: rule.partnerId, sources: rule.sources, matchMode: rule.matchMode }) };
 }));
 
 apiRoutes.delete('/blacklist/:id', (c) => api(c, async (env) => {

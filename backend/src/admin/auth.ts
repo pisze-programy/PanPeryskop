@@ -3,6 +3,9 @@ const MAX_ATTEMPTS = 5;
 const RATE_LIMIT_MS = 15 * 60_000;
 const MIN_PBKDF2_ITERATIONS = 10_000;
 const MAX_PBKDF2_ITERATIONS = 100_000;
+const DIGITS_ONLY = /^\d+$/;
+const SESSION_MAX_AGE_MS = 400 * 86_400_000;
+const SESSION_FUTURE_SKEW_MS = 60_000;
 
 function hexEqual(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
@@ -15,9 +18,10 @@ export async function verifyPassword(password: string, stored: string): Promise<
   const parts = stored.split(':');
   if (parts.length !== 3) return false;
   const [salt, itersStr, expectedHex] = parts;
-  const iterations = parseInt(itersStr, 10);
-  const validRange = Number.isFinite(iterations) && iterations >= MIN_PBKDF2_ITERATIONS && iterations <= MAX_PBKDF2_ITERATIONS;
-  if (!salt || !validRange) return false;
+  if (!salt || !DIGITS_ONLY.test(itersStr)) return false;
+  const iterations = Number(itersStr);
+  const validRange = Number.isSafeInteger(iterations) && iterations >= MIN_PBKDF2_ITERATIONS && iterations <= MAX_PBKDF2_ITERATIONS;
+  if (!validRange) return false;
   const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
   const bits = await crypto.subtle.deriveBits(
     { name: 'PBKDF2', salt: new TextEncoder().encode(salt), iterations, hash: 'SHA-256' },
@@ -90,15 +94,34 @@ export async function createSession(env: Env): Promise<string> {
   return signPayload(payload, env.ADMIN_COOKIE_SECRET!);
 }
 
+function tryParseJson(payload: string): unknown {
+  try {
+    return JSON.parse(payload);
+  } catch {
+    return null;
+  }
+}
+
+function parseJsonObject(payload: string): Record<string, unknown> | null {
+  const parsed = tryParseJson(payload);
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  return parsed as Record<string, unknown>;
+}
+
+function validateSessionClaims(s: Record<string, unknown>, now: number): AdminSession | null {
+  if (s.sub !== 'admin' || typeof s.iat !== 'number' || !Number.isFinite(s.iat)) return null;
+  if ('exp' in s && (typeof s.exp !== 'number' || !Number.isFinite(s.exp) || s.exp <= now)) return null;
+  if (s.iat > now + SESSION_FUTURE_SKEW_MS || now - s.iat > SESSION_MAX_AGE_MS) return null;
+  return { sub: s.sub, iat: s.iat };
+}
+
 export async function readSession(env: Env, cookie: string | undefined): Promise<AdminSession | null> {
   if (!cookie || !env.ADMIN_COOKIE_SECRET) return null;
   const payload = await verifySigned(cookie, env.ADMIN_COOKIE_SECRET);
   if (!payload) return null;
-  try {
-    return JSON.parse(payload) as AdminSession;
-  } catch {
-    return null;
-  }
+  const claims = parseJsonObject(payload);
+  if (!claims) return null;
+  return validateSessionClaims(claims, Date.now());
 }
 
 export async function adminLogin(

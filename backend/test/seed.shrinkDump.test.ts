@@ -329,6 +329,7 @@ function assertCleanedDatabaseState(db: DatabaseSync, migrationCount: number, la
   assert.equal(hasIndex(db, 'idx_posts_approved_food_geo'), true);
   assert.equal(hasIndex(db, 'idx_posts_approved_events_tile_day'), true);
   assert.equal(hasIndex(db, 'idx_posts_approved_live_created'), true);
+  assert.equal(hasIndex(db, 'idx_posts_rejected'), true);
   assert.equal(hasIndex(db, 'idx_users_session_token'), true);
   assert.equal(hasIndex(db, 'idx_views_post'), true);
   assert.equal(hasIndex(db, 'idx_likes_post'), true);
@@ -418,6 +419,7 @@ test('shrinkSqliteDump, exportCleanSql, and splitForFreeTier preserve banners/ac
       'idx_posts_approved_events_day_geo',
       'idx_posts_approved_events_tile_day',
       'idx_posts_approved_live_created',
+      'idx_posts_rejected',
       'idx_users_session_token',
     ]);
     assert.ok(shrunk.sizeAfterVacuumBytes <= shrunk.sizeBeforeVacuumBytes);
@@ -691,6 +693,7 @@ function assertFreshSeedDbState(db: DatabaseSync, migrationCount: number, blackl
   assert.equal(hasIndex(db, 'idx_posts_approved_events_day_geo'), false);
   assert.equal(hasIndex(db, 'idx_posts_approved_events_tile_day'), true);
   assert.equal(hasIndex(db, 'idx_posts_approved_live_created'), true);
+  assert.equal(hasIndex(db, 'idx_posts_rejected'), true);
   assert.equal(hasIndex(db, 'idx_users_session_token'), true);
   assert.equal(hasIndex(db, 'idx_travel_events_start'), true);
   const missingTiles = db.prepare('SELECT COUNT(*) AS n FROM posts WHERE geo_tile IS NULL').get() as { n: number };
@@ -738,7 +741,7 @@ test('CLI --fresh-seed mode keeps only non-recreatable data and reloads into 1 d
     assert.equal(report.applied0083.length, 8);
     assert.equal(report.applied0084.length, 2);
     assert.equal(report.applied0085.length, 4);
-    assert.equal(report.applied0086.length, 5);
+    assert.equal(report.applied0086.length, 6);
 
     reloadSqlAndAssertFreshSeed(fs.readFileSync(path.join(outDir, 'clean-all.sql'), 'utf8'), migrationCount, blacklistCount);
     reloadSqlAndAssertFreshSeed(fs.readFileSync(path.join(outDir, 'free-day-01.sql'), 'utf8'), migrationCount, blacklistCount);

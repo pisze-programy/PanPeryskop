@@ -1,9 +1,8 @@
 import { CONFIG } from '../../config/index';
-// Overview page: full data assembly + chart payloads (SSR + refresh API).
 import { runStatusCounts, seedIngestSeries, failedAdminLogins } from './seed';
-import { eventStatusBreakdown } from './events';
-import { daySeries, statsRange, cronInfo } from './shared';
-import { CATEGORY_EVENTS, STATUS_APPROVED, STATUS_PENDING, STATUS_REJECTED } from '../../core/models';
+import { ACTIVE_WINDOW_FUTURE_DAYS } from './events';
+import { statsRange, cronInfo } from './shared';
+import { STATUS_APPROVED, STATUS_PENDING, STATUS_REJECTED } from '../../core/models';
 import { addDaysWarsaw, todayWarsaw } from '../../seed/core/dates';
 import { CronInfo } from '../cron';
 
@@ -42,16 +41,28 @@ export interface OverviewData {
 }
 
 const ACTIVE_WINDOW_PAST_DAYS = 7;
-const ACTIVE_WINDOW_FUTURE_DAYS = 30;
 
-function accumulateWindowRow(
-  perDay: Map<string, OverviewWindowRow>,
+function addStatusCount(target: { approved: number; pending: number; rejected: number }, status: string, n: number): void {
+  if (status === STATUS_APPROVED) target.approved += n;
+  else if (status === STATUS_PENDING) target.pending += n;
+  else if (status === STATUS_REJECTED) target.rejected += n;
+}
+
+function accumulateOverviewPostRow(
   r: { event_date: string; status: string; n: number },
+  activeHorizon: string,
+  today: string,
+  windowEnd: string,
+  statusTotals: { approved: number; pending: number; rejected: number },
+  perDay: Map<string, OverviewWindowRow>,
 ): void {
+  const count = Number(r.n ?? 0);
+  if (r.event_date <= activeHorizon) {
+    addStatusCount(statusTotals, r.status, count);
+  }
+  if (r.event_date < today || r.event_date > windowEnd) return;
   const d = perDay.get(r.event_date) ?? { day: r.event_date, approved: 0, pending: 0, rejected: 0 };
-  if (r.status === STATUS_APPROVED) d.approved += r.n;
-  else if (r.status === STATUS_PENDING) d.pending += r.n;
-  else if (r.status === STATUS_REJECTED) d.rejected += r.n;
+  addStatusCount(d, r.status, count);
   perDay.set(r.event_date, d);
 }
 
@@ -62,10 +73,11 @@ export async function overviewData(env: Env, seedDaysAhead: number): Promise<Ove
   const activeCutoff = addDaysWarsaw(today, -ACTIVE_WINDOW_PAST_DAYS);
   const activeHorizon = addDaysWarsaw(today, ACTIVE_WINDOW_FUTURE_DAYS);
   const windowEnd = addDaysWarsaw(today, seedDaysAhead);
-  const [users, active7d, status, views14, media14, logins14, seedSeries, batchCounts, failedLogins7d, errors7d, reportsOpen, banned, lastSeed, cron, windowRows] = await Promise.all([
+  const maxDay = activeHorizon > windowEnd ? activeHorizon : windowEnd;
+  // Omit category filter because only events have event_date, keeping the query on the covering index.
+  const [users, active7d, views14, media14, logins14, seedSeries, batchCounts, failedLogins7d, errors7d, reportsOpen, banned, lastSeed, cron, postRows] = await Promise.all([
     db.prepare('SELECT COUNT(*) n FROM users').first<{ n: number }>(),
     db.prepare('SELECT COUNT(*) n FROM users WHERE last_seen>=?').bind(now - 7 * CONFIG.time.dayMs).first<{ n: number }>(),
-    eventStatusBreakdown(db, activeCutoff, activeHorizon),
     statsRange(db, 'views', 'created_at', 14),
     statsRange(db, 'posts', 'created_at', 14),
     statsRange(db, 'auth_events', 'created_at', 14, " AND event='login'"),
@@ -77,13 +89,16 @@ export async function overviewData(env: Env, seedDaysAhead: number): Promise<Ove
     db.prepare('SELECT COUNT(*) n FROM banned_devices').first<{ n: number }>(),
     db.prepare('SELECT * FROM seed_batches ORDER BY created_at DESC LIMIT 1').first<Record<string, unknown>>(),
     cronInfo(env, db),
-    db.prepare(`SELECT event_date, status, COUNT(*) n FROM posts
-                WHERE category='${CATEGORY_EVENTS}' AND event_date BETWEEN ? AND ? GROUP BY event_date, status`)
-      .bind(today, windowEnd).all<{ event_date: string; status: string; n: number }>(),
+    db.prepare('SELECT event_date, status, COUNT(*) n FROM posts WHERE event_date >= ? AND event_date <= ? GROUP BY event_date, status')
+      .bind(activeCutoff, maxDay)
+      .all<{ event_date: string; status: string; n: number }>(),
   ]);
 
+  const statusTotals = { approved: 0, pending: 0, rejected: 0 };
   const perDay = new Map<string, OverviewWindowRow>();
-  for (const r of windowRows?.results ?? []) accumulateWindowRow(perDay, r);
+  for (const r of postRows?.results ?? []) {
+    accumulateOverviewPostRow(r, activeHorizon, today, windowEnd, statusTotals, perDay);
+  }
   const windowList: OverviewWindowRow[] = [];
   for (let i = 0; i <= seedDaysAhead; i++) {
     const day = addDaysWarsaw(today, i);
@@ -107,7 +122,7 @@ export async function overviewData(env: Env, seedDaysAhead: number): Promise<Ove
     users: users?.n ?? 0,
     active7d: active7d?.n ?? 0,
     views14, media14, logins14,
-    status: { approved: status.approved, pending: status.pending, rejected: status.rejected },
+    status: statusTotals,
     window: windowList,
     seedSeries, batchCounts,
     failedLogins7d: failedLogins7d ?? 0,

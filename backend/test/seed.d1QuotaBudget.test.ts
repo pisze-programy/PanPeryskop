@@ -258,6 +258,16 @@ function countEventDateStatusIndexEntries(sqlite: DatabaseSync, detail: string, 
   return queryScalarCount(sqlite, `SELECT COUNT(*) AS n FROM posts ${where}`, binds);
 }
 
+function countRejectedIndexEntries(sqlite: DatabaseSync, preds: BoundPredicates): number {
+  const clauses = ["status = 'rejected'"];
+  const binds: SQLInputValue[] = [];
+  if (preds.fromDay !== null) {
+    clauses.push('event_date >= ?');
+    binds.push(preds.fromDay);
+  }
+  return queryScalarCount(sqlite, `SELECT COUNT(*) AS n FROM posts WHERE ${clauses.join(' AND ')}`, binds);
+}
+
 function countPostsScanForPlanLine(
   sqlite: DatabaseSync,
   detail: string,
@@ -266,6 +276,7 @@ function countPostsScanForPlanLine(
 ): number {
   if (/^SCAN (?:p|posts)\b/.test(detail)) return queryScalarCount(sqlite, 'SELECT COUNT(*) AS n FROM posts');
   if (!/^SEARCH (?:p|posts)\b/.test(detail)) return 0;
+  if (detail.includes('USING INTEGER PRIMARY KEY')) return Math.max(1, returnedRows);
   if (detail.includes('idx_posts_approved_events_tile_day')) {
     return countTileDayIndexEntries(sqlite, detail, preds);
   }
@@ -274,6 +285,9 @@ function countPostsScanForPlanLine(
   }
   if (detail.includes('idx_posts_approved_food_geo')) {
     return countFoodIndexEntries(sqlite, preds);
+  }
+  if (detail.includes('idx_posts_rejected')) {
+    return countRejectedIndexEntries(sqlite, preds);
   }
   if (detail.includes('idx_posts_created')) {
     return countCreatedIndexEntries(sqlite, preds);
@@ -711,10 +725,30 @@ async function fetchOneSparsePage(
   const res = await storiesRoutes.request(`/?city=lublin&from=${BASE_DAY}&to=${endDay}&tags=komedia&limit=40${suffix}`, {}, ctx.env);
   assert.equal(res.status, 200);
   const body = (await res.json()) as { stories: Array<{ id: string }>; next_cursor: string | null; has_more: boolean };
-  assertPlanUsesIndex(ctx.meter.log, /WITH page_ids/, 'USING COVERING INDEX idx_posts_approved_events_tile_day');
+  assertPlanUsesIndex(ctx.meter.log, /SELECT p\.id, p\.event_date/, 'USING COVERING INDEX idx_posts_approved_events_tile_day');
+  const tempBTree = ctx.meter.log
+    .filter((entry) => entry.sql.includes('FROM posts'))
+    .some((entry) => entry.planDetails.some((d) => d.includes('USE TEMP B-TREE')));
+  assert.equal(tempBTree, false, 'per-tile range query must avoid USE TEMP B-TREE');
   const scanned = ctx.meter.totalPostsScanned();
   assert.ok(scanned < 2_500, `sparse Lublin page scanned ${scanned}`);
   return { ids: body.stories.map((s) => s.id), nextCursor: body.next_cursor, hasMore: body.has_more, scanned };
+}
+
+async function verifyWarsawMultiTileRange(ctx: QuotaContext, endDay: string): Promise<void> {
+  clearStoriesCache();
+  ctx.meter.reset();
+  const res = await storiesRoutes.request(`/?city=warszawa&from=${BASE_DAY}&to=${endDay}&limit=40`, {}, ctx.env);
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as { stories: Array<{ id: string }>; next_cursor: string | null; has_more: boolean };
+  assert.equal(body.stories.length, 40);
+  assert.equal(body.has_more, true);
+  assert.ok(body.next_cursor);
+  assertPlanUsesIndex(ctx.meter.log, /SELECT p\.id, p\.event_date/, 'USING COVERING INDEX idx_posts_approved_events_tile_day');
+  const hasTempBTree = ctx.meter.log
+    .filter((entry) => entry.sql.includes('FROM posts'))
+    .some((entry) => entry.planDetails.some((d) => d.includes('USE TEMP B-TREE')));
+  assert.equal(hasTempBTree, false, 'Warsaw multi-tile range must not use TEMP B-TREE');
 }
 
 async function verifySparseLublinPagination(ctx: QuotaContext, endDay: string): Promise<number> {
@@ -847,6 +881,7 @@ test('40k-row D1 quota budget: live map (04:30 & 14:00), calendar, tag-counts, s
       const coldAfternoon = await verifyAfternoonAuthedPollCache(ctx, early.eventIds[0], early.eventIds[1] ?? early.eventIds[0]);
       const agg = await verifyCalendarAndTagCounts(ctx, endDay);
       const sparseMax = await verifySparseLublinPagination(ctx, endDay);
+      await verifyWarsawMultiTileRange(ctx, endDay);
       await verifySessionTokenAuth(ctx);
       const admin = await verifyAdminBoundedScans(ctx);
       const sessionPosts = await verifyOldIosTwoMinSession(ctx);
@@ -1108,6 +1143,7 @@ test('capped reconcile on a due 3-day seed day still reports and stores markCade
   try {
     await stageGuardCandidates(handle, '2026-12-02', 3, 10);
     setLocalMeta(handle.sqlite, 'last_seed_day', '2026-11-28');
+    setLocalMeta(handle.sqlite, 'seed_run:2026-12-02', JSON.stringify({ batchId: 'b-due', day: '2026-12-02', runType: 'cron', providersTotal: 1, providersDone: 1, scopesTotal: 1, scopesDone: 1, errors: [] }));
     recordReconcilePushCount(handle, '2026-12-02', 20, 20);
 
     await runModeWithHandle(handle, {

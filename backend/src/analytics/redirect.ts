@@ -36,6 +36,7 @@ export type RedirectKind = 'flight' | 'bus' | 'place' | 'event' | 'stay' | 'bann
 const VALID_KINDS = new Set<string>(['flight', 'bus', 'place', 'event', 'stay', 'banner', 'car', 'luggage']);
 
 function isAllowed(target: string): boolean {
+  if (target.includes('\\')) return false;
   let url: URL;
   try {
     url = new URL(target);
@@ -43,6 +44,7 @@ function isAllowed(target: string): boolean {
     return false;
   }
   if (url.protocol !== 'https:') return false;
+  if (url.username !== '' || url.password !== '' || url.port !== '') return false;
   const host = url.host.toLowerCase();
   return ALLOWED_HOSTS.some((h) => host === h || host.endsWith(`.${h}`));
 }
@@ -220,14 +222,15 @@ redirectRoutes.get('/r/s', async (c) => {
   const valid = await verifyWithAnySecret(secrets, parsed.sigBytes, payload);
   if (!valid) return c.notFound();
 
-  const host = new URL(parsed.target).host;
+  const canonicalUrl = new URL(parsed.target);
+  const host = canonicalUrl.host;
   if (shouldRecordClick(c.req.method, c.req.header('user-agent'))) {
     c.executionCtx.waitUntil(recordClickEvent(c.env, `s:${parsed.sig.slice(0, 12)}`, parsed.kind, host));
   }
   c.header('Cache-Control', 'no-store');
   c.header('Referrer-Policy', 'no-referrer');
   c.header('X-Robots-Tag', 'noindex');
-  return c.redirect(parsed.target, 302);
+  return c.redirect(canonicalUrl.toString(), 302);
 });
 
 redirectRoutes.get('/r/:token', async (c) => {

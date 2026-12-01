@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CITY_ENTRIES, cityBreakForDay, clearCitiesCache, saveCities } from '../src/travel/cities';
+import { CITY_ENTRIES, cityBreakForDay, cityBreakJsonForDay, clearCitiesCache, saveCities } from '../src/travel/cities';
 import { epochDay, packMask } from '../src/travel/routeDays';
 import { destinationsFrom } from '../src/travel/airports';
-import { clampPlacesDay, MAX_CITIES_ORIGINS, MAX_EVENTS_ORIGINS, travelRoutes } from '../src/api/travel';
+import { clampPlacesDay, clearTravelMemoryCaches, encodeEventsCursor, MAX_CITIES_ORIGINS, MAX_EVENTS_ORIGINS, travelRoutes } from '../src/api/travel';
 import { addDaysWarsaw, todayWarsaw } from '../src/seed/core/dates';
 
 test('cities: the generated list is clean', () => {
@@ -201,7 +201,7 @@ test('cities: caches travel_cities and city_season in isolate and saveCities has
   await cityBreakForDay(db, ['POZ'], '2026-10-15');
   assert.equal(queries.filter((q) => q.sql.includes('FROM travel_cities')).length, 0);
   assert.equal(queries.filter((q) => q.sql.includes('FROM city_season')).length, 0);
-  assert.equal(queries.filter((q) => q.sql.includes('FROM route_days')).length, 1);
+  assert.equal(queries.filter((q) => q.sql.includes('FROM route_days')).length, 0);
 
   queries.length = 0;
   await saveCities(db, [CITY_ENTRIES[0]]);
@@ -302,4 +302,106 @@ test('travelRoutes: caps origins on /cities and /events, skips live HTTP fallbac
   assert.equal(clampPlacesDay(addDaysWarsaw(today, 120)), maxDay);
   assert.equal(clampPlacesDay(addDaysWarsaw(today, 30)), addDaysWarsaw(today, 30));
   assert.equal(clampPlacesDay(undefined), today);
+});
+
+test('travelRoutes: GET /events writes 0 D1 rows across unique cursors and GET /cities caches with 900s header', async () => {
+  clearCitiesCache();
+  clearTravelMemoryCaches();
+  const baseDay = epochDay('2026-11-01');
+  const routes = [{
+    origin: 'WAW',
+    dest: 'ORY',
+    carrier: 'ryanair',
+    base_day: baseDay,
+    mask: packMask(['2026-11-15'], baseDay, 30),
+    updated_at: 1,
+  }];
+  let writeCount = 0;
+  let routeReads = 0;
+  const db = {
+    prepare(sql: string) {
+      const stmt = {
+        bind() {
+          return stmt;
+        },
+        async first() {
+          return null;
+        },
+        async all() {
+          if (sql.includes('FROM route_days')) {
+            routeReads += 1;
+            return { results: routes };
+          }
+          if (sql.includes('FROM travel_cities')) {
+            return {
+              results: [
+                cityRow({ id: 'paris-france', name: 'Paris', name_pl: 'Paryż', airports: JSON.stringify(['ORY']) }),
+              ],
+            };
+          }
+          if (sql.includes('FROM city_season')) {
+            return {
+              results: [
+                { city_id: 'paris-france', month: 11, nights: 3, idx: 72, temp_c: 9.5, precip_mm: 55, sun: 2.3, weather: 68 },
+              ],
+            };
+          }
+          if (sql.includes('FROM travel_events')) {
+            return {
+              results: [{
+                provider: 'espn',
+                external_id: '1',
+                title: 'Match',
+                lat: 48.8566,
+                lng: 2.3522,
+                city: 'Paris',
+                country: 'France',
+                start_ms: Date.UTC(2026, 10, 15, 18, 0, 0),
+                tag: 'pilka-nozna',
+                link: null,
+                meta: null,
+              }],
+            };
+          }
+          return { results: [] };
+        },
+        async run() {
+          writeCount += 1;
+          return { meta: { changes: 1 } };
+        },
+      };
+      return stmt;
+    },
+  } as unknown as D1Database;
+
+  const env = { DB: db } as unknown as Env;
+  const from = Date.UTC(2026, 10, 1, 0, 0, 0);
+  const to = Date.UTC(2026, 10, 30, 0, 0, 0);
+  for (let i = 0; i < 5; i++) {
+    const cursor = encodeEventsCursor(from + i * 1_000, 'espn', `ev-${i}`);
+    const res = await travelRoutes.request(
+      `http://test/events?origins=WAW&from=${from}&to=${to}&cursor=${encodeURIComponent(cursor)}`,
+      {},
+      env,
+    );
+    assert.equal(res.status, 200);
+  }
+  assert.equal(writeCount, 0);
+  assert.equal(routeReads, 1);
+
+  const citiesRes = await travelRoutes.request(
+    'http://test/cities?origins=WAW&day=2026-11-15',
+    {},
+    env,
+  );
+  assert.equal(citiesRes.status, 200);
+  assert.equal(citiesRes.headers.get('cache-control'), 'public, max-age=900');
+  const citiesJson = await citiesRes.json();
+  const structured = await cityBreakForDay(db, ['WAW'], '2026-11-15');
+  const fastJson = JSON.parse(await cityBreakJsonForDay(db, ['WAW'], '2026-11-15'));
+  assert.deepEqual(citiesJson, structured);
+  assert.deepEqual(fastJson, structured);
+  assert.equal(routeReads, 1);
+  clearCitiesCache();
+  clearTravelMemoryCaches();
 });

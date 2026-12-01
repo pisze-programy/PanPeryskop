@@ -25,7 +25,10 @@ const WARSAW_ISO_FMT = new Intl.DateTimeFormat('en-CA', {
 });
 
 const MAX_MIDNIGHT_CACHE = 512;
+const MAX_LOCAL_MS_CACHE = 1024;
+const HHMM_RE = /^(\d{2}):(\d{2})$/;
 const midnightCache = new Map<string, number>();
+const localMsCache = new Map<string, number>();
 
 function partValue(parts: Intl.DateTimeFormatPart[], type: Intl.DateTimeFormatPartTypes): string {
   return parts.find((p) => p.type === type)?.value ?? '';
@@ -61,17 +64,39 @@ function computeWarsawMidnightMs(isoDate: string): number {
   return t + CONFIG.time.hourMs;
 }
 
-function evictOldestMidnight(): void {
-  const oldest = midnightCache.keys().next().value;
-  if (oldest !== undefined) midnightCache.delete(oldest);
+function evictOldestKey(cache: Map<string, number>): void {
+  const oldest = cache.keys().next().value;
+  if (oldest !== undefined) cache.delete(oldest);
 }
 
 export function warsawMidnightMs(isoDate: string): number {
   const cached = midnightCache.get(isoDate);
   if (cached !== undefined) return cached;
   const value = computeWarsawMidnightMs(isoDate);
-  if (midnightCache.size >= MAX_MIDNIGHT_CACHE) evictOldestMidnight();
+  if (midnightCache.size >= MAX_MIDNIGHT_CACHE) evictOldestKey(midnightCache);
   midnightCache.set(isoDate, value);
+  return value;
+}
+
+function warsawOffsetMs(ms: number): number {
+  return parseInt(warsawOffset(ms), 10) * CONFIG.time.hourMs;
+}
+
+function computeWarsawLocalMs(isoDate: string, hhmm: string): number {
+  if (!HHMM_RE.test(hhmm)) return warsawMidnightMs(isoDate);
+  const utcMs = Date.parse(`${isoDate}T${hhmm}:00Z`);
+  if (!Number.isFinite(utcMs)) return warsawMidnightMs(isoDate);
+  const firstGuess = utcMs - warsawOffsetMs(utcMs);
+  return utcMs - warsawOffsetMs(firstGuess);
+}
+
+export function warsawLocalMs(isoDate: string, hhmm: string): number {
+  const key = `${isoDate}|${hhmm}`;
+  const cached = localMsCache.get(key);
+  if (cached !== undefined) return cached;
+  const value = computeWarsawLocalMs(isoDate, hhmm);
+  if (localMsCache.size >= MAX_LOCAL_MS_CACHE) evictOldestKey(localMsCache);
+  localMsCache.set(key, value);
   return value;
 }
 

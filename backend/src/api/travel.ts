@@ -6,14 +6,12 @@ import { addDaysWarsaw, todayWarsaw, warsawDateOf } from '../seed/core/dates';
 import { airportForCity, destinationsFrom, type Destination } from '../travel/airports';
 import { alertFlightFailure } from '../travel/alerts';
 import { buildCatalogue } from '../travel/catalogue';
-import { cityBreakForDay } from '../travel/cities';
+import { cityBreakJsonForDay, clearCitiesCache } from '../travel/cities';
 import {
   fetchRyanairMonth,
   fetchRyanairWindow,
   fetchWizzairMonth,
   fetchWizzairWindow,
-  readFlightCache,
-  writeFlightCache,
 } from '../travel/flightsApi';
 import { busBookingUrl, fetchBusDay, resolveBusCity } from '../travel/flixbus';
 import { isPlaceKind, type TravelPlace } from '../travel/places';
@@ -22,13 +20,20 @@ import { cityForAirport, cityIdFor, luggagePrice, luggageSlug, luggageUrl } from
 import {
   buildCarrierFallbackFloors,
   haversineKm,
+  isAirportNearbyEvent,
   matchScheduleCarriers,
-  nearbyCandidates,
   type CarrierFallbackFloors,
   type ReachableEvent,
   type TravelEventRow,
 } from '../travel/reachability';
-import { dateOfEpochDay, epochDay, loadRouteDays, type RouteDaysEntry } from '../travel/routeDays';
+import {
+  clearRouteDaysCache,
+  dateOfEpochDay,
+  epochDay,
+  loadOriginSchedules,
+  type OriginScheduleCacheEntry,
+  type RouteDaysEntry,
+} from '../travel/routeDays';
 import { staysWidgetUrl, type StayTheme, type StayView } from '../travel/stay22';
 import { viatorConfigured, viatorNearestCity, viatorProductsForCity, viatorWindowFor } from '../travel/viator';
 
@@ -43,8 +48,20 @@ const ISO_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
 const EVENTS_CACHE_CONTROL = 'public, max-age=900';
 const MAX_EPOCH_DAY_CACHE = 4096;
+const REACH_MEMORY_TTL_MS = 15 * 60_000;
+const REACH_MEMORY_MAX_ENTRIES = 200;
 
 const hourEpochDayCache = new Map<number, number>();
+const reachMemoryCache = new Map<string, { storedAt: number; data: ReachCache }>();
+const originCandidatesCache = new Map<string, Destination[]>();
+
+export function clearTravelMemoryCaches(): void {
+  reachMemoryCache.clear();
+  hourEpochDayCache.clear();
+  originCandidatesCache.clear();
+  clearRouteDaysCache();
+  clearCitiesCache();
+}
 
 function warsawEpochDayOf(startMs: number): number {
   const hourKey = Math.floor(startMs / HOUR_MS);
@@ -172,8 +189,9 @@ travelRoutes.get('/cities', async (c) => {
   const origins = parseOrigins(q.origins ?? q.origin, MAX_CITIES_ORIGINS);
   const day = q.day ?? '';
   if (!ISO_DAY_RE.test(day)) return c.json({ error: 'day required (YYYY-MM-DD)' }, 400);
-  const { cities, airports } = await cityBreakForDay(c.env.DB, origins, day);
-  return c.json({ cities, airports });
+  const json = await cityBreakJsonForDay(c.env.DB, origins, day);
+  c.header('Cache-Control', EVENTS_CACHE_CONTROL);
+  return c.body(json, 200, { 'Content-Type': 'application/json; charset=UTF-8' });
 });
 
 interface TagFilterResult {
@@ -332,29 +350,28 @@ function eventKey(event: TravelEventRow): string {
   return `${event.provider}:${event.external_id}`;
 }
 
-function recordNearbyEvent(
-  event: TravelEventRow,
-  candidates: Destination[],
-  nearbyByEvent: Map<TravelEventRow, Destination[]>,
-  dests: Set<string>,
-): void {
-  const nearby = nearbyCandidates(candidates, [event]);
-  if (nearby.length === 0) return;
-  nearbyByEvent.set(event, nearby);
-  nearby.forEach((d) => dests.add(d.iata));
+function candidatesForOrigin(origin: string): Destination[] {
+  const cached = originCandidatesCache.get(origin);
+  if (cached) return cached;
+  const list = destinationsFrom(origin).filter((d) => d.providers.has('ryanair') || d.providers.has('wizzair'));
+  originCandidatesCache.set(origin, list);
+  return list;
 }
 
-function collectNearbyByEvent(
-  origin: string,
-  events: TravelEventRow[],
-): { nearbyByEvent: Map<TravelEventRow, Destination[]>; dests: string[] } {
-  const candidates = destinationsFrom(origin).filter((d) => d.providers.has('ryanair') || d.providers.has('wizzair'));
-  const nearbyByEvent = new Map<TravelEventRow, Destination[]>();
-  const dests = new Set<string>();
-  for (const event of events) {
-    recordNearbyEvent(event, candidates, nearbyByEvent, dests);
+function appendNearbyDestination(
+  event: TravelEventRow,
+  dest: Destination,
+  nearby: Destination[],
+): void {
+  if (isAirportNearbyEvent(event, dest)) nearby.push(dest);
+}
+
+function findNearbyDestinations(candidates: Destination[], event: TravelEventRow): Destination[] {
+  const nearby: Destination[] = [];
+  for (const dest of candidates) {
+    appendNearbyDestination(event, dest, nearby);
   }
-  return { nearbyByEvent, dests: [...dests] };
+  return nearby;
 }
 
 function matchDestinationCarriers(
@@ -373,10 +390,12 @@ function matchDestinationCarriers(
 
 function resolveEventReachability(
   event: TravelEventRow,
-  nearby: Destination[],
+  candidates: Destination[],
   table: Map<string, RouteDaysEntry>,
   floors: CarrierFallbackFloors,
 ): ReachableEvent | null {
+  const nearby = findNearbyDestinations(candidates, event);
+  if (nearby.length === 0) return null;
   const eventEpoch = warsawEpochDayOf(event.start_ms);
   const acc = { reachable: [] as string[], carriers: {} as Record<string, string[]>, confirmed: false };
   for (const dest of nearby) {
@@ -392,17 +411,17 @@ function resolveEventReachability(
 }
 
 // Worker Free tier relies only on VPS-populated route_days to avoid 50-subrequest and 10 ms CPU limits.
-async function reachableEventsFromTable(
+function reachableEventsFromSchedule(
   origin: string,
   events: TravelEventRow[],
-  db: D1Database,
+  entry: OriginScheduleCacheEntry | undefined,
   todayEpoch: number,
-): Promise<{ events: ReachableEvent[]; knownRoutes: number }> {
-  const { nearbyByEvent, dests } = collectNearbyByEvent(origin, events);
-  const table = await loadRouteDays(db, origin, dests);
+): { events: ReachableEvent[]; knownRoutes: number } {
+  const candidates = candidatesForOrigin(origin);
+  const table = entry?.byDest ?? new Map<string, RouteDaysEntry>();
   const floors = buildCarrierFallbackFloors(table, todayEpoch);
-  const out = [...nearbyByEvent.entries()]
-    .map(([event, nearby]) => resolveEventReachability(event, nearby, table, floors))
+  const out = events
+    .map((event) => resolveEventReachability(event, candidates, table, floors))
     .filter((resolved): resolved is ReachableEvent => resolved !== null);
   return { events: out, knownRoutes: table.size };
 }
@@ -452,9 +471,10 @@ async function enrich(origins: string[], events: TravelEventRow[], db: D1Databas
     confirmed[key] = false;
   }
   const todayEpoch = epochDay(todayWarsaw());
-  const results = await Promise.all(origins.map((origin) => reachableEventsFromTable(origin, events, db, todayEpoch)));
+  const byOrigin = await loadOriginSchedules(db, origins);
   let knownRoutes = 0;
-  for (const result of results) {
+  for (const origin of origins) {
+    const result = reachableEventsFromSchedule(origin, events, byOrigin.get(origin), todayEpoch);
     knownRoutes += result.knownRoutes;
     mergeOriginEvents(airports, carriers, confirmed, result.events);
   }
@@ -487,6 +507,23 @@ function cacheCoversEvents(cached: unknown, events: TravelEventRow[]): cached is
   return events.every((event) => Object.prototype.hasOwnProperty.call(airports, eventKey(event)));
 }
 
+function readReachMemoryCache(key: string, now: number): ReachCache | null {
+  const hit = reachMemoryCache.get(key);
+  if (!hit || now < hit.storedAt || now - hit.storedAt >= REACH_MEMORY_TTL_MS) return null;
+  return hit.data;
+}
+
+function evictOldestReachCache(): void {
+  const oldest = reachMemoryCache.keys().next().value;
+  if (oldest !== undefined) reachMemoryCache.delete(oldest);
+}
+
+function writeReachMemoryCache(key: string, data: ReachCache, now: number): void {
+  reachMemoryCache.delete(key);
+  if (reachMemoryCache.size >= REACH_MEMORY_MAX_ENTRIES) evictOldestReachCache();
+  reachMemoryCache.set(key, { storedAt: now, data });
+}
+
 async function enrichedEvents(
   c: Context<{ Bindings: Env }>,
   events: TravelEventRow[],
@@ -495,9 +532,9 @@ async function enrichedEvents(
   to: number,
   meta: EventsPageMeta,
 ): Promise<Response> {
-  const db = c.env.DB;
+  const now = Date.now();
   const cacheKey = reachCacheKey(origins, from, to, meta.cacheScope);
-  const cached = await readFlightCache(db, cacheKey);
+  const cached = readReachMemoryCache(cacheKey, now);
   if (cacheCoversEvents(cached, events)) {
     applyPublicCacheHeader(c);
     return c.json({
@@ -508,14 +545,14 @@ async function enrichedEvents(
     });
   }
 
-  const result = await enrich(origins, events, db);
+  const result = await enrich(origins, events, c.env.DB);
   const payload: ReachCache = {
     airports: result.airports,
     carriers: result.carriers,
     confirmed: result.confirmed,
   };
   if (result.knownRoutes > 0) {
-    await writeFlightCache(db, cacheKey, payload, CONFIG.travel.flights.enrichTtlMs);
+    writeReachMemoryCache(cacheKey, payload, now);
   }
   applyPublicCacheHeader(c);
   return c.json({

@@ -84,7 +84,7 @@ export const CATEGORY_LIVE = 'live';
 export const CATEGORY_EVENTS = 'events';
 /** Evergreen places (curated restaurants). No event_date — visible every day. */
 export const CATEGORY_FOOD = 'food';
-export const POST_CATEGORIES = [CATEGORY_EVENTS, CATEGORY_FOOD] as const;
+export const POST_CATEGORIES = [CATEGORY_LIVE, CATEGORY_EVENTS, CATEGORY_FOOD] as const;
 export type PostCategory = (typeof POST_CATEGORIES)[number];
 export const POST_CATEGORY_SET: ReadonlySet<string> = new Set<string>(POST_CATEGORIES);
 

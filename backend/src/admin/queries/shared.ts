@@ -1,16 +1,24 @@
-import { CONFIG } from '../../config/index';
-// Shared query helpers: Warsaw-day bucketing, series, totals, cron info.
-import { todayWarsaw, addDaysWarsaw, warsawOffset } from '../../seed/core/dates';
+import { addDaysWarsaw, eventDayEndMs, todayWarsaw, warsawMidnightMs, warsawOffset } from '../../seed/core/dates';
 import { cronSchedules, nextCronRunMs, cronSummary, CronInfo } from '../cron';
 
-// SQLite unixepoch day-bucket offset for Europe/Warsaw (+2 summer / +1 winter) —
-// derived from the TZ at call time so the bucketing is DST-correct.
+const DASHBOARD_TOTALS_TTL_MS = 5 * 60_000;
+const STATS_RANGE_TTL_MS = 60_000;
+const STATS_RANGE_MAX_CACHE = 64;
+const STATS_SCAN_CAP = 4_000;
+const MAX_CASE_BUCKET_DAYS = 90;
+
+let totalsCache: { storedAt: number; data: Record<string, number> } | null = null;
+const statsRangeCache = new Map<string, { storedAt: number; data: { d: string; n: number }[] }>();
+
+export function clearAdminStatsCache(): void {
+  totalsCache = null;
+  statsRangeCache.clear();
+}
+
 function warsawBucketHours(): string {
   return `+${parseInt(warsawOffset())} hours`;
 }
 
-// Per-day series grouped by Warsaw date. `table`/`col` come only from callers'
-// fixed literals (never user input).
 export async function daySeries(
   db: D1Database,
   table: string,
@@ -19,50 +27,140 @@ export async function daySeries(
   extraWhere = '',
   untilMs = Date.now(),
 ): Promise<{ d: string; n: number }[]> {
+  // Bound scan rows via co-routine subquery so high-volume tables stay inside D1 Free read quotas.
   const { results } = await db
     .prepare(
-      `SELECT date(${col}/1000,'unixepoch','${warsawBucketHours()}') AS d, COUNT(*) AS n
-       FROM ${table} WHERE ${col}>=? AND ${col}<=?${extraWhere} GROUP BY d ORDER BY d`,
+      `SELECT date(ts/1000,'unixepoch','${warsawBucketHours()}') AS d, COUNT(*) AS n
+       FROM (
+         SELECT ${col} AS ts FROM ${table}
+         WHERE ${col}>=? AND ${col}<=?${extraWhere}
+         ORDER BY ${col} DESC
+         LIMIT ${STATS_SCAN_CAP}
+       )
+       GROUP BY d ORDER BY d`,
     )
     .bind(sinceMs, untilMs)
     .all<{ d: string; n: number }>();
-  return results;
+  return results ?? [];
 }
 
-// Zero-filled per-day series for `days` Warsaw calendar days ending at `endDay`
-// (default: today). `table`/`col`/`extra` are fixed literals from STAT_METRICS.
+function buildDayList(days: number, endDay: string): string[] {
+  const list: string[] = [];
+  for (let i = days - 1; i >= 0; i--) {
+    list.push(addDaysWarsaw(endDay, -i));
+  }
+  return list;
+}
+
+function buildDayBucketCaseSql(day: string, index: number): string {
+  const start = warsawMidnightMs(day);
+  const end = eventDayEndMs(day);
+  return `COALESCE(SUM(CASE WHEN ts >= ${start} AND ts <= ${end} THEN 1 ELSE 0 END), 0) AS d${index}`;
+}
+
+async function queryBucketedStatsRange(
+  db: D1Database,
+  table: string,
+  col: string,
+  list: string[],
+  sinceMs: number,
+  untilMs: number,
+  extraWhere: string,
+): Promise<{ d: string; n: number }[]> {
+  const cases = list.map((day, i) => buildDayBucketCaseSql(day, i)).join(', ');
+  // Bucket in SQL without GROUP BY to eliminate temp B-tree double-reads in D1.
+  const row = await db
+    .prepare(
+      `SELECT ${cases}
+       FROM (
+         SELECT ${col} AS ts FROM ${table}
+         WHERE ${col} >= ? AND ${col} <= ?${extraWhere}
+         ORDER BY ${col} DESC
+         LIMIT ${STATS_SCAN_CAP}
+       )`,
+    )
+    .bind(sinceMs, untilMs)
+    .first<Record<string, number>>();
+  return list.map((d, i) => ({ d, n: Number(row?.[`d${i}`] ?? 0) }));
+}
+
+function evictOldestStatsRange(): void {
+  const oldest = statsRangeCache.keys().next().value;
+  if (oldest !== undefined) statsRangeCache.delete(oldest);
+}
+
+function storeStatsRangeCache(key: string, data: { d: string; n: number }[], now: number): void {
+  statsRangeCache.delete(key);
+  if (statsRangeCache.size >= STATS_RANGE_MAX_CACHE) evictOldestStatsRange();
+  statsRangeCache.set(key, { storedAt: now, data });
+}
+
 export async function statsRange(
   db: D1Database,
   table: string,
   col: string,
   days: number,
   extraWhere = '',
-  endDay: string = todayWarsaw()
+  endDay: string = todayWarsaw(),
 ): Promise<{ d: string; n: number }[]> {
-  const since = Date.now() - days * CONFIG.time.dayMs;
-  const raw = await daySeries(db, table, col, since, extraWhere);
+  if (days <= 0) return [];
+  const now = Date.now();
+  const key = `${table}|${col}|${days}|${extraWhere}|${endDay}`;
+  const hit = statsRangeCache.get(key);
+  if (hit && now >= hit.storedAt && now - hit.storedAt < STATS_RANGE_TTL_MS) {
+    return hit.data.map((item) => ({ ...item }));
+  }
+
+  const list = buildDayList(days, endDay);
+  const sinceMs = warsawMidnightMs(list[0]);
+  const untilMs = Math.min(now, eventDayEndMs(endDay));
+  const data = days <= MAX_CASE_BUCKET_DAYS
+    ? await queryBucketedStatsRange(db, table, col, list, sinceMs, untilMs, extraWhere)
+    : await queryFallbackDaySeriesRange(db, table, col, list, sinceMs, untilMs, extraWhere);
+  storeStatsRangeCache(key, data, now);
+  return data.map((item) => ({ ...item }));
+}
+
+async function queryFallbackDaySeriesRange(
+  db: D1Database,
+  table: string,
+  col: string,
+  list: string[],
+  sinceMs: number,
+  untilMs: number,
+  extraWhere: string,
+): Promise<{ d: string; n: number }[]> {
+  const raw = await daySeries(db, table, col, sinceMs, extraWhere, untilMs);
   const byDay = new Map(raw.map((r) => [r.d, r.n]));
-  const list: string[] = [];
-  for (let i = 1; i < days; i++) list.unshift(addDaysWarsaw(endDay, -i));
-  list.push(endDay);
   return list.map((d) => ({ d, n: byDay.get(d) ?? 0 }));
 }
 
-// All-time totals across the main tables (stats page + overview strip).
 export async function dashboardTotals(db: D1Database): Promise<Record<string, number>> {
+  const now = Date.now();
+  if (totalsCache && now >= totalsCache.storedAt && now - totalsCache.storedAt < DASHBOARD_TOTALS_TTL_MS) {
+    return { ...totalsCache.data };
+  }
+  // MAX(rowid) uses an O(1) B-tree seek (1 row_read) instead of full 40k-row COUNT(*) scans.
   const [users, posts, views, likes, shares, errs, seedRuns] = await Promise.all([
-    db.prepare('SELECT COUNT(*) n FROM users').first<{ n: number }>(),
-    db.prepare('SELECT COUNT(*) n FROM posts').first<{ n: number }>(),
-    db.prepare('SELECT COUNT(*) n FROM views').first<{ n: number }>(),
-    db.prepare('SELECT COUNT(*) n FROM likes').first<{ n: number }>(),
-    db.prepare('SELECT COUNT(*) n FROM shares').first<{ n: number }>(),
-    db.prepare('SELECT COUNT(*) n FROM client_errors').first<{ n: number }>(),
-    db.prepare('SELECT COUNT(*) n FROM seed_batches').first<{ n: number }>(),
+    db.prepare('SELECT COALESCE(MAX(rowid), 0) AS n FROM users').first<{ n: number }>(),
+    db.prepare('SELECT COALESCE(MAX(rowid), 0) AS n FROM posts').first<{ n: number }>(),
+    db.prepare('SELECT COALESCE(MAX(rowid), 0) AS n FROM views').first<{ n: number }>(),
+    db.prepare('SELECT COALESCE(MAX(rowid), 0) AS n FROM likes').first<{ n: number }>(),
+    db.prepare('SELECT COALESCE(MAX(rowid), 0) AS n FROM shares').first<{ n: number }>(),
+    db.prepare('SELECT COALESCE(MAX(rowid), 0) AS n FROM client_errors').first<{ n: number }>(),
+    db.prepare('SELECT COALESCE(MAX(rowid), 0) AS n FROM seed_batches').first<{ n: number }>(),
   ]);
-  return {
-    users: users?.n ?? 0, posts: posts?.n ?? 0, views: views?.n ?? 0, likes: likes?.n ?? 0,
-    shares: shares?.n ?? 0, clientErrors: errs?.n ?? 0, seedRuns: seedRuns?.n ?? 0,
+  const data: Record<string, number> = {
+    users: users?.n ?? 0,
+    posts: posts?.n ?? 0,
+    views: views?.n ?? 0,
+    likes: likes?.n ?? 0,
+    shares: shares?.n ?? 0,
+    clientErrors: errs?.n ?? 0,
+    seedRuns: seedRuns?.n ?? 0,
   };
+  totalsCache = { storedAt: now, data };
+  return { ...data };
 }
 
 // last cron run + next run + summary. v2 writes one seed_batches row per run

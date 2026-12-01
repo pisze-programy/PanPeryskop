@@ -213,6 +213,55 @@ test('dashboard GET /blacklist: scans active-window posts once across all rules'
   assert.equal(postQueries.length, 1);
   assert.ok(postQueries[0].sql.includes('event_date >= ?'));
   assert.ok(postQueries[0].sql.includes('event_date <= ?'));
-  assert.ok(postQueries[0].sql.includes('LIMIT 3000'));
+  assert.ok(postQueries[0].sql.includes('GROUP BY description, partner_id, partner_name, source'));
+  assert.ok(postQueries[0].sql.includes('LIMIT 500'));
   assert.deepEqual(postQueries[0].args, [todayWarsaw(), addDaysWarsaw(todayWarsaw(), 30)]);
+});
+
+test('GET /blacklist aggregates grouped counts across rules with inverted index', async () => {
+  const db = {
+    prepare(sql: string) {
+      const stmt = {
+        bind() {
+          return stmt;
+        },
+        async all() {
+          if (sql.includes('FROM event_blacklist')) {
+            return {
+              results: [
+                { id: 'r-exact', pattern: 'Noc Muzeów', venue: null, partner_id: null, partner_name: null, sources: 'going', match_mode: 'exact', note: null, active: 1, created_at: 1, created_by: 'admin' },
+                { id: 'r-fuzzy', pattern: 'Wystawa', venue: null, partner_id: null, partner_name: null, sources: null, match_mode: 'fuzzy', note: null, active: 1, created_at: 2, created_by: 'admin' },
+                { id: 'r-partner', pattern: '', venue: null, partner_id: 'org-99', partner_name: 'Galeria', sources: null, match_mode: 'fuzzy', note: null, active: 1, created_at: 3, created_by: 'admin' },
+              ],
+            };
+          }
+          if (sql.includes('FROM posts')) {
+            return {
+              results: [
+                { description: 'Noc Muzeów: 18:00, Zamek, Warszawa', partner_id: null, partner_name: null, source: 'going', cnt: 7 },
+                { description: 'Wystawa Malarstwa: 10:00, Muzeum, Kraków', partner_id: 'org-99', partner_name: 'Galeria', source: 'ebilet', cnt: 4 },
+              ],
+            };
+          }
+          return { results: [] };
+        },
+      };
+      return stmt;
+    },
+  } as unknown as D1Database;
+
+  const env = { DB: db, ADMIN_COOKIE_SECRET: 'test-sec' } as unknown as Env;
+  const cookie = await createSession(env);
+  const app = new Hono<{ Bindings: Env }>();
+  registerApiBlacklist(app);
+
+  const res = await app.request('http://test/blacklist', { headers: { Cookie: `${COOKIE_NAME}=${cookie}` } }, env);
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as { rules: Array<{ id: string; total: number; bySource: Record<string, number> }> };
+  assert.equal(body.rules[0].total, 7);
+  assert.deepEqual(body.rules[0].bySource, { going: 7 });
+  assert.equal(body.rules[1].total, 4);
+  assert.deepEqual(body.rules[1].bySource, { ebilet: 4 });
+  assert.equal(body.rules[2].total, 4);
+  assert.deepEqual(body.rules[2].bySource, { ebilet: 4 });
 });

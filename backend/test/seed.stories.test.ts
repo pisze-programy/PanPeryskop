@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { clearStoriesCache, clearTagCountsCache, storiesRoutes, storyJson, TAG_COUNTS_MAX_ENTRIES } from '../src/api/stories';
 import { authenticate } from '../src/api/auth';
 import { CITIES } from '../src/admin/cities';
-import { addDaysWarsaw, todayWarsaw } from '../src/seed/core/dates';
+import { addDaysWarsaw, todayWarsaw, warsawLocalMs } from '../src/seed/core/dates';
 
 // The list feed is the only one the story viewer reads. If `meta` is dropped
 // here the app can never build the club/run mask, so this pins it.
@@ -91,7 +91,7 @@ test('GET /stories/tag-counts: scopes day events query to category=events for pa
   const res = await storiesRoutes.request(`/tag-counts?city=warszawa&day=${day}`, {}, { DB: run.db } as unknown as Env);
   clearTagCountsCache();
   assert.equal(res.status, 200);
-  const dayQuery = run.queries.find((sql) => sql.includes('event_date = ?'));
+  const dayQuery = run.queries.find((sql) => sql.includes('event_date >= ?'));
   assert.ok(dayQuery);
   assert.ok(dayQuery.includes("AND category = 'events'"));
 });
@@ -235,4 +235,157 @@ test('authenticate: throttles last_seen updates to once per hour', async () => {
   });
   assert.equal(nullUser?.id, 'u1');
   assert.equal(nullQueries.some((sql) => sql.startsWith('UPDATE users SET last_seen')), true);
+});
+
+async function withMockedNow<T>(nowMs: number, fn: () => Promise<T>): Promise<T> {
+  const origNow = Date.now;
+  Date.now = () => nowMs;
+  try {
+    return await fn();
+  } finally {
+    Date.now = origNow;
+  }
+}
+
+function makeCategorySplitDb(
+  eventRows: Array<Record<string, unknown>>,
+  liveRows: Array<Record<string, unknown>>,
+  foodRows: Array<Record<string, unknown>>,
+): { db: D1Database; queries: string[] } {
+  const queries: string[] = [];
+  const db = {
+    prepare(sql: string) {
+      const stmt = {
+        sql,
+        bind() {
+          return stmt;
+        },
+        async all() {
+          queries.push(sql);
+          if (sql.includes("p.category = 'events'")) return { results: eventRows };
+          if (sql.includes("p.category = 'live'")) return { results: liveRows };
+          if (sql.includes("p.category = 'food'")) return { results: foodRows };
+          return { results: [] };
+        },
+      };
+      return stmt;
+    },
+    async batch(stmts: Array<{ all: () => Promise<unknown> }>) {
+      return Promise.all(stmts.map((s) => s.all()));
+    },
+  } as unknown as D1Database;
+  return { db, queries };
+}
+
+test('GET /stories: rejects >16 tiles on range and /calendar, quantizes bbox cache key, and caps zoomed-out live map', async () => {
+  clearStoriesCache();
+  clearTagCountsCache();
+  const run = makeRecordingDb();
+  const env = { DB: run.db } as unknown as Env;
+  const poland = 'sw_lat=49.0&sw_lng=14.1&ne_lat=54.9&ne_lng=24.2';
+
+  const rangeRes = await storiesRoutes.request(`/?${poland}&from=2026-12-01&to=2026-12-07`, {}, env);
+  assert.equal(rangeRes.status, 400);
+  assert.deepEqual(await rangeRes.json(), { error: 'Bounding box too large' });
+
+  const calRes = await storiesRoutes.request(`/calendar?${poland}&from=2026-12-01&to=2026-12-07`, {}, env);
+  assert.equal(calRes.status, 400);
+  assert.deepEqual(await calRes.json(), { error: 'Bounding box too large' });
+  assert.equal(run.queries.length, 0);
+
+  const liveZoomedOut = await storiesRoutes.request(`/?${poland}&limit=200`, {}, env);
+  assert.equal(liveZoomedOut.status, 200);
+  const eventsSql = run.queries.find((sql) => sql.includes("p.category = 'events'"));
+  assert.ok(eventsSql);
+  assert.ok(eventsSql.includes('LIMIT 150'));
+  assert.equal(eventsSql.includes('ORDER BY'), false);
+
+  clearStoriesCache();
+  const q1 = makeRecordingDb();
+  await storiesRoutes.request('/?sw_lat=52.1001&sw_lng=20.9001&ne_lat=52.3001&ne_lng=21.1001', {}, { DB: q1.db } as unknown as Env);
+  assert.ok(q1.queries.length > 0);
+  const q2 = makeRecordingDb();
+  await storiesRoutes.request('/?sw_lat=52.1049&sw_lng=20.9049&ne_lat=52.3049&ne_lng=21.1049', {}, { DB: q2.db } as unknown as Env);
+  assert.equal(q2.queries.length, 0);
+  clearStoriesCache();
+});
+
+test('GET /stories: 23:59 Warsaw keeps late-night events, live, and food even when 60 earlier events expired', async () => {
+  clearStoriesCache();
+  const day = '2026-12-05';
+  const lateNowMs = Date.parse('2026-12-05T23:59:00+01:00');
+  const expiredEvents = Array.from({ length: 60 }, (_, i) => ({
+    ...row,
+    id: `exp-${i}`,
+    event_date: day,
+    showtimes: '["12:00"]',
+    views_count: 500 - i,
+  }));
+  const liveEvent = { ...row, id: 'late-ev', event_date: day, showtimes: '["23:30"]', views_count: 10 };
+  const livePost = { ...row, id: 'live-1', category: 'live', event_date: null, created_at: lateNowMs - 60_000, views_count: 5 };
+  const foodPost = { ...row, id: 'food-1', category: 'food', event_date: null, created_at: lateNowMs - 60_000, views_count: 5 };
+
+  const { db } = makeCategorySplitDb([...expiredEvents, liveEvent], [livePost], [foodPost]);
+  await withMockedNow(lateNowMs, async () => {
+    const res = await storiesRoutes.request('/?city=warszawa&limit=50', {}, { DB: db } as unknown as Env);
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { stories: Array<{ id: string }> };
+    const ids = body.stories.map((s) => s.id);
+    assert.deepEqual(ids.sort(), ['food-1', 'late-ev', 'live-1']);
+  });
+  clearStoriesCache();
+});
+
+test('GET /stories: DST transitions 2027-03-28 and 2027-10-31 keep exact Warsaw liveness without 1h drift', async () => {
+  clearStoriesCache();
+  assert.equal(warsawLocalMs('2027-03-28', '20:00'), Date.parse('2027-03-28T20:00:00+02:00'));
+  assert.equal(warsawLocalMs('2027-10-31', '20:00'), Date.parse('2027-10-31T20:00:00+01:00'));
+
+  const springRows = [
+    { ...row, id: 'sp-drop', event_date: '2027-03-28', showtimes: '["19:30"]' },
+    { ...row, id: 'sp-keep', event_date: '2027-03-28', showtimes: '["20:00"]' },
+  ];
+  await withMockedNow(Date.parse('2027-03-28T20:45:00+02:00'), async () => {
+    const { db } = makeCategorySplitDb(springRows, [], []);
+    const res = await storiesRoutes.request('/?city=warszawa&day=2027-03-28', {}, { DB: db } as unknown as Env);
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { stories: Array<{ id: string }> };
+    assert.deepEqual(body.stories.map((s) => s.id), ['sp-keep']);
+  });
+
+  clearStoriesCache();
+  const autumnRows = [
+    { ...row, id: 'au-keep-1', event_date: '2027-10-31', showtimes: '["19:30"]' },
+    { ...row, id: 'au-keep-2', event_date: '2027-10-31', showtimes: '["20:00"]' },
+  ];
+  await withMockedNow(Date.parse('2027-10-31T20:05:00+01:00'), async () => {
+    const { db } = makeCategorySplitDb(autumnRows, [], []);
+    const res = await storiesRoutes.request('/?city=warszawa&day=2027-10-31', {}, { DB: db } as unknown as Env);
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { stories: Array<{ id: string }> };
+    assert.deepEqual(body.stories.map((s) => s.id).sort(), ['au-keep-1', 'au-keep-2']);
+  });
+  clearStoriesCache();
+});
+
+test('GET /stories?category=live queries only live category for both day=null and day=today', async () => {
+  clearStoriesCache();
+  const today = todayWarsaw();
+  const livePost = { ...row, id: 'live-only', category: 'live', event_date: null, created_at: Date.now() - 60_000 };
+
+  const nullRun = makeCategorySplitDb([row], [livePost], [{ ...row, id: 'food-x', category: 'food' }]);
+  const nullRes = await storiesRoutes.request('/?city=warszawa&category=live', {}, { DB: nullRun.db } as unknown as Env);
+  assert.equal(nullRes.status, 200);
+  const nullBody = (await nullRes.json()) as { stories: Array<{ id: string }> };
+  assert.deepEqual(nullBody.stories.map((s) => s.id), ['live-only']);
+  assert.equal(nullRun.queries.every((sql) => sql.includes("p.category = 'live'")), true);
+
+  clearStoriesCache();
+  const todayRun = makeCategorySplitDb([row], [livePost], [{ ...row, id: 'food-x', category: 'food' }]);
+  const todayRes = await storiesRoutes.request(`/?city=warszawa&day=${today}&category=live`, {}, { DB: todayRun.db } as unknown as Env);
+  assert.equal(todayRes.status, 200);
+  const todayBody = (await todayRes.json()) as { stories: Array<{ id: string }> };
+  assert.deepEqual(todayBody.stories.map((s) => s.id), ['live-only']);
+  assert.equal(todayRun.queries.every((sql) => sql.includes("p.category = 'live'")), true);
+  clearStoriesCache();
 });

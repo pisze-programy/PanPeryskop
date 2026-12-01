@@ -156,14 +156,20 @@ const MIGRATION_0086_INDEXES = [
   {
     name: 'idx_posts_approved_events_tile_day',
     table: 'posts',
-    columns: ['geo_tile', 'event_date', 'lat', 'lng', 'id', 'tags', 'status', 'category'],
-    sql: "CREATE INDEX IF NOT EXISTS idx_posts_approved_events_tile_day ON posts(geo_tile, event_date, lat, lng, id, tags) WHERE status = 'approved' AND category = 'events'",
+    columns: ['geo_tile', 'event_date', 'id', 'lat', 'lng', 'tags', 'status', 'category'],
+    sql: "CREATE INDEX IF NOT EXISTS idx_posts_approved_events_tile_day ON posts(geo_tile, event_date, id, lat, lng, tags) WHERE status = 'approved' AND category = 'events'",
   },
   {
     name: 'idx_posts_approved_live_created',
     table: 'posts',
     columns: ['created_at', 'lat', 'lng', 'status', 'category'],
     sql: "CREATE INDEX IF NOT EXISTS idx_posts_approved_live_created ON posts(created_at, lat, lng) WHERE status = 'approved' AND category = 'live'",
+  },
+  {
+    name: 'idx_posts_rejected',
+    table: 'posts',
+    columns: ['event_date', 'created_at', 'status'],
+    sql: "CREATE INDEX IF NOT EXISTS idx_posts_rejected ON posts(event_date, created_at) WHERE status = 'rejected'",
   },
   {
     name: 'idx_users_session_token',

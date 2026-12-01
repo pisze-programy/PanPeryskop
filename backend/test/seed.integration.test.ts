@@ -202,11 +202,11 @@ test('integration: /stories applies the +1h liveness rule to events and showtime
   if (grace) assert.deepEqual(grace.showtimes, [tGrace]);
 });
 
-test('integration: parseStoriesLimit defaults to 50, caps at 1000, clamps to >=1', () => {
+test('integration: parseStoriesLimit defaults to 50, caps at 300, clamps to >=1', () => {
   assert.equal(parseStoriesLimit(undefined), 50);
   assert.equal(parseStoriesLimit('0'), 1);
   assert.equal(parseStoriesLimit('42'), 42);
-  assert.equal(parseStoriesLimit('5000'), 1000);
+  assert.equal(parseStoriesLimit('5000'), 300);
   assert.equal(parseStoriesLimit('abc'), 50);
 });
 

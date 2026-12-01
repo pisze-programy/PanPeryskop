@@ -1,11 +1,12 @@
 import { CONFIG } from '../../config/index';
-// Events query builders + aggregates (category='events').
 import { CITIES, cityBbox } from '../cities';
-import { CATEGORY_EVENTS } from '../../core/models';
+import { CATEGORY_EVENTS, STATUS_APPROVED, STATUS_PENDING, STATUS_REJECTED } from '../../core/models';
 import { addDaysWarsaw, todayWarsaw } from '../../seed/core/dates';
 
 const ACTIVE_WINDOW_PAST_DAYS = 7;
-const ACTIVE_WINDOW_FUTURE_DAYS = 30;
+export const ACTIVE_WINDOW_FUTURE_DAYS = 14;
+const SUMMARY_CACHE_TTL_MS = 60_000;
+const SUMMARY_CACHE_MAX = 16;
 
 export interface EventFilter {
   cityId: string | null;
@@ -27,6 +28,14 @@ export interface EventFilter {
 // "Default bbox" geo = the seed fallback pin at a city's bbox center (CITIES lat/lng).
 const GEO_DEFAULT_EPS = 0.002;
 
+function statusSqlClause(status: string | null): { clause: string; bind?: string } {
+  if (!status) return { clause: '' };
+  if (status === STATUS_REJECTED) return { clause: ` AND p.status='${STATUS_REJECTED}'` };
+  if (status === STATUS_APPROVED) return { clause: ` AND p.status='${STATUS_APPROVED}'` };
+  if (status === STATUS_PENDING) return { clause: ` AND p.status='${STATUS_PENDING}'` };
+  return { clause: ' AND p.status=?', bind: status };
+}
+
 function eventsWhere(f: EventFilter): { where: string; binds: unknown[] } {
   let where = `p.category='${CATEGORY_EVENTS}'`;
   const binds: unknown[] = [];
@@ -38,7 +47,9 @@ function eventsWhere(f: EventFilter): { where: string; binds: unknown[] } {
     where += ` AND substr(p.external_id,1,instr(p.external_id,'-')-1) IN (${ph})`;
     binds.push(...f.sources);
   }
-  if (f.status) { where += ' AND p.status=?'; binds.push(f.status); }
+  const statusCond = statusSqlClause(f.status);
+  if (statusCond.clause) where += statusCond.clause;
+  if (statusCond.bind !== undefined) binds.push(statusCond.bind);
   if (f.from) { where += ' AND p.event_date >= ?'; binds.push(f.from); }
   if (f.to) { where += ' AND p.event_date <= ?'; binds.push(f.to); }
   if (f.tag) { where += f.tag === 'none' ? ' AND (p.tags IS NULL OR p.tags = ?)' : ' AND p.tags LIKE ?'; binds.push(f.tag === 'none' ? '[]' : `%"${f.tag}"%`); }
@@ -64,7 +75,6 @@ function eventsWhere(f: EventFilter): { where: string; binds: unknown[] } {
   return { where, binds };
 }
 
-// Build SQL + binds for events, with optional city bbox + date window.
 export function eventsSql(f: EventFilter): { sql: string; binds: unknown[] } {
   const { where, binds } = eventsWhere(f);
   const offset = f.offset ?? 0;
@@ -74,12 +84,11 @@ export function eventsSql(f: EventFilter): { sql: string; binds: unknown[] } {
           p.lat, p.lng, p.is_sold_out, p.geo_locked, p.tags_locked, p.rejection_reason,
           p.sold_out_locked, p.time_locked, p.partner_id, p.partner_name,
           substr(p.external_id,1,instr(p.external_id,'-')-1) AS source
-          FROM posts p WHERE ${where} ORDER BY p.event_date DESC, p.created_at DESC LIMIT ? OFFSET ?`,
+          FROM posts p WHERE ${where} ORDER BY p.event_date DESC LIMIT ? OFFSET ?`,
     binds: [...binds, f.limit, offset],
   };
 }
 
-// Count query matching eventsSql filters — used for pagination.
 export function eventsCountSql(f: EventFilter): { sql: string; binds: unknown[] } {
   const { where, binds } = eventsWhere(f);
   return { sql: `SELECT COUNT(*) AS n FROM posts p WHERE ${where}`, binds };
@@ -93,8 +102,111 @@ function activeEventsHorizon(): string {
   return addDaysWarsaw(todayWarsaw(), ACTIVE_WINDOW_FUTURE_DAYS);
 }
 
-function assignStatusCount(counts: Record<string, number>, row: { status: string; n: number }): void {
-  if (row.status in counts) counts[row.status] = row.n;
+export interface ActiveEventSummary {
+  status: { approved: number; pending: number; rejected: number };
+  sources: { source: string; n: number }[];
+  flags: { geoLocked: number; tagsLocked: number; soldOut: number; untagged: number };
+  fromTodayTotal: number;
+}
+
+interface ActiveSummaryRow {
+  status: string;
+  source: string | null;
+  n: number;
+  from_today_n: number;
+  geo_locked: number;
+  tags_locked: number;
+  sold_out: number;
+  untagged: number;
+}
+
+const summaryCache = new Map<string, { storedAt: number; data: ActiveEventSummary }>();
+
+export function clearEventSummaryCache(): void {
+  summaryCache.clear();
+}
+
+function addSummaryRowStatus(
+  status: { approved: number; pending: number; rejected: number },
+  rowStatus: string,
+  count: number,
+): void {
+  if (rowStatus === STATUS_APPROVED) status.approved += count;
+  else if (rowStatus === STATUS_PENDING) status.pending += count;
+  else if (rowStatus === STATUS_REJECTED) status.rejected += count;
+}
+
+function accumulateSummaryRow(
+  row: ActiveSummaryRow,
+  status: { approved: number; pending: number; rejected: number },
+  sourceMap: Map<string, number>,
+  flags: { geoLocked: number; tagsLocked: number; soldOut: number; untagged: number },
+): number {
+  const count = Number(row.n ?? 0);
+  addSummaryRowStatus(status, row.status, count);
+  const src = row.source ?? '';
+  sourceMap.set(src, (sourceMap.get(src) ?? 0) + count);
+  flags.geoLocked += Number(row.geo_locked ?? 0);
+  flags.tagsLocked += Number(row.tags_locked ?? 0);
+  flags.soldOut += Number(row.sold_out ?? 0);
+  flags.untagged += Number(row.untagged ?? 0);
+  return Number(row.from_today_n ?? 0);
+}
+
+function evictOldestSummary(): void {
+  const oldest = summaryCache.keys().next().value;
+  if (oldest !== undefined) summaryCache.delete(oldest);
+}
+
+function storeSummaryCache(key: string, data: ActiveEventSummary, now: number): void {
+  summaryCache.delete(key);
+  if (summaryCache.size >= SUMMARY_CACHE_MAX) evictOldestSummary();
+  summaryCache.set(key, { storedAt: now, data });
+}
+
+export async function activeEventSummary(
+  db: D1Database,
+  sinceDay: string = activeEventsCutoff(),
+  untilDay: string = activeEventsHorizon(),
+): Promise<ActiveEventSummary> {
+  const today = todayWarsaw();
+  const now = Date.now();
+  const key = `${sinceDay}|${untilDay}|${today}`;
+  const hit = summaryCache.get(key);
+  if (hit && now >= hit.storedAt && now - hit.storedAt < SUMMARY_CACHE_TTL_MS) {
+    return hit.data;
+  }
+  const { results } = await db
+    .prepare(
+      `SELECT
+         status,
+         substr(external_id, 1, instr(external_id, '-') - 1) AS source,
+         COUNT(*) AS n,
+         COALESCE(SUM(CASE WHEN event_date >= ? THEN 1 ELSE 0 END), 0) AS from_today_n,
+         COALESCE(SUM(CASE WHEN geo_locked = 1 THEN 1 ELSE 0 END), 0) AS geo_locked,
+         COALESCE(SUM(CASE WHEN tags_locked = 1 THEN 1 ELSE 0 END), 0) AS tags_locked,
+         COALESCE(SUM(CASE WHEN is_sold_out = 1 THEN 1 ELSE 0 END), 0) AS sold_out,
+         COALESCE(SUM(CASE WHEN tags IS NULL OR tags = '[]' THEN 1 ELSE 0 END), 0) AS untagged
+       FROM posts
+       WHERE category = '${CATEGORY_EVENTS}' AND event_date >= ? AND event_date <= ?
+       GROUP BY status, source`,
+    )
+    .bind(today, sinceDay, untilDay)
+    .all<ActiveSummaryRow>();
+
+  const status = { approved: 0, pending: 0, rejected: 0 };
+  const sourceMap = new Map<string, number>();
+  const flags = { geoLocked: 0, tagsLocked: 0, soldOut: 0, untagged: 0 };
+  let fromTodayTotal = 0;
+  for (const row of results ?? []) {
+    fromTodayTotal += accumulateSummaryRow(row, status, sourceMap, flags);
+  }
+  const sources = [...sourceMap.entries()]
+    .map(([source, n]) => ({ source, n }))
+    .sort((a, b) => b.n - a.n);
+  const data: ActiveEventSummary = { status, sources, flags, fromTodayTotal };
+  storeSummaryCache(key, data, now);
+  return data;
 }
 
 export async function eventStatusBreakdown(
@@ -102,17 +214,8 @@ export async function eventStatusBreakdown(
   sinceDay: string = activeEventsCutoff(),
   untilDay: string = activeEventsHorizon(),
 ): Promise<{ approved: number; pending: number; rejected: number }> {
-  const { results } = await db
-    .prepare(
-      `SELECT status, COUNT(*) n FROM posts
-       WHERE category='${CATEGORY_EVENTS}' AND event_date >= ? AND event_date <= ?
-       GROUP BY status`,
-    )
-    .bind(sinceDay, untilDay)
-    .all<{ status: string; n: number }>();
-  const r: Record<string, number> = { approved: 0, pending: 0, rejected: 0 };
-  for (const x of results ?? []) assignStatusCount(r, x);
-  return r as unknown as { approved: number; pending: number; rejected: number };
+  const summary = await activeEventSummary(db, sinceDay, untilDay);
+  return { ...summary.status };
 }
 
 export async function eventSourceBreakdown(
@@ -120,14 +223,6 @@ export async function eventSourceBreakdown(
   sinceDay: string = activeEventsCutoff(),
   untilDay: string = activeEventsHorizon(),
 ): Promise<{ source: string; n: number }[]> {
-  const { results } = await db
-    .prepare(
-      `SELECT substr(external_id,1,instr(external_id,'-')-1) AS source, COUNT(*) AS n
-       FROM posts
-       WHERE category='${CATEGORY_EVENTS}' AND event_date >= ? AND event_date <= ?
-       GROUP BY source ORDER BY n DESC`,
-    )
-    .bind(sinceDay, untilDay)
-    .all<{ source: string; n: number }>();
-  return results ?? [];
+  const summary = await activeEventSummary(db, sinceDay, untilDay);
+  return summary.sources.map((row) => ({ ...row }));
 }

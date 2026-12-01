@@ -72,11 +72,18 @@ function isBitSet(bytes: Uint8Array, index: number): boolean {
 }
 
 function findLastSetBit(bytes: Uint8Array, count: number): number | null {
-  let i = count - 1;
-  while (i >= 0 && !isBitSet(bytes, i)) {
-    i -= 1;
+  if (count <= 0 || bytes.length === 0) return null;
+  const maxByte = Math.min(bytes.length - 1, (count - 1) >> 3);
+  const rem = count & 7;
+  const topMask = rem === 0 ? 0xff : (1 << rem) - 1;
+  let byteIdx = maxByte;
+  let byte = bytes[byteIdx] & topMask;
+  while (byte === 0 && byteIdx > 0) {
+    byteIdx -= 1;
+    byte = bytes[byteIdx];
   }
-  return i >= 0 ? i : null;
+  if (byte === 0) return null;
+  return (byteIdx << 3) + (31 - Math.clz32(byte));
 }
 
 export function decodePackedSchedule(mask: string, start: number, days: number): PackedSchedule {
@@ -186,10 +193,12 @@ export async function saveRouteDays(db: D1Database, entries: RouteDaysSave[]): P
   for (let i = 0; i < statements.length; i += 50) {
     await db.batch(statements.slice(i, i + 50));
   }
+  clearRouteDaysCache();
   return entries.length;
 }
 
 interface RawRouteDaysRow {
+  origin?: string;
   dest: string;
   carrier: string;
   horizon_start: number;
@@ -197,16 +206,132 @@ interface RawRouteDaysRow {
   mask: string;
 }
 
-function storeScheduleRow(out: Map<string, RouteDaysEntry>, row: RawRouteDaysRow): void {
-  const entry = out.get(row.dest) ?? { ryanair: null, wizzair: null };
-  const schedule = decodePackedSchedule(row.mask, row.horizon_start, row.horizon_days);
-  if (row.carrier === 'ryanair') {
+export interface DecodedRouteRow {
+  dest: string;
+  carrier: string;
+  schedule: PackedSchedule;
+}
+
+export interface OriginScheduleCacheEntry {
+  storedAt: number;
+  byDest: Map<string, RouteDaysEntry>;
+  rows: DecodedRouteRow[];
+  minStart: number | null;
+  maxPublishedEnd: number | null;
+}
+
+const ROUTE_DAYS_CACHE_TTL_MS = 15 * 60_000;
+const MAX_ORIGIN_SCHEDULE_CACHE = 32;
+const originScheduleCache = new Map<string, OriginScheduleCacheEntry>();
+
+export function clearRouteDaysCache(): void {
+  originScheduleCache.clear();
+}
+
+function storeDecodedSchedule(out: Map<string, RouteDaysEntry>, dest: string, carrier: string, schedule: PackedSchedule): void {
+  const entry = out.get(dest) ?? { ryanair: null, wizzair: null };
+  if (carrier === 'ryanair') {
     entry.ryanair = schedule;
-    out.set(row.dest, entry);
+    out.set(dest, entry);
     return;
   }
   entry.wizzair = schedule;
-  out.set(row.dest, entry);
+  out.set(dest, entry);
+}
+
+function storeScheduleRow(out: Map<string, RouteDaysEntry>, row: RawRouteDaysRow): void {
+  const schedule = decodePackedSchedule(row.mask, row.horizon_start, row.horizon_days);
+  storeDecodedSchedule(out, row.dest, row.carrier, schedule);
+}
+
+function isOriginCacheFresh(entry: OriginScheduleCacheEntry | undefined, now: number): entry is OriginScheduleCacheEntry {
+  return entry !== undefined && now >= entry.storedAt && now - entry.storedAt < ROUTE_DAYS_CACHE_TTL_MS;
+}
+
+function evictOldestOriginCache(): void {
+  const oldest = originScheduleCache.keys().next().value;
+  if (oldest !== undefined) originScheduleCache.delete(oldest);
+}
+
+function createOriginScheduleEntry(storedAt: number): OriginScheduleCacheEntry {
+  return {
+    storedAt,
+    byDest: new Map<string, RouteDaysEntry>(),
+    rows: [],
+    minStart: null,
+    maxPublishedEnd: null,
+  };
+}
+
+function appendDecodedOriginRow(
+  fetched: Map<string, OriginScheduleCacheEntry>,
+  row: RawRouteDaysRow,
+  fallbackOrigin: string | null,
+  storedAt: number,
+): void {
+  const origin = row.origin ?? fallbackOrigin;
+  if (!origin) return;
+  const entry = fetched.get(origin) ?? createOriginScheduleEntry(storedAt);
+  const schedule = decodePackedSchedule(row.mask, row.horizon_start, row.horizon_days);
+  entry.rows.push({ dest: row.dest, carrier: row.carrier, schedule });
+  storeDecodedSchedule(entry.byDest, row.dest, row.carrier, schedule);
+  entry.minStart = entry.minStart === null || schedule.start < entry.minStart ? schedule.start : entry.minStart;
+  const pubEnd = publishedEndOfSchedule(schedule);
+  entry.maxPublishedEnd = entry.maxPublishedEnd === null || pubEnd > entry.maxPublishedEnd ? pubEnd : entry.maxPublishedEnd;
+  fetched.set(origin, entry);
+}
+
+function storeCachedOrigin(origin: string, entry: OriginScheduleCacheEntry): void {
+  if (entry.rows.length === 0) return;
+  originScheduleCache.delete(origin);
+  if (originScheduleCache.size >= MAX_ORIGIN_SCHEDULE_CACHE) evictOldestOriginCache();
+  originScheduleCache.set(origin, entry);
+}
+
+function collectCachedOrMissingOrigin(
+  origin: string,
+  now: number,
+  out: Map<string, OriginScheduleCacheEntry>,
+  missing: string[],
+): void {
+  const hit = originScheduleCache.get(origin);
+  if (isOriginCacheFresh(hit, now)) {
+    out.set(origin, hit);
+    return;
+  }
+  missing.push(origin);
+}
+
+export async function loadOriginSchedules(
+  db: DbReader,
+  origins: string[],
+): Promise<Map<string, OriginScheduleCacheEntry>> {
+  const out = new Map<string, OriginScheduleCacheEntry>();
+  if (origins.length === 0) return out;
+  const now = Date.now();
+  const missing: string[] = [];
+  for (const origin of origins) {
+    collectCachedOrMissingOrigin(origin, now, out, missing);
+  }
+  if (missing.length === 0) return out;
+  const placeholders = missing.map(() => '?').join(',');
+  const { results } = await db
+    .prepare(
+      `SELECT origin, dest, carrier, horizon_start, horizon_days, mask
+       FROM route_days WHERE origin IN (${placeholders})`,
+    )
+    .bind(...missing)
+    .all<RawRouteDaysRow>();
+  const fetched = new Map<string, OriginScheduleCacheEntry>();
+  const fallbackOrigin = missing.length === 1 ? missing[0] : null;
+  for (const row of results ?? []) {
+    appendDecodedOriginRow(fetched, row, fallbackOrigin, now);
+  }
+  for (const [origin, entry] of fetched) {
+    storeCachedOrigin(origin, entry);
+    out.set(origin, entry);
+  }
+  return out;
 }
 
 async function loadRouteDaysChunk(

@@ -19,12 +19,20 @@ import { ingestRestaurants } from '../seed/manual/restaurants';
 import { getLastSeedDay, seedDue } from '../seed/cadence';
 import { upsertTravelEvents, sanitizeManifest, TravelManifest, TravelEvent } from '../travel/store';
 import { refreshViatorDestinations } from '../travel/viator';
-import { buildDueRoutes, saveRouteDays, routeDaysHorizon } from '../travel/routeDays';
+import { buildDueRoutes, saveRouteDays, routeDaysHorizon, type RouteDaysSave } from '../travel/routeDays';
 import { CITY_ENTRIES, clearCitiesCache, saveCities } from '../travel/cities';
-import { blacklistMatch, findBlacklist, ruleSources, ruleFromRow } from '../seed/core/blacklist';
-import { parseEventDescription } from '../seed/core/eventFormat';
+import { ruleSources, ruleFromRow } from '../seed/core/blacklist';
+import {
+  BLACKLIST_WINDOW_DAYS,
+  buildBlacklistCandidateIndex,
+  findMatchingBlacklistGroups,
+  loadGroupedBlacklistCandidates,
+  matchIndexedRule,
+} from '../admin/dashboard/api/blacklist';
 import { extractBearerToken, hasBearerSecret, tokenMatches } from '../core/bearerAuth';
+import { clearEventSummaryCache } from '../admin/queries/events';
 import { clearStoriesCache } from './stories';
+import { clearTravelMemoryCaches } from './travel';
 
 export const adminRoutes = new Hono<{ Bindings: Env }>();
 
@@ -67,16 +75,17 @@ adminRoutes.get('/posts/by-external/:ext', async (c) => {
   return c.json({ status: row?.status ?? null });
 });
 
-const ADMIN_BLACKLIST_WINDOW_DAYS = 30;
-const ADMIN_BLACKLIST_SCAN_LIMIT = 3_000;
 const ADMIN_IDS_SCAN_LIMIT = 5_000;
+const IATA_CODE_RE = /^[A-Z]{3}$/;
+const ISO_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 adminRoutes.get('/seed/rejected', async (c) => {
   if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const today = todayWarsaw();
+  // Literal status lets SQLite match the partial index idx_posts_rejected.
   const { results } = await c.env.DB
-    .prepare(`SELECT external_id FROM posts WHERE status = ? AND external_id IS NOT NULL AND event_date >= ? LIMIT ${ADMIN_IDS_SCAN_LIMIT}`)
-    .bind(STATUS_REJECTED, today)
+    .prepare(`SELECT external_id FROM posts WHERE status = '${STATUS_REJECTED}' AND external_id IS NOT NULL AND event_date >= ? LIMIT ${ADMIN_IDS_SCAN_LIMIT}`)
+    .bind(today)
     .all<{ external_id: string }>();
   return c.json({ ids: (results || []).map((r) => r.external_id) });
 });
@@ -101,10 +110,6 @@ adminRoutes.get('/seed/blacklist', async (c) => {
   return c.json({ rules: results ?? [] });
 });
 
-// Preview a blacklist rule against the CURRENT event posts, before it is saved.
-// Same matcher as seed ingest, so the counts are exactly what the rule would drop.
-// Returns the per-source split and the matched titles — a rule with a source scope
-// shows precisely which providers lose events.
 adminRoutes.post('/seed/blacklist/preview', async (c) => {
   if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const body = (await c.req.json<{ pattern?: string; venue?: string; partner_id?: string; sources?: string; match_mode?: string }>().catch(() => ({}))) as { pattern?: string; venue?: string; partner_id?: string; sources?: string; match_mode?: string };
@@ -116,28 +121,23 @@ adminRoutes.post('/seed/blacklist/preview', async (c) => {
     matchMode: body.match_mode === 'exact' ? 'exact' : 'fuzzy',
   };
   const today = todayWarsaw();
-  const maxDay = addDaysWarsaw(today, ADMIN_BLACKLIST_WINDOW_DAYS);
-  const { results } = await c.env.DB
-    .prepare(`SELECT description, partner_id, external_id FROM posts WHERE category='events' AND status IN ('approved','pending') AND event_date >= ? AND event_date <= ? LIMIT ${ADMIN_BLACKLIST_SCAN_LIMIT}`)
-    .bind(today, maxDay)
-    .all<{ description: string | null; partner_id: string | null; external_id: string | null }>();
+  const maxDay = addDaysWarsaw(today, BLACKLIST_WINDOW_DAYS);
+  const items = await loadGroupedBlacklistCandidates(c.env.DB, today, maxDay, false);
+  const matched = matchIndexedRule(buildBlacklistCandidateIndex(items), rule);
   const bySource: Record<string, number> = {};
   const titles: Record<string, number> = {};
-  for (const r of results ?? []) {
-    const desc = r.description || '';
-    const parsed = parseEventDescription(desc);
-    const title = parsed ? parsed.title : desc.trim();
-    const venue = parsed ? (parsed.loc.split(',')[0] || '').trim() : '';
-    const source = ((r.external_id || '').split('-')[0] || '').trim();
-    if (!blacklistMatch(rule, { title, venue, partnerId: r.partner_id, source })) continue;
-    bySource[source || '(brak)'] = (bySource[source || '(brak)'] || 0) + 1;
-    titles[title] = (titles[title] || 0) + 1;
+  let total = 0;
+  for (const item of matched) {
+    const srcKey = item.cand.source || '(brak)';
+    bySource[srcKey] = (bySource[srcKey] || 0) + item.count;
+    titles[item.cand.title] = (titles[item.cand.title] || 0) + item.count;
+    total += item.count;
   }
   const sortedTitles = Object.entries(titles).sort((a, b) => b[1] - a[1]).slice(0, 40);
   return c.json({
     rule,
     sourceList: ruleSources(rule.sources),
-    total: Object.values(bySource).reduce((a, b) => a + b, 0),
+    total,
     bySource,
     titles: Object.fromEntries(sortedTitles),
   });
@@ -165,46 +165,35 @@ adminRoutes.post('/seed/blacklist', async (c) => {
   return c.json({ ok: true, id, rule }, 201);
 });
 
-// The ids of the CURRENT posts that the ACTIVE blacklist rules match. This is the
-// cleanup work-list: blacklist gates ingest only, so a rule never reaches posts
-// that were stored before it existed. Runs the same matcher as ingest, so the
-// result is exactly what the rules would have dropped.
 adminRoutes.get('/seed/blacklist/matches', async (c) => {
   if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
-  const { results: ruleRows } = await c.env.DB
-    .prepare('SELECT id, pattern, venue, partner_id, partner_name, sources, match_mode FROM event_blacklist WHERE active = 1')
-    .all<{ id: string; pattern: string; venue: string | null; partner_id: string | null; partner_name: string | null; sources: string | null; match_mode: string | null }>();
-  const rules = (ruleRows ?? []).map((r) => ({ id: r.id, active: true, ...ruleFromRow(r) }));
-
   const today = todayWarsaw();
-  const maxDay = addDaysWarsaw(today, ADMIN_BLACKLIST_WINDOW_DAYS);
-  const { results } = await c.env.DB
-    .prepare(`SELECT id, description, partner_id, external_id, event_date FROM posts WHERE category='events' AND status IN ('approved','pending') AND event_date >= ? AND event_date <= ? LIMIT ${ADMIN_BLACKLIST_SCAN_LIMIT}`)
-    .bind(today, maxDay)
-    .all<{ id: string; description: string | null; partner_id: string | null; external_id: string | null; event_date: string | null }>();
-
-  const matches: { id: string; title: string; source: string; event_date: string; ruleId: string }[] = [];
-  for (const r of results ?? []) {
-    const desc = r.description || '';
-    const parsed = parseEventDescription(desc);
-    const title = parsed ? parsed.title : desc.trim();
-    const venue = parsed ? (parsed.loc.split(',')[0] || '').trim() : '';
-    const source = ((r.external_id || '').split('-')[0] || '').trim();
-    const bl = findBlacklist(rules, { title, venue, partnerId: r.partner_id, source });
-    if (bl) matches.push({ id: r.id, title, source, event_date: r.event_date ?? '', ruleId: bl.id });
-  }
+  const maxDay = addDaysWarsaw(today, BLACKLIST_WINDOW_DAYS);
+  const [{ results: ruleRows }, items] = await Promise.all([
+    c.env.DB
+      .prepare('SELECT id, pattern, venue, partner_id, partner_name, sources, match_mode FROM event_blacklist WHERE active = 1')
+      .all<{ id: string; pattern: string; venue: string | null; partner_id: string | null; partner_name: string | null; sources: string | null; match_mode: string | null }>(),
+    loadGroupedBlacklistCandidates(c.env.DB, today, maxDay, true),
+  ]);
+  const rules = (ruleRows ?? []).map((r) => ({ id: r.id, active: true, ...ruleFromRow(r) }));
+  const matched = findMatchingBlacklistGroups(buildBlacklistCandidateIndex(items), rules);
 
   const byTitle: Record<string, number> = {};
   const bySource: Record<string, number> = {};
-  for (const x of matches) {
-    byTitle[x.title] = (byTitle[x.title] || 0) + 1;
-    bySource[x.source] = (bySource[x.source] || 0) + 1;
+  const ids: string[] = [];
+  let total = 0;
+  for (const item of matched.keys()) {
+    const srcKey = item.cand.source || '';
+    byTitle[item.cand.title] = (byTitle[item.cand.title] || 0) + item.count;
+    bySource[srcKey] = (bySource[srcKey] || 0) + item.count;
+    ids.push(...item.ids);
+    total += item.count;
   }
   return c.json({
-    total: matches.length,
+    total,
     bySource,
     titles: Object.fromEntries(Object.entries(byTitle).sort((a, b) => b[1] - a[1])),
-    ids: matches.map((x) => x.id),
+    ids,
   });
 });
 
@@ -247,7 +236,10 @@ adminRoutes.post('/seed/reject', async (c) => {
   for (let i = 0; i < ids.length; i += REJECT_ID_CHUNK) {
     rejected += await rejectExternalIdChunk(c.env.DB, ids.slice(i, i + REJECT_ID_CHUNK), reason);
   }
-  if (rejected > 0) clearStoriesCache();
+  if (rejected > 0) {
+    clearStoriesCache();
+    clearEventSummaryCache();
+  }
   return c.json({ rejected, requested: ids.length });
 });
 
@@ -339,6 +331,7 @@ adminRoutes.post('/seed/mtp', async (c) => {
     results.push(await ingestMtpEvent(c.env, ev));
   }
   clearStoriesCache();
+  clearEventSummaryCache();
   return c.json({ ok: true, results });
 });
 
@@ -639,6 +632,7 @@ adminRoutes.post('/events/cleanup', async (c) => {
     await deleteCleanupPostChunk(db, ids.slice(i, i + CLEANUP_ID_CHUNK));
   }
   clearStoriesCache();
+  clearEventSummaryCache();
 
   return c.json({ deleted: rows.length, mediaDeleted });
 });
@@ -650,6 +644,7 @@ adminRoutes.post('/posts/:id/approve', async (c) => {
 
   await db.prepare('UPDATE posts SET status = ?, rejection_reason = NULL WHERE id = ?').bind(STATUS_APPROVED, postId).run();
   clearStoriesCache();
+  clearEventSummaryCache();
   return c.json({ ok: true });
 });
 
@@ -670,6 +665,7 @@ adminRoutes.post('/posts/:id/reject', async (c) => {
     .bind(STATUS_REJECTED, reason, postId)
     .run();
   clearStoriesCache();
+  clearEventSummaryCache();
   return c.json({ ok: true, rejection_reason: reason });
 });
 
@@ -686,6 +682,7 @@ adminRoutes.post('/posts/:id/tags', async (c) => {
     .bind(JSON.stringify(tags), c.req.param('id'))
     .run();
   clearStoriesCache();
+  clearEventSummaryCache();
   return c.json({ ok: true, tags });
 });
 
@@ -762,6 +759,7 @@ adminRoutes.post('/travel/ingest', async (c) => {
     return c.json({ error: (e as Error).message }, 400);
   }
   await upsertTravelEvents(c.env.DB, events);
+  clearTravelMemoryCaches();
   return c.json({ ok: true, provider: manifest.provider, ingested: events.length });
 });
 
@@ -776,25 +774,35 @@ adminRoutes.post('/travel/viator/refresh', async (c) => {
   }
 });
 
-// Materialized flight schedule. The VPS fetches (residential egress, Webshare);
-// the Worker only hands out the work-list and stores the result.
+function isValidRouteDaysSave(raw: unknown): raw is RouteDaysSave {
+  if (raw === null || typeof raw !== 'object') return false;
+  const entry = raw as Record<string, unknown>;
+  if (typeof entry.origin !== 'string' || !IATA_CODE_RE.test(entry.origin)) return false;
+  if (typeof entry.dest !== 'string' || !IATA_CODE_RE.test(entry.dest)) return false;
+  if (entry.carrier !== 'ryanair' && entry.carrier !== 'wizzair') return false;
+  if (!Array.isArray(entry.days)) return false;
+  return entry.days.every((d) => typeof d === 'string' && ISO_DAY_RE.test(d));
+}
+
 adminRoutes.get('/travel/route-days/due', async (c) => {
-  if (!(await unitAuth(c))) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const requested = Number(c.req.query('limit'));
   const limit = Number.isFinite(requested) && requested > 0 ? Math.min(Math.floor(requested), 400) : 100;
-  // The drain saves and immediately asks again. A replica read would still show
-  // the saved rows as due, and the run would stop early.
+  // First-primary avoids reading stale replica rows immediately after saving a batch.
   const routes = await buildDueRoutes(c.env.DB.withSession('first-primary'), limit);
   return c.json({ ...routeDaysHorizon(), routes });
 });
 
 adminRoutes.post('/travel/route-days', async (c) => {
-  if (!(await unitAuth(c))) return c.json({ error: 'Forbidden' }, 403);
+  if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const body = await c.req.json<{ entries?: unknown }>().catch(() => null);
   const entries = Array.isArray(body?.entries) ? body.entries : null;
   if (!entries || entries.length === 0) return c.json({ error: 'entries[] required' }, 400);
   if (entries.length > 400) return c.json({ error: 'too many entries' }, 400);
-  const saved = await saveRouteDays(c.env.DB, entries as never);
+  if (!entries.every(isValidRouteDaysSave)) return c.json({ error: 'Invalid route-days entry' }, 400);
+  const saved = await saveRouteDays(c.env.DB, entries);
+  clearCitiesCache();
+  clearTravelMemoryCaches();
   return c.json({ ok: true, saved });
 });
 

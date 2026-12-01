@@ -14,6 +14,35 @@ interface RedirectRow {
   hits: number;
 }
 
+function insertRedirectRow(store: RedirectRow[], args: unknown[], failInsert: boolean): { meta: { changes: number } } {
+  if (failInsert) throw new Error('d1 write failed');
+  store.push({
+    token: String(args[0]),
+    kind: String(args[1]),
+    target_url: String(args[2]),
+    target_host: String(args[3]),
+    created_at: Number(args[4]),
+    expires_at: Number(args[5]),
+    active: 1,
+    hits: 0,
+  });
+  return { meta: { changes: 1 } };
+}
+
+function pruneExpiredRedirectAt(store: RedirectRow[], index: number, cutoff: number): number {
+  if (store[index].expires_at >= cutoff) return 0;
+  store.splice(index, 1);
+  return 1;
+}
+
+function pruneExpiredRedirects(store: RedirectRow[], cutoff: number, limit: number): { meta: { changes: number } } {
+  let removed = 0;
+  for (let i = store.length - 1; i >= 0 && removed < limit; i--) {
+    removed += pruneExpiredRedirectAt(store, i, cutoff);
+  }
+  return { meta: { changes: removed } };
+}
+
 function makeDb(rows: RedirectRow[], failInsert = false): D1Database & { _rows: RedirectRow[]; _clicks: { token: string; kind: string; host: string }[] } {
   const store = [...rows];
   const clicks: { token: string; kind: string; host: string }[] = [];
@@ -33,31 +62,9 @@ function makeDb(rows: RedirectRow[], failInsert = false): D1Database & { _rows: 
           return null as T | null;
         },
         async run() {
-          if (sql.startsWith('INSERT INTO redirect_tokens')) {
-            if (failInsert) throw new Error('d1 write failed');
-            store.push({
-              token: String(args[0]),
-              kind: String(args[1]),
-              target_url: String(args[2]),
-              target_host: String(args[3]),
-              created_at: Number(args[4]),
-              expires_at: Number(args[5]),
-              active: 1,
-              hits: 0,
-            });
-            return { meta: { changes: 1 } };
-          }
+          if (sql.startsWith('INSERT INTO redirect_tokens')) return insertRedirectRow(store, args, failInsert);
           if (sql.includes('DELETE FROM redirect_tokens') && sql.includes('expires_at < ?')) {
-            const cutoff = Number(args[0]);
-            const limit = Number(args[1] ?? store.length);
-            let removed = 0;
-            for (let i = store.length - 1; i >= 0 && removed < limit; i--) {
-              if (store[i].expires_at < cutoff) {
-                store.splice(i, 1);
-                removed += 1;
-              }
-            }
-            return { meta: { changes: removed } };
+            return pruneExpiredRedirects(store, Number(args[0]), Number(args[1] ?? store.length));
           }
           if (sql.startsWith('INSERT INTO click_events')) {
             clicks.push({ token: String(args[1]), kind: String(args[2]), host: String(args[3]) });
@@ -288,4 +295,47 @@ test('HEAD /r/s returns 302 with 0 clicks and rejects non-digit expiry params', 
   sciExp.searchParams.set('e', '1e10');
   const sciRes = await redirectRoutes.request(sciExp.pathname + sciExp.search, { method: 'GET' }, env, ctx);
   assert.equal(sciRes.status, 404);
+});
+
+async function hmacSha256Url(secret: string, payload: string): Promise<string> {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(`pp-redirect-v1:${secret}`), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payload)));
+  return btoa(String.fromCharCode(...sig)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+test('redirect allow-list rejects backslash, userinfo, and custom ports and canonicalizes Location', async () => {
+  const db = makeDb([]);
+  const ctx = {
+    waitUntil: () => {},
+    passThroughOnException: () => {},
+  } as unknown as ExecutionContext;
+  const secret = 'test-hmac-secret-key';
+  const env = {
+    DB: db,
+    REDIRECT_BASE: 'https://panperyskop.app',
+    REDIRECT_SIGNING_SECRET: secret,
+  } as unknown as Env;
+  const futureExp = Math.floor(Date.now() / 1000) + 3600;
+
+  const maliciousTargets = [
+    'https://www.ryanair.com\\@evil.com/phish',
+    'https://user:pass@www.ryanair.com/pl/pl',
+    'https://www.ryanair.com:8443/pl/pl',
+  ];
+
+  for (const bad of maliciousTargets) {
+    assert.equal(await signRedirect(env, 'flight', bad, futureExp), bad);
+    assert.equal(await mintRedirect(env, 'flight', bad), bad);
+    const sig = await hmacSha256Url(secret, `v1\nflight\n${futureExp}\n${bad}`);
+    const qs = new URLSearchParams({ k: 'flight', u: bad, e: String(futureExp), s: sig });
+    const res = await redirectRoutes.request(`/s?${qs.toString()}`, { method: 'GET' }, env, ctx);
+    assert.equal(res.status, 404);
+  }
+
+  const uncanonical = 'https://WWW.RYANAIR.COM/pl/pl/../pl/trip';
+  const signed = new URL(await signRedirect(env, 'flight', uncanonical, futureExp));
+  assert.ok(signed.pathname === '/r/s');
+  const okRes = await redirectRoutes.request(signed.pathname + signed.search, { method: 'GET' }, env, ctx);
+  assert.equal(okRes.status, 302);
+  assert.equal(okRes.headers.get('location'), 'https://www.ryanair.com/pl/pl/trip');
 });

@@ -6,7 +6,15 @@
 import { Hono } from 'hono';
 import { bars, card, cardHeader, esc, empty, icon, jsStr, mediaModal, alertModal, linkModal, pageHeader, pager, staticFilePath, table, dropdown, dropdownItem, dropdownDivider } from '../../ui';
 import { CITIES, cityBbox } from '../../cities';
-import { eventsSql, eventsCountSql, nearestCity, EventFilter, eventSourceBreakdown, eventStatusBreakdown } from '../../queries';
+import {
+  ACTIVE_WINDOW_FUTURE_DAYS,
+  activeEventSummary,
+  clearEventSummaryCache,
+  eventsSql,
+  eventsCountSql,
+  nearestCity,
+  EventFilter,
+} from '../../queries';
 import { requireSession } from '../common';
 import { CANONICAL_TAG_SET } from '../../../seed/core/tags';
 import { ProviderId } from '../../../seed/core/types';
@@ -21,9 +29,8 @@ import { renderPage } from './shared';
 
 const pageRoutes = new Hono<{ Bindings: Env }>();
 const ACTIVE_WINDOW_PAST_DAYS = 7;
-const ACTIVE_WINDOW_FUTURE_DAYS = 30;
 const GEO_PROPAGATION_SCAN_LIMIT = 3_000;
-export const CSV_EXPORT_LIMIT = 2_000;
+export const CSV_EXPORT_LIMIT = 500;
 const GEO_BATCH_CHUNK = 90;
 
 const EVENT_SOURCES = Object.values(ProviderId);
@@ -267,7 +274,9 @@ pageRoutes.get('/events', async (c) => {
   const source = q.source ? String(q.source) : null;
   const sources = q.sources ? String(q.sources).split(',').filter(Boolean) : null;
   const status = q.status ? String(q.status) : null;
-  const from = q.from ? String(q.from) : todayWarsaw();
+  const today = todayWarsaw();
+  const defaultTo = addDaysWarsaw(today, ACTIVE_WINDOW_FUTURE_DAYS);
+  const from = q.from ? String(q.from) : today;
   const to = q.to ? String(q.to) : addDaysWarsaw(from, ACTIVE_WINDOW_FUTURE_DAYS);
   const tag = q.tag ? String(q.tag) : null;
   const geo = q.geo ? String(q.geo) : null;
@@ -286,20 +295,21 @@ pageRoutes.get('/events', async (c) => {
     cityId, source, sources, status, from, to, tag, geo, fromMs, toMs,
     q: search, time, limit: PAGE_SIZE, offset: (page - 1) * PAGE_SIZE,
   };
-  const [{ sql, binds }, cnt, catalog, statusCnt, srcCnt, flagCounts] = await Promise.all([
-    Promise.resolve(eventsSql(filter)),
-    eventsCountSql(filter),
+  const { sql, binds } = eventsSql(filter);
+  const [{ results }, catalog, summary] = await Promise.all([
+    db.prepare(sql).bind(...binds).all(),
     tagCatalog(db),
-    eventStatusBreakdown(db),
-    eventSourceBreakdown(db),
-    activeEventFlagCounts(db),
+    activeEventSummary(db),
   ]);
-  const { results } = await db.prepare(sql).bind(...binds).all();
-  const cntRow = await db.prepare(cnt.sql).bind(...cnt.binds).first<{ n: number }>();
-  const total = cntRow?.n ?? 0;
+  const isDefaultWindow =
+    !cityId && !source && !sources?.length && !status && !tag && !geo && !search && !time && !fromMs && !toMs
+    && from === today && to === defaultTo;
+  const total = await resolveFilteredEventsTotal(db, filter, isDefaultWindow, page, PAGE_SIZE, results.length, summary.fromTodayTotal);
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
-  const { geoLocked, tagsLocked, soldOut, untagged: nUntagged } = flagCounts;
+  const statusCnt = summary.status;
+  const srcCnt = summary.sources;
+  const { geoLocked, tagsLocked, soldOut, untagged: nUntagged } = summary.flags;
   const nTotal = statusCnt.approved + statusCnt.pending + statusCnt.rejected;
 
   // ---- Page header ----
@@ -535,35 +545,25 @@ pageRoutes.get('/events', async (c) => {
   return renderPage(c, 'Eventy', '/admin/events', body);
 });
 
-async function activeEventFlagCounts(db: D1Database): Promise<{ geoLocked: number; tagsLocked: number; soldOut: number; untagged: number }> {
-  const today = todayWarsaw();
-  const cutoff = addDaysWarsaw(today, -ACTIVE_WINDOW_PAST_DAYS);
-  const maxDay = addDaysWarsaw(today, ACTIVE_WINDOW_FUTURE_DAYS);
-  const row = await db
-    .prepare(
-      `SELECT
-         COALESCE(SUM(CASE WHEN geo_locked = 1 THEN 1 ELSE 0 END), 0) AS geoLocked,
-         COALESCE(SUM(CASE WHEN tags_locked = 1 THEN 1 ELSE 0 END), 0) AS tagsLocked,
-         COALESCE(SUM(CASE WHEN is_sold_out = 1 THEN 1 ELSE 0 END), 0) AS soldOut,
-         COALESCE(SUM(CASE WHEN tags IS NULL OR tags = '[]' THEN 1 ELSE 0 END), 0) AS untagged
-       FROM posts
-       WHERE category = '${CATEGORY_EVENTS}' AND event_date >= ? AND event_date <= ?`,
-    )
-    .bind(cutoff, maxDay)
-    .first<{ geoLocked: number; tagsLocked: number; soldOut: number; untagged: number }>();
-  return {
-    geoLocked: row?.geoLocked ?? 0,
-    tagsLocked: row?.tagsLocked ?? 0,
-    soldOut: row?.soldOut ?? 0,
-    untagged: row?.untagged ?? 0,
-  };
+async function resolveFilteredEventsTotal(
+  db: D1Database,
+  filter: EventFilter,
+  isDefaultWindow: boolean,
+  page: number,
+  pageSize: number,
+  returnedCount: number,
+  defaultTotal: number,
+): Promise<number> {
+  if (isDefaultWindow) return defaultTotal;
+  if (page === 1 && returnedCount < pageSize) return returnedCount;
+  const cnt = eventsCountSql(filter);
+  const cntRow = await db.prepare(cnt.sql).bind(...cnt.binds).first<{ n: number }>();
+  return cntRow?.n ?? 0;
 }
 
 async function moderationCounts(db: D1Database) {
-  const [statusCnt, flags] = await Promise.all([
-    eventStatusBreakdown(db),
-    activeEventFlagCounts(db),
-  ]);
+  const summary = await activeEventSummary(db);
+  const { status: statusCnt, flags } = summary;
   return {
     total: statusCnt.approved + statusCnt.pending + statusCnt.rejected,
     approved: statusCnt.approved,
@@ -608,6 +608,7 @@ pageRoutes.post('/events/:id', async (c) => {
   }
 
   clearStoriesCache();
+  clearEventSummaryCache();
   const counts = await moderationCounts(db);
   return c.json({ ok: true, status, tag, counts });
 });
@@ -688,6 +689,7 @@ pageRoutes.post('/events/:id/geo', async (c) => {
   await upsertVenue(db, { name, lat, lng, city: nearestCity(lat, lng), provider: 'admin' });
   await applyGeoPropagation(db, targets, lat, lng);
   clearStoriesCache();
+  clearEventSummaryCache();
 
   const loc = desc !== null ? name : (descParts(row?.description ?? '').loc || name);
   return c.json({ ok: true, placeHtml: placeCellHtml(id, lat, lng, loc), geoBtn: geoButtonHtml(id, loc, lat, lng), updated: targets.length });
@@ -704,6 +706,7 @@ pageRoutes.post('/events/:id/sold', async (c) => {
   const on = body.on ? 1 : 0;
   await db.prepare('UPDATE posts SET is_sold_out = ?, sold_out_locked = 1 WHERE id = ?').bind(on, id).run();
   clearStoriesCache();
+  clearEventSummaryCache();
   const counts = await moderationCounts(db);
   return c.json({ ok: true, soldHtml: soldOutBadge({ id, is_sold_out: on, sold_out_locked: 1 }), counts });
 });
@@ -729,6 +732,7 @@ pageRoutes.post('/events/:id/time', async (c) => {
     await db.prepare('UPDATE posts SET showtimes = ?, time_locked = 1 WHERE id = ?').bind(showtimes, id).run();
   }
   clearStoriesCache();
+  clearEventSummaryCache();
   const counts = await moderationCounts(db);
   return c.json({ ok: true, dateHtml: dateCell({ id, event_date: row?.event_date ?? null, showtimes, time_locked: 1 }), counts });
 });

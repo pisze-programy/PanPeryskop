@@ -439,12 +439,12 @@ test('admin dashboard queries and pages stay within active window and avoid full
   assert.ok(tagPostsQuery.sql.includes('event_date >= ?'));
 
   rec.queries.length = 0;
-  assert.equal(CSV_EXPORT_LIMIT, 2_000);
+  assert.equal(CSV_EXPORT_LIMIT, 500);
   const csvRes = await app.request('http://test/events?export=csv', { headers: authHeaders }, env);
   assert.equal(csvRes.status, 200);
   const csvQuery = rec.queries.find((q) => q.sql.includes('LIMIT ? OFFSET ?'));
   assert.ok(csvQuery);
-  assert.equal(csvQuery.args[csvQuery.args.length - 2], 2_000);
+  assert.equal(csvQuery.args[csvQuery.args.length - 2], 500);
 
   rec.queries.length = 0;
   const blRes = await app.request('http://test/blacklist', { headers: authHeaders }, env);
@@ -575,5 +575,161 @@ test('ingestRestaurants: inserts and idempotently updates all 49 rows in real SQ
   assert.equal(locked.lng, 20.0);
   assert.equal(locked.geo_tile, '100:40');
   assert.equal(locked.distinction, first.award);
+  sqlite.close();
+});
+
+async function forgeAdminCookie(secret: string, payloadJson: string): Promise<string> {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payloadJson)));
+  const sigB64 = btoa(String.fromCharCode(...sig)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return `${payloadJson}.${sigB64}`;
+}
+
+test('admin auth: rejects malformed iterations and invalid/expired/forged session claims', async () => {
+  const validHash = '9ab199cca9f06e22a8b33d342ba07d06:100000:54a71ff74f0e9427b185118f6df65ed55394b46609ea45202d90a7389f83aa65';
+  const badItersHash = validHash.replace(':100000:', ':100000abc:');
+  assert.equal(await verifyPassword('test-password-123', badItersHash), false);
+
+  const secret = 'session-audit-secret';
+  const env = { ADMIN_COOKIE_SECRET: secret } as unknown as Env;
+  const now = Date.now();
+  const invalidPayloads = [
+    JSON.stringify({}),
+    JSON.stringify(null),
+    JSON.stringify('admin'),
+    JSON.stringify({ sub: 'viewer', iat: now }),
+    JSON.stringify({ sub: 'admin', iat: now, exp: now - 1_000 }),
+    JSON.stringify({ sub: 'admin', iat: now, exp: 'never' }),
+    JSON.stringify({ sub: 'admin', iat: now - 401 * 86_400_000 }),
+    JSON.stringify({ sub: 'admin', iat: now + 120_000 }),
+  ];
+
+  for (const payload of invalidPayloads) {
+    const forged = await forgeAdminCookie(secret, payload);
+    assert.equal(await readSession(env, forged), null);
+  }
+
+  const valid = await forgeAdminCookie(secret, JSON.stringify({ sub: 'admin', iat: now, exp: now + 60_000 }));
+  const parsed = await readSession(env, valid);
+  assert.equal(parsed?.sub, 'admin');
+});
+
+test('admin route-days: rejects SEED_VPS_TOKEN, requires ADMIN_SECRET, and validates entries', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  const dir = join(import.meta.dirname, '..', 'migrations');
+  for (const file of readdirSync(dir).sort().filter((f) => f.endsWith('.sql'))) {
+    sqlite.exec(readFileSync(join(dir, file), 'utf8'));
+  }
+  const { db } = makeSqliteD1(sqlite);
+  (db as unknown as { withSession: () => D1Database }).withSession = () => db;
+  const env = { DB: db, ADMIN_SECRET: 'adm-secret', SEED_VPS_TOKEN: 'vps-token' } as unknown as Env;
+
+  const vpsDue = await adminRoutes.request(
+    'http://test/travel/route-days/due?limit=5',
+    { headers: { Authorization: 'Bearer vps-token' } },
+    env,
+  );
+  assert.equal(vpsDue.status, 403);
+
+  const vpsPost = await adminRoutes.request(
+    'http://test/travel/route-days',
+    {
+      method: 'POST',
+      headers: { Authorization: 'Bearer vps-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ entries: [{ origin: 'WAW', dest: 'BCN', carrier: 'ryanair', days: ['2026-12-05'] }] }),
+    },
+    env,
+  );
+  assert.equal(vpsPost.status, 403);
+
+  const adminDue = await adminRoutes.request(
+    'http://test/travel/route-days/due?limit=5',
+    { headers: { Authorization: 'Bearer adm-secret' } },
+    env,
+  );
+  assert.equal(adminDue.status, 200);
+
+  const badEntries = [
+    { origin: 'wa', dest: 'BCN', carrier: 'ryanair', days: ['2026-12-05'] },
+    { origin: 'WAW', dest: 'BCN', carrier: 'lot', days: ['2026-12-05'] },
+    { origin: 'WAW', dest: 'BCN', carrier: 'ryanair', days: '2026-12-05' },
+    { origin: 'WAW', dest: 'BCN', carrier: 'ryanair', days: ['bad-date'] },
+  ];
+  for (const entry of badEntries) {
+    const badRes = await adminRoutes.request(
+      'http://test/travel/route-days',
+      {
+        method: 'POST',
+        headers: { Authorization: 'Bearer adm-secret', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ entries: [entry] }),
+      },
+      env,
+    );
+    assert.equal(badRes.status, 400);
+  }
+
+  const okPost = await adminRoutes.request(
+    'http://test/travel/route-days',
+    {
+      method: 'POST',
+      headers: { Authorization: 'Bearer adm-secret', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ entries: [{ origin: 'WAW', dest: 'BCN', carrier: 'ryanair', days: ['2026-12-05'] }] }),
+    },
+    env,
+  );
+  assert.equal(okPost.status, 200);
+  sqlite.close();
+});
+
+test('admin GET /seed/rejected uses idx_posts_rejected and blacklist endpoints aggregate grouped SQL', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  const dir = join(import.meta.dirname, '..', 'migrations');
+  for (const file of readdirSync(dir).sort().filter((f) => f.endsWith('.sql'))) {
+    sqlite.exec(readFileSync(join(dir, file), 'utf8'));
+  }
+  const today = todayWarsaw();
+  sqlite.prepare("INSERT INTO users (id, device_id, session_token, created_at) VALUES ('u1', 'd1', 'tok-1', 1)").run();
+  sqlite.prepare(
+    `INSERT INTO posts (id, user_id, type, lat, lng, description, status, category, event_date, external_id, created_at)
+     VALUES ('p-rej', 'u1', 'photo', 52.23, 21.01, 'Spam: 20:00, Klub', 'rejected', 'events', ?, 'going-rej-1', 1),
+            ('p-a1', 'u1', 'photo', 52.23, 21.01, 'Noc Muzeów: 20:00, Klub', 'approved', 'events', ?, 'going-a1', 1),
+            ('p-a2', 'u1', 'photo', 52.23, 21.01, 'Noc Muzeów: 20:00, Klub', 'approved', 'events', ?, 'going-a2', 2)`,
+  ).run(today, today, today);
+  sqlite.prepare(
+    `INSERT INTO event_blacklist (id, pattern, match_mode, active, created_at, created_by)
+     VALUES ('bl-1', 'Noc Muzeów', 'exact', 1, 1, 'admin')`,
+  ).run();
+
+  const plan = sqlite
+    .prepare("EXPLAIN QUERY PLAN SELECT external_id FROM posts WHERE status = 'rejected' AND external_id IS NOT NULL AND event_date >= ? LIMIT 5000")
+    .all(today) as Array<{ detail: string }>;
+  assert.ok(plan.some((row) => row.detail.includes('idx_posts_rejected')));
+
+  const { db } = makeSqliteD1(sqlite);
+  const env = { DB: db, ADMIN_SECRET: 'adm-secret' } as unknown as Env;
+  const headers = { Authorization: 'Bearer adm-secret' };
+
+  const rejRes = await adminRoutes.request('http://test/seed/rejected', { headers }, env);
+  assert.equal(rejRes.status, 200);
+  assert.deepEqual(await rejRes.json(), { ids: ['going-rej-1'] });
+
+  const matchRes = await adminRoutes.request('http://test/seed/blacklist/matches', { headers }, env);
+  assert.equal(matchRes.status, 200);
+  const matchBody = (await matchRes.json()) as { total: number; ids: string[] };
+  assert.equal(matchBody.total, 2);
+  assert.deepEqual(matchBody.ids.sort(), ['p-a1', 'p-a2']);
+
+  const prevRes = await adminRoutes.request(
+    'http://test/seed/blacklist/preview',
+    {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pattern: 'Noc Muzeów', match_mode: 'exact' }),
+    },
+    env,
+  );
+  assert.equal(prevRes.status, 200);
+  const prevBody = (await prevRes.json()) as { total: number };
+  assert.equal(prevBody.total, 2);
   sqlite.close();
 });

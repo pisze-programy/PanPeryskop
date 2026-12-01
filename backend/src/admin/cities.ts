@@ -49,7 +49,24 @@ export function cityBbox(id: string): { swLat: number; swLng: number; neLat: num
   };
 }
 
-// Simple haversine distance (km).
+const KM_PER_DEG_LAT = 111.195;
+const NEAREST_CITY_MAX_KM = 60;
+const NEAREST_CITY_MAX_KM_SQ = NEAREST_CITY_MAX_KM * NEAREST_CITY_MAX_KM;
+
+interface PrecomputedCityGeo {
+  name: string;
+  lat: number;
+  lng: number;
+  lngScale: number;
+}
+
+const CITY_GEO: PrecomputedCityGeo[] = CITIES.map((c) => ({
+  name: c.name,
+  lat: c.lat,
+  lng: c.lng,
+  lngScale: KM_PER_DEG_LAT * Math.cos((c.lat * Math.PI) / 180),
+}));
+
 export function distKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
   const R = 6371;
   const dLat = ((lat2 - lat1) * Math.PI) / 180;
@@ -60,12 +77,27 @@ export function distKm(lat1: number, lng1: number, lat2: number, lng2: number): 
   return 2 * R * Math.asin(Math.sqrt(a));
 }
 
+function updateNearestCity(
+  lat: number,
+  lng: number,
+  city: PrecomputedCityGeo,
+  best: { city: PrecomputedCityGeo | null; dSq: number },
+): void {
+  const dLat = (lat - city.lat) * KM_PER_DEG_LAT;
+  const dLng = (lng - city.lng) * city.lngScale;
+  const dSq = dLat * dLat + dLng * dLng;
+  if (dSq >= best.dSq) return;
+  best.dSq = dSq;
+  best.city = city;
+}
+
 export function nearestCity(lat: number, lng: number): string {
-  let best = '—';
-  let bestD = Infinity;
-  for (const c of CITIES) {
-    const d = distKm(lat, lng, c.lat, c.lng);
-    if (d < bestD) { bestD = d; best = c.name; }
+  const best = { city: null as PrecomputedCityGeo | null, dSq: Infinity };
+  for (const city of CITY_GEO) {
+    updateNearestCity(lat, lng, city, best);
   }
-  return bestD < 60 ? best : `poza miastami (${bestD.toFixed(0)}km)`; // ~60km cutoff
+  if (!best.city) return '—';
+  if (best.dSq < NEAREST_CITY_MAX_KM_SQ) return best.city.name;
+  const km = distKm(lat, lng, best.city.lat, best.city.lng);
+  return km < NEAREST_CITY_MAX_KM ? best.city.name : `poza miastami (${km.toFixed(0)}km)`;
 }

@@ -143,13 +143,15 @@ interface RouteFares {
   backMin: Map<string, number>;
 }
 
+function recordMinCellPrice(best: Map<string, number>, cell: FlightCell): void {
+  if (cell.price === null) return;
+  const prev = best.get(cell.date);
+  if (prev === undefined || cell.price < prev) best.set(cell.date, cell.price);
+}
+
 function minPriceByDate(cells: FlightCell[]): Map<string, number> {
   const best = new Map<string, number>();
-  for (const cell of cells) {
-    if (cell.price === null) continue;
-    const prev = best.get(cell.date);
-    if (prev === undefined || cell.price < prev) best.set(cell.date, cell.price);
-  }
+  for (const cell of cells) recordMinCellPrice(best, cell);
   return best;
 }
 

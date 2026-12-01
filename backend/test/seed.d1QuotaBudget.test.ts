@@ -13,6 +13,7 @@ import { overviewData } from '../src/admin/queries/overview';
 import { authenticate } from '../src/api/auth';
 import { clearStoriesCache, clearTagCountsCache, storiesRoutes } from '../src/api/stories';
 import { travelRoutes } from '../src/api/travel';
+import { CONFIG } from '../src/config/index';
 import { geoTileId } from '../src/core/models';
 import { addDaysWarsaw, warsawMidnightMs } from '../src/seed/core/dates';
 import { ProviderId, type SeedCandidate } from '../src/seed/core/types';
@@ -21,9 +22,14 @@ import { writeRawRows } from '../src/seed/pipeline/queue/raw';
 import {
   getLocalMeta,
   META_LAST_RECONCILE_PUSH_UTC_DAY,
+  META_RECONCILE_DAILY_CAP,
   META_RECONCILE_PUSHED_TODAY,
   openLocalDb,
+  recordReconcilePushCount,
+  remainingDailyReconcileBudget,
+  setLocalMeta,
 } from '../src/seed/executors/vps/localDb';
+import { resetResourceCheck, resourcesOk } from '../src/seed/executors/vps/runtime';
 import { runModeWithHandle } from '../src/seed/executors/vps/seedJob';
 import { VenueSession } from '../src/seed/venues/venueStore';
 import { CITY_ENTRIES, clearCitiesCache } from '../src/travel/cities';
@@ -937,9 +943,20 @@ test('reconcile double-push guard enforces per-UTC-day ceiling across manual boo
     assert.equal(pushedTotal, 25);
     assert.equal(getLocalMeta(handle.sqlite, META_LAST_RECONCILE_PUSH_UTC_DAY), '2026-12-01');
     assert.equal(getLocalMeta(handle.sqlite, META_RECONCILE_PUSHED_TODAY), '25');
+    assert.equal(getLocalMeta(handle.sqlite, META_RECONCILE_DAILY_CAP), '25');
 
     const callsAfterDay0Manual = upsertCalls;
     await runModeWithHandle(handle, { ...baseOpts, force: false, today: '2026-12-01', utcDay: '2026-12-01' });
+    assert.equal(pushedTotal, 25);
+    assert.equal(upsertCalls, callsAfterDay0Manual);
+
+    await runModeWithHandle(handle, {
+      ...baseOpts,
+      force: false,
+      maxPush: CONFIG.seed.defaultMaxPush,
+      today: '2026-12-01',
+      utcDay: '2026-12-01',
+    });
     assert.equal(pushedTotal, 25);
     assert.equal(upsertCalls, callsAfterDay0Manual);
 
@@ -947,6 +964,7 @@ test('reconcile double-push guard enforces per-UTC-day ceiling across manual boo
     assert.equal(pushedTotal, 50);
     assert.equal(getLocalMeta(handle.sqlite, META_LAST_RECONCILE_PUSH_UTC_DAY), '2026-12-02');
     assert.equal(getLocalMeta(handle.sqlite, META_RECONCILE_PUSHED_TODAY), '25');
+    assert.equal(getLocalMeta(handle.sqlite, META_RECONCILE_DAILY_CAP), '25');
 
     await runModeWithHandle(handle, {
       ...baseOpts,
@@ -961,6 +979,222 @@ test('reconcile double-push guard enforces per-UTC-day ceiling across manual boo
     globalThis.fetch = prevFetch;
     handle.close();
     rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+interface MockSeedWorkerState {
+  remoteLastSeedDay: string | null;
+  upsertCalls: number;
+  pushedTotal: number;
+  reports: Array<{ markCadenceDay?: string }>;
+}
+
+function handleMockSeedReport(workerState: MockSeedWorkerState, init?: RequestInit): Response {
+  const body = JSON.parse(String(init?.body ?? '{}')) as { markCadenceDay?: string };
+  workerState.reports.push(body);
+  if (body.markCadenceDay) workerState.remoteLastSeedDay = body.markCadenceDay;
+  return new Response(JSON.stringify({ ok: true }), { status: 200 });
+}
+
+function createMockSeedWorkerFetch(workerState: MockSeedWorkerState): typeof fetch {
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith('/admin/seed/cadence')) {
+      return new Response(JSON.stringify({ lastSeedDay: workerState.remoteLastSeedDay }), { status: 200 });
+    }
+    if (url.endsWith('/admin/seed/blacklist/active')) {
+      return new Response(JSON.stringify({ rules: [] }), { status: 200 });
+    }
+    if (url.endsWith('/admin/seed/posts/upsert')) {
+      workerState.upsertCalls += 1;
+      const body = JSON.parse(String(init?.body ?? '{}')) as { posts?: unknown[] };
+      const count = body.posts?.length ?? 0;
+      workerState.pushedTotal += count;
+      return new Response(JSON.stringify({ ok: true, inserted: count, updated: 0, rejected: 0 }), { status: 200 });
+    }
+    if (url.endsWith('/admin/seed/report')) return handleMockSeedReport(workerState, init);
+    return new Response('Not Found', { status: 404 });
+  }) as typeof fetch;
+}
+
+test('persisted reconcile_daily_cap blocks same-day default cron and resets on next UTC day', async () => {
+  const handle = openLocalDb(':memory:');
+  const stateDir = mkdtempSync(join(tmpdir(), 'pp-daily-cap-'));
+  const prevFetch = globalThis.fetch;
+  const workerState: MockSeedWorkerState = {
+    remoteLastSeedDay: null,
+    upsertCalls: 0,
+    pushedTotal: 0,
+    reports: [],
+  };
+  globalThis.fetch = createMockSeedWorkerFetch(workerState);
+
+  try {
+    await stageGuardCandidates(handle, '2026-12-05', 6, 10);
+    const baseOpts = {
+      mode: 'reconcile' as const,
+      env: {},
+      base: 'http://worker.local',
+      token: 'seed-tok',
+      adminSecret: 'adm-sec',
+      stateDir,
+      providerFilter: null,
+    };
+
+    await runModeWithHandle(handle, {
+      ...baseOpts,
+      force: true,
+      maxPush: 20,
+      today: '2026-12-01',
+      utcDay: '2026-12-01',
+    });
+    assert.equal(workerState.pushedTotal, 20);
+    assert.equal(getLocalMeta(handle.sqlite, META_RECONCILE_DAILY_CAP), '20');
+    assert.equal(remainingDailyReconcileBudget(handle, CONFIG.seed.defaultMaxPush, '2026-12-01'), 0);
+
+    await runModeWithHandle(handle, {
+      ...baseOpts,
+      force: false,
+      maxPush: 20,
+      today: '2026-12-01',
+      utcDay: '2026-12-01',
+    });
+    assert.equal(workerState.pushedTotal, 20);
+
+    await runModeWithHandle(handle, {
+      ...baseOpts,
+      force: false,
+      maxPush: CONFIG.seed.defaultMaxPush,
+      today: '2026-12-01',
+      utcDay: '2026-12-01',
+    });
+    assert.equal(workerState.pushedTotal, 20);
+
+    await runModeWithHandle(handle, {
+      ...baseOpts,
+      force: false,
+      maxPush: CONFIG.seed.defaultMaxPush,
+      today: '2026-12-02',
+      utcDay: '2026-12-02',
+    });
+    assert.equal(workerState.pushedTotal, 60);
+    assert.equal(getLocalMeta(handle.sqlite, META_LAST_RECONCILE_PUSH_UTC_DAY), '2026-12-02');
+    assert.equal(getLocalMeta(handle.sqlite, META_RECONCILE_PUSHED_TODAY), '40');
+    assert.equal(getLocalMeta(handle.sqlite, META_RECONCILE_DAILY_CAP), String(CONFIG.seed.defaultMaxPush));
+
+    assert.equal(remainingDailyReconcileBudget(handle, 100, '2026-12-02'), 60);
+    recordReconcilePushCount(handle, '2026-12-02', 60, 100);
+    assert.equal(getLocalMeta(handle.sqlite, META_RECONCILE_DAILY_CAP), '100');
+    assert.equal(remainingDailyReconcileBudget(handle, CONFIG.seed.defaultMaxPush, '2026-12-02'), 0);
+  } finally {
+    globalThis.fetch = prevFetch;
+    handle.close();
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('capped reconcile on a due 3-day seed day still reports and stores markCadenceDay', async () => {
+  const handle = openLocalDb(':memory:');
+  const stateDir = mkdtempSync(join(tmpdir(), 'pp-cadence-capped-'));
+  const prevFetch = globalThis.fetch;
+  const workerState: MockSeedWorkerState = {
+    remoteLastSeedDay: '2026-11-28',
+    upsertCalls: 0,
+    pushedTotal: 0,
+    reports: [],
+  };
+  globalThis.fetch = createMockSeedWorkerFetch(workerState);
+
+  try {
+    await stageGuardCandidates(handle, '2026-12-02', 3, 10);
+    setLocalMeta(handle.sqlite, 'last_seed_day', '2026-11-28');
+    recordReconcilePushCount(handle, '2026-12-02', 20, 20);
+
+    await runModeWithHandle(handle, {
+      mode: 'reconcile',
+      env: {},
+      base: 'http://worker.local',
+      token: 'seed-tok',
+      adminSecret: 'adm-sec',
+      stateDir,
+      force: false,
+      today: '2026-12-02',
+      providerFilter: null,
+      maxPush: CONFIG.seed.defaultMaxPush,
+      utcDay: '2026-12-02',
+    });
+
+    assert.equal(workerState.upsertCalls, 0);
+    assert.equal(workerState.pushedTotal, 0);
+    assert.equal(workerState.reports.length, 1);
+    assert.equal(workerState.reports[0]?.markCadenceDay, '2026-12-02');
+    assert.equal(getLocalMeta(handle.sqlite, 'last_seed_day'), '2026-12-02');
+
+    await runModeWithHandle(handle, {
+      mode: 'reconcile',
+      env: {},
+      base: 'http://worker.local',
+      token: 'seed-tok',
+      adminSecret: 'adm-sec',
+      stateDir,
+      force: false,
+      today: '2026-12-02',
+      providerFilter: null,
+      maxPush: CONFIG.seed.defaultMaxPush,
+      utcDay: '2026-12-02',
+    });
+
+    assert.equal(workerState.upsertCalls, 0);
+    assert.equal(workerState.reports.length, 1);
+  } finally {
+    globalThis.fetch = prevFetch;
+    handle.close();
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+function restoreIgnoreMemCheck(previous: string | undefined): void {
+  if (previous === undefined) {
+    delete process.env.IGNORE_MEM_CHECK;
+    return;
+  }
+  process.env.IGNORE_MEM_CHECK = previous;
+}
+
+test('vps memory gate uses 24 MB post-boot floor and honors IGNORE_MEM_CHECK=1', () => {
+  assert.equal(CONFIG.vps.minMemAvailableMb, 24);
+  const prevIgnore = process.env.IGNORE_MEM_CHECK;
+
+  try {
+    delete process.env.IGNORE_MEM_CHECK;
+
+    resetResourceCheck();
+    assert.equal(resourcesOk('test-low', { platform: 'linux', readMemMb: () => 23, readLoad1: () => 0.2 }), false);
+
+    resetResourceCheck();
+    assert.equal(resourcesOk('test-floor', { platform: 'linux', readMemMb: () => 24, readLoad1: () => 0.2 }), true);
+
+    resetResourceCheck();
+    assert.equal(resourcesOk('test-post-boot', { platform: 'linux', readMemMb: () => 40, readLoad1: () => 0.5 }), true);
+
+    resetResourceCheck();
+    assert.equal(resourcesOk('test-cached-false', { platform: 'linux', readMemMb: () => 10, readLoad1: () => 0.2 }), false);
+
+    process.env.IGNORE_MEM_CHECK = '1';
+    let probeCalls = 0;
+    const ok = resourcesOk('test-ignore', {
+      platform: 'linux',
+      readMemMb: () => {
+        probeCalls += 1;
+        return 1;
+      },
+      readLoad1: () => 9.9,
+    });
+    assert.equal(ok, true);
+    assert.equal(probeCalls, 0);
+  } finally {
+    restoreIgnoreMemCheck(prevIgnore);
+    resetResourceCheck();
   }
 });
 

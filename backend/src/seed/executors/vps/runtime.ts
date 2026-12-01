@@ -663,21 +663,32 @@ function seedDays(args: CommonArgs): { days: string[]; target: string } {
   return { days, target: farEdge };
 }
 
-// Read /proc directly (Linux; on macOS the gate always passes) — the seed yields
-// the box to other processes when memory or load is tight.
+export interface ResourceCheckOptions {
+  platform?: NodeJS.Platform;
+  readMemMb?: () => number;
+  readLoad1?: () => number;
+}
+
 let lastCheck = 0;
 let lastOk = true;
-export function resourcesOk(phase = ''): boolean {
-  if (process.platform !== 'linux') return true;
+
+function logResourceGatePause(phase: string, mem: number, load: number): void {
+  const msg = `MemAvailable=${mem}MB load1=${load}`;
+  console.error(`resources gate: ${msg} — pausing`);
+  logLoad('gate-pause', `${phase ? `${phase} | ` : ''}${msg}`);
+}
+
+export function resourcesOk(phase = '', opts?: ResourceCheckOptions): boolean {
+  if (process.env.IGNORE_MEM_CHECK === '1') return true;
+  const platform = opts?.platform ?? process.platform;
+  if (platform !== 'linux') return true;
   const now = Date.now();
-  if (now - lastCheck < 10_000) return lastOk; // check at most once per 10s
+  if (now - lastCheck < 10_000) return lastOk;
   lastCheck = now;
-  lastOk = readResources();
-  if (!lastOk) {
-    const msg = `MemAvailable=${memAvailableMb()}MB load1=${load1()}`;
-    console.error(`resources gate: ${msg} — pausing`);
-    logLoad('gate-pause', `${phase ? `${phase} | ` : ''}${msg}`);
-  }
+  const mem = (opts?.readMemMb ?? memAvailableMb)();
+  const load = (opts?.readLoad1 ?? load1)();
+  lastOk = mem >= CONFIG.vps.minMemAvailableMb && load < CONFIG.vps.maxLoad1;
+  if (!lastOk) logResourceGatePause(phase, mem, load);
   return lastOk;
 }
 function memAvailableMb(): number {
@@ -692,9 +703,4 @@ function load1(): number {
     const s = readFileSync('/proc/loadavg', 'utf8');
     return parseFloat(s.split(' ')[0]) || 0;
   } catch { return 0; }
-}
-function readResources(): boolean {
-  const mem = memAvailableMb();
-  const load = load1();
-  return mem >= CONFIG.vps.minMemAvailableMb && load < CONFIG.vps.maxLoad1;
 }

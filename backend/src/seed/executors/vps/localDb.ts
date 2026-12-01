@@ -13,6 +13,7 @@ export const GOING_PLACE_TTL_MS = 30 * 86_400_000;
 export const MP_DETAIL_TTL_MS = 30 * 86_400_000;
 export const META_LAST_RECONCILE_PUSH_UTC_DAY = 'last_reconcile_push_utc_day';
 export const META_RECONCILE_PUSHED_TODAY = 'reconcile_pushed_today';
+export const META_RECONCILE_DAILY_CAP = 'reconcile_daily_cap';
 
 export interface LocalDbHandle {
   sqlite: DatabaseSync;
@@ -436,6 +437,11 @@ export function utcDayOf(nowMs = Date.now()): string {
   return new Date(nowMs).toISOString().slice(0, 10);
 }
 
+function normalizePositiveInt(value: number | undefined): number | null {
+  if (value === undefined || !Number.isFinite(value) || value <= 0) return null;
+  return Math.floor(value);
+}
+
 export function getReconcilePushedOnUtcDay(
   target: Pick<LocalDbHandle, 'sqlite'> | DatabaseSync,
   utcDay: string,
@@ -448,28 +454,73 @@ export function getReconcilePushedOnUtcDay(
   return Math.floor(parsed);
 }
 
+export function getReconcileDailyCapOnUtcDay(
+  target: Pick<LocalDbHandle, 'sqlite'> | DatabaseSync,
+  utcDay: string,
+): number | null {
+  const sqlite = unwrapSqlite(target);
+  const storedDay = getLocalMeta(sqlite, META_LAST_RECONCILE_PUSH_UTC_DAY);
+  if (storedDay !== utcDay) return null;
+  const raw = getLocalMeta(sqlite, META_RECONCILE_DAILY_CAP);
+  if (raw === null) return null;
+  return normalizePositiveInt(Number(raw));
+}
+
+export function effectiveDailyReconcileCap(
+  target: Pick<LocalDbHandle, 'sqlite'> | DatabaseSync,
+  maxPush: number,
+  utcDay: string,
+): number {
+  const storedCap = getReconcileDailyCapOnUtcDay(target, utcDay);
+  if (storedCap === null) return maxPush;
+  return Math.min(storedCap, maxPush);
+}
+
 export function remainingDailyReconcileBudget(
   target: Pick<LocalDbHandle, 'sqlite'> | DatabaseSync,
   maxPush: number,
   utcDay: string,
 ): number {
+  const effectiveCap = effectiveDailyReconcileCap(target, maxPush, utcDay);
   const pushed = getReconcilePushedOnUtcDay(target, utcDay);
-  return Math.max(0, maxPush - pushed);
+  return Math.max(0, effectiveCap - pushed);
+}
+
+function applyDailyCapMeta(
+  sqlite: DatabaseSync,
+  nextCap: number | null,
+  clearStaleCap: boolean,
+  nowMs: number,
+): void {
+  if (nextCap !== null) {
+    setLocalMeta(sqlite, META_RECONCILE_DAILY_CAP, String(nextCap), nowMs);
+    return;
+  }
+  if (clearStaleCap) {
+    sqlite.prepare('DELETE FROM local_meta WHERE key = ?').run(META_RECONCILE_DAILY_CAP);
+  }
 }
 
 export function recordReconcilePushCount(
   target: Pick<LocalDbHandle, 'sqlite'> | DatabaseSync,
   utcDay: string,
   added: number,
+  dailyCap?: number,
   nowMs = Date.now(),
 ): number {
   const sqlite = unwrapSqlite(target);
+  const storedDay = getLocalMeta(sqlite, META_LAST_RECONCILE_PUSH_UTC_DAY);
   const current = getReconcilePushedOnUtcDay(sqlite, utcDay);
-  if (added <= 0) return current;
-  const nextTotal = current + Math.floor(added);
+  const normalizedCap = normalizePositiveInt(dailyCap);
+  const addedCount = added > 0 ? Math.floor(added) : 0;
+  if (addedCount === 0 && normalizedCap === null) return current;
+  const nextTotal = current + addedCount;
+  const nextCap = normalizedCap !== null ? effectiveDailyReconcileCap(sqlite, normalizedCap, utcDay) : null;
+  const clearStaleCap = nextCap === null && storedDay !== utcDay;
   runInTransaction(sqlite, () => {
     setLocalMeta(sqlite, META_LAST_RECONCILE_PUSH_UTC_DAY, utcDay, nowMs);
     setLocalMeta(sqlite, META_RECONCILE_PUSHED_TODAY, String(nextTotal), nowMs);
+    applyDailyCapMeta(sqlite, nextCap, clearStaleCap, nowMs);
   });
   return nextTotal;
 }

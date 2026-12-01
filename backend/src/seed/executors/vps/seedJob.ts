@@ -36,6 +36,7 @@ import {
   createLocalGoingPlaceStore,
   createLocalMpDetailCache,
   DEFAULT_VPS_STATE_DIR,
+  effectiveDailyReconcileCap,
   getLocalMeta,
   getReconcilePushedOnUtcDay,
   hasDeferredReconcileWork,
@@ -1222,13 +1223,14 @@ async function pushPushesInBatches(
   token: string,
   pushes: PreparedPostPush[],
   utcDay: string,
+  dailyCap: number,
 ): Promise<{ inserted: number; updated: number }> {
   let inserted = 0;
   let updated = 0;
   for (const chunk of chunkArray(pushes, VPS_UPSERT_BATCH)) {
     const res = await postUpsertBatch(base, token, chunk.map((c) => c.post), []);
     markLocalRawPushed(handle.sqlite, chunk.map((c) => ({ id: c.rawId, pushedHash: c.hash })));
-    recordReconcilePushCount(handle.sqlite, utcDay, chunk.length);
+    recordReconcilePushCount(handle.sqlite, utcDay, chunk.length, dailyCap);
     inserted += res.inserted;
     updated += res.updated;
   }
@@ -1296,6 +1298,22 @@ export function parseMaxPushArg(argv: string[]): number {
   return parsed;
 }
 
+async function recordCappedReconcileSkip(
+  handle: LocalDbHandle,
+  base: string,
+  token: string,
+  utcDay: string,
+  effectiveCap: number,
+  state: SeedRunState,
+  markCadenceDay?: string,
+): Promise<void> {
+  const pushedToday = getReconcilePushedOnUtcDay(handle, utcDay);
+  log(`daily reconcile push cap reached (${pushedToday}/${effectiveCap} on ${utcDay} UTC) — skip reconcile push`);
+  if (!markCadenceDay) return;
+  await postSeedReport(base, token, state, [], markCadenceDay);
+  setLocalMeta(handle.sqlite, 'last_seed_day', markCadenceDay);
+}
+
 async function runReconcileMode(
   handle: LocalDbHandle,
   env: Record<string, string>,
@@ -1309,10 +1327,10 @@ async function runReconcileMode(
   state: SeedRunState,
   markCadenceDay?: string,
 ): Promise<void> {
+  const effectiveCap = ignoreDailyCap ? maxPush : effectiveDailyReconcileCap(handle, maxPush, utcDay);
   const pushBudget = ignoreDailyCap ? maxPush : remainingDailyReconcileBudget(handle, maxPush, utcDay);
   if (!ignoreDailyCap && pushBudget <= 0) {
-    const pushedToday = getReconcilePushedOnUtcDay(handle, utcDay);
-    log(`daily reconcile push cap reached (${pushedToday}/${maxPush} on ${utcDay} UTC) — skip reconcile push`);
+    await recordCappedReconcileSkip(handle, base, token, utcDay, effectiveCap, state, markCadenceDay);
     return;
   }
 
@@ -1337,7 +1355,10 @@ async function runReconcileMode(
     dayIdx += 1;
   }
 
-  const pushTotals = await pushPushesInBatches(handle, base, token, allPushes, utcDay);
+  const pushTotals = await pushPushesInBatches(handle, base, token, allPushes, utcDay, effectiveCap);
+  if (allPushes.length === 0 && !ignoreDailyCap) {
+    recordReconcilePushCount(handle.sqlite, utcDay, 0, effectiveCap);
+  }
   const { rejects: allRejects, displacedIds: allDisplacedIds } = listPendingRejects(handle, today);
   const rejected = await pushRejectsInBatches(handle, base, token, allRejects, allDisplacedIds);
   const deferred = countDeferredWinners(handle, today);
@@ -1346,7 +1367,7 @@ async function runReconcileMode(
   if (markCadenceDay) setLocalMeta(handle.sqlite, 'last_seed_day', markCadenceDay);
   const pushedToday = getReconcilePushedOnUtcDay(handle, utcDay);
   log(
-    `reconcile done: inserted=${pushTotals.inserted} updated=${pushTotals.updated} unchanged=${unchanged} rejected=${rejected} deferred=${deferred} pushedToday=${pushedToday}/${maxPush} failures=${failures.length}`,
+    `reconcile done: inserted=${pushTotals.inserted} updated=${pushTotals.updated} unchanged=${unchanged} rejected=${rejected} deferred=${deferred} pushedToday=${pushedToday}/${effectiveCap} failures=${failures.length}`,
   );
 }
 

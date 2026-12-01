@@ -8,8 +8,8 @@ export const vps = {
   exitMac: 'macos',
   exitProbeTimeoutMs: 20_000,
   exitSwitchWaitMs: 2_000,
-  // 256 MB box: pause when memory or load is too tight.
-  minMemAvailableMb: 80,
+  // Post-boot OOM floor on 256 MB VPS after the 64 MB shell gate.
+  minMemAvailableMb: 24,
   maxLoad1: 2.0,
   concurrency: Number(process.env.VPS_CONCURRENCY || 8),
 } as const;

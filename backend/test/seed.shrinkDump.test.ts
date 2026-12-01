@@ -16,6 +16,7 @@ interface ShrinkResult {
   applied0083: string[];
   applied0084: string[];
   applied0085: string[];
+  applied0086: string[];
   sizeBeforeVacuumBytes: number;
   sizeAfterVacuumBytes: number;
   foreignKeyViolations: number;
@@ -48,6 +49,7 @@ interface ShrinkReport {
   applied0083: string[];
   applied0084: string[];
   applied0085: string[];
+  applied0086: string[];
   foreignKeyViolations: number;
   tables: Record<string, { before: number; after: number; indexCount: number; estimatedWrites: number }>;
   totalEstimatedWrites: number;
@@ -306,7 +308,7 @@ function assertCleanedDatabaseState(db: DatabaseSync, migrationCount: number, la
   assert.equal(countRows(db, 'seed_digest_incomplete'), 1);
   assert.equal(countRows(db, 'content_docs'), 3);
 
-  assert.equal(countRows(db, 'd1_migrations'), migrationCount + 3);
+  assert.equal(countRows(db, 'd1_migrations'), migrationCount + 4);
 
   const bigRow = db.prepare("SELECT payload FROM stay_cache WHERE cache_key = 'sc_big'").get() as { payload: string };
   assert.equal(bigRow.payload, largePayload);
@@ -322,9 +324,12 @@ function assertCleanedDatabaseState(db: DatabaseSync, migrationCount: number, la
   assert.equal(hasIndex(db, 'idx_posts_status'), false);
   assert.equal(hasIndex(db, 'idx_posts_bbox'), false);
   assert.equal(hasIndex(db, 'idx_posts_event_date'), false);
+  assert.equal(hasIndex(db, 'idx_posts_approved_events_day_geo'), false);
 
   assert.equal(hasIndex(db, 'idx_posts_approved_food_geo'), true);
-  assert.equal(hasIndex(db, 'idx_posts_approved_events_day_geo'), true);
+  assert.equal(hasIndex(db, 'idx_posts_approved_events_tile_day'), true);
+  assert.equal(hasIndex(db, 'idx_posts_approved_live_created'), true);
+  assert.equal(hasIndex(db, 'idx_users_session_token'), true);
   assert.equal(hasIndex(db, 'idx_views_post'), true);
   assert.equal(hasIndex(db, 'idx_likes_post'), true);
   assert.equal(hasIndex(db, 'idx_dislikes_post'), true);
@@ -333,6 +338,11 @@ function assertCleanedDatabaseState(db: DatabaseSync, migrationCount: number, la
   assert.equal(hasIndex(db, 'idx_seed_units_batch'), true);
   assert.equal(hasIndex(db, 'idx_travel_events_start'), true);
   assert.equal(hasIndex(db, 'idx_travel_events_tag_start'), true);
+
+  const nullTiles = db.prepare('SELECT COUNT(*) AS n FROM posts WHERE geo_tile IS NULL').get() as { n: number };
+  assert.equal(nullTiles.n, 0);
+  const samplePost = db.prepare("SELECT geo_tile FROM posts WHERE id = 'p_act_0'").get() as { geo_tile: string };
+  assert.equal(samplePost.geo_tile, '104:42');
 
   const pageRow = db.prepare("SELECT template_version FROM content_pages WHERE origin_id = 'waw'").get() as { template_version: number };
   assert.equal(pageRow.template_version, 0);
@@ -402,6 +412,13 @@ test('shrinkSqliteDump, exportCleanSql, and splitForFreeTier preserve banners/ac
       'idx_posts_bbox',
       'idx_posts_event_date',
       'idx_posts_approved_events_day_geo',
+    ]);
+    assert.deepEqual(shrunk.applied0086, [
+      'posts.geo_tile',
+      'idx_posts_approved_events_day_geo',
+      'idx_posts_approved_events_tile_day',
+      'idx_posts_approved_live_created',
+      'idx_users_session_token',
     ]);
     assert.ok(shrunk.sizeAfterVacuumBytes <= shrunk.sizeBeforeVacuumBytes);
 
@@ -632,7 +649,7 @@ function assertFreshSeedDbState(db: DatabaseSync, migrationCount: number, blackl
   assert.equal(countRows(db, 'tag_order'), 2);
   assert.equal(countRows(db, 'travel_cities'), 1);
   assert.equal(countRows(db, 'city_season'), 1);
-  assert.equal(countRows(db, 'd1_migrations'), migrationCount + 3);
+  assert.equal(countRows(db, 'd1_migrations'), migrationCount + 4);
 
   const tokens = db
     .prepare('SELECT token FROM redirect_tokens ORDER BY token')
@@ -671,8 +688,13 @@ function assertFreshSeedDbState(db: DatabaseSync, migrationCount: number, blackl
   assert.equal(hasTable(db, 'media_requests'), false);
   assert.equal(hasTable(db, 'seed_digest'), false);
   assert.equal(hasTable(db, 'seed_digest_done'), false);
-  assert.equal(hasIndex(db, 'idx_posts_approved_events_day_geo'), true);
+  assert.equal(hasIndex(db, 'idx_posts_approved_events_day_geo'), false);
+  assert.equal(hasIndex(db, 'idx_posts_approved_events_tile_day'), true);
+  assert.equal(hasIndex(db, 'idx_posts_approved_live_created'), true);
+  assert.equal(hasIndex(db, 'idx_users_session_token'), true);
   assert.equal(hasIndex(db, 'idx_travel_events_start'), true);
+  const missingTiles = db.prepare('SELECT COUNT(*) AS n FROM posts WHERE geo_tile IS NULL').get() as { n: number };
+  assert.equal(missingTiles.n, 0);
 }
 
 function reloadSqlAndAssertFreshSeed(sql: string, migrationCount: number, blacklistCount: number): void {
@@ -716,6 +738,7 @@ test('CLI --fresh-seed mode keeps only non-recreatable data and reloads into 1 d
     assert.equal(report.applied0083.length, 8);
     assert.equal(report.applied0084.length, 2);
     assert.equal(report.applied0085.length, 4);
+    assert.equal(report.applied0086.length, 5);
 
     reloadSqlAndAssertFreshSeed(fs.readFileSync(path.join(outDir, 'clean-all.sql'), 'utf8'), migrationCount, blacklistCount);
     reloadSqlAndAssertFreshSeed(fs.readFileSync(path.join(outDir, 'free-day-01.sql'), 'utf8'), migrationCount, blacklistCount);

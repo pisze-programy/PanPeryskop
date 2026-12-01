@@ -6,8 +6,8 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { storiesRoutes } from '../src/api/stories';
-import { parseStoriesLimit } from '../src/api/stories';
+import { clearStoriesCache, clearTagCountsCache, parseStoriesLimit, storiesRoutes } from '../src/api/stories';
+import { geoTileId } from '../src/core/models';
 import { todayWarsaw, addDaysWarsaw, warsawMidnightMs } from '../src/seed/core/dates';
 import { entryFor } from '../src/seed/executors/vps/runtime';
 
@@ -70,26 +70,21 @@ function applyMigrations(sqlite: DatabaseSync) {
 }
 
 test('integration: /stories?day= browses that day even outside the live TTL window', async () => {
+  clearTagCountsCache();
   const sqlite = new DatabaseSync(':memory:');
   applyMigrations(sqlite);
   const env = { DB: d1(sqlite), MEDIA: { put: async () => {}, get: async () => null, delete: async () => {} } } as unknown as Env;
 
   sqlite.prepare("INSERT INTO users (id, device_id, session_token, role, created_at) VALUES ('u1','seed','t','user',0)").run();
   const ins = sqlite.prepare(
-    `INSERT INTO posts (id, user_id, type, lat, lng, description, status, created_at, category, event_date)
-     VALUES (?, 'u1', 'photo', ?, ?, ?, 'approved', ?, ?, ?)`
+    `INSERT INTO posts (id, user_id, type, lat, lng, geo_tile, description, status, created_at, category, event_date)
+     VALUES (?, 'u1', 'photo', ?, ?, ?, ?, 'approved', ?, ?, ?)`
   );
-  // Date-relative (the TTL window is 24h from created_at, so hardcoded days break
-  // the live-window assertions depending on when the suite runs).
   const today = todayWarsaw();
   const futureDay = addDaysWarsaw(today, 2);
   const now = Date.now();
-  // p_today — event today, created now (always inside the live window — the 06:00
-  // anchor would be in the FUTURE when the suite runs before 06:00 Warsaw).
-  ins.run('p_today', 52.2, 21.0, 'dzis', now, 'events', today);
-  // p_future — event in +2 days, created_at 06:00 Warsaw that day (OUTSIDE the
-  // live window because created_at > now).
-  ins.run('p_future', 52.3, 21.1, 'jutro', Date.parse(`${futureDay}T04:00:00Z`), 'events', futureDay);
+  ins.run('p_today', 52.2, 21.0, geoTileId(52.2, 21.0), 'dzis', now, 'events', today);
+  ins.run('p_future', 52.3, 21.1, geoTileId(52.3, 21.1), 'jutro', Date.parse(`${futureDay}T04:00:00Z`), 'events', futureDay);
 
   const bbox = 'sw_lat=52.0&sw_lng=20.9&ne_lat=52.5&ne_lng=21.3';
 
@@ -115,25 +110,23 @@ test('integration: /stories?day= browses that day even outside the live TTL wind
 });
 
 test('integration: /stories/tag-counts returns per-tag + total for a city+day', async () => {
+  clearTagCountsCache();
   const sqlite = new DatabaseSync(':memory:');
   applyMigrations(sqlite);
   const env = { DB: d1(sqlite), MEDIA: { put: async () => {}, get: async () => null, delete: async () => {} } } as unknown as Env;
 
   sqlite.prepare("INSERT INTO users (id, device_id, session_token, role, created_at) VALUES ('u1','seed','t','user',0)").run();
   const ins = sqlite.prepare(
-    `INSERT INTO posts (id, user_id, type, lat, lng, description, status, created_at, category, event_date, tags)
-     VALUES (?, 'u1', 'photo', ?, ?, ?, 'approved', ?, 'events', ?, ?)`
+    `INSERT INTO posts (id, user_id, type, lat, lng, geo_tile, description, status, created_at, category, event_date, tags)
+     VALUES (?, 'u1', 'photo', ?, ?, ?, ?, 'approved', ?, 'events', ?, ?)`
   );
   const today = todayWarsaw();
   const now = Date.now();
-  // In Warszawa bbox (±0.2 ~ 52.03–52.43 / 20.81–21.21).
-  ins.run('a', 52.23, 21.02, 'a', now, today, '["koncert","sport"]');
-  ins.run('b', 52.20, 21.00, 'b', now, today, '["koncert"]');
-  ins.run('c', 52.25, 21.05, 'c', now, today, null); // untagged → total only
-  // Outside the city bbox — must NOT count.
-  ins.run('d', 55.0, 21.0, 'd', now, today, '["koncert"]');
-  // Wrong day — must NOT count.
-  ins.run('e', 52.23, 21.02, 'e', now, addDaysWarsaw(today, 1), '["koncert"]');
+  ins.run('a', 52.23, 21.02, geoTileId(52.23, 21.02), 'a', now, today, '["koncert","sport"]');
+  ins.run('b', 52.20, 21.00, geoTileId(52.20, 21.00), 'b', now, today, '["koncert"]');
+  ins.run('c', 52.25, 21.05, geoTileId(52.25, 21.05), 'c', now, today, null);
+  ins.run('d', 55.0, 21.0, geoTileId(55.0, 21.0), 'd', now, today, '["koncert"]');
+  ins.run('e', 52.23, 21.02, geoTileId(52.23, 21.02), 'e', now, addDaysWarsaw(today, 1), '["koncert"]');
 
   const res = await storiesRoutes.request('/tag-counts?city=warszawa&day=' + today, {}, env);
   assert.equal(res.status, 200);
@@ -148,14 +141,15 @@ test('integration: /stories/tag-counts returns per-tag + total for a city+day', 
 });
 
 test('integration: /stories applies the +1h liveness rule to events and showtimes', async () => {
+  clearStoriesCache();
   const sqlite = new DatabaseSync(':memory:');
   applyMigrations(sqlite);
   const env = { DB: d1(sqlite), MEDIA: { put: async () => {}, get: async () => null, delete: async () => {} } } as unknown as Env;
 
   sqlite.prepare("INSERT INTO users (id, device_id, session_token, role, created_at) VALUES ('u1','seed','t','user',0)").run();
   const ins = sqlite.prepare(
-    `INSERT INTO posts (id, user_id, type, lat, lng, description, status, created_at, category, event_date, showtimes, showtime_booking)
-     VALUES (?, 'u1', 'photo', ?, ?, ?, 'approved', ?, 'events', ?, ?, ?)`
+    `INSERT INTO posts (id, user_id, type, lat, lng, geo_tile, description, status, created_at, category, event_date, showtimes, showtime_booking)
+     VALUES (?, 'u1', 'photo', ?, ?, ?, ?, 'approved', ?, 'events', ?, ?, ?)`
   );
 
   const today = todayWarsaw();
@@ -174,21 +168,17 @@ test('integration: /stories applies the +1h liveness rule to events and showtime
 
   const bbox = 'sw_lat=52.0&sw_lng=20.9&ne_lat=52.5&ne_lng=21.3';
 
-  // Single showtime 2h in the past → the whole post must be dropped.
-  ins.run('gone', 52.2, 21.0, 'gone', now, today, JSON.stringify([tPast]), null);
-  // Single showtime within the 1h grace → kept.
-  ins.run('grace', 52.2, 21.0, 'grace', now, today, JSON.stringify([tGrace]), null);
-  // Multi-showtime: past trimmed, future kept; booking must follow the kept times.
-  ins.run('multi', 52.2, 21.0, 'multi', now, today,
+  const tile = geoTileId(52.2, 21.0);
+  ins.run('gone', 52.2, 21.0, tile, 'gone', now, today, JSON.stringify([tPast]), null);
+  ins.run('grace', 52.2, 21.0, tile, 'grace', now, today, JSON.stringify([tGrace]), null);
+  ins.run('multi', 52.2, 21.0, tile, 'multi', now, today,
     JSON.stringify([tPast, tFuture]),
     JSON.stringify([
       { time: tPast, kind: 'link', params: { url: 'https://a' } },
       { time: tFuture, kind: 'link', params: { url: 'https://b' } },
     ]));
-  // Unknown time ("00:00") → all-day event, never filtered.
-  ins.run('allday', 52.2, 21.0, 'allday', now, today, JSON.stringify(['00:00']), null);
-  // No showtimes → liveness unknown → kept.
-  ins.run('notime', 52.2, 21.0, 'notime', now, today, null, null);
+  ins.run('allday', 52.2, 21.0, tile, 'allday', now, today, JSON.stringify(['00:00']), null);
+  ins.run('notime', 52.2, 21.0, tile, 'notime', now, today, null, null);
 
   const res = await storiesRoutes.request(`/?${bbox}&day=${today}`, {}, env);
   assert.equal(res.status, 200);
@@ -242,11 +232,14 @@ function seedPostsForDay(
   createdAt: number,
 ): void {
   for (let i = 0; i < 12; i++) {
+    const lat = 50.0 + (i % 4) * 1.2;
+    const lng = 16.5 + (i % 6) * 1.1;
     insPost.run(
       `bg_${dayOffset}_${i}`,
       `u${i % 30}`,
-      52.1 + (i % 4) * 0.08,
-      20.95 + (i % 5) * 0.06,
+      lat,
+      lng,
+      geoTileId(lat, lng),
       'Bg',
       createdAt - i * 1000,
       'events',
@@ -265,8 +258,8 @@ function seedPopulatedPosts(sqlite: DatabaseSync, today: string, now: number): v
   }
 
   const insPost = sqlite.prepare(
-    `INSERT INTO posts (id, user_id, type, lat, lng, description, status, created_at, category, event_date, tags)
-     VALUES (?, ?, 'photo', ?, ?, ?, 'approved', ?, ?, ?, ?)`,
+    `INSERT INTO posts (id, user_id, type, lat, lng, geo_tile, description, status, created_at, category, event_date, tags)
+     VALUES (?, ?, 'photo', ?, ?, ?, ?, 'approved', ?, ?, ?, ?)`,
   );
   for (let dayOffset = 2; dayOffset <= 30; dayOffset++) {
     const day = addDaysWarsaw(today, -dayOffset);
@@ -275,11 +268,13 @@ function seedPopulatedPosts(sqlite: DatabaseSync, today: string, now: number): v
   }
   const foodCreatedAt = now - 20 * CONFIG.time.dayMs;
   for (let i = 0; i < 20; i++) {
-    insPost.run(`bg_food_${i}`, `u${i % 30}`, 50.0 + (i % 4) * 0.2, 17.0 + (i % 5) * 0.2, 'Food', foodCreatedAt, 'food', null, '["restauracje"]');
+    const lat = 50.0 + (i % 4) * 0.2;
+    const lng = 17.0 + (i % 5) * 0.2;
+    insPost.run(`bg_food_${i}`, `u${i % 30}`, lat, lng, geoTileId(lat, lng), 'Food', foodCreatedAt, 'food', null, '["restauracje"]');
   }
-  insPost.run('evt1', 'u0', 52.23, 21.02, 'Koncert', now, 'events', today, '["muzyka"]');
-  insPost.run('food1', 'u0', 52.22, 21.01, 'Restauracja', foodCreatedAt, 'food', null, '["restauracje"]');
-  insPost.run('old1', 'u0', 52.23, 21.02, 'Stary', now - 40 * CONFIG.time.dayMs, 'events', addDaysWarsaw(today, -40), '["muzyka"]');
+  insPost.run('evt1', 'u0', 52.23, 21.02, geoTileId(52.23, 21.02), 'Koncert', now, 'events', today, '["muzyka"]');
+  insPost.run('food1', 'u0', 52.22, 21.01, geoTileId(52.22, 21.01), 'Restauracja', foodCreatedAt, 'food', null, '["restauracje"]');
+  insPost.run('old1', 'u0', 52.23, 21.02, geoTileId(52.23, 21.02), 'Stary', now - 40 * CONFIG.time.dayMs, 'events', addDaysWarsaw(today, -40), '["muzyka"]');
 }
 
 function seedCleanupRows(sqlite: DatabaseSync, today: string, now: number): void {
@@ -321,6 +316,7 @@ function queryPlan(sqlite: DatabaseSync, sql: string, ...args: (string | number)
 }
 
 test('integration: stories queries use expected indexes after ANALYZE and include food without duplicates', async () => {
+  clearStoriesCache();
   const sqlite = new DatabaseSync(':memory:');
   applyMigrations(sqlite);
   sqlite.exec('PRAGMA foreign_keys = ON');
@@ -334,10 +330,10 @@ test('integration: stories queries use expected indexes after ANALYZE and includ
   const dayPlan = queryPlan(
     sqlite,
     `SELECT p.* FROM posts p JOIN users u ON p.user_id = u.id
-     WHERE p.status = 'approved' AND p.category = 'events' AND p.event_date = ? AND p.lat BETWEEN ? AND ? AND p.lng BETWEEN ? AND ?`,
-    today, 52.0, 52.5, 20.9, 21.3,
+     WHERE p.status = 'approved' AND p.category = 'events' AND p.geo_tile IN (?, ?) AND p.event_date = ? AND p.lat BETWEEN ? AND ? AND p.lng BETWEEN ? AND ?`,
+    '104:41', '104:42', today, 52.0, 52.5, 20.9, 21.3,
   );
-  assert.ok(dayPlan.includes('idx_posts_approved_events_day_geo'), `expected idx_posts_approved_events_day_geo, got:\n${dayPlan}`);
+  assert.ok(dayPlan.includes('idx_posts_approved_events_tile_day'), `expected idx_posts_approved_events_tile_day, got:\n${dayPlan}`);
   assert.ok(!dayPlan.includes('idx_posts_status'), `unexpected idx_posts_status:\n${dayPlan}`);
   assert.ok(!dayPlan.includes('SCAN p'), `unexpected SCAN p:\n${dayPlan}`);
 
@@ -354,10 +350,10 @@ test('integration: stories queries use expected indexes after ANALYZE and includ
   const livePlan = queryPlan(
     sqlite,
     `SELECT p.* FROM posts p JOIN users u ON p.user_id = u.id
-     WHERE p.status = 'approved' AND p.created_at >= ? AND p.created_at <= ? AND p.lat BETWEEN ? AND ? AND p.lng BETWEEN ? AND ? AND p.category != 'food'`,
+     WHERE p.status = 'approved' AND p.category = 'live' AND p.created_at >= ? AND p.created_at <= ? AND p.lat BETWEEN ? AND ? AND p.lng BETWEEN ? AND ?`,
     now - 86_400_000, now, 52.0, 52.5, 20.9, 21.3,
   );
-  assert.ok(livePlan.includes('idx_posts_created'), `expected idx_posts_created, got:\n${livePlan}`);
+  assert.ok(livePlan.includes('idx_posts_approved_live_created'), `expected idx_posts_approved_live_created, got:\n${livePlan}`);
   assert.ok(!livePlan.includes('idx_posts_status'), `unexpected idx_posts_status:\n${livePlan}`);
   assert.ok(!livePlan.includes('SCAN p'), `unexpected SCAN p:\n${livePlan}`);
 
@@ -371,6 +367,7 @@ test('integration: stories queries use expected indexes after ANALYZE and includ
   assert.equal(resLive.status, 200);
   const liveBody = (await resLive.json()) as { stories: { id: string }[] };
   assert.deepEqual(liveBody.stories.map((s) => s.id).sort(), ['evt1', 'food1']);
+  clearStoriesCache();
 });
 
 test('integration: cleanup queries use FK and retention indexes with zero child-table scans', async () => {

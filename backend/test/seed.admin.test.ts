@@ -403,7 +403,10 @@ test('admin dashboard queries and pages stay within active window and avoid full
 
   await eventStatusBreakdown(rec.db);
   await eventSourceBreakdown(rec.db);
-  for (const q of rec.queries) assert.ok(q.sql.includes('event_date >= ?'));
+  for (const q of rec.queries) {
+    assert.ok(q.sql.includes('event_date >= ?'));
+    assert.ok(q.sql.includes('event_date <= ?'));
+  }
 
   const app = new Hono<{ Bindings: Env }>();
   registerUsage(app);
@@ -556,17 +559,21 @@ test('ingestRestaurants: inserts and idempotently updates all 49 rows in real SQ
   const countRow = sqlite.prepare("SELECT COUNT(*) AS n FROM posts WHERE category = 'food' AND event_date IS NULL").get() as { n: number };
   assert.equal(countRow.n, RESTAURANTS.length);
 
+  const nullTileCount = sqlite.prepare("SELECT COUNT(*) AS n FROM posts WHERE category = 'food' AND geo_tile IS NULL").get() as { n: number };
+  assert.equal(nullTileCount.n, 0);
+
   const first = RESTAURANTS[0];
-  sqlite.prepare('UPDATE posts SET lat = 50.0, lng = 20.0, geo_locked = 1 WHERE external_id = ?').run(`restaurant-${first.id}`);
+  sqlite.prepare("UPDATE posts SET lat = 50.0, lng = 20.0, geo_tile = '100:40', geo_locked = 1 WHERE external_id = ?").run(`restaurant-${first.id}`);
 
   batchSizes.length = 0;
   const secondRun = await ingestRestaurants({ DB: db } as unknown as Env);
   assert.equal(secondRun.length, RESTAURANTS.length);
   assert.deepEqual(batchSizes, [RESTAURANTS.length]);
 
-  const locked = sqlite.prepare('SELECT lat, lng, distinction FROM posts WHERE external_id = ?').get(`restaurant-${first.id}`) as { lat: number; lng: number; distinction: string };
+  const locked = sqlite.prepare('SELECT lat, lng, geo_tile, distinction FROM posts WHERE external_id = ?').get(`restaurant-${first.id}`) as { lat: number; lng: number; geo_tile: string; distinction: string };
   assert.equal(locked.lat, 50.0);
   assert.equal(locked.lng, 20.0);
+  assert.equal(locked.geo_tile, '100:40');
   assert.equal(locked.distinction, first.award);
   sqlite.close();
 });

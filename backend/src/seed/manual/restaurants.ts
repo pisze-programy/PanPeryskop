@@ -18,7 +18,7 @@
 //   npx wrangler r2 object put panperyskop-media/seed/restaurant/media.jpg \
 //     --file=assets/restaurant/media.jpg --content-type=image/jpeg --remote
 import { nanoid } from 'nanoid';
-import { CATEGORY_FOOD, gridCellId, POST_TYPE_PHOTO, STATUS_APPROVED, STATUS_REJECTED } from '../../core/models';
+import { CATEGORY_FOOD, geoTileId, gridCellId, POST_TYPE_PHOTO, STATUS_APPROVED, STATUS_REJECTED } from '../../core/models';
 import { getOrCreateSeedUser } from '../pipeline/queue/state';
 
 export interface RestaurantEntry {
@@ -137,6 +137,7 @@ function prepareRestaurantUpsert(
   createdAt: number,
 ): D1PreparedStatement {
   const description = `${r.name} — ${r.cuisine} · ${r.address}`;
+  const geoTile = geoTileId(r.lat, r.lng);
   if (isUpdate) {
     return db
       .prepare(
@@ -144,6 +145,7 @@ function prepareRestaurantUpsert(
          SET type = ?,
              lat = CASE WHEN geo_locked = 1 THEN lat ELSE ? END,
              lng = CASE WHEN geo_locked = 1 THEN lng ELSE ? END,
+             geo_tile = CASE WHEN geo_locked = 1 THEN geo_tile ELSE ? END,
              description = CASE WHEN geo_locked = 1 OR time_locked = 1 THEN description ELSE ? END,
              media_key = COALESCE(?, media_key),
              thumb_key = COALESCE(?, thumb_key),
@@ -164,7 +166,7 @@ function prepareRestaurantUpsert(
          WHERE id = ?`,
       )
       .bind(
-        POST_TYPE_PHOTO, r.lat, r.lng, description, MEDIA_KEY, THUMB_KEY,
+        POST_TYPE_PHOTO, r.lat, r.lng, geoTile, description, MEDIA_KEY, THUMB_KEY,
         CATEGORY_FOOD, r.website, createdAt, externalId, STATUS_APPROVED,
         RESTAURANT_TAGS_JSON, r.award, postId,
       );
@@ -177,13 +179,13 @@ function prepareRestaurantUpsert(
          created_at, grid_cell_id, is_sponsored, category, link_url,
          source_url, external_id, is_sold_out, event_date, showtimes,
          showtime_booking, tags, partner_id, partner_name, price_pln,
-         meta, distinction
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, 0, ?, ?, NULL, ?, 0, NULL, NULL, NULL, ?, NULL, NULL, NULL, NULL, ?)`,
+         meta, distinction, geo_tile
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, 0, ?, ?, NULL, ?, 0, NULL, NULL, NULL, ?, NULL, NULL, NULL, NULL, ?, ?)`,
     )
     .bind(
       postId, userId, POST_TYPE_PHOTO, r.lat, r.lng, description, STATUS_APPROVED,
       MEDIA_KEY, THUMB_KEY, createdAt, gridCellId(r.lat, r.lng), CATEGORY_FOOD,
-      r.website, externalId, RESTAURANT_TAGS_JSON, r.award,
+      r.website, externalId, RESTAURANT_TAGS_JSON, r.award, geoTile,
     );
 }
 

@@ -13,6 +13,7 @@ import { getOrCreateSeedUser } from '../seed/pipeline/queue/state';
 import { ORIGIN_PAGES, type OriginPage } from '../travel/webpage';
 import { pageKey, putOriginJson, TEMPLATE_VERSION } from '../travel/content';
 import { prepareSavePostStmt } from './posts';
+import { clearStoriesCache } from './stories';
 import { extractBearerToken, hasBearerSecret, tokenMatches } from '../core/bearerAuth';
 
 export const vpsAdminRoutes = new Hono<{ Bindings: Env }>();
@@ -700,6 +701,7 @@ vpsAdminRoutes.post('/seed/posts/upsert', async (c) => {
   const inserted = built.length - updated;
   const rejectResults = results.slice(built.length);
   const rejected = rejectResults.reduce((sum, r) => sum + Number(r.meta?.changes ?? 0), 0);
+  clearStoriesCache();
   return c.json({ ok: true, inserted, updated, rejected, total: posts.length });
 });
 

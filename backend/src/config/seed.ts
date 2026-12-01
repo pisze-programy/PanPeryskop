@@ -9,7 +9,7 @@ export const seed = {
     refillAhead: daysAhead + intervalDays - 1,
   },
   catalogHorizonDays: 365,
-  defaultMaxPush: 5000,
+  defaultMaxPush: 4000,
   // Cellular and residential proxy routes drop valid responses under tight 10-20s timeouts.
   fetchTimeoutMs: 60_000,
 } as const;

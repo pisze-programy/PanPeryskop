@@ -149,7 +149,7 @@ test('dual-horizon config keeps cinema at 8d and expands catalog providers to 36
   assert.equal(CONFIG.seed.window.intervalDays, 3);
   assert.equal(CONFIG.seed.window.refillAhead, 7);
   assert.equal(CONFIG.seed.catalogHorizonDays, 365);
-  assert.equal(CONFIG.seed.defaultMaxPush, 5000);
+  assert.equal(CONFIG.seed.defaultMaxPush, 4000);
 
   const today = '2026-11-30';
   const helios = providerHorizonBounds(ProviderId.HELIOS, today);
@@ -160,7 +160,7 @@ test('dual-horizon config keeps cinema at 8d and expands catalog providers to 36
   assert.equal(going.bounds.fromDay, '2026-11-30');
   assert.equal(going.bounds.toDay, '2027-11-30');
 
-  assert.equal(parseMaxPushArg([]), 5000);
+  assert.equal(parseMaxPushArg([]), 4000);
   assert.equal(parseMaxPushArg(['--max-push=150']), 150);
   assert.throws(() => parseMaxPushArg(['--max-push=0']));
 });
@@ -615,8 +615,8 @@ test('stories range pagination, calendar, tag-counts range, malformed auth cooki
     applyAllMigrations(sqlite);
     sqlite.prepare("INSERT INTO users (id, device_id, session_token, role, created_at) VALUES ('u1','seed','tok','user',1)").run();
     const ins = sqlite.prepare(
-      `INSERT INTO posts (id, user_id, type, lat, lng, description, status, created_at, category, event_date, tags, showtimes)
-       VALUES (?, 'u1', 'photo', ?, ?, ?, 'approved', ?, ?, ?, ?, ?)`,
+      `INSERT INTO posts (id, user_id, type, lat, lng, geo_tile, description, status, created_at, category, event_date, tags, showtimes)
+       VALUES (?, 'u1', 'photo', ?, ?, '104:42', ?, 'approved', ?, ?, ?, ?, ?)`,
     );
     const today = todayWarsaw();
     const d1 = addDaysWarsaw(today, 10);
@@ -993,28 +993,28 @@ test('hasDeferredReconcileWork and runModeWithHandle drain capped pushes on non-
       maxPush: 25,
     };
 
-    await runModeWithHandle(handle, { ...baseOpts, mode: 'reconcile', today: '2026-11-30' });
+    await runModeWithHandle(handle, { ...baseOpts, mode: 'reconcile', today: '2026-11-30', utcDay: '2026-11-30' });
     assert.equal(pushedTotal, 25);
     assert.equal(getLocalMeta(handle.sqlite, 'last_seed_day'), '2026-11-30');
     assert.deepEqual(reportedCadenceDays, ['2026-11-30']);
 
     const callsBeforeProxySkip = workerCalls;
-    await runModeWithHandle(handle, { ...baseOpts, mode: 'proxy', today: '2026-12-01' });
-    await runModeWithHandle(handle, { ...baseOpts, mode: 'direct', today: '2026-12-01' });
+    await runModeWithHandle(handle, { ...baseOpts, mode: 'proxy', today: '2026-12-01', utcDay: '2026-12-01' });
+    await runModeWithHandle(handle, { ...baseOpts, mode: 'direct', today: '2026-12-01', utcDay: '2026-12-01' });
     assert.equal(workerCalls, callsBeforeProxySkip);
 
-    await runModeWithHandle(handle, { ...baseOpts, mode: 'reconcile', today: '2026-12-01' });
+    await runModeWithHandle(handle, { ...baseOpts, mode: 'reconcile', today: '2026-12-01', utcDay: '2026-12-01' });
     assert.equal(pushedTotal, 50);
     assert.equal(getLocalMeta(handle.sqlite, 'last_seed_day'), '2026-11-30');
     assert.deepEqual(reportedCadenceDays, ['2026-11-30', undefined]);
 
-    await runModeWithHandle(handle, { ...baseOpts, mode: 'reconcile', today: '2026-12-02' });
+    await runModeWithHandle(handle, { ...baseOpts, mode: 'reconcile', today: '2026-12-02', utcDay: '2026-12-02' });
     assert.equal(pushedTotal, 60);
     assert.equal(hasDeferredReconcileWork(handle, '2026-12-02'), false);
     assert.equal(getLocalMeta(handle.sqlite, 'last_seed_day'), '2026-11-30');
 
     const callsWhenEmpty = workerCalls;
-    await runModeWithHandle(handle, { ...baseOpts, mode: 'reconcile', today: '2026-12-02' });
+    await runModeWithHandle(handle, { ...baseOpts, mode: 'reconcile', today: '2026-12-02', utcDay: '2026-12-02' });
     assert.equal(workerCalls, callsWhenEmpty);
 
     handle.sqlite
@@ -1022,7 +1022,7 @@ test('hasDeferredReconcileWork and runModeWithHandle drain capped pushes on non-
       .run();
     assert.equal(hasDeferredReconcileWork(handle, '2026-12-02'), true);
 
-    await runModeWithHandle(handle, { ...baseOpts, mode: 'reconcile', today: '2026-12-02' });
+    await runModeWithHandle(handle, { ...baseOpts, mode: 'reconcile', today: '2026-12-02', utcDay: '2026-12-02' });
     assert.equal(rejectedTotal, 1);
     assert.equal(hasDeferredReconcileWork(handle, '2026-12-02'), false);
     assert.equal(getLocalMeta(handle.sqlite, 'last_seed_day'), '2026-11-30');
@@ -1079,8 +1079,8 @@ test('GET /stories sets Vary: Authorization and omits Cache-Control whenever Aut
     const d2 = addDaysWarsaw(today, 15);
     sqlite
       .prepare(
-        `INSERT INTO posts (id, user_id, type, lat, lng, description, status, created_at, category, event_date, tags, showtimes)
-         VALUES ('ev-a', 'u1', 'photo', 52.23, 21.01, 'Gig: 20:00, Klub', 'approved', ?, 'events', ?, '["muzyka"]', '["20:00"]')`,
+        `INSERT INTO posts (id, user_id, type, lat, lng, geo_tile, description, status, created_at, category, event_date, tags, showtimes)
+         VALUES ('ev-a', 'u1', 'photo', 52.23, 21.01, '104:42', 'Gig: 20:00, Klub', 'approved', ?, 'events', ?, '["muzyka"]', '["20:00"]')`,
       )
       .run(Date.now(), d1);
 

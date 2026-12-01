@@ -42,6 +42,7 @@ export interface OverviewData {
 }
 
 const ACTIVE_WINDOW_PAST_DAYS = 7;
+const ACTIVE_WINDOW_FUTURE_DAYS = 30;
 
 function accumulateWindowRow(
   perDay: Map<string, OverviewWindowRow>,
@@ -59,11 +60,12 @@ export async function overviewData(env: Env, seedDaysAhead: number): Promise<Ove
   const now = Date.now();
   const today = todayWarsaw();
   const activeCutoff = addDaysWarsaw(today, -ACTIVE_WINDOW_PAST_DAYS);
+  const activeHorizon = addDaysWarsaw(today, ACTIVE_WINDOW_FUTURE_DAYS);
   const windowEnd = addDaysWarsaw(today, seedDaysAhead);
   const [users, active7d, status, views14, media14, logins14, seedSeries, batchCounts, failedLogins7d, errors7d, reportsOpen, banned, lastSeed, cron, windowRows] = await Promise.all([
     db.prepare('SELECT COUNT(*) n FROM users').first<{ n: number }>(),
     db.prepare('SELECT COUNT(*) n FROM users WHERE last_seen>=?').bind(now - 7 * CONFIG.time.dayMs).first<{ n: number }>(),
-    eventStatusBreakdown(db, activeCutoff),
+    eventStatusBreakdown(db, activeCutoff, activeHorizon),
     statsRange(db, 'views', 'created_at', 14),
     statsRange(db, 'posts', 'created_at', 14),
     statsRange(db, 'auth_events', 'created_at', 14, " AND event='login'"),

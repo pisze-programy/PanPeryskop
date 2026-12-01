@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { clearTagCountsCache, storiesRoutes, storyJson, TAG_COUNTS_MAX_ENTRIES } from '../src/api/stories';
+import { clearStoriesCache, clearTagCountsCache, storiesRoutes, storyJson, TAG_COUNTS_MAX_ENTRIES } from '../src/api/stories';
 import { authenticate } from '../src/api/auth';
 import { CITIES } from '../src/admin/cities';
 import { addDaysWarsaw, todayWarsaw } from '../src/seed/core/dates';
@@ -54,29 +54,34 @@ test('storyJson: meta reaches the wire so the app can build the mask', () => {
 });
 
 test('GET /stories/: skips foodStmt for non-restaurant tags and includes it for restauracje or unfiltered requests', async () => {
+  clearStoriesCache();
   const bbox = 'sw_lat=52&sw_lng=20&ne_lat=53&ne_lng=22';
 
   const musicRun = makeRecordingDb();
   const musicRes = await storiesRoutes.request(`/?${bbox}&tags=muzyka`, {}, { DB: musicRun.db } as unknown as Env);
   assert.equal(musicRes.status, 200);
   const musicPostsSql = musicRun.queries.filter((sql) => sql.includes('FROM posts'));
-  assert.equal(musicPostsSql.length, 1);
-  assert.ok(musicPostsSql[0].includes("p.category != 'food'"));
+  assert.equal(musicPostsSql.length, 2);
+  assert.ok(musicPostsSql.some((sql) => sql.includes("p.category = 'events'")));
+  assert.ok(musicPostsSql.some((sql) => sql.includes("p.category = 'live'")));
   assert.ok(!musicPostsSql.some((sql) => sql.includes("p.category = 'food'")));
 
+  clearStoriesCache();
   const foodTagRun = makeRecordingDb();
   const foodTagRes = await storiesRoutes.request(`/?${bbox}&tags=restauracje`, {}, { DB: foodTagRun.db } as unknown as Env);
   assert.equal(foodTagRes.status, 200);
   const foodTagSql = foodTagRun.queries.filter((sql) => sql.includes('FROM posts'));
-  assert.equal(foodTagSql.length, 2);
+  assert.equal(foodTagSql.length, 3);
   assert.ok(foodTagSql.some((sql) => sql.includes("p.category = 'food'")));
 
+  clearStoriesCache();
   const allRun = makeRecordingDb();
   const allRes = await storiesRoutes.request(`/?${bbox}`, {}, { DB: allRun.db } as unknown as Env);
   assert.equal(allRes.status, 200);
   const allPostsSql = allRun.queries.filter((sql) => sql.includes('FROM posts'));
-  assert.equal(allPostsSql.length, 2);
+  assert.equal(allPostsSql.length, 3);
   assert.ok(allPostsSql.some((sql) => sql.includes("p.category = 'food'")));
+  clearStoriesCache();
 });
 
 test('GET /stories/tag-counts: scopes day events query to category=events for partial index', async () => {

@@ -24,6 +24,20 @@ if [ "$#" -lt 1 ]; then
   exit 1
 fi
 
+MIN_MEM_MB="${MIN_MEM_MB:-64}"
+
+check_mem_headroom() {
+  if [ "${IGNORE_MEM_CHECK:-0}" = "1" ]; then return 0; fi
+  if [ ! -r /proc/meminfo ]; then return 0; fi
+  avail_kb=$(awk '/^MemAvailable:/ { print $2; exit }' /proc/meminfo)
+  if [ -z "$avail_kb" ]; then return 0; fi
+  if [ "$avail_kb" -ge $((MIN_MEM_MB * 1024)) ]; then return 0; fi
+  echo "WARN: MemAvailable $((avail_kb / 1024)) MB < ${MIN_MEM_MB} MB; skipping $1" >&2
+  exit 0
+}
+
+check_mem_headroom "$1"
+
 export HTTPS_PROXY="$WEBSHARE_URL"
 export NO_PROXY="api.panperyskop.app"
 export NODE_USE_ENV_PROXY="1"
@@ -33,10 +47,10 @@ mkdir -p "$(dirname "$LOCK_FILE")" "$VPS_STATE_DIR"
 
 case "$1" in
   *.mjs)
-    exec flock "$LOCK_FILE" node --max-old-space-size=160 "$@"
+    exec flock "$LOCK_FILE" node --max-old-space-size=96 "$@"
     ;;
   *)
-    export NODE_OPTIONS="--max-old-space-size=160"
+    export NODE_OPTIONS="--max-old-space-size=96"
     exec flock "$LOCK_FILE" "$@"
     ;;
 esac

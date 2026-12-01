@@ -37,13 +37,17 @@ import {
   createLocalMpDetailCache,
   DEFAULT_VPS_STATE_DIR,
   getLocalMeta,
+  getReconcilePushedOnUtcDay,
   hasDeferredReconcileWork,
   loadVpsEnv,
   markLocalRawPushed,
   markLocalRawSeen,
   openLocalDb,
   recordCleanCatalogSweep,
+  recordReconcilePushCount,
+  remainingDailyReconcileBudget,
   setLocalMeta,
+  utcDayOf,
   type LocalDbHandle,
 } from './localDb';
 import { cinemacitySource } from './runners/cinemacity';
@@ -1217,12 +1221,14 @@ async function pushPushesInBatches(
   base: string,
   token: string,
   pushes: PreparedPostPush[],
+  utcDay: string,
 ): Promise<{ inserted: number; updated: number }> {
   let inserted = 0;
   let updated = 0;
   for (const chunk of chunkArray(pushes, VPS_UPSERT_BATCH)) {
     const res = await postUpsertBatch(base, token, chunk.map((c) => c.post), []);
     markLocalRawPushed(handle.sqlite, chunk.map((c) => ({ id: c.rawId, pushedHash: c.hash })));
+    recordReconcilePushCount(handle.sqlite, utcDay, chunk.length);
     inserted += res.inserted;
     updated += res.updated;
   }
@@ -1298,9 +1304,18 @@ async function runReconcileMode(
   token: string,
   today: string,
   maxPush: number,
+  utcDay: string,
+  ignoreDailyCap: boolean,
   state: SeedRunState,
   markCadenceDay?: string,
 ): Promise<void> {
+  const pushBudget = ignoreDailyCap ? maxPush : remainingDailyReconcileBudget(handle, maxPush, utcDay);
+  if (!ignoreDailyCap && pushBudget <= 0) {
+    const pushedToday = getReconcilePushedOnUtcDay(handle, utcDay);
+    log(`daily reconcile push cap reached (${pushedToday}/${maxPush} on ${utcDay} UTC) — skip reconcile push`);
+    return;
+  }
+
   configureNominatimPace(NOMINATIM_VPS_PACE_MS);
   const blacklistRules = await fetchActiveBlacklist(base, token);
   const venueSession = new VenueSession(handle.d1);
@@ -1310,9 +1325,9 @@ async function runReconcileMode(
   const allPushes: PreparedPostPush[] = [];
   let unchanged = 0;
   let dayIdx = 0;
-  // Cap pushes per run so cold +365d backfills stay inside D1's 100k writes/day free tier.
-  while (dayIdx < days.length && allPushes.length < maxPush) {
-    const remaining = maxPush - allPushes.length;
+  // Cap pushes per UTC day so cold +365d backfills and cron drains stay inside D1's 100k writes/day free tier.
+  while (dayIdx < days.length && allPushes.length < pushBudget) {
+    const remaining = pushBudget - allPushes.length;
     const dayRes = await reconcileDayAndPreparePushes(handle, env, days[dayIdx], state.batchId, blacklistRules, venueSession, {
       maxPushes: remaining,
       goingTdMap,
@@ -1322,22 +1337,23 @@ async function runReconcileMode(
     dayIdx += 1;
   }
 
-  const pushTotals = await pushPushesInBatches(handle, base, token, allPushes);
+  const pushTotals = await pushPushesInBatches(handle, base, token, allPushes, utcDay);
   const { rejects: allRejects, displacedIds: allDisplacedIds } = listPendingRejects(handle, today);
   const rejected = await pushRejectsInBatches(handle, base, token, allRejects, allDisplacedIds);
   const deferred = countDeferredWinners(handle, today);
   const failures = await loadBatchFailures(handle, state.batchId);
   await postSeedReport(base, token, state, failures, markCadenceDay);
   if (markCadenceDay) setLocalMeta(handle.sqlite, 'last_seed_day', markCadenceDay);
+  const pushedToday = getReconcilePushedOnUtcDay(handle, utcDay);
   log(
-    `reconcile done: inserted=${pushTotals.inserted} updated=${pushTotals.updated} unchanged=${unchanged} rejected=${rejected} deferred=${deferred} failures=${failures.length}`,
+    `reconcile done: inserted=${pushTotals.inserted} updated=${pushTotals.updated} unchanged=${unchanged} rejected=${rejected} deferred=${deferred} pushedToday=${pushedToday}/${maxPush} failures=${failures.length}`,
   );
 }
 
 function parseMode(argv: string[]): SeedMode {
   const raw = argValue(argv, 'mode');
   if (raw === 'proxy' || raw === 'direct' || raw === 'reconcile') return raw;
-  throw new Error('usage: seed-job.mjs --mode=proxy|direct|reconcile [--force] [--day=YYYY-MM-DD] [--max-push=5000]');
+  throw new Error('usage: seed-job.mjs --mode=proxy|direct|reconcile [--force] [--day=YYYY-MM-DD] [--max-push=4000] [--ignore-daily-cap]');
 }
 
 function safeRealpath(target: string): string {
@@ -1364,6 +1380,8 @@ export interface RunModeOptions {
   today: string;
   providerFilter: string | null;
   maxPush: number;
+  utcDay?: string;
+  ignoreDailyCap?: boolean;
 }
 
 interface CadenceDecision {
@@ -1403,6 +1421,8 @@ export async function runModeWithHandle(handle: LocalDbHandle, opts: RunModeOpti
       opts.token,
       opts.today,
       opts.maxPush,
+      opts.utcDay ?? utcDayOf(),
+      opts.ignoreDailyCap === true,
       state,
       cadence.markCadenceDay,
     );
@@ -1424,6 +1444,7 @@ async function main(): Promise<void> {
   const adminSecret = env.ADMIN_SECRET || '';
   const stateDir = argValue(argv, 'state-dir') || env.VPS_STATE_DIR || DEFAULT_VPS_STATE_DIR;
   const force = argv.includes('--force');
+  const ignoreDailyCap = argv.includes('--ignore-daily-cap');
   const today = argValue(argv, 'day') || todayWarsaw();
   const providerFilter = argValue(argv, 'provider');
   const maxPush = parseMaxPushArg(argv);
@@ -1445,6 +1466,8 @@ async function main(): Promise<void> {
       today,
       providerFilter,
       maxPush,
+      utcDay: utcDayOf(),
+      ignoreDailyCap,
     });
   } finally {
     handle.close();

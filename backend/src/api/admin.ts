@@ -24,6 +24,7 @@ import { CITY_ENTRIES, clearCitiesCache, saveCities } from '../travel/cities';
 import { blacklistMatch, findBlacklist, ruleSources, ruleFromRow } from '../seed/core/blacklist';
 import { parseEventDescription } from '../seed/core/eventFormat';
 import { extractBearerToken, hasBearerSecret, tokenMatches } from '../core/bearerAuth';
+import { clearStoriesCache } from './stories';
 
 export const adminRoutes = new Hono<{ Bindings: Env }>();
 
@@ -246,6 +247,7 @@ adminRoutes.post('/seed/reject', async (c) => {
   for (let i = 0; i < ids.length; i += REJECT_ID_CHUNK) {
     rejected += await rejectExternalIdChunk(c.env.DB, ids.slice(i, i + REJECT_ID_CHUNK), reason);
   }
+  if (rejected > 0) clearStoriesCache();
   return c.json({ rejected, requested: ids.length });
 });
 
@@ -336,6 +338,7 @@ adminRoutes.post('/seed/mtp', async (c) => {
     }
     results.push(await ingestMtpEvent(c.env, ev));
   }
+  clearStoriesCache();
   return c.json({ ok: true, results });
 });
 
@@ -344,6 +347,7 @@ adminRoutes.post('/seed/mtp', async (c) => {
 adminRoutes.post('/seed/restaurants', async (c) => {
   if (!(await adminAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const results = await ingestRestaurants(c.env);
+  clearStoriesCache();
   const ok = results.filter((r) => r.status === 'ok').length;
   return c.json({ ok: true, ingested: ok, failed: results.length - ok, results });
 });
@@ -634,6 +638,7 @@ adminRoutes.post('/events/cleanup', async (c) => {
   for (let i = 0; i < ids.length; i += CLEANUP_ID_CHUNK) {
     await deleteCleanupPostChunk(db, ids.slice(i, i + CLEANUP_ID_CHUNK));
   }
+  clearStoriesCache();
 
   return c.json({ deleted: rows.length, mediaDeleted });
 });
@@ -644,6 +649,7 @@ adminRoutes.post('/posts/:id/approve', async (c) => {
   const postId = c.req.param('id');
 
   await db.prepare('UPDATE posts SET status = ?, rejection_reason = NULL WHERE id = ?').bind(STATUS_APPROVED, postId).run();
+  clearStoriesCache();
   return c.json({ ok: true });
 });
 
@@ -663,6 +669,7 @@ adminRoutes.post('/posts/:id/reject', async (c) => {
     .prepare('UPDATE posts SET status = ?, rejection_reason = ? WHERE id = ?')
     .bind(STATUS_REJECTED, reason, postId)
     .run();
+  clearStoriesCache();
   return c.json({ ok: true, rejection_reason: reason });
 });
 
@@ -678,6 +685,7 @@ adminRoutes.post('/posts/:id/tags', async (c) => {
     .prepare('UPDATE posts SET tags = ?, tags_locked = 1 WHERE id = ?')
     .bind(JSON.stringify(tags), c.req.param('id'))
     .run();
+  clearStoriesCache();
   return c.json({ ok: true, tags });
 });
 

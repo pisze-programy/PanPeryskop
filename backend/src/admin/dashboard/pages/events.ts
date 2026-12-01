@@ -13,7 +13,8 @@ import { ProviderId } from '../../../seed/core/types';
 import { tagCatalog, tagIdSet } from '../../../core/tagCatalog';
 import { addDaysWarsaw, todayWarsaw } from '../../../seed/core/dates';
 import { parseEventDescription } from '../../../seed/core/eventFormat';
-import { CATEGORY_EVENTS, STATUS_APPROVED, STATUS_PENDING, STATUS_REJECTED } from '../../../core/models';
+import { CATEGORY_EVENTS, geoTileId, STATUS_APPROVED, STATUS_PENDING, STATUS_REJECTED } from '../../../core/models';
+import { clearStoriesCache } from '../../../api/stories';
 import { propagationTargets, venueFromDescription } from '../../propagation';
 import { upsertVenue } from '../../../seed/venues/venueStore';
 import { renderPage } from './shared';
@@ -234,12 +235,13 @@ pageRoutes.get('/events', async (c) => {
   if (q.export === 'csv') {
     const session = await requireSession(c);
     if (!session) return c.redirect('/admin/login');
+    const csvFrom = q.from ? String(q.from) : todayWarsaw();
     const f: EventFilter = {
       cityId: q.city ? String(q.city) : null,
       source: q.source ? String(q.source) : null,
       status: q.status ? String(q.status) : null,
-      from: q.from ? String(q.from) : todayWarsaw(),
-      to: q.to ? String(q.to) : null,
+      from: csvFrom,
+      to: q.to ? String(q.to) : addDaysWarsaw(csvFrom, ACTIVE_WINDOW_FUTURE_DAYS),
       tag: q.tag ? String(q.tag) : null,
       geo: q.geo ? String(q.geo) : null,
       fromMs: null, toMs: null,
@@ -266,7 +268,7 @@ pageRoutes.get('/events', async (c) => {
   const sources = q.sources ? String(q.sources).split(',').filter(Boolean) : null;
   const status = q.status ? String(q.status) : null;
   const from = q.from ? String(q.from) : todayWarsaw();
-  const to = q.to ? String(q.to) : null;
+  const to = q.to ? String(q.to) : addDaysWarsaw(from, ACTIVE_WINDOW_FUTURE_DAYS);
   const tag = q.tag ? String(q.tag) : null;
   const geo = q.geo ? String(q.geo) : null;
   const time = q.time ? String(q.time) : null;
@@ -605,6 +607,7 @@ pageRoutes.post('/events/:id', async (c) => {
     await db.prepare('UPDATE posts SET tags = ?, tags_locked = 1 WHERE id = ?').bind(tagsJsonStr, id).run();
   }
 
+  clearStoriesCache();
   const counts = await moderationCounts(db);
   return c.json({ ok: true, status, tag, counts });
 });
@@ -635,10 +638,11 @@ async function applyGeoPropagation(
   lat: number,
   lng: number,
 ): Promise<void> {
+  const geoTile = geoTileId(lat, lng);
   for (let i = 0; i < targets.length; i += GEO_BATCH_CHUNK) {
     const chunk = targets.slice(i, i + GEO_BATCH_CHUNK);
     const stmts = chunk.map((t) =>
-      db.prepare('UPDATE posts SET lat = ?, lng = ?, geo_locked = 1 WHERE id = ?').bind(lat, lng, t.id),
+      db.prepare('UPDATE posts SET lat = ?, lng = ?, geo_tile = ?, geo_locked = 1 WHERE id = ?').bind(lat, lng, geoTile, t.id),
     );
     await db.batch(stmts);
   }
@@ -674,14 +678,16 @@ pageRoutes.post('/events/:id/geo', async (c) => {
     });
   }
 
+  const geoTile = geoTileId(lat, lng);
   if (desc !== null) {
-    await db.prepare('UPDATE posts SET lat = ?, lng = ?, description = ?, geo_locked = 1 WHERE id = ?').bind(lat, lng, desc, id).run();
+    await db.prepare('UPDATE posts SET lat = ?, lng = ?, geo_tile = ?, description = ?, geo_locked = 1 WHERE id = ?').bind(lat, lng, geoTile, desc, id).run();
   } else {
-    await db.prepare('UPDATE posts SET lat = ?, lng = ?, geo_locked = 1 WHERE id = ?').bind(lat, lng, id).run();
+    await db.prepare('UPDATE posts SET lat = ?, lng = ?, geo_tile = ?, geo_locked = 1 WHERE id = ?').bind(lat, lng, geoTile, id).run();
   }
 
   await upsertVenue(db, { name, lat, lng, city: nearestCity(lat, lng), provider: 'admin' });
   await applyGeoPropagation(db, targets, lat, lng);
+  clearStoriesCache();
 
   const loc = desc !== null ? name : (descParts(row?.description ?? '').loc || name);
   return c.json({ ok: true, placeHtml: placeCellHtml(id, lat, lng, loc), geoBtn: geoButtonHtml(id, loc, lat, lng), updated: targets.length });
@@ -697,6 +703,7 @@ pageRoutes.post('/events/:id/sold', async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
   const on = body.on ? 1 : 0;
   await db.prepare('UPDATE posts SET is_sold_out = ?, sold_out_locked = 1 WHERE id = ?').bind(on, id).run();
+  clearStoriesCache();
   const counts = await moderationCounts(db);
   return c.json({ ok: true, soldHtml: soldOutBadge({ id, is_sold_out: on, sold_out_locked: 1 }), counts });
 });
@@ -721,6 +728,7 @@ pageRoutes.post('/events/:id/time', async (c) => {
   } else {
     await db.prepare('UPDATE posts SET showtimes = ?, time_locked = 1 WHERE id = ?').bind(showtimes, id).run();
   }
+  clearStoriesCache();
   const counts = await moderationCounts(db);
   return c.json({ ok: true, dateHtml: dateCell({ id, event_date: row?.event_date ?? null, showtimes, time_locked: 1 }), counts });
 });

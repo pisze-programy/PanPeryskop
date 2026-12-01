@@ -22,6 +22,7 @@ const PRAGMA_DEFER_FK = 'PRAGMA defer_foreign_keys = TRUE;';
 const MIGRATION_0083_NAME = '0083_perf_indexes_and_content_version.sql';
 const MIGRATION_0084_NAME = '0084_travel_horizon_indexes.sql';
 const MIGRATION_0085_NAME = '0085_posts_horizon_indexes.sql';
+const MIGRATION_0086_NAME = '0086_geo_tile_and_auth_index.sql';
 
 const DEAD_TABLES = ['grid_cells', 'media_requests', 'seed_digest', 'seed_digest_done'];
 const DEAD_INDEXES = ['idx_seed_raw_hash', 'idx_seed_raw_venue'];
@@ -148,6 +149,37 @@ const MIGRATION_0085_INDEXES = [
     sql: "CREATE INDEX IF NOT EXISTS idx_posts_approved_events_day_geo ON posts(event_date, lat, lng, id, tags) WHERE status = 'approved' AND category = 'events'",
   },
 ];
+
+const MIGRATION_0086_DROP_INDEXES = ['idx_posts_approved_events_day_geo'];
+
+const MIGRATION_0086_INDEXES = [
+  {
+    name: 'idx_posts_approved_events_tile_day',
+    table: 'posts',
+    columns: ['geo_tile', 'event_date', 'lat', 'lng', 'id', 'tags', 'status', 'category'],
+    sql: "CREATE INDEX IF NOT EXISTS idx_posts_approved_events_tile_day ON posts(geo_tile, event_date, lat, lng, id, tags) WHERE status = 'approved' AND category = 'events'",
+  },
+  {
+    name: 'idx_posts_approved_live_created',
+    table: 'posts',
+    columns: ['created_at', 'lat', 'lng', 'status', 'category'],
+    sql: "CREATE INDEX IF NOT EXISTS idx_posts_approved_live_created ON posts(created_at, lat, lng) WHERE status = 'approved' AND category = 'live'",
+  },
+  {
+    name: 'idx_users_session_token',
+    table: 'users',
+    columns: ['session_token'],
+    sql: 'CREATE INDEX IF NOT EXISTS idx_users_session_token ON users(session_token) WHERE session_token IS NOT NULL',
+  },
+];
+
+const BACKFILL_GEO_TILE_SQL = `
+  UPDATE posts
+  SET geo_tile = (CAST(lat * 2 AS INTEGER) - (lat * 2 < CAST(lat * 2 AS INTEGER)))
+    || ':'
+    || (CAST(lng * 2 AS INTEGER) - (lng * 2 < CAST(lng * 2 AS INTEGER)))
+  WHERE geo_tile IS NULL AND lat IS NOT NULL AND lng IS NOT NULL
+`;
 
 const TABLE_PRIORITY = [
   'd1_migrations',
@@ -834,6 +866,31 @@ function applyLightweight0085(db) {
   return applied;
 }
 
+function apply0086GeoTileColumn(db) {
+  if (!tableExists(db, 'posts')) return false;
+  if (columnExists(db, 'posts', 'geo_tile')) return false;
+  db.exec('ALTER TABLE posts ADD COLUMN geo_tile TEXT');
+  return true;
+}
+
+function backfill0086GeoTile(db) {
+  if (!hasAllColumns(db, 'posts', ['geo_tile', 'lat', 'lng'])) return 0;
+  return Number(db.prepare(BACKFILL_GEO_TILE_SQL).run().changes);
+}
+
+function applyLightweight0086(db) {
+  const applied = [];
+  if (apply0086GeoTileColumn(db)) applied.push('posts.geo_tile');
+  backfill0086GeoTile(db);
+  const dropped = MIGRATION_0086_DROP_INDEXES.filter((name) => dropDeadIndex(db, name));
+  const created = MIGRATION_0086_INDEXES
+    .filter((spec) => applyMigrationIndex(db, spec))
+    .map((spec) => spec.name);
+  applied.push(...dropped, ...created);
+  recordMigrationApplied(db, MIGRATION_0086_NAME, applied.length);
+  return applied;
+}
+
 function formatFkViolation(row) {
   return `${row.table}(rowid=${row.rowid}) -> ${row.parent}`;
 }
@@ -916,6 +973,7 @@ export function shrinkSqliteDump(options) {
     const applied0083 = applyLightweight0083(db);
     const applied0084 = applyLightweight0084(db);
     const applied0085 = applyLightweight0085(db);
+    const applied0086 = applyLightweight0086(db);
     const afterCounts = collectRowCounts(db);
 
     assertNoForeignKeyViolations(db);
@@ -935,6 +993,7 @@ export function shrinkSqliteDump(options) {
       applied0083,
       applied0084,
       applied0085,
+      applied0086,
       sizeBeforeVacuumBytes,
       sizeAfterVacuumBytes,
       foreignKeyViolations: 0,
@@ -1482,6 +1541,7 @@ export function shrinkDumpToDir(options) {
       applied0083: shrunk.applied0083,
       applied0084: shrunk.applied0084,
       applied0085: shrunk.applied0085,
+      applied0086: shrunk.applied0086,
       foreignKeyViolations: shrunk.foreignKeyViolations,
       tables: buildTableReport(shrunk.beforeCounts, shrunk.afterCounts, exported.tableChunks),
       totalEstimatedWrites: exported.totalEstimatedWrites,

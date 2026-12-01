@@ -5,6 +5,7 @@ import { CATEGORY_EVENTS } from '../../core/models';
 import { addDaysWarsaw, todayWarsaw } from '../../seed/core/dates';
 
 const ACTIVE_WINDOW_PAST_DAYS = 7;
+const ACTIVE_WINDOW_FUTURE_DAYS = 30;
 
 export interface EventFilter {
   cityId: string | null;
@@ -88,6 +89,10 @@ function activeEventsCutoff(): string {
   return addDaysWarsaw(todayWarsaw(), -ACTIVE_WINDOW_PAST_DAYS);
 }
 
+function activeEventsHorizon(): string {
+  return addDaysWarsaw(todayWarsaw(), ACTIVE_WINDOW_FUTURE_DAYS);
+}
+
 function assignStatusCount(counts: Record<string, number>, row: { status: string; n: number }): void {
   if (row.status in counts) counts[row.status] = row.n;
 }
@@ -95,14 +100,15 @@ function assignStatusCount(counts: Record<string, number>, row: { status: string
 export async function eventStatusBreakdown(
   db: D1Database,
   sinceDay: string = activeEventsCutoff(),
+  untilDay: string = activeEventsHorizon(),
 ): Promise<{ approved: number; pending: number; rejected: number }> {
   const { results } = await db
     .prepare(
       `SELECT status, COUNT(*) n FROM posts
-       WHERE category='${CATEGORY_EVENTS}' AND event_date >= ?
+       WHERE category='${CATEGORY_EVENTS}' AND event_date >= ? AND event_date <= ?
        GROUP BY status`,
     )
-    .bind(sinceDay)
+    .bind(sinceDay, untilDay)
     .all<{ status: string; n: number }>();
   const r: Record<string, number> = { approved: 0, pending: 0, rejected: 0 };
   for (const x of results ?? []) assignStatusCount(r, x);
@@ -112,15 +118,16 @@ export async function eventStatusBreakdown(
 export async function eventSourceBreakdown(
   db: D1Database,
   sinceDay: string = activeEventsCutoff(),
+  untilDay: string = activeEventsHorizon(),
 ): Promise<{ source: string; n: number }[]> {
   const { results } = await db
     .prepare(
       `SELECT substr(external_id,1,instr(external_id,'-')-1) AS source, COUNT(*) AS n
        FROM posts
-       WHERE category='${CATEGORY_EVENTS}' AND event_date >= ?
+       WHERE category='${CATEGORY_EVENTS}' AND event_date >= ? AND event_date <= ?
        GROUP BY source ORDER BY n DESC`,
     )
-    .bind(sinceDay)
+    .bind(sinceDay, untilDay)
     .all<{ source: string; n: number }>();
   return results ?? [];
 }

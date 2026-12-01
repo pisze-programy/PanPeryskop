@@ -11,6 +11,8 @@ import type { MpCachedDetail, MpDetailCache } from '../../providers/maratonypols
 export const DEFAULT_VPS_STATE_DIR = '/var/lib/panperyskop';
 export const GOING_PLACE_TTL_MS = 30 * 86_400_000;
 export const MP_DETAIL_TTL_MS = 30 * 86_400_000;
+export const META_LAST_RECONCILE_PUSH_UTC_DAY = 'last_reconcile_push_utc_day';
+export const META_RECONCILE_PUSHED_TODAY = 'reconcile_pushed_today';
 
 export interface LocalDbHandle {
   sqlite: DatabaseSync;
@@ -428,6 +430,48 @@ export function setLocalMeta(sqlite: DatabaseSync, key: string, value: string, n
        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
     )
     .run(key, value, nowMs);
+}
+
+export function utcDayOf(nowMs = Date.now()): string {
+  return new Date(nowMs).toISOString().slice(0, 10);
+}
+
+export function getReconcilePushedOnUtcDay(
+  target: Pick<LocalDbHandle, 'sqlite'> | DatabaseSync,
+  utcDay: string,
+): number {
+  const sqlite = unwrapSqlite(target);
+  const storedDay = getLocalMeta(sqlite, META_LAST_RECONCILE_PUSH_UTC_DAY);
+  if (storedDay !== utcDay) return 0;
+  const parsed = Number(getLocalMeta(sqlite, META_RECONCILE_PUSHED_TODAY) ?? '0');
+  if (!Number.isFinite(parsed) || parsed < 0) return 0;
+  return Math.floor(parsed);
+}
+
+export function remainingDailyReconcileBudget(
+  target: Pick<LocalDbHandle, 'sqlite'> | DatabaseSync,
+  maxPush: number,
+  utcDay: string,
+): number {
+  const pushed = getReconcilePushedOnUtcDay(target, utcDay);
+  return Math.max(0, maxPush - pushed);
+}
+
+export function recordReconcilePushCount(
+  target: Pick<LocalDbHandle, 'sqlite'> | DatabaseSync,
+  utcDay: string,
+  added: number,
+  nowMs = Date.now(),
+): number {
+  const sqlite = unwrapSqlite(target);
+  const current = getReconcilePushedOnUtcDay(sqlite, utcDay);
+  if (added <= 0) return current;
+  const nextTotal = current + Math.floor(added);
+  runInTransaction(sqlite, () => {
+    setLocalMeta(sqlite, META_LAST_RECONCILE_PUSH_UTC_DAY, utcDay, nowMs);
+    setLocalMeta(sqlite, META_RECONCILE_PUSHED_TODAY, String(nextTotal), nowMs);
+  });
+  return nextTotal;
 }
 
 function runInTransaction(sqlite: DatabaseSync, fn: () => void): void {

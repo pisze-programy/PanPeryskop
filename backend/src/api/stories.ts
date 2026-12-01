@@ -10,6 +10,9 @@ import {
   STATUS_APPROVED,
   CATEGORY_EVENTS,
   CATEGORY_FOOD,
+  CATEGORY_LIVE,
+  MAX_GEO_TILES,
+  geoTilesForBbox,
 } from '../core/models';
 import { mediaUrl, originFromRequest, resolvePostMedia } from '../core/media';
 import { tagCatalog, type TagEntry } from '../core/tagCatalog';
@@ -29,6 +32,10 @@ export const TAG_COUNTS_MAX_OFFSET_DAYS = 366;
 export const MAX_RANGE_SPAN_DAYS = 366;
 export const TAG_COUNTS_MAX_ENTRIES = 200;
 export const CALENDAR_MAX_ENTRIES = 200;
+export const STORIES_CACHE_MAX_ENTRIES = 200;
+const LIVE_STORIES_TTL_MS = 60_000;
+const STATIC_STORIES_TTL_MS = 300_000;
+const USER_OVERLAY_CHUNK = 90;
 const RANGE_DEFAULT_LIMIT = 40;
 const RANGE_MAX_LIMIT = 100;
 const MAX_KEYSET_ROUNDS = 3;
@@ -106,13 +113,49 @@ interface CalendarDayRow {
   count: number;
 }
 
+interface CachedStoriesList {
+  kind: 'list';
+  storedAt: number;
+  ttlMs: number;
+  rows: StoryRow[];
+}
+
+interface CachedStoriesRange {
+  kind: 'range';
+  storedAt: number;
+  ttlMs: number;
+  rows: StoryRow[];
+  nextCursor: string | null;
+  hasMore: boolean;
+}
+
+type CachedStoriesEntry = CachedStoriesList | CachedStoriesRange;
+
 const tagCountsCache = new Map<string, { storedAt: number; rows: TagCountRow[] }>();
 const calendarCache = new Map<string, { storedAt: number; days: CalendarDayRow[] }>();
+const storiesCache = new Map<string, CachedStoriesEntry>();
+
+export function clearStoriesCache(): void {
+  storiesCache.clear();
+}
 
 export function clearTagCountsCache(): void {
   tagCountsCache.clear();
   calendarCache.clear();
+  storiesCache.clear();
   tagCatalogCache = null;
+}
+
+function isCacheFresh(storedAt: number, ttlMs: number, now: number): boolean {
+  return now >= storedAt && now - storedAt < ttlMs;
+}
+
+function geoTileSql(bbox: BBox, alias = ''): { cond: string; binds: string[] } {
+  const tiles = geoTilesForBbox(bbox.swLat, bbox.swLng, bbox.neLat, bbox.neLng, MAX_GEO_TILES);
+  if (!tiles || tiles.length === 0) return { cond: '', binds: [] };
+  const col = alias ? `${alias}.geo_tile` : 'geo_tile';
+  if (tiles.length === 1) return { cond: `AND ${col} = ?`, binds: tiles };
+  return { cond: `AND ${col} IN (${tiles.map(() => '?').join(',')})`, binds: tiles };
 }
 
 function isTagCountsDayInRange(day: string): boolean {
@@ -148,22 +191,32 @@ async function tagCountsDayRows(
   key: string,
   bbox: BBox,
   day: string,
+  today: string,
 ): Promise<TagCountRow[]> {
   const hit = tagCountsCache.get(key);
-  if (hit && Date.now() - hit.storedAt < TAG_COUNTS_TTL_MS) return hit.rows.map((row) => ({ ...row }));
+  if (hit && isCacheFresh(hit.storedAt, TAG_COUNTS_TTL_MS, Date.now())) {
+    return hit.rows.map((row) => ({ ...row }));
+  }
+
+  const tileSql = geoTileSql(bbox);
+  // Future days skip showtime liveness, so omitting showtimes keeps the query on the covering index.
+  const eventsSelect = day > today
+    ? `SELECT '${CATEGORY_EVENTS}' AS category, event_date, NULL AS showtimes, tags FROM posts`
+    : 'SELECT category, event_date, showtimes, tags FROM posts';
 
   // Separate queries keep SQLite on partial indexes instead of breaking them with OR category = 'food'.
   const [eventsRes, foodRes] = await db.batch<TagCountRow>([
     db
       .prepare(
-        `SELECT category, event_date, showtimes, tags FROM posts
+        `${eventsSelect}
          WHERE status = '${STATUS_APPROVED}'
            AND category = '${CATEGORY_EVENTS}'
+           ${tileSql.cond}
            AND event_date = ?
            AND lat BETWEEN ? AND ?
            AND lng BETWEEN ? AND ?`,
       )
-      .bind(day, bbox.swLat, bbox.neLat, bbox.swLng, bbox.neLng),
+      .bind(...tileSql.binds, day, bbox.swLat, bbox.neLat, bbox.swLng, bbox.neLng),
     db
       .prepare(
         `SELECT category, event_date, showtimes, tags FROM posts
@@ -188,8 +241,11 @@ async function tagCountsRangeRows(
   to: string,
 ): Promise<TagCountRow[]> {
   const hit = tagCountsCache.get(key);
-  if (hit && Date.now() - hit.storedAt < TAG_COUNTS_TTL_MS) return hit.rows.map((row) => ({ ...row }));
+  if (hit && isCacheFresh(hit.storedAt, TAG_COUNTS_TTL_MS, Date.now())) {
+    return hit.rows.map((row) => ({ ...row }));
+  }
 
+  const tileSql = geoTileSql(bbox);
   // Select only indexed columns on events so SQLite scans the covering index without table lookups.
   const [eventsRes, foodRes] = await db.batch<TagCountRow>([
     db
@@ -197,12 +253,13 @@ async function tagCountsRangeRows(
         `SELECT '${CATEGORY_EVENTS}' AS category, event_date, NULL AS showtimes, tags FROM posts
          WHERE status = '${STATUS_APPROVED}'
            AND category = '${CATEGORY_EVENTS}'
+           ${tileSql.cond}
            AND event_date >= ?
            AND event_date <= ?
            AND lat BETWEEN ? AND ?
            AND lng BETWEEN ? AND ?`,
       )
-      .bind(from, to, bbox.swLat, bbox.neLat, bbox.swLng, bbox.neLng),
+      .bind(...tileSql.binds, from, to, bbox.swLat, bbox.neLat, bbox.swLng, bbox.neLng),
     db
       .prepare(
         `SELECT category, event_date, showtimes, tags FROM posts
@@ -272,7 +329,7 @@ storiesRoutes.get('/tag-counts', async (c) => {
   if (!ISO_DAY_RE.test(day)) return c.json({ error: 'Invalid day' }, 400);
   if (!isTagCountsDayInRange(day)) return c.json({ total: 0, counts: [] });
 
-  const rows = await tagCountsDayRows(db, `${city}\n${day}`, bbox, day);
+  const rows = await tagCountsDayRows(db, `${city}\n${day}`, bbox, day, today);
   return c.json(summarizeTagCounts(rows, today));
 });
 
@@ -492,28 +549,49 @@ async function resolveTagFilter(db: D1Database, q: Query): Promise<TagFilter> {
   return { empty: false, cond: built.cond, binds: built.binds, tags };
 }
 
-function storySelectPrefix(userId: string | null): { sql: string; binds: string[] } {
-  if (userId) {
-    return {
-      sql: `SELECT p.*, COALESCE(NULLIF(u.username, ''), u.device_id) as author_name,
-                   u.avatar_key as author_avatar_key,
-                   CASE WHEN v.post_id IS NOT NULL THEN 1 ELSE 0 END as watched,
-                   CASE WHEN d.post_id IS NOT NULL THEN 1 ELSE 0 END as disliked
-            FROM posts p
-            JOIN users u ON p.user_id = u.id
-            LEFT JOIN views v ON v.post_id = p.id AND v.user_id = ?
-            LEFT JOIN dislikes d ON d.post_id = p.id AND d.user_id = ?`,
-      binds: [userId, userId],
-    };
-  }
-  return {
-    sql: `SELECT p.*, COALESCE(NULLIF(u.username, ''), u.device_id) as author_name,
+const STORY_SELECT_PUBLIC = `SELECT p.*, COALESCE(NULLIF(u.username, ''), u.device_id) as author_name,
                  u.avatar_key as author_avatar_key,
                  0 as watched, 0 as disliked
           FROM posts p
-          JOIN users u ON p.user_id = u.id`,
-    binds: [],
-  };
+          JOIN users u ON p.user_id = u.id`;
+
+function collectRowPostIds(result: D1Result<{ post_id: string }>, target: Set<string>): void {
+  for (const row of result.results ?? []) target.add(row.post_id);
+}
+
+async function loadUserFlagChunk(
+  db: D1Database,
+  userId: string,
+  chunk: string[],
+  watched: Set<string>,
+  disliked: Set<string>,
+): Promise<void> {
+  const ph = chunk.map(() => '?').join(',');
+  const [viewsRes, dislikesRes] = await db.batch<{ post_id: string }>([
+    db.prepare(`SELECT post_id FROM views WHERE user_id = ? AND post_id IN (${ph})`).bind(userId, ...chunk),
+    db.prepare(`SELECT post_id FROM dislikes WHERE user_id = ? AND post_id IN (${ph})`).bind(userId, ...chunk),
+  ]);
+  collectRowPostIds(viewsRes, watched);
+  collectRowPostIds(dislikesRes, disliked);
+}
+
+async function overlayUserStoryFlags(
+  db: D1Database,
+  userId: string | null,
+  rows: StoryRow[],
+): Promise<StoryRow[]> {
+  if (!userId || rows.length === 0) return rows;
+  const ids = [...new Set(rows.map((r) => r.id))];
+  const watched = new Set<string>();
+  const disliked = new Set<string>();
+  for (let i = 0; i < ids.length; i += USER_OVERLAY_CHUNK) {
+    await loadUserFlagChunk(db, userId, ids.slice(i, i + USER_OVERLAY_CHUNK), watched, disliked);
+  }
+  return rows.map((row) => ({
+    ...row,
+    watched: watched.has(row.id) ? 1 : 0,
+    disliked: disliked.has(row.id) ? 1 : 0,
+  }));
 }
 
 storiesRoutes.get('/calendar', async (c) => {
@@ -531,14 +609,16 @@ storiesRoutes.get('/calendar', async (c) => {
   const tagKey = tagFilter.tags ? [...tagFilter.tags].sort().join(',') : '';
   const cacheKey = `${loc.cacheKey}\n${range.from}\n${range.to}\n${tagKey}`;
   const hit = calendarCache.get(cacheKey);
-  if (hit && Date.now() - hit.storedAt < TAG_COUNTS_TTL_MS) {
+  if (hit && isCacheFresh(hit.storedAt, TAG_COUNTS_TTL_MS, Date.now())) {
     return c.json({ days: hit.days });
   }
 
+  const tileSql = geoTileSql(loc.bbox, 'p');
   const sql = `SELECT p.event_date AS day, COUNT(*) AS count
     FROM posts p
     WHERE p.status = '${STATUS_APPROVED}'
       AND p.category = '${CATEGORY_EVENTS}'
+      ${tileSql.cond}
       AND p.event_date >= ?
       AND p.event_date <= ?
       AND p.lat BETWEEN ? AND ?
@@ -548,7 +628,7 @@ storiesRoutes.get('/calendar', async (c) => {
     ORDER BY p.event_date ASC`;
   const { results } = await c.env.DB
     .prepare(sql)
-    .bind(range.from, range.to, loc.bbox.swLat, loc.bbox.neLat, loc.bbox.swLng, loc.bbox.neLng, ...tagFilter.binds)
+    .bind(...tileSql.binds, range.from, range.to, loc.bbox.swLat, loc.bbox.neLat, loc.bbox.swLng, loc.bbox.neLng, ...tagFilter.binds)
     .all<{ day: string; count: number }>();
   const days = (results ?? []).map((r) => ({ day: r.day, count: Number(r.count) }));
   storeBoundedCache(calendarCache, CALENDAR_MAX_ENTRIES, cacheKey, { storedAt: Date.now(), days });
@@ -558,6 +638,7 @@ storiesRoutes.get('/calendar', async (c) => {
 interface StoryQueryInput {
   bbox: BBox;
   day: string | null;
+  today: string;
   windowStart: number;
   now: number;
   category: string | null;
@@ -565,34 +646,43 @@ interface StoryQueryInput {
   tagCond: string;
   tagBinds: string[];
   limit: number;
-  userId: string | null;
 }
 
-function buildMainStoriesStmt(db: D1Database, input: StoryQueryInput): D1PreparedStatement {
-  const prefix = storySelectPrefix(input.userId);
-  const timeCond = input.day ? 'p.event_date = ?' : 'p.created_at >= ? AND p.created_at <= ?';
-  const timeBinds = input.day ? [input.day] : [input.windowStart, input.now];
-  // Use category = 'events' on day queries so SQLite selects the partial covering index.
-  const defaultCatCond = input.day ? `AND p.category = '${CATEGORY_EVENTS}'` : `AND p.category != '${CATEGORY_FOOD}'`;
-  const catCond = input.category ? 'AND p.category = ?' : defaultCatCond;
-  const catBinds = input.category ? [input.category] : [];
-  const sql = `${prefix.sql}
+function buildEventsStoriesStmt(db: D1Database, input: StoryQueryInput, targetDay: string): D1PreparedStatement {
+  const tileSql = geoTileSql(input.bbox, 'p');
+  const sql = `${STORY_SELECT_PUBLIC}
     WHERE p.status = '${STATUS_APPROVED}'
-      AND ${timeCond}
+      AND p.category = '${CATEGORY_EVENTS}'
+      ${tileSql.cond}
+      AND p.event_date = ?
       AND p.lat BETWEEN ? AND ?
       AND p.lng BETWEEN ? AND ?
-      ${catCond}
       ${input.tagCond}
     ORDER BY ${popularityExpr()} DESC
     LIMIT ${input.limit}`;
   return db
     .prepare(sql)
-    .bind(...prefix.binds, ...timeBinds, input.bbox.swLat, input.bbox.neLat, input.bbox.swLng, input.bbox.neLng, ...catBinds, ...input.tagBinds);
+    .bind(...tileSql.binds, targetDay, input.bbox.swLat, input.bbox.neLat, input.bbox.swLng, input.bbox.neLng, ...input.tagBinds);
+}
+
+function buildLiveStoriesStmt(db: D1Database, input: StoryQueryInput): D1PreparedStatement {
+  const sql = `${STORY_SELECT_PUBLIC}
+    WHERE p.status = '${STATUS_APPROVED}'
+      AND p.category = '${CATEGORY_LIVE}'
+      AND p.created_at >= ?
+      AND p.created_at <= ?
+      AND p.lat BETWEEN ? AND ?
+      AND p.lng BETWEEN ? AND ?
+      ${input.tagCond}
+    ORDER BY ${popularityExpr()} DESC
+    LIMIT ${input.limit}`;
+  return db
+    .prepare(sql)
+    .bind(input.windowStart, input.now, input.bbox.swLat, input.bbox.neLat, input.bbox.swLng, input.bbox.neLng, ...input.tagBinds);
 }
 
 function buildFoodStoriesStmt(db: D1Database, input: StoryQueryInput): D1PreparedStatement {
-  const prefix = storySelectPrefix(input.userId);
-  const sql = `${prefix.sql}
+  const sql = `${STORY_SELECT_PUBLIC}
     WHERE p.status = '${STATUS_APPROVED}'
       AND p.category = '${CATEGORY_FOOD}'
       AND p.lat BETWEEN ? AND ?
@@ -602,7 +692,7 @@ function buildFoodStoriesStmt(db: D1Database, input: StoryQueryInput): D1Prepare
     LIMIT ${input.limit}`;
   return db
     .prepare(sql)
-    .bind(...prefix.binds, input.bbox.swLat, input.bbox.neLat, input.bbox.swLng, input.bbox.neLng, ...input.tagBinds);
+    .bind(input.bbox.swLat, input.bbox.neLat, input.bbox.swLng, input.bbox.neLng, ...input.tagBinds);
 }
 
 function shouldIncludeFood(category: string | null, tags: string[] | null): boolean {
@@ -612,10 +702,13 @@ function shouldIncludeFood(category: string | null, tags: string[] | null): bool
 }
 
 async function fetchStoriesRows(db: D1Database, input: StoryQueryInput): Promise<StoryRow[]> {
-  const includeMain = input.category !== CATEGORY_FOOD;
+  const includeEvents = input.category !== CATEGORY_FOOD;
+  const includeLive = input.day === null && input.category === null;
   const includeFood = shouldIncludeFood(input.category, input.tags);
+  const targetDay = input.day ?? input.today;
   const stmts: D1PreparedStatement[] = [];
-  if (includeMain) stmts.push(buildMainStoriesStmt(db, input));
+  if (includeEvents) stmts.push(buildEventsStoriesStmt(db, input, targetDay));
+  if (includeLive) stmts.push(buildLiveStoriesStmt(db, input));
   if (includeFood) stmts.push(buildFoodStoriesStmt(db, input));
   if (stmts.length === 0) return [];
   if (stmts.length === 1) {
@@ -628,13 +721,45 @@ async function fetchStoriesRows(db: D1Database, input: StoryQueryInput): Promise
   return merged.slice(0, input.limit);
 }
 
+function listStoriesCacheKey(
+  locKey: string,
+  day: string | null,
+  today: string,
+  category: string | null,
+  tags: string[] | null,
+  limit: number,
+): string {
+  const dayKey = day ?? `live:${today}`;
+  const tagKey = tags ? [...tags].sort().join(',') : '';
+  return `list\n${locKey}\n${dayKey}\n${category ?? ''}\n${tagKey}\n${limit}`;
+}
+
+async function cachedStoriesListRows(
+  db: D1Database,
+  cacheKey: string,
+  input: StoryQueryInput,
+): Promise<StoryRow[]> {
+  const hit = storiesCache.get(cacheKey);
+  if (hit && hit.kind === 'list' && isCacheFresh(hit.storedAt, hit.ttlMs, input.now)) {
+    return hit.rows.map((row) => ({ ...row }));
+  }
+  const rows = await fetchStoriesRows(db, input);
+  const ttlMs = input.day === null ? LIVE_STORIES_TTL_MS : STATIC_STORIES_TTL_MS;
+  storeBoundedCache(storiesCache, STORIES_CACHE_MAX_ENTRIES, cacheKey, {
+    kind: 'list',
+    storedAt: input.now,
+    ttlMs,
+    rows,
+  });
+  return rows.map((row) => ({ ...row }));
+}
+
 interface RangeQueryInput {
   bbox: BBox;
   from: string;
   to: string;
   cursor: StoryCursor | null;
   limit: number;
-  userId: string | null;
   eventTagCond: string;
   eventTagBinds: string[];
   today: string;
@@ -649,14 +774,12 @@ interface RangePageResult {
 async function fetchRangeFoodRows(
   db: D1Database,
   bbox: BBox,
-  userId: string | null,
   afterId: string | null,
   limit: number,
 ): Promise<{ rows: StoryRow[]; hasMore: boolean }> {
-  const prefix = storySelectPrefix(userId);
   const idCond = afterId ? 'AND p.id > ?' : '';
   const idBinds = afterId ? [afterId] : [];
-  const sql = `${prefix.sql}
+  const sql = `${STORY_SELECT_PUBLIC}
     WHERE p.status = '${STATUS_APPROVED}'
       AND p.category = '${CATEGORY_FOOD}'
       AND p.lat BETWEEN ? AND ?
@@ -666,7 +789,7 @@ async function fetchRangeFoodRows(
     LIMIT ?`;
   const { results } = await db
     .prepare(sql)
-    .bind(...prefix.binds, bbox.swLat, bbox.neLat, bbox.swLng, bbox.neLng, ...idBinds, limit + 1)
+    .bind(bbox.swLat, bbox.neLat, bbox.swLng, bbox.neLng, ...idBinds, limit + 1)
     .all<StoryRow>();
   const all = results ?? [];
   const hasMore = all.length > limit;
@@ -683,24 +806,36 @@ async function fetchRangeEventBatch(
   const effFrom = useCursor ? cursor.day : input.from;
   if (effFrom > input.to) return { batch: [], rawHasMore: false };
 
-  const prefix = storySelectPrefix(input.userId);
+  const tileSql = geoTileSql(input.bbox, 'p');
   const cursorCond = useCursor ? 'AND (p.event_date > ? OR p.id > ?)' : '';
   const cursorBinds = useCursor ? [cursor.day, cursor.id] : [];
-  const sql = `${prefix.sql}
-    WHERE p.status = '${STATUS_APPROVED}'
-      AND p.category = '${CATEGORY_EVENTS}'
-      AND p.event_date >= ?
-      AND p.event_date <= ?
-      ${cursorCond}
-      AND p.lat BETWEEN ? AND ?
-      AND p.lng BETWEEN ? AND ?
-      ${input.eventTagCond}
-    ORDER BY p.event_date ASC, p.id ASC
-    LIMIT ?`;
+  // Two-step CTE keeps the city tile scan on the covering index before joining full post rows.
+  const sql = `WITH page_ids AS (
+      SELECT p.id, p.event_date
+      FROM posts p
+      WHERE p.status = '${STATUS_APPROVED}'
+        AND p.category = '${CATEGORY_EVENTS}'
+        ${tileSql.cond}
+        AND p.event_date >= ?
+        AND p.event_date <= ?
+        ${cursorCond}
+        AND p.lat BETWEEN ? AND ?
+        AND p.lng BETWEEN ? AND ?
+        ${input.eventTagCond}
+      ORDER BY p.event_date ASC, p.id ASC
+      LIMIT ?
+    )
+    SELECT p.*, COALESCE(NULLIF(u.username, ''), u.device_id) as author_name,
+           u.avatar_key as author_avatar_key,
+           0 as watched, 0 as disliked
+    FROM page_ids pi
+    JOIN posts p ON p.id = pi.id
+    JOIN users u ON p.user_id = u.id
+    ORDER BY pi.event_date ASC, pi.id ASC`;
   const { results } = await db
     .prepare(sql)
     .bind(
-      ...prefix.binds,
+      ...tileSql.binds,
       effFrom,
       input.to,
       ...cursorBinds,
@@ -747,10 +882,9 @@ async function fetchRangeFoodFirstPage(
   limit: number,
   includeEvents: boolean,
   eventTagSql: { cond: string; binds: string[] },
-  userId: string | null,
   today: string,
 ): Promise<RangePageResult> {
-  const foodRes = await fetchRangeFoodRows(db, bbox, userId, cursor?.id ?? null, limit);
+  const foodRes = await fetchRangeFoodRows(db, bbox, cursor?.id ?? null, limit);
   const lastFood = foodRes.rows[foodRes.rows.length - 1];
   if (foodRes.hasMore || !includeEvents) {
     return {
@@ -767,7 +901,6 @@ async function fetchRangeFoodFirstPage(
       to: range.to,
       cursor: null,
       limit: 1,
-      userId,
       eventTagCond: eventTagSql.cond,
       eventTagBinds: eventTagSql.binds,
       today,
@@ -785,7 +918,6 @@ async function fetchRangeFoodFirstPage(
     to: range.to,
     cursor: null,
     limit: remaining,
-    userId,
     eventTagCond: eventTagSql.cond,
     eventTagBinds: eventTagSql.binds,
     today,
@@ -804,7 +936,6 @@ async function fetchRangeStoriesPage(
   cursor: StoryCursor | null,
   limit: number,
   tags: string[] | null,
-  userId: string | null,
   today: string,
 ): Promise<RangePageResult> {
   const includeFood = tags !== null && tags.includes(TAG_RESTAURANTS);
@@ -813,7 +944,7 @@ async function fetchRangeStoriesPage(
   const eventTagSql = buildTagSqlCond(eventTags);
 
   if (includeFood && (!cursor || cursor.day === FOOD_CURSOR_DAY)) {
-    return fetchRangeFoodFirstPage(db, bbox, range, cursor, limit, includeEvents, eventTagSql, userId, today);
+    return fetchRangeFoodFirstPage(db, bbox, range, cursor, limit, includeEvents, eventTagSql, today);
   }
   if (!includeEvents) return { rows: [], nextCursor: null, hasMore: false };
   return fetchRangeEventsPage(db, {
@@ -822,11 +953,58 @@ async function fetchRangeStoriesPage(
     to: range.to,
     cursor,
     limit,
-    userId,
     eventTagCond: eventTagSql.cond,
     eventTagBinds: eventTagSql.binds,
     today,
   });
+}
+
+function rangeStoriesCacheKey(
+  locKey: string,
+  range: { from: string; to: string },
+  cursor: StoryCursor | null,
+  limit: number,
+  tags: string[] | null,
+  today: string,
+): string {
+  const cursorKey = cursor ? `${cursor.day}|${cursor.id}` : '';
+  const tagKey = tags ? [...tags].sort().join(',') : '';
+  return `range\n${locKey}\n${range.from}\n${range.to}\n${cursorKey}\n${limit}\n${tagKey}\n${today}`;
+}
+
+async function cachedRangeStoriesPage(
+  db: D1Database,
+  cacheKey: string,
+  bbox: BBox,
+  range: { from: string; to: string },
+  cursor: StoryCursor | null,
+  limit: number,
+  tags: string[] | null,
+  today: string,
+  now: number,
+): Promise<RangePageResult> {
+  const hit = storiesCache.get(cacheKey);
+  if (hit && hit.kind === 'range' && isCacheFresh(hit.storedAt, hit.ttlMs, now)) {
+    return {
+      rows: hit.rows.map((row) => ({ ...row })),
+      nextCursor: hit.nextCursor,
+      hasMore: hit.hasMore,
+    };
+  }
+  const page = await fetchRangeStoriesPage(db, bbox, range, cursor, limit, tags, today);
+  storeBoundedCache(storiesCache, STORIES_CACHE_MAX_ENTRIES, cacheKey, {
+    kind: 'range',
+    storedAt: now,
+    ttlMs: STATIC_STORIES_TTL_MS,
+    rows: page.rows,
+    nextCursor: page.nextCursor,
+    hasMore: page.hasMore,
+  });
+  return {
+    rows: page.rows.map((row) => ({ ...row })),
+    nextCursor: page.nextCursor,
+    hasMore: page.hasMore,
+  };
 }
 
 function applyStoriesCacheHeaders(
@@ -842,7 +1020,7 @@ function applyStoriesCacheHeaders(
 async function handleRangeStoriesRequest(
   c: { env: Env; req: { url: string; query: () => Query; header: (n: string) => string | undefined }; header: (k: string, v: string) => void; json: (body: unknown, status?: 200 | 400 | 404) => Response },
   q: Query,
-  bbox: BBox,
+  loc: { bbox: BBox; cacheKey: string },
   userId: string | null,
 ): Promise<Response> {
   if (q.day !== undefined) return c.json({ error: 'Cannot combine day with from/to' }, 400);
@@ -857,9 +1035,12 @@ async function handleRangeStoriesRequest(
   if (tagFilter.empty) return c.json({ stories: [], next_cursor: null, has_more: false });
 
   const limit = parseRangeStoriesLimit(q.limit);
-  const page = await fetchRangeStoriesPage(c.env.DB, bbox, range, cursor, limit, tagFilter.tags, userId, todayWarsaw());
+  const today = todayWarsaw();
+  const cacheKey = rangeStoriesCacheKey(loc.cacheKey, range, cursor, limit, tagFilter.tags, today);
+  const page = await cachedRangeStoriesPage(c.env.DB, cacheKey, loc.bbox, range, cursor, limit, tagFilter.tags, today, Date.now());
+  const overlaid = await overlayUserStoryFlags(c.env.DB, userId, page.rows);
   return c.json({
-    stories: page.rows.map((p) => storyJson(p, c)),
+    stories: overlaid.map((p) => storyJson(p, c)),
     next_cursor: page.nextCursor,
     has_more: page.hasMore,
   });
@@ -876,7 +1057,7 @@ storiesRoutes.get('/', async (c) => {
   const userId = user?.id ?? null;
 
   if (q.from !== undefined || q.to !== undefined) {
-    return handleRangeStoriesRequest(c as never, q, loc.bbox, userId);
+    return handleRangeStoriesRequest(c as never, q, loc, userId);
   }
 
   const day = q.day ? String(q.day) : null;
@@ -889,22 +1070,25 @@ storiesRoutes.get('/', async (c) => {
   const category = q.category && POST_CATEGORY_SET.has(q.category) ? q.category : null;
   const now = Date.now();
   const today = todayWarsaw();
+  const limit = parseStoriesLimit(q.limit);
+  const cacheKey = listStoriesCacheKey(loc.cacheKey, day, today, category, tagFilter.tags, limit);
 
-  const results = await fetchStoriesRows(db, {
+  const results = await cachedStoriesListRows(db, cacheKey, {
     bbox: loc.bbox,
     day,
+    today,
     windowStart: now - TTL_MS,
     now,
     category,
     tags: tagFilter.tags,
     tagCond: tagFilter.cond,
     tagBinds: tagFilter.binds,
-    limit: parseStoriesLimit(q.limit),
-    userId,
+    limit,
   });
 
   const live = results.filter((row) => applyEventLiveness(row, today));
-  return c.json({ stories: live.map((p) => storyJson(p, c)) });
+  const overlaid = await overlayUserStoryFlags(db, userId, live);
+  return c.json({ stories: overlaid.map((p) => storyJson(p, c)) });
 });
 
 storiesRoutes.get('/heatmap', async (c) => {

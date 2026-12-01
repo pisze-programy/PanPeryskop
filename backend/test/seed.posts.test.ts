@@ -19,14 +19,15 @@ test('doSavePost: persists is_sold_out flag on insert and update', async () => {
   await doSavePost(env, user, 'p1', 'photo', 52.4, 16.9, 'Koncert: 20:00', 'm1', 't1', now, true, 'https://x.pl', 'ext-1', false, true);
   const ins = calls.find((c) => /INSERT INTO posts/i.test(c.sql));
   assert.ok(ins, 'INSERT statement executed');
-  assert.equal(ins!.binds[ins!.binds.length - 9], 1, 'is_sold_out=1 on insert');
-  assert.equal(ins!.binds[ins!.binds.length - 8], '2026-08-17', 'event_date set from created_at (events only)');
-  assert.equal(ins!.binds[ins!.binds.length - 7], null, 'showtimes NULL by default');
-  assert.equal(ins!.binds[ins!.binds.length - 6], null, 'showtime_booking NULL by default');
-  assert.equal(ins!.binds[ins!.binds.length - 5], null, 'tags NULL by default');
-  assert.equal(ins!.binds[ins!.binds.length - 4], null, 'partner_id NULL by default');
-  assert.equal(ins!.binds[ins!.binds.length - 3], null, 'partner_name NULL by default');
-  assert.equal(ins!.binds[ins!.binds.length - 2], null, 'price_pln NULL by default');
+  assert.equal(ins!.binds[ins!.binds.length - 10], 1, 'is_sold_out=1 on insert');
+  assert.equal(ins!.binds[ins!.binds.length - 9], '2026-08-17', 'event_date set from created_at (events only)');
+  assert.equal(ins!.binds[ins!.binds.length - 8], null, 'showtimes NULL by default');
+  assert.equal(ins!.binds[ins!.binds.length - 7], null, 'showtime_booking NULL by default');
+  assert.equal(ins!.binds[ins!.binds.length - 6], null, 'tags NULL by default');
+  assert.equal(ins!.binds[ins!.binds.length - 5], null, 'partner_id NULL by default');
+  assert.equal(ins!.binds[ins!.binds.length - 4], null, 'partner_name NULL by default');
+  assert.equal(ins!.binds[ins!.binds.length - 3], null, 'price_pln NULL by default');
+  assert.equal(ins!.binds[ins!.binds.length - 1], '104:33', 'geo_tile set from lat/lng on insert');
   assert.ok(/is_sold_out/.test(ins!.sql), 'INSERT includes is_sold_out column');
   assert.ok(/event_date/.test(ins!.sql), 'INSERT includes event_date column');
   assert.ok(/showtimes/.test(ins!.sql), 'INSERT includes showtimes column');
@@ -35,22 +36,22 @@ test('doSavePost: persists is_sold_out flag on insert and update', async () => {
   assert.ok(/partner_id/.test(ins!.sql), 'INSERT includes partner_id column');
   assert.ok(/partner_name/.test(ins!.sql), 'INSERT includes partner_name column');
   assert.ok(/price_pln/.test(ins!.sql), 'INSERT includes price_pln column');
+  assert.ok(/geo_tile/.test(ins!.sql), 'INSERT includes geo_tile column');
 
-  // Update without sold out resets the flag. Binds: (type, lat, lng, desc, media,
-  // thumb, sponsored, category, linkUrl, createdAt, externalId, is_sold_out, event_date, showtimes, showtime_booking, tags, partner_id, partner_name, price_pln, source_url, id).
   calls.length = 0;
   await doSavePost(env, user, 'p1', 'photo', 52.4, 16.9, 'Koncert: 20:00', 'm1', 't1', now, true, 'https://x.pl', 'ext-1', true, false);
   const upd = calls.find((c) => /UPDATE posts/i.test(c.sql));
   assert.ok(upd, 'UPDATE statement executed');
-  assert.equal(upd!.binds[upd!.binds.length - 11], 0, 'is_sold_out=0 on update');
-  assert.equal(upd!.binds[upd!.binds.length - 10], '2026-08-17', 'event_date updated');
-  assert.equal(upd!.binds[upd!.binds.length - 9], null, 'showtimes NULL on update');
-  assert.equal(upd!.binds[upd!.binds.length - 8], null, 'showtime_booking NULL on update');
-  assert.equal(upd!.binds[upd!.binds.length - 7], null, 'tags NULL on update');
-  assert.equal(upd!.binds[upd!.binds.length - 6], null, 'partner_id NULL on update');
-  assert.equal(upd!.binds[upd!.binds.length - 5], null, 'partner_name NULL on update');
-  assert.equal(upd!.binds[upd!.binds.length - 4], null, 'price_pln NULL on update');
-  assert.equal(upd!.binds[upd!.binds.length - 3], null, 'source_url NULL on update');
+  assert.equal(upd!.binds[upd!.binds.length - 12], 0, 'is_sold_out=0 on update');
+  assert.equal(upd!.binds[upd!.binds.length - 11], '2026-08-17', 'event_date updated');
+  assert.equal(upd!.binds[upd!.binds.length - 10], null, 'showtimes NULL on update');
+  assert.equal(upd!.binds[upd!.binds.length - 9], null, 'showtime_booking NULL on update');
+  assert.equal(upd!.binds[upd!.binds.length - 8], null, 'tags NULL on update');
+  assert.equal(upd!.binds[upd!.binds.length - 7], null, 'partner_id NULL on update');
+  assert.equal(upd!.binds[upd!.binds.length - 6], null, 'partner_name NULL on update');
+  assert.equal(upd!.binds[upd!.binds.length - 5], null, 'price_pln NULL on update');
+  assert.equal(upd!.binds[upd!.binds.length - 4], null, 'source_url NULL on update');
+  assert.equal(upd!.binds[upd!.binds.length - 2], '104:33', 'geo_tile updated from lat/lng');
   assert.ok(/is_sold_out/.test(upd!.sql), 'UPDATE includes is_sold_out column');
   assert.ok(/event_date/.test(upd!.sql), 'UPDATE includes event_date column');
   assert.ok(/showtimes/.test(upd!.sql), 'UPDATE includes showtimes column');
@@ -60,6 +61,7 @@ test('doSavePost: persists is_sold_out flag on insert and update', async () => {
   assert.ok(/partner_name/.test(upd!.sql), 'UPDATE includes partner_name column');
   assert.ok(/price_pln/.test(upd!.sql), 'UPDATE includes price_pln column');
   assert.ok(/source_url/.test(upd!.sql), 'UPDATE includes source_url column');
+  assert.ok(/geo_tile = CASE WHEN geo_locked = 1 THEN geo_tile ELSE \? END/.test(upd!.sql), 'UPDATE guards geo_tile with geo_locked');
 });
 
 test('doSavePost: a post is an event with the day key', async () => {
@@ -76,7 +78,7 @@ test('doSavePost: a post is an event with the day key', async () => {
   await doSavePost(env, user, 'p2', 'photo', 52.4, 16.9, 'Koncert: 20:00', 'm2', 't2', now, false, null, 'ext-2', false, false);
   const ins = calls.find((c) => /INSERT INTO posts/i.test(c.sql));
   assert.ok(ins, 'INSERT executed');
-  assert.equal(ins!.binds[ins!.binds.length - 8], '2026-08-17', 'event_date is the event day');
+  assert.equal(ins!.binds[ins!.binds.length - 9], '2026-08-17', 'event_date is the event day');
 });
 
 test('doSavePost: update promotes pending→approved (status bound) but preserves admin rejections', async () => {

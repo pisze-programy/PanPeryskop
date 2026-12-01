@@ -67,6 +67,7 @@ export interface PostRow {
   distinction?: string | null;
   /** Typed source payload (club lineup/genres, run distance, …). Null otherwise. */
   meta: string | null;
+  geo_tile?: string | null;
 }
 
 // A post row joined with author info (and optional watched flag) for /stories.
@@ -78,6 +79,7 @@ export interface StoryRow extends PostRow {
   showtimes?: string | null;
 }
 
+export const CATEGORY_LIVE = 'live';
 // Content category enum — NOT driven by is_sponsored (which is visual only).
 export const CATEGORY_EVENTS = 'events';
 /** Evergreen places (curated restaurants). No event_date — visible every day. */
@@ -117,6 +119,44 @@ export function gridCellId(lat: number, lng: number, cellSize: number = 0.002): 
   const latIx = Math.floor(lat / cellSize);
   const lngIx = Math.floor(lng / cellSize);
   return `${latIx}:${lngIx}`;
+}
+
+export const GEO_TILE_SCALE = 2;
+export const MAX_GEO_TILES = 16;
+
+export function geoTileId(lat: number, lng: number): string {
+  const latIdx = Math.floor(lat * GEO_TILE_SCALE);
+  const lngIdx = Math.floor(lng * GEO_TILE_SCALE);
+  return `${latIdx}:${lngIdx}`;
+}
+
+function appendLngTiles(tiles: string[], latIdx: number, minLng: number, maxLng: number): void {
+  for (let lngIdx = minLng; lngIdx <= maxLng; lngIdx++) {
+    tiles.push(`${latIdx}:${lngIdx}`);
+  }
+}
+
+export function geoTilesForBbox(
+  swLat: number,
+  swLng: number,
+  neLat: number,
+  neLng: number,
+  maxTiles = MAX_GEO_TILES,
+): string[] | null {
+  if (!Number.isFinite(swLat) || !Number.isFinite(swLng) || !Number.isFinite(neLat) || !Number.isFinite(neLng)) {
+    return null;
+  }
+  if (neLat < swLat || neLng < swLng) return [];
+  const minLat = Math.floor(swLat * GEO_TILE_SCALE);
+  const maxLat = Math.floor(neLat * GEO_TILE_SCALE);
+  const minLng = Math.floor(swLng * GEO_TILE_SCALE);
+  const maxLng = Math.floor(neLng * GEO_TILE_SCALE);
+  if ((maxLat - minLat + 1) * (maxLng - minLng + 1) > maxTiles) return null;
+  const tiles: string[] = [];
+  for (let latIdx = minLat; latIdx <= maxLat; latIdx++) {
+    appendLngTiles(tiles, latIdx, minLng, maxLng);
+  }
+  return tiles;
 }
 
 export const POPULARITY_WEIGHTS = {

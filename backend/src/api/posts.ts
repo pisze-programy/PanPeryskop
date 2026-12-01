@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { gridCellId, TTL_MS, STATUS_APPROVED, STATUS_REJECTED, CATEGORY_EVENTS, CATEGORY_FOOD, StoryRow } from '../core/models';
+import { geoTileId, gridCellId, TTL_MS, STATUS_APPROVED, STATUS_REJECTED, CATEGORY_EVENTS, CATEGORY_FOOD, StoryRow } from '../core/models';
 import { warsawDateOf } from '../seed/core/dates';
 import { storyJson } from './stories';
 
@@ -49,6 +49,7 @@ export function prepareSavePostStmt(db: D1Database, input: SavePostInput): D1Pre
   const externalMediaUrl = input.externalMediaUrl ?? null;
   const externalThumbUrl = input.externalThumbUrl ?? null;
   const meta = input.meta ?? null;
+  const geoTile = geoTileId(input.lat, input.lng);
 
   if (input.isUpdate) {
     return db
@@ -65,28 +66,29 @@ export function prepareSavePostStmt(db: D1Database, input: SavePostInput): D1Pre
              event_date = ?, showtimes = CASE WHEN time_locked = 1 THEN showtimes ELSE ? END,
              showtime_booking = CASE WHEN time_locked = 1 THEN showtime_booking ELSE ? END,
              tags = CASE WHEN tags_locked = 1 THEN tags ELSE ? END,
-             partner_id = ?, partner_name = ?, price_pln = ?, source_url = ?, meta = ?
+             partner_id = ?, partner_name = ?, price_pln = ?, source_url = ?, meta = ?,
+             geo_tile = CASE WHEN geo_locked = 1 THEN geo_tile ELSE ? END
          WHERE id = ?`,
       )
       .bind(
         input.type, input.lat, input.lng, input.description, input.mediaKey, input.thumbKey,
         externalMediaUrl, externalThumbUrl, sponsored, category, input.linkUrl, input.createdAt,
         input.externalId, status, soldOut, eventDate, showtimes, showtimeBooking, tags,
-        partnerId, partnerName, price, sourceUrl, meta, input.postId,
+        partnerId, partnerName, price, sourceUrl, meta, geoTile, input.postId,
       );
   }
 
   const cellId = gridCellId(input.lat, input.lng);
   return db
     .prepare(
-      `INSERT INTO posts (id, user_id, type, lat, lng, description, status, media_key, thumb_key, external_media_url, external_thumb_url, created_at, grid_cell_id, is_sponsored, category, link_url, source_url, external_id, is_sold_out, event_date, showtimes, showtime_booking, tags, partner_id, partner_name, price_pln, meta)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO posts (id, user_id, type, lat, lng, description, status, media_key, thumb_key, external_media_url, external_thumb_url, created_at, grid_cell_id, is_sponsored, category, link_url, source_url, external_id, is_sold_out, event_date, showtimes, showtime_booking, tags, partner_id, partner_name, price_pln, meta, geo_tile)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       input.postId, input.userId, input.type, input.lat, input.lng, input.description, status,
       input.mediaKey, input.thumbKey, externalMediaUrl, externalThumbUrl, input.createdAt, cellId,
       sponsored, category, input.linkUrl, sourceUrl, input.externalId, soldOut, eventDate,
-      showtimes, showtimeBooking, tags, partnerId, partnerName, price, meta,
+      showtimes, showtimeBooking, tags, partnerId, partnerName, price, meta, geoTile,
     );
 }
 

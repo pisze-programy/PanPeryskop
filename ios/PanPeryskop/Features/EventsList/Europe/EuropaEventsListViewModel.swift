@@ -4,6 +4,9 @@ import Foundation
 final class EuropaEventsListViewModel: ObservableObject {
     @Published private(set) var sections: [EuropaDaySection] = []
     @Published private(set) var tagCounts: [String: Int] = [:]
+    @Published private(set) var availableDayCounts: [String: Int] = [:]
+    @Published private(set) var hasLoadedCalendarCounts = false
+    @Published private(set) var maxCountedIsoDay: String?
     @Published private(set) var isInitialLoading = false
     @Published private(set) var isLoadingMore = false
     @Published private(set) var hasMore = false
@@ -29,11 +32,15 @@ final class EuropaEventsListViewModel: ObservableObject {
 
     private weak var tripsViewModel: TripsViewModel?
     private var eventsByIsoDay: [String: [TravelEvent]] = [:]
+    private var cachedCalendarEventsById: [String: TravelEvent] = [:]
     private var seenEventIds: Set<String> = []
     private var nextCursor: String?
     private var loadedOriginKey: String?
     private var loadedTagsParam: String?
+    private var calendarCoverageTagsParam: String?
+    private var hasFullHorizonCalendarCoverage = false
     private var currentStartOffset = 0
+    private var currentEndOffset: Int?
     private var currentFromMs: Int64 = 0
     private var currentToMs: Int64 = 0
     private var currentReferenceDate = Date()
@@ -43,59 +50,84 @@ final class EuropaEventsListViewModel: ObservableObject {
     private var generation = 0
     private var loadTask: Task<Void, Never>?
 
+    private var currentDayRange: DayRange {
+        DayRange(startOffset: currentStartOffset, endOffset: currentEndOffset)
+    }
+
     init(tripsViewModel: TripsViewModel? = nil) {
         self.tripsViewModel = tripsViewModel
     }
 
-    func loadIfNeeded(using tripsViewModel: TripsViewModel, language: String = "pl") async {
+    func loadIfNeeded(
+        using tripsViewModel: TripsViewModel,
+        dayRange: DayRange = .defaultOpen,
+        language: String = "pl"
+    ) async {
         self.tripsViewModel = tripsViewModel
         let originKey = Self.originKey(from: tripsViewModel)
-        let startOffset = Self.clampedStartOffset(from: tripsViewModel)
+        let clampedRange = Self.clampedDayRange(dayRange)
         let nextTags = Self.selectedEventTags(from: tripsViewModel)
         let nextTagsParam = Self.serverTagsParam(from: nextTags)
         let languageChanged = currentLanguage != language
         currentLanguage = language
         selectedEventTagIds = nextTags
-        if isSameScopeLoaded(originKey: originKey, startOffset: startOffset, tagsParam: nextTagsParam) {
+        if isSameScopeLoaded(originKey: originKey, dayRange: clampedRange, tagsParam: nextTagsParam) {
+            rebuildAvailableDayCounts()
             rebuildSectionsIfLanguageChanged(languageChanged)
             return
         }
         await performInitialLoad(
             using: tripsViewModel,
             originKey: originKey,
-            startOffset: startOffset,
+            dayRange: clampedRange,
             tagsParam: nextTagsParam,
             preserveScreen: false
         )
     }
 
-    func reload(using tripsViewModel: TripsViewModel, language: String = "pl") async {
+    func reload(
+        using tripsViewModel: TripsViewModel,
+        dayRange: DayRange = .defaultOpen,
+        language: String = "pl"
+    ) async {
         self.tripsViewModel = tripsViewModel
         loadTask?.cancel()
         let originKey = Self.originKey(from: tripsViewModel)
-        let startOffset = Self.clampedStartOffset(from: tripsViewModel)
+        let clampedRange = Self.clampedDayRange(dayRange)
         let nextTags = Self.selectedEventTags(from: tripsViewModel)
         currentLanguage = language
         selectedEventTagIds = nextTags
         await performInitialLoad(
             using: tripsViewModel,
             originKey: originKey,
-            startOffset: startOffset,
+            dayRange: clampedRange,
             tagsParam: Self.serverTagsParam(from: nextTags),
             preserveScreen: false
         )
     }
 
-    func refresh(using tripsViewModel: TripsViewModel, language: String = "pl") async {
+    func refresh(
+        using tripsViewModel: TripsViewModel,
+        dayRange: DayRange = .defaultOpen,
+        language: String = "pl"
+    ) async {
         self.tripsViewModel = tripsViewModel
         loadTask?.cancel()
         tripsViewModel.clearEventsCache()
         async let citiesRefresh: Void = tripsViewModel.refreshCities()
-        async let eventsRefresh: Void = refreshEventsPreservingScreen(using: tripsViewModel, language: language)
+        async let eventsRefresh: Void = refreshEventsPreservingScreen(
+            using: tripsViewModel,
+            dayRange: dayRange,
+            language: language
+        )
         _ = await (citiesRefresh, eventsRefresh)
     }
 
-    func syncTags(using tripsViewModel: TripsViewModel, language: String = "pl") {
+    func syncTags(
+        using tripsViewModel: TripsViewModel,
+        dayRange: DayRange? = nil,
+        language: String = "pl"
+    ) {
         self.tripsViewModel = tripsViewModel
         let nextTags = Self.selectedEventTags(from: tripsViewModel)
         let tagsChanged = nextTags != selectedEventTagIds
@@ -105,15 +137,16 @@ final class EuropaEventsListViewModel: ObservableObject {
         currentLanguage = language
         let nextTagsParam = Self.serverTagsParam(from: nextTags)
         if !tagsChanged || (!hasMore && loadedTagsParam == nil && hasLoadedScope) {
+            rebuildAvailableDayCounts()
             rebuildSections()
             return
         }
         let originKey = Self.originKey(from: tripsViewModel)
-        let startOffset = Self.clampedStartOffset(from: tripsViewModel)
+        let clampedRange = Self.clampedDayRange(dayRange ?? currentDayRange)
         startInitialLoad(
             using: tripsViewModel,
             originKey: originKey,
-            startOffset: startOffset,
+            dayRange: clampedRange,
             tagsParam: nextTagsParam,
             preserveScreen: false
         )
@@ -135,7 +168,11 @@ final class EuropaEventsListViewModel: ObservableObject {
         startLoadMore(cursor: cursor, using: tripsViewModel)
     }
 
-    func retry(using tripsViewModel: TripsViewModel, language: String = "pl") {
+    func retry(
+        using tripsViewModel: TripsViewModel,
+        dayRange: DayRange? = nil,
+        language: String = "pl"
+    ) {
         self.tripsViewModel = tripsViewModel
         currentLanguage = language
         hasFailed = false
@@ -144,12 +181,12 @@ final class EuropaEventsListViewModel: ObservableObject {
             return
         }
         let originKey = Self.originKey(from: tripsViewModel)
-        let startOffset = Self.clampedStartOffset(from: tripsViewModel)
+        let clampedRange = Self.clampedDayRange(dayRange ?? currentDayRange)
         let tagsParam = Self.serverTagsParam(from: Self.selectedEventTags(from: tripsViewModel))
         startInitialLoad(
             using: tripsViewModel,
             originKey: originKey,
-            startOffset: startOffset,
+            dayRange: clampedRange,
             tagsParam: tagsParam,
             preserveScreen: false
         )
@@ -160,24 +197,33 @@ final class EuropaEventsListViewModel: ObservableObject {
         rebuildSections()
     }
 
-    private func isSameScopeLoaded(originKey: String, startOffset: Int, tagsParam: String?) -> Bool {
+    private func isSameScopeLoaded(
+        originKey: String,
+        dayRange: DayRange,
+        tagsParam: String?
+    ) -> Bool {
         guard loadedOriginKey == originKey,
-              currentStartOffset == startOffset,
+              currentStartOffset == dayRange.startOffset,
+              currentEndOffset == dayRange.endOffset,
               loadedTagsParam == tagsParam,
               !hasFailed else { return false }
         return hasLoadedScope || isInitialLoading || isLoadingMore
     }
 
-    private func refreshEventsPreservingScreen(using tripsViewModel: TripsViewModel, language: String) async {
+    private func refreshEventsPreservingScreen(
+        using tripsViewModel: TripsViewModel,
+        dayRange: DayRange,
+        language: String
+    ) async {
         let originKey = Self.originKey(from: tripsViewModel)
-        let startOffset = Self.clampedStartOffset(from: tripsViewModel)
+        let clampedRange = Self.clampedDayRange(dayRange)
         let nextTags = Self.selectedEventTags(from: tripsViewModel)
         currentLanguage = language
         selectedEventTagIds = nextTags
         await performInitialLoad(
             using: tripsViewModel,
             originKey: originKey,
-            startOffset: startOffset,
+            dayRange: clampedRange,
             tagsParam: Self.serverTagsParam(from: nextTags),
             preserveScreen: true
         )
@@ -187,7 +233,7 @@ final class EuropaEventsListViewModel: ObservableObject {
     private func startInitialLoad(
         using tripsViewModel: TripsViewModel,
         originKey: String,
-        startOffset: Int,
+        dayRange: DayRange,
         tagsParam: String?,
         preserveScreen: Bool
     ) -> Task<Void, Never> {
@@ -195,11 +241,12 @@ final class EuropaEventsListViewModel: ObservableObject {
         generation += 1
         let token = generation
         let referenceDate = Date()
-        let (fromMs, toMs) = Self.horizonBounds(startOffset: startOffset, using: tripsViewModel)
+        let clampedRange = Self.clampedDayRange(dayRange)
+        let (fromMs, toMs) = Self.horizonBounds(dayRange: clampedRange, using: tripsViewModel)
         let origins = tripsViewModel.originIatas
         prepareInitialState(
             originKey: originKey,
-            startOffset: startOffset,
+            dayRange: clampedRange,
             tagsParam: tagsParam,
             fromMs: fromMs,
             toMs: toMs,
@@ -223,7 +270,7 @@ final class EuropaEventsListViewModel: ObservableObject {
     private func performInitialLoad(
         using tripsViewModel: TripsViewModel,
         originKey: String,
-        startOffset: Int,
+        dayRange: DayRange,
         tagsParam: String?,
         preserveScreen: Bool
     ) async {
@@ -231,7 +278,7 @@ final class EuropaEventsListViewModel: ObservableObject {
         let task = startInitialLoad(
             using: tripsViewModel,
             originKey: originKey,
-            startOffset: startOffset,
+            dayRange: dayRange,
             tagsParam: tagsParam,
             preserveScreen: preserveScreen
         )
@@ -269,7 +316,7 @@ final class EuropaEventsListViewModel: ObservableObject {
 
     private func prepareInitialState(
         originKey: String,
-        startOffset: Int,
+        dayRange: DayRange,
         tagsParam: String?,
         fromMs: Int64,
         toMs: Int64,
@@ -277,10 +324,14 @@ final class EuropaEventsListViewModel: ObservableObject {
         preserveScreen: Bool
     ) {
         let originChanged = loadedOriginKey != originKey
-        let dayChanged = currentStartOffset != startOffset || currentFromMs != fromMs
+        let rangeChanged = currentStartOffset != dayRange.startOffset
+            || currentEndOffset != dayRange.endOffset
+            || currentFromMs != fromMs
+            || currentToMs != toMs
         loadedOriginKey = originKey
         loadedTagsParam = tagsParam
-        currentStartOffset = startOffset
+        currentStartOffset = dayRange.startOffset
+        currentEndOffset = dayRange.endOffset
         currentFromMs = fromMs
         currentToMs = toMs
         currentReferenceDate = referenceDate
@@ -288,14 +339,20 @@ final class EuropaEventsListViewModel: ObservableObject {
         hasLoadedScope = false
         hasFailed = false
         hasMore = false
+        resetCalendarIfNeeded(
+            originChanged: originChanged,
+            tagsParam: tagsParam,
+            preserveScreen: preserveScreen
+        )
         if originChanged || !preserveScreen {
             eventsByIsoDay.removeAll()
             seenEventIds.removeAll()
             sections = []
         }
-        if originChanged || dayChanged {
+        if originChanged || rangeChanged {
             tagCounts = Self.zeroTagCounts()
         }
+        rebuildAvailableDayCounts()
         isInitialLoading = sections.isEmpty
         isLoadingMore = !sections.isEmpty
     }
@@ -307,6 +364,9 @@ final class EuropaEventsListViewModel: ObservableObject {
             handleInitialFailure(preserveScreen: preserveScreen)
             return
         }
+        if preserveScreen {
+            resetCalendarCoverage(tagsParam: loadedTagsParam)
+        }
         eventsByIsoDay.removeAll()
         seenEventIds.removeAll()
         appendEvents(result.events)
@@ -314,6 +374,7 @@ final class EuropaEventsListViewModel: ObservableObject {
         hasMore = result.hasMore && result.nextCursor != nil
         hasFailed = result.failed
         hasLoadedScope = true
+        updateCalendarCoverage()
         rebuildAll()
     }
 
@@ -375,6 +436,7 @@ final class EuropaEventsListViewModel: ObservableObject {
         nextCursor = result.nextCursor
         hasMore = result.hasMore && result.nextCursor != nil
         hasFailed = result.failed
+        updateCalendarCoverage()
         rebuildAll()
     }
 
@@ -392,12 +454,106 @@ final class EuropaEventsListViewModel: ObservableObject {
         guard seenEventIds.insert(event.id).inserted else { return }
         let isoDay = Self.warsawIsoDay(for: event)
         eventsByIsoDay[isoDay, default: []].append(event)
+        cacheCalendarEventIfNeeded(event)
         touchedDays.insert(isoDay)
+    }
+
+    private func cacheCalendarEventIfNeeded(_ event: TravelEvent) {
+        guard event.tag != TripsViewModel.TravelTag.citybreak.rawValue else { return }
+        cachedCalendarEventsById[event.id] = event
     }
 
     private func rebuildAll() {
         rebuildTagCounts()
+        rebuildAvailableDayCounts()
         rebuildSections()
+    }
+
+    private func resetCalendarIfNeeded(
+        originChanged: Bool,
+        tagsParam: String?,
+        preserveScreen: Bool
+    ) {
+        if originChanged {
+            resetCalendarCoverage(tagsParam: tagsParam)
+            return
+        }
+        guard !preserveScreen, !canReuseCalendarCoverage(for: tagsParam) else { return }
+        resetCalendarCoverage(tagsParam: tagsParam)
+    }
+
+    private func canReuseCalendarCoverage(for tagsParam: String?) -> Bool {
+        if hasFullHorizonCalendarCoverage {
+            return calendarCoverageTagsParam == nil || calendarCoverageTagsParam == tagsParam
+        }
+        return hasLoadedCalendarCounts && calendarCoverageTagsParam == tagsParam
+    }
+
+    private func resetCalendarCoverage(tagsParam: String?) {
+        cachedCalendarEventsById.removeAll()
+        calendarCoverageTagsParam = tagsParam
+        hasFullHorizonCalendarCoverage = false
+        publishCalendarCoverage(loaded: false, maxIsoDay: nil)
+    }
+
+    private func updateCalendarCoverage() {
+        guard !hasFullHorizonCalendarCoverage else {
+            publishCalendarCoverage(loaded: true, maxIsoDay: nil)
+            return
+        }
+        guard currentStartOffset == 0 else { return }
+        if !hasMore {
+            applyCompletedStartZeroCoverage()
+            return
+        }
+        applyPartialStartZeroCoverage()
+    }
+
+    private func applyCompletedStartZeroCoverage() {
+        calendarCoverageTagsParam = loadedTagsParam
+        guard let endOffset = currentEndOffset else {
+            hasFullHorizonCalendarCoverage = true
+            publishCalendarCoverage(loaded: true, maxIsoDay: nil)
+            return
+        }
+        let endIso = Self.isoDay(offset: endOffset, from: currentReferenceDate)
+        let nextMaxIso = Self.laterIsoDay(maxCountedIsoDay, endIso)
+        publishCalendarCoverage(loaded: true, maxIsoDay: nextMaxIso)
+    }
+
+    private func applyPartialStartZeroCoverage() {
+        guard let loadedMaxIso = eventsByIsoDay.keys.max() else { return }
+        calendarCoverageTagsParam = loadedTagsParam
+        let nextMaxIso = Self.laterIsoDay(maxCountedIsoDay, loadedMaxIso)
+        publishCalendarCoverage(loaded: true, maxIsoDay: nextMaxIso)
+    }
+
+    private func publishCalendarCoverage(loaded: Bool, maxIsoDay: String?) {
+        if hasLoadedCalendarCounts != loaded {
+            hasLoadedCalendarCounts = loaded
+        }
+        if maxCountedIsoDay != maxIsoDay {
+            maxCountedIsoDay = maxIsoDay
+        }
+    }
+
+    private func rebuildAvailableDayCounts() {
+        var counts: [String: Int] = [:]
+        for event in cachedCalendarEventsById.values where isCountableCalendarEvent(event) {
+            let isoDay = Self.warsawIsoDay(for: event)
+            counts[isoDay, default: 0] += 1
+        }
+        publishAvailableDayCounts(counts)
+    }
+
+    private func isCountableCalendarEvent(_ event: TravelEvent) -> Bool {
+        guard event.tag != TripsViewModel.TravelTag.citybreak.rawValue else { return false }
+        return selectedEventTagIds.contains(event.tag)
+    }
+
+    private func publishAvailableDayCounts(_ counts: [String: Int]) {
+        guard availableDayCounts != counts else { return }
+        availableDayCounts = counts
     }
 
     private func rebuildTagCounts() {
@@ -610,9 +766,10 @@ final class EuropaEventsListViewModel: ObservableObject {
         }
     }
 
-    private static func horizonBounds(startOffset: Int, using tripsViewModel: TripsViewModel) -> (Int64, Int64) {
-        let endOffset = max(startOffset, AppConstants.travelHorizonDays - 1)
-        let (fromMs, _) = tripsViewModel.dayRange(offset: startOffset)
+    private static func horizonBounds(dayRange: DayRange, using tripsViewModel: TripsViewModel) -> (Int64, Int64) {
+        let clamped = clampedDayRange(dayRange)
+        let endOffset = clamped.resolvedEnd(maxOffset: TripsViewModel.maxDayOffset)
+        let (fromMs, _) = tripsViewModel.dayRange(offset: clamped.startOffset)
         let (_, toMs) = tripsViewModel.dayRange(offset: endOffset)
         return (fromMs, toMs)
     }
@@ -645,14 +802,22 @@ final class EuropaEventsListViewModel: ObservableObject {
         return joined.isEmpty ? tripsViewModel.selectedCity.id : joined
     }
 
-    private static func clampedStartOffset(from tripsViewModel: TripsViewModel) -> Int {
-        let maxOffset = max(0, AppConstants.travelHorizonDays - 1)
-        return min(max(0, tripsViewModel.selectedDayOffset), maxOffset)
+    private static func clampedDayRange(_ dayRange: DayRange) -> DayRange {
+        dayRange.clamped(maxOffset: TripsViewModel.maxDayOffset)
     }
 
     private static func warsawIsoDay(for event: TravelEvent) -> String {
         let date = Date(timeIntervalSince1970: TimeInterval(event.start_ms) / 1000)
         return AppConstants.isoDayFormatter.string(from: date)
+    }
+
+    private static func isoDay(offset: Int, from referenceDate: Date) -> String {
+        AppConstants.isoDayFormatter.string(from: DayLabels.date(offset: offset, now: referenceDate))
+    }
+
+    private static func laterIsoDay(_ lhs: String?, _ rhs: String) -> String {
+        guard let lhs else { return rhs }
+        return max(lhs, rhs)
     }
 
     static func selectedEventTags(from tripsViewModel: TripsViewModel) -> Set<String> {

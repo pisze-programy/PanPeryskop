@@ -174,7 +174,7 @@ class MapViewModel: ObservableObject, MapContentProvider, StoryActions {
     }
 
     var currentAvailableDayCounts: [String: Int]? {
-        guard loadedCalendarScope == currentCalendarScope, !availableDayCounts.isEmpty else { return nil }
+        guard loadedCalendarScope == currentCalendarScope else { return nil }
         return availableDayCounts
     }
 

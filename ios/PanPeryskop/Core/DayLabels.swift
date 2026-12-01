@@ -2,7 +2,9 @@ import Foundation
 
 enum DayLabels {
     static func date(offset: Int, now: Date = Date()) -> Date {
-        AppConstants.warsawCalendar.date(byAdding: .day, value: offset, to: now) ?? now
+        let calendar = AppConstants.warsawCalendar
+        let today = calendar.startOfDay(for: now)
+        return calendar.date(byAdding: .day, value: offset, to: today) ?? now
     }
 
     static func relative(offset: Int) -> String? {
@@ -19,17 +21,27 @@ enum DayLabels {
     }
 
     static func title(for date: Date, now: Date = Date()) -> String {
-        let day = AppConstants.dayMonthText(date, now: now)
+        let day = AppConstants.shortDayNoYearFormatter.string(from: date)
         let weekday = AppConstants.weekdayFullFormatter.string(from: date).capitalized
         return "\(day), \(weekday)"
     }
 
     static func short(offset: Int, now: Date = Date()) -> String {
-        AppConstants.shortDayText(date(offset: offset, now: now), now: now)
+        AppConstants.shortDayNoYearFormatter.string(from: date(offset: offset, now: now))
     }
 
     static func pill(offset: Int, now: Date = Date()) -> String {
         relative(offset: offset) ?? short(offset: offset, now: now)
+    }
+
+    static func rangePill(_ range: DayRange, now: Date = Date()) -> String {
+        guard let endOffset = range.endOffset else {
+            return openRangePill(startOffset: range.startOffset, now: now)
+        }
+        if endOffset <= range.startOffset {
+            return pill(offset: range.startOffset, now: now)
+        }
+        return "\(pill(offset: range.startOffset, now: now)) – \(short(offset: endOffset, now: now))"
     }
 
     static func monthTitle(offset: Int, now: Date = Date()) -> String {
@@ -40,11 +52,12 @@ enum DayLabels {
         AppConstants.monthYearFormatter.string(from: date).capitalized
     }
 
-    static func monthChipTitle(for date: Date, now: Date = Date()) -> String {
-        let formatter = AppConstants.isSameYear(date, as: now)
-            ? AppConstants.monthShortFormatter
-            : AppConstants.monthShortYearFormatter
-        return formatter.string(from: date).capitalized
+    private static func openRangePill(startOffset: Int, now: Date) -> String {
+        switch startOffset {
+        case 0: return "Od dziś"
+        case 1: return "Od jutra"
+        default: return "Od \(short(offset: startOffset, now: now))"
+        }
     }
 }
 

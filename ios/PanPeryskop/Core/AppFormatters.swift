@@ -4,6 +4,7 @@ import Foundation
 extension AppConstants {
     static let isoDayFormatter: DateFormatter = makeFormatter("yyyy-MM-dd", locale: Locale(identifier: "en_US_POSIX"))
     static let shortDayFormatter: DateFormatter = makeFormatter("dd.MM")
+    static let shortDayNoYearFormatter: DateFormatter = makeFormatter("d.MM")
     static let shortDayYearFormatter: DateFormatter = makeFormatter("dd.MM.yy")
     static let weekdayFormatter: DateFormatter = makeFormatter("EEE")
     static let weekdayFullFormatter: DateFormatter = makeFormatter("EEEE")
@@ -23,9 +24,7 @@ extension AppConstants {
     }
 
     static func shortDayText(_ date: Date, now: Date = Date()) -> String {
-        isSameYear(date, as: now)
-            ? shortDayFormatter.string(from: date)
-            : shortDayYearFormatter.string(from: date)
+        shortDayNoYearFormatter.string(from: date)
     }
 
     static func dayMonthText(_ date: Date, now: Date = Date()) -> String {

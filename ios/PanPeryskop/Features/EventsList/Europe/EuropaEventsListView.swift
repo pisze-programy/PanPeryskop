@@ -3,6 +3,7 @@ import SwiftUI
 struct EuropaEventsListView: View {
     @ObservedObject var tripsViewModel: TripsViewModel
     @ObservedObject var listViewModel: EuropaEventsListViewModel
+    var dayRange: DayRange = .defaultOpen
     let onCityTap: () -> Void
     let onDayTap: () -> Void
     let onOpenAllCities: () -> Void
@@ -22,15 +23,24 @@ struct EuropaEventsListView: View {
         .background(Color(.systemGroupedBackground).ignoresSafeArea())
         .task(id: taskKey) {
             tripsViewModel.loadCitiesIfNeeded()
-            await listViewModel.loadIfNeeded(using: tripsViewModel, language: region.languageCode)
+            await listViewModel.loadIfNeeded(
+                using: tripsViewModel,
+                dayRange: dayRange,
+                language: region.languageCode
+            )
         }
         .onChange(of: tagFilterKey) { _, _ in
-            listViewModel.syncTags(using: tripsViewModel, language: region.languageCode)
+            listViewModel.syncTags(
+                using: tripsViewModel,
+                dayRange: dayRange,
+                language: region.languageCode
+            )
         }
     }
 
     private var taskKey: String {
-        "\(tripsViewModel.selectedCity.id)|\(tripsViewModel.selectedDayOffset)|\(region.languageCode)"
+        let endKey = dayRange.endOffset.map(String.init) ?? "open"
+        return "\(tripsViewModel.selectedCity.id)|\(dayRange.startOffset)|\(endKey)|\(region.languageCode)"
     }
 
     private var originTitle: String {
@@ -74,7 +84,7 @@ struct EuropaEventsListView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: Theme.Spacing.s) {
                 MapPickerPill(
-                    title: DayLabels.pill(offset: tripsViewModel.selectedDayOffset),
+                    title: DayLabels.rangePill(dayRange),
                     action: onDayTap
                 )
                 MapPickerPill(title: originTitle, action: onCityTap)
@@ -117,7 +127,11 @@ struct EuropaEventsListView: View {
             .padding(.bottom, bottomInset)
         }
         .refreshable {
-            await listViewModel.refresh(using: tripsViewModel, language: region.languageCode)
+            await listViewModel.refresh(
+                using: tripsViewModel,
+                dayRange: dayRange,
+                language: region.languageCode
+            )
         }
     }
 
@@ -169,7 +183,11 @@ struct EuropaEventsListView: View {
                 .padding(.vertical, Theme.Spacing.xxl)
         } else if listViewModel.hasFailed && listViewModel.sections.isEmpty {
             ErrorState(message: "Nie udało się pobrać wydarzeń") {
-                listViewModel.retry(using: tripsViewModel, language: region.languageCode)
+                listViewModel.retry(
+                    using: tripsViewModel,
+                    dayRange: dayRange,
+                    language: region.languageCode
+                )
             }
             .padding(.horizontal, Theme.Spacing.l)
             .padding(.top, Theme.Spacing.m)
@@ -230,7 +248,11 @@ struct EuropaEventsListView: View {
                 .padding(.vertical, Theme.Spacing.l)
         } else if listViewModel.hasFailed {
             ErrorState(message: "Nie udało się pobrać kolejnych wydarzeń") {
-                listViewModel.retry(using: tripsViewModel, language: region.languageCode)
+                listViewModel.retry(
+                    using: tripsViewModel,
+                    dayRange: dayRange,
+                    language: region.languageCode
+                )
             }
             .padding(.horizontal, Theme.Spacing.l)
         } else if listViewModel.hasMore {

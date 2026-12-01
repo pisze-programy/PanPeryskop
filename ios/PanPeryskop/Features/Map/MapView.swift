@@ -104,6 +104,7 @@ struct MapScreen: View {
                 title: "Wybierz dzień",
                 offsets: TripsViewModel.dayOffsets,
                 selected: tripsViewModel.selectedDayOffset,
+                availableDayCounts: nil,
                 onSelect: { tripsViewModel.commitDay($0) }
             )
         }

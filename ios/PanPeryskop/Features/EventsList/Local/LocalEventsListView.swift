@@ -3,6 +3,7 @@ import SwiftUI
 struct LocalEventsListView: View {
     @ObservedObject var mapViewModel: MapViewModel
     @ObservedObject var listViewModel: LocalEventsListViewModel
+    var dayRange: DayRange = .defaultOpen
     let onCityTap: () -> Void
     let onDayTap: () -> Void
     let onSelectPost: (Post, String?) -> Void
@@ -27,7 +28,8 @@ struct LocalEventsListView: View {
     }
 
     private var scopeKey: String {
-        "\(mapViewModel.selectedCity.id)|\(mapViewModel.selectedDayOffset)"
+        let endKey = dayRange.endOffset.map(String.init) ?? "open"
+        return "\(mapViewModel.selectedCity.id)|\(dayRange.startOffset)|\(endKey)"
     }
 
     private var tagSelectionKey: String {
@@ -54,7 +56,7 @@ struct LocalEventsListView: View {
             listViewModel.loadIfNeeded(
                 city: mapViewModel.selectedCity,
                 tags: mapViewModel.selectedTagsParam,
-                startDayOffset: mapViewModel.selectedDayOffset,
+                dayRange: dayRange,
                 visibleTags: rawVisibleTags
             )
         }
@@ -62,7 +64,7 @@ struct LocalEventsListView: View {
             listViewModel.loadIfNeeded(
                 city: mapViewModel.selectedCity,
                 tags: mapViewModel.selectedTagsParam,
-                startDayOffset: mapViewModel.selectedDayOffset,
+                dayRange: dayRange,
                 visibleTags: rawVisibleTags
             )
         }
@@ -83,7 +85,7 @@ struct LocalEventsListView: View {
             await listViewModel.refresh(
                 city: mapViewModel.selectedCity,
                 tags: mapViewModel.selectedTagsParam,
-                startDayOffset: mapViewModel.selectedDayOffset,
+                dayRange: dayRange,
                 visibleTags: rawVisibleTags
             )
         }
@@ -93,7 +95,7 @@ struct LocalEventsListView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: Theme.Spacing.s) {
                 MapPickerPill(
-                    title: DayLabels.pill(offset: mapViewModel.selectedDayOffset),
+                    title: DayLabels.rangePill(dayRange),
                     action: onDayTap
                 )
                 MapPickerPill(title: mapViewModel.selectedCity.name, action: onCityTap)
@@ -134,7 +136,7 @@ struct LocalEventsListView: View {
                 listViewModel.loadInitial(
                     city: mapViewModel.selectedCity,
                     tags: mapViewModel.selectedTagsParam,
-                    startDayOffset: mapViewModel.selectedDayOffset,
+                    dayRange: dayRange,
                     visibleTags: rawVisibleTags
                 )
             }
@@ -191,7 +193,7 @@ struct LocalEventsListView: View {
         listViewModel.loadMore(
             city: mapViewModel.selectedCity,
             tags: mapViewModel.selectedTagsParam,
-            startDayOffset: mapViewModel.selectedDayOffset
+            dayRange: dayRange
         )
     }
 
@@ -206,7 +208,7 @@ struct LocalEventsListView: View {
                 listViewModel.retryLoadMore(
                     city: mapViewModel.selectedCity,
                     tags: mapViewModel.selectedTagsParam,
-                    startDayOffset: mapViewModel.selectedDayOffset
+                    dayRange: dayRange
                 )
             }
             .padding(.horizontal, Theme.Spacing.l)
@@ -217,7 +219,7 @@ struct LocalEventsListView: View {
                     listViewModel.loadMore(
                         city: mapViewModel.selectedCity,
                         tags: mapViewModel.selectedTagsParam,
-                        startDayOffset: mapViewModel.selectedDayOffset
+                        dayRange: dayRange
                     )
                 }
         }

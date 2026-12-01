@@ -6,7 +6,7 @@ enum EventsDateHeaderFormatter {
         let targetDay = calendar.startOfDay(for: date)
         let today = calendar.startOfDay(for: now)
         let diff = calendar.dateComponents([.day], from: today, to: targetDay).day ?? 0
-        let dayMonth = AppConstants.dayMonthText(date, now: now)
+        let dayMonth = AppConstants.shortDayNoYearFormatter.string(from: date)
         switch diff {
         case 0:
             return "Dziś, \(dayMonth)"
@@ -14,7 +14,7 @@ enum EventsDateHeaderFormatter {
             return "Jutro, \(dayMonth)"
         default:
             let weekday = AppConstants.weekdayFullFormatter.string(from: date).capitalized
-            return "\(weekday), \(dayMonth)"
+            return "\(dayMonth), \(weekday)"
         }
     }
 

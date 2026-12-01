@@ -4,10 +4,16 @@ All notable changes to PanPeryskop. Format based on
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/); versions follow
 [SemVer](https://semver.org/).
 
-## [1.4.0] — build 119, 2026-12-01
+## [1.4.0] — build 120, 2026-12-01
 
 ### Added
 
+- Continuous vertical scrolling 7-column calendar picker with daily and monthly
+  event counts. On the map, users pick a single day. On the Local and Europa
+  lists, users tap once for a single day, tap a second day for a connected
+  range, or tap the selected day again to reset to today.
+- Automatic expiry reset for saved Local and Europa date ranges. Expired ranges
+  reset to today on the next month.
 - 365-day date filters in the local and Europa event lists. Users can browse
   events up to one year ahead.
 - Cursor-paginated lazy loading in the local and Europa event lists. Each scroll
@@ -21,6 +27,8 @@ All notable changes to PanPeryskop. Format based on
 
 ### Changed
 
+- Compact year-free date labels across pills, list headers, and calendar views.
+  Removed extra filter bars from the date picker.
 - Moved Cloudflare Worker configuration to the Free Tier and offloaded scheduled
   seeding, content refresh, travel sync, and cleanup jobs to the VPS runner.
 - Replaced R2 media storage in the Worker with external hotlinks and bundled iOS

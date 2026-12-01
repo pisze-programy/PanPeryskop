@@ -6,47 +6,65 @@ import XCTest
 
 @MainActor
 final class EventsListTests: XCTestCase {
-    private static let mapPrefsKeys = ["map.last_city_id", "map.selected_tags", "map.selected_day", "tags.cache"]
-    private static let tripsPrefsKeys = ["trips.last_city_id", "trips.selected_tags", "trips.selected_day"]
+    private static let mapPrefsKeys = [
+        "map.last_city_id",
+        "map.selected_tags",
+        "map.selected_day",
+        "tags.cache",
+        "events_list_local_range",
+    ]
+    private static let tripsPrefsKeys = [
+        "trips.last_city_id",
+        "trips.selected_tags",
+        "trips.selected_day",
+        "events_list_europa_range",
+    ]
 
     override func tearDown() {
         VerifyURLProtocol.handler = nil
         URLProtocol.unregisterClass(VerifyURLProtocol.self)
+        clearPrefs(["events_list_local_range", "events_list_europa_range"])
         super.tearDown()
     }
 
-    func testDateHeaderDayZeroUsesDzisWithoutWeekday() {
+    func testDateHeaderDayZeroUsesDzisWithCompactDate() {
         let now = warsawDate(year: 2026, month: 6, day: 15, hour: 9)
         let sameEvening = warsawDate(year: 2026, month: 6, day: 15, hour: 23, minute: 30)
-        XCTAssertEqual(EventsDateHeaderFormatter.title(for: sameEvening, now: now), "Dziś, 15 czerwca")
-        XCTAssertEqual(EventsDateHeaderFormatter.title(dayOffset: 0, now: now), "Dziś, 15 czerwca")
-        XCTAssertEqual(EventsDateHeaderFormatter.title(isoDay: "2026-06-15", now: now), "Dziś, 15 czerwca")
+        XCTAssertEqual(EventsDateHeaderFormatter.title(for: sameEvening, now: now), "Dziś, 15.06")
+        XCTAssertEqual(EventsDateHeaderFormatter.title(dayOffset: 0, now: now), "Dziś, 15.06")
+        XCTAssertEqual(EventsDateHeaderFormatter.title(isoDay: "2026-06-15", now: now), "Dziś, 15.06")
         XCTAssertFalse(EventsDateHeaderFormatter.title(for: now, now: now).lowercased().contains("poniedziałek"))
+        let decFirst = warsawDate(year: 2026, month: 12, day: 1, hour: 10)
+        XCTAssertEqual(EventsDateHeaderFormatter.title(for: decFirst, now: decFirst), "Dziś, 1.12")
     }
 
-    func testDateHeaderDayOneUsesJutroWithoutWeekday() {
+    func testDateHeaderDayOneUsesJutroWithCompactDate() {
         let now = warsawDate(year: 2026, month: 6, day: 15, hour: 12)
         let tomorrow = warsawDate(year: 2026, month: 6, day: 16, hour: 18)
-        XCTAssertEqual(EventsDateHeaderFormatter.title(for: tomorrow, now: now), "Jutro, 16 czerwca")
-        XCTAssertEqual(EventsDateHeaderFormatter.title(dayOffset: 1, now: now), "Jutro, 16 czerwca")
-        XCTAssertEqual(EventsDateHeaderFormatter.title(isoDay: "2026-06-16", now: now), "Jutro, 16 czerwca")
+        XCTAssertEqual(EventsDateHeaderFormatter.title(for: tomorrow, now: now), "Jutro, 16.06")
+        XCTAssertEqual(EventsDateHeaderFormatter.title(dayOffset: 1, now: now), "Jutro, 16.06")
+        XCTAssertEqual(EventsDateHeaderFormatter.title(isoDay: "2026-06-16", now: now), "Jutro, 16.06")
         XCTAssertFalse(EventsDateHeaderFormatter.title(for: tomorrow, now: now).lowercased().contains("wtorek"))
+        let decFirst = warsawDate(year: 2026, month: 12, day: 1, hour: 10)
+        XCTAssertEqual(EventsDateHeaderFormatter.title(dayOffset: 1, now: decFirst), "Jutro, 2.12")
     }
 
-    func testDateHeaderDayTwoPlusUsesWeekdayAndNeverPojutrze() {
+    func testDateHeaderDayTwoPlusUsesCompactDateBeforeWeekdayAndNeverPojutrze() {
         let now = warsawDate(year: 2026, month: 6, day: 15, hour: 12)
         let dayTwoTitle = EventsDateHeaderFormatter.title(dayOffset: 2, now: now)
         let dayThreeTitle = EventsDateHeaderFormatter.title(isoDay: "2026-06-18", now: now)
-        XCTAssertEqual(dayTwoTitle, "Środa, 17 czerwca")
-        XCTAssertEqual(dayThreeTitle, "Czwartek, 18 czerwca")
+        XCTAssertEqual(dayTwoTitle, "17.06, Środa")
+        XCTAssertEqual(dayThreeTitle, "18.06, Czwartek")
         XCTAssertFalse(dayTwoTitle.lowercased().contains("pojutrze"))
         XCTAssertEqual(EventsDateHeaderFormatter.title(isoDay: "bad-date", now: now), "bad-date")
     }
 
-    func testDateHeaderNextYearAppendsYearWhileSameYearOmitsIt() {
+    func testDateHeaderStaysYearFreeAcrossYearBoundary() {
         let now = warsawDate(year: 2026, month: 11, day: 30, hour: 12)
-        XCTAssertEqual(EventsDateHeaderFormatter.title(isoDay: "2026-12-15", now: now), "Wtorek, 15 grudnia")
-        XCTAssertEqual(EventsDateHeaderFormatter.title(isoDay: "2027-01-15", now: now), "Piątek, 15 stycznia 2027")
+        XCTAssertEqual(EventsDateHeaderFormatter.title(isoDay: "2026-12-15", now: now), "15.12, Wtorek")
+        XCTAssertEqual(EventsDateHeaderFormatter.title(isoDay: "2027-01-15", now: now), "15.01, Piątek")
+        XCTAssertEqual(EventsDateHeaderFormatter.title(isoDay: "2027-02-01", now: now), "1.02, Poniedziałek")
+        XCTAssertEqual(EventsDateHeaderFormatter.title(isoDay: "2027-02-02", now: now), "2.02, Wtorek")
     }
 
     func testIsLocalListEventExcludesRestaurantsAndFood() throws {
@@ -294,7 +312,7 @@ final class EventsListTests: XCTestCase {
         }
         let vm = LocalEventsListViewModel()
         let city = CatalogueStore.shared.defaultCity
-        vm.loadIfNeeded(city: city, tags: nil, startDayOffset: -5)
+        vm.loadIfNeeded(city: city, tags: nil, dayRange: DayRange(startOffset: -5, endOffset: nil))
         await waitUntil { !vm.isInitialLoading && !vm.isLoadingMore && !vm.sections.isEmpty }
         XCTAssertEqual(recorder.count(for: "/stories"), 1)
         XCTAssertEqual(recorder.fromDays(for: "/stories").first, dayIsoString(offset: 0))
@@ -303,9 +321,9 @@ final class EventsListTests: XCTestCase {
         XCTAssertEqual(vm.sections.map(\.isoDay), [dayTwoIso])
         await waitUntil { vm.availableDayCounts[dayTenIso] == 1 && vm.tagCounts["muzyka"] == 1 }
         XCTAssertEqual(vm.availableDayCounts[dayTwoIso], 1)
-        vm.loadIfNeeded(city: city, tags: nil, startDayOffset: 0)
+        vm.loadIfNeeded(city: city, tags: nil, dayRange: .defaultOpen)
         XCTAssertEqual(recorder.count(for: "/stories"), 1)
-        vm.loadMore(city: city, tags: nil, startDayOffset: 0)
+        vm.loadMore(city: city, tags: nil, dayRange: .defaultOpen)
         await waitUntil { !vm.isLoadingMore && !vm.hasMore }
         XCTAssertEqual(recorder.count(for: "/stories"), 2)
         XCTAssertEqual(recorder.cursors(for: "/stories"), ["cursor-page-2"])
@@ -314,9 +332,16 @@ final class EventsListTests: XCTestCase {
         await waitUntil { !vm.isInitialLoading && !vm.isLoadingMore && vm.sections.map(\.isoDay) == [dayTenIso] }
         XCTAssertEqual(recorder.tags(for: "/stories").last, "kino")
         XCTAssertEqual(vm.tagCounts["muzyka"], 1)
-        vm.loadIfNeeded(city: city, tags: "kino", startDayOffset: 999)
+        vm.loadIfNeeded(city: city, tags: "kino", dayRange: DayRange(startOffset: 2, endOffset: 10))
+        await waitUntil { !vm.isInitialLoading && !vm.isLoadingMore }
+        XCTAssertEqual(recorder.fromDays(for: "/stories").last, dayTwoIso)
+        XCTAssertEqual(recorder.toDays(for: "/stories").last, dayTenIso)
+        XCTAssertEqual(recorder.fromDays(for: "/stories/tag-counts").last, dayTwoIso)
+        XCTAssertEqual(recorder.toDays(for: "/stories/tag-counts").last, dayTenIso)
+        vm.loadIfNeeded(city: city, tags: "kino", dayRange: DayRange(startOffset: 999, endOffset: nil))
         await waitUntil { !vm.isInitialLoading && !vm.isLoadingMore }
         XCTAssertEqual(recorder.fromDays(for: "/stories").last, dayIsoString(offset: LocalEventsListViewModel.maxDayOffset))
+        XCTAssertEqual(recorder.toDays(for: "/stories").last, dayIsoString(offset: LocalEventsListViewModel.maxDayOffset))
     }
 
     func testEuropaEventsListLazyCursorHandlesSparseEmptyPagesAndLoadsMore() async throws {
@@ -344,6 +369,8 @@ final class EventsListTests: XCTestCase {
         await listVM.loadIfNeeded(using: tripsVM, language: "pl")
         XCTAssertEqual(recorder.count(for: "/travel/events"), 3)
         XCTAssertTrue(listVM.hasMore)
+        XCTAssertTrue(listVM.hasLoadedCalendarCounts)
+        XCTAssertEqual(listVM.maxCountedIsoDay, dayIsoString(offset: 20))
         XCTAssertEqual(listVM.sections.flatMap(\.events).count, 22)
         listVM.loadMoreIfNeeded(using: tripsVM, language: "pl")
         await waitUntil { !listVM.isLoadingMore && !listVM.hasMore }
@@ -351,6 +378,8 @@ final class EventsListTests: XCTestCase {
         XCTAssertEqual(recorder.cursors(for: "/travel/events").last, "cur-3")
         XCTAssertEqual(listVM.sections.flatMap(\.events).count, 30)
         XCTAssertFalse(listVM.hasMore)
+        XCTAssertTrue(listVM.hasLoadedCalendarCounts)
+        XCTAssertNil(listVM.maxCountedIsoDay)
     }
 
     func testLocalLoadMoreDeduplicatesSynchronousBurst() async throws {
@@ -379,15 +408,15 @@ final class EventsListTests: XCTestCase {
         }
         let vm = LocalEventsListViewModel()
         let city = CatalogueStore.shared.defaultCity
-        vm.loadIfNeeded(city: city, tags: nil, startDayOffset: 0)
+        vm.loadIfNeeded(city: city, tags: nil, dayRange: .defaultOpen)
         XCTAssertTrue(vm.isInitialLoading)
-        vm.loadIfNeeded(city: city, tags: nil, startDayOffset: 0)
+        vm.loadIfNeeded(city: city, tags: nil, dayRange: .defaultOpen)
         await waitUntil { !vm.isInitialLoading && vm.hasMore }
         XCTAssertEqual(recorder.count(for: "/stories"), 1)
-        vm.loadMore(city: city, tags: nil, startDayOffset: 0)
+        vm.loadMore(city: city, tags: nil, dayRange: .defaultOpen)
         XCTAssertTrue(vm.isLoadingMore)
-        vm.loadMore(city: city, tags: nil, startDayOffset: 0)
-        vm.loadMore(city: city, tags: nil, startDayOffset: 0)
+        vm.loadMore(city: city, tags: nil, dayRange: .defaultOpen)
+        vm.loadMore(city: city, tags: nil, dayRange: .defaultOpen)
         await waitUntil { !vm.isLoadingMore && !vm.hasMore }
         XCTAssertEqual(recorder.count(for: "/stories"), 2)
         XCTAssertEqual(recorder.cursors(for: "/stories"), ["cur-burst-2"])
@@ -422,21 +451,21 @@ final class EventsListTests: XCTestCase {
         }
         let vm = LocalEventsListViewModel()
         let city = CatalogueStore.shared.defaultCity
-        vm.loadIfNeeded(city: city, tags: nil, startDayOffset: 0)
+        vm.loadIfNeeded(city: city, tags: nil, dayRange: .defaultOpen)
         await waitUntil { !vm.isInitialLoading && vm.hasMore }
-        vm.loadMore(city: city, tags: nil, startDayOffset: 0)
+        vm.loadMore(city: city, tags: nil, dayRange: .defaultOpen)
         XCTAssertTrue(vm.isLoadingMore)
         await waitUntil(attempts: 120) { !vm.isLoadingMore }
         XCTAssertTrue(vm.hasLoadMoreFailed)
         XCTAssertTrue(vm.hasMore)
         let cursorAttemptsBeforeBlocked = recorder.cursors(for: "/stories").count
-        vm.loadMore(city: city, tags: nil, startDayOffset: 0)
-        vm.loadMore(city: city, tags: nil, startDayOffset: 0)
+        vm.loadMore(city: city, tags: nil, dayRange: .defaultOpen)
+        vm.loadMore(city: city, tags: nil, dayRange: .defaultOpen)
         XCTAssertFalse(vm.isLoadingMore)
         try? await Task.sleep(for: .milliseconds(80))
         XCTAssertEqual(recorder.cursors(for: "/stories").count, cursorAttemptsBeforeBlocked)
         failureSwitch.setShouldFail(false)
-        vm.retryLoadMore(city: city, tags: nil, startDayOffset: 0)
+        vm.retryLoadMore(city: city, tags: nil, dayRange: .defaultOpen)
         XCTAssertFalse(vm.hasLoadMoreFailed)
         XCTAssertTrue(vm.isLoadingMore)
         await waitUntil { !vm.isLoadingMore && !vm.hasMore }
@@ -478,10 +507,11 @@ final class EventsListTests: XCTestCase {
         XCTAssertEqual(recorder.cursors(for: "/travel/events").last, "cur-3")
     }
 
-    func testLocalFutureStartOffsetPreservesFull365DayCalendarCounts() async throws {
+    func testLocalNarrowedDayRangePreservesFull365DayCalendarCounts() async throws {
         let recorder = RequestRecorder()
         let todayIso = dayIsoString(offset: 0)
         let tomorrowIso = dayIsoString(offset: 1)
+        let day30Iso = dayIsoString(offset: 30)
         let futureIso = dayIsoString(offset: 200)
         let offset197Iso = dayIsoString(offset: 197)
         let horizonEndIso = dayIsoString(offset: LocalEventsListViewModel.maxDayOffset)
@@ -506,22 +536,34 @@ final class EventsListTests: XCTestCase {
         }
         let city = CatalogueStore.shared.defaultCity
         let vm = LocalEventsListViewModel()
-        vm.loadIfNeeded(city: city, tags: nil, startDayOffset: 0)
+        vm.loadIfNeeded(city: city, tags: nil, dayRange: .defaultOpen)
         await waitUntil { !vm.isInitialLoading && vm.availableDayCounts[todayIso] == 5 }
         XCTAssertEqual(vm.availableDayCounts.count, 3)
         XCTAssertEqual(recorder.count(for: "/stories/calendar"), 1)
-        vm.loadIfNeeded(city: city, tags: nil, startDayOffset: 197)
+        vm.loadIfNeeded(city: city, tags: nil, dayRange: DayRange(startOffset: 0, endOffset: 30))
         await waitUntil { !vm.isInitialLoading && !vm.isLoadingMore }
+        XCTAssertEqual(recorder.fromDays(for: "/stories").last, todayIso)
+        XCTAssertEqual(recorder.toDays(for: "/stories").last, day30Iso)
+        XCTAssertEqual(recorder.toDays(for: "/stories/tag-counts").last, day30Iso)
+        XCTAssertEqual(vm.availableDayCounts[todayIso], 5)
+        XCTAssertEqual(vm.availableDayCounts[tomorrowIso], 3)
+        XCTAssertEqual(vm.availableDayCounts[futureIso], 2)
+        XCTAssertEqual(recorder.count(for: "/stories/calendar"), 1)
+        vm.loadIfNeeded(city: city, tags: nil, dayRange: DayRange(startOffset: 197, endOffset: nil))
+        await waitUntil { !vm.isInitialLoading && !vm.isLoadingMore }
+        XCTAssertEqual(recorder.fromDays(for: "/stories").last, offset197Iso)
+        XCTAssertEqual(recorder.toDays(for: "/stories").last, horizonEndIso)
         XCTAssertEqual(vm.availableDayCounts[todayIso], 5)
         XCTAssertEqual(vm.availableDayCounts[tomorrowIso], 3)
         XCTAssertEqual(vm.availableDayCounts[futureIso], 2)
         XCTAssertEqual(recorder.count(for: "/stories/calendar"), 1)
         let freshVM = LocalEventsListViewModel()
-        freshVM.loadIfNeeded(city: city, tags: nil, startDayOffset: 197)
+        freshVM.loadIfNeeded(city: city, tags: nil, dayRange: DayRange(startOffset: 0, endOffset: 30))
         await waitUntil { !freshVM.isInitialLoading && freshVM.availableDayCounts[todayIso] == 5 }
         XCTAssertEqual(recorder.fromDays(for: "/stories/calendar").last, todayIso)
         XCTAssertEqual(recorder.toDays(for: "/stories/calendar").last, horizonEndIso)
-        XCTAssertEqual(recorder.fromDays(for: "/stories").last, offset197Iso)
+        XCTAssertEqual(recorder.fromDays(for: "/stories").last, todayIso)
+        XCTAssertEqual(recorder.toDays(for: "/stories").last, day30Iso)
         XCTAssertEqual(freshVM.availableDayCounts[todayIso], 5)
         XCTAssertEqual(freshVM.availableDayCounts[tomorrowIso], 3)
         XCTAssertEqual(freshVM.availableDayCounts[futureIso], 2)
@@ -593,6 +635,7 @@ final class EventsListTests: XCTestCase {
         let view = LocalEventsListView(
             mapViewModel: mapVM,
             listViewModel: listVM,
+            dayRange: .defaultOpen,
             onCityTap: {},
             onDayTap: {},
             onSelectPost: { _, _ in }
@@ -608,6 +651,7 @@ final class EventsListTests: XCTestCase {
         XCTAssertEqual(listVM.tagCounts["imprezy"], 1)
         XCTAssertEqual(listVM.tagCounts["kultura"], 1)
         XCTAssertTrue(result.labels.contains { $0.contains("Warszawa") })
+        XCTAssertTrue(result.labels.contains { $0.contains("Od dziś") })
         XCTAssertTrue(result.labels.contains { $0.contains("Dziś") })
         XCTAssertTrue(result.labels.contains { $0.contains("Imprezy") })
         XCTAssertTrue(result.labels.contains { $0.uppercased().contains("KONCERTY") })
@@ -1046,7 +1090,7 @@ final class EventsListTests: XCTestCase {
         URLProtocol.registerClass(VerifyURLProtocol.self)
     }
 
-    private func clearPrefs(_ keys: [String]) {
+    private nonisolated func clearPrefs(_ keys: [String]) {
         for key in keys {
             UserDefaults.standard.removeObject(forKey: key)
         }
@@ -1105,6 +1149,29 @@ final class EventsListTests: XCTestCase {
         if path == "/stories/tags" { return (okResponse(for: request), Data(#"{"tags":[]}"#.utf8)) }
         if path == "/stories/tag-counts" { return (okResponse(for: request), Data(#"{"total":0,"counts":[]}"#.utf8)) }
         return (okResponse(for: request), Data(#"{"stories":[]}"#.utf8))
+    }
+
+    private nonisolated static func routeEuropaRangeStub(
+        request: URLRequest,
+        recorder: RequestRecorder,
+        boundedCutoffMs: Int64,
+        allPayload: Data,
+        boundedPayload: Data
+    ) -> (HTTPURLResponse, Data) {
+        let path = request.url?.path ?? ""
+        let fromParam = queryParam("from", in: request)
+        let toParam = queryParam("to", in: request)
+        recorder.record(
+            path: path,
+            fromDay: fromParam,
+            toDay: toParam,
+            cursor: queryParam("cursor", in: request),
+            tags: queryParam("tags", in: request)
+        )
+        if path == "/travel/cities" { return (okResponse(for: request), Data(#"{"cities":[]}"#.utf8)) }
+        guard path == "/travel/events" else { return (okResponse(for: request), Data("{}".utf8)) }
+        let toMs = Int64(toParam ?? "") ?? Int64.max
+        return (okResponse(for: request), toMs <= boundedCutoffMs ? boundedPayload : allPayload)
     }
 
     private nonisolated static func routeEuropaDayJumpStub(
@@ -1655,7 +1722,7 @@ final class EventsListTests: XCTestCase {
                 mapLoadedScope: "warszawa|"
             )
         )
-        XCTAssertNil(
+        XCTAssertEqual(
             EventsListScreen.resolvedLocalAvailableDayCounts(
                 currentScope: "warszawa|teatr",
                 localCounts: [:],
@@ -1663,7 +1730,8 @@ final class EventsListTests: XCTestCase {
                 localLoadedScope: "warszawa|teatr",
                 mapCounts: wawCounts,
                 mapLoadedScope: "warszawa|teatr"
-            )
+            ),
+            [:]
         )
         XCTAssertEqual(
             EventsListScreen.resolvedLocalAvailableDayCounts(
@@ -1675,6 +1743,17 @@ final class EventsListTests: XCTestCase {
                 mapLoadedScope: "krakow|"
             ),
             krkCounts
+        )
+        XCTAssertEqual(
+            EventsListScreen.resolvedLocalAvailableDayCounts(
+                currentScope: "krakow|",
+                localCounts: [:],
+                localHasLoadedScope: false,
+                localLoadedScope: nil,
+                mapCounts: [:],
+                mapLoadedScope: "krakow|"
+            ),
+            [:]
         )
         let calendarPayload = Data(#"{"days":[{"day":"\#(todayIso)","count":16}]}"#.utf8)
         registerVerifyStub { request in
@@ -1693,7 +1772,71 @@ final class EventsListTests: XCTestCase {
         XCTAssertNil(mapVM.loadedCalendarScope)
     }
 
-    func testEuropaEventsListResetsUnselectedTagCountWhenDayOffsetChanges() async throws {
+    func testEuropaEventsListBoundedAndOpenRangeAndAvailableDayCounts() async throws {
+        clearPrefs(Self.tripsPrefsKeys)
+        let recorder = RequestRecorder()
+        let day3Iso = dayIsoString(offset: 3)
+        let day10Iso = dayIsoString(offset: 10)
+        let day200Iso = dayIsoString(offset: 200)
+        let day300Iso = dayIsoString(offset: 300)
+        let earlyEvent = makeSyntheticTravelEvents(prefix: "early", count: 1, startDayOffset: 3)[0]
+        let futureEvent = makeSyntheticTravelEvents(prefix: "future", count: 1, startDayOffset: 200)[0]
+        let tripsOnlyEvent = makeSyntheticTravelEvents(prefix: "trips", count: 1, startDayOffset: 300)[0]
+        let allPayload = try encodeEventsPageJSON([earlyEvent, futureEvent], nextCursor: nil, hasMore: false)
+        let boundedPayload = try encodeEventsPageJSON([earlyEvent], nextCursor: nil, hasMore: false)
+        let day10ToMs = dayRangeEndMs(offset: 10)
+        let day20ToMs = dayRangeEndMs(offset: 20)
+        let horizonEndMs = dayRangeEndMs(offset: TripsViewModel.maxDayOffset)
+        registerVerifyStub { request in
+            Self.routeEuropaRangeStub(
+                request: request,
+                recorder: recorder,
+                boundedCutoffMs: day20ToMs,
+                allPayload: allPayload,
+                boundedPayload: boundedPayload
+            )
+        }
+        let tripsVM = TripsViewModel()
+        tripsVM.events = [earlyEvent, tripsOnlyEvent]
+        let listVM = EuropaEventsListViewModel()
+        XCTAssertFalse(listVM.hasLoadedCalendarCounts)
+        XCTAssertNil(listVM.maxCountedIsoDay)
+        await listVM.loadIfNeeded(using: tripsVM, dayRange: .defaultOpen, language: "pl")
+        XCTAssertEqual(recorder.count(for: "/travel/events"), 1)
+        XCTAssertEqual(recorder.fromDays(for: "/travel/events").last, String(dayRangeStartMs(offset: 0)))
+        XCTAssertEqual(recorder.toDays(for: "/travel/events").last, String(horizonEndMs))
+        XCTAssertTrue(listVM.hasLoadedCalendarCounts)
+        XCTAssertNil(listVM.maxCountedIsoDay)
+        XCTAssertEqual(listVM.availableDayCounts[day3Iso], 1)
+        XCTAssertEqual(listVM.availableDayCounts[day200Iso], 1)
+        XCTAssertNil(listVM.availableDayCounts[day300Iso])
+        await listVM.loadIfNeeded(using: tripsVM, dayRange: DayRange(startOffset: 0, endOffset: 10), language: "pl")
+        XCTAssertEqual(recorder.count(for: "/travel/events"), 2)
+        XCTAssertEqual(recorder.toDays(for: "/travel/events").last, String(day10ToMs))
+        XCTAssertEqual(listVM.sections.map(\.isoDay), [day3Iso])
+        XCTAssertTrue(listVM.hasLoadedCalendarCounts)
+        XCTAssertNil(listVM.maxCountedIsoDay)
+        XCTAssertEqual(listVM.availableDayCounts[day3Iso], 1)
+        XCTAssertEqual(listVM.availableDayCounts[day200Iso], 1)
+        await listVM.loadIfNeeded(using: tripsVM, dayRange: DayRange(startOffset: 0, endOffset: 20), language: "pl")
+        XCTAssertEqual(recorder.count(for: "/travel/events"), 3)
+        XCTAssertEqual(recorder.toDays(for: "/travel/events").last, String(day20ToMs))
+        let boundedOnlyVM = EuropaEventsListViewModel()
+        await boundedOnlyVM.loadIfNeeded(using: tripsVM, dayRange: DayRange(startOffset: 0, endOffset: 10), language: "pl")
+        XCTAssertTrue(boundedOnlyVM.hasLoadedCalendarCounts)
+        XCTAssertEqual(boundedOnlyVM.maxCountedIsoDay, day10Iso)
+        XCTAssertEqual(
+            EventsListScreen.resolvedEuropaAvailableDayCounts(listCounts: [day3Iso: 2], hasLoadedCounts: true),
+            [day3Iso: 2]
+        )
+        XCTAssertEqual(
+            EventsListScreen.resolvedEuropaAvailableDayCounts(listCounts: [:], hasLoadedCounts: true),
+            [:]
+        )
+        XCTAssertNil(EventsListScreen.resolvedEuropaAvailableDayCounts(listCounts: [day3Iso: 2], hasLoadedCounts: false))
+    }
+
+    func testEuropaEventsListResetsUnselectedTagCountWhenDayRangeChanges() async throws {
         clearPrefs(Self.tripsPrefsKeys)
         let matchEvent = makeSyntheticTravelEvents(prefix: "match", count: 1, startDayOffset: 1, tag: TripsViewModel.TravelTag.football.rawValue)[0]
         let runEvent = makeSyntheticTravelEvents(prefix: "run", count: 1, startDayOffset: 1, tag: TripsViewModel.TravelTag.runs.rawValue)[0]
@@ -1712,13 +1855,16 @@ final class EventsListTests: XCTestCase {
         }
         let tripsVM = TripsViewModel()
         let listVM = EuropaEventsListViewModel()
-        await listVM.loadIfNeeded(using: tripsVM, language: "pl")
+        await listVM.loadIfNeeded(using: tripsVM, dayRange: .defaultOpen, language: "pl")
         XCTAssertEqual(listVM.tagCounts[TripsViewModel.TravelTag.football.rawValue], 1)
         XCTAssertEqual(listVM.tagCounts[TripsViewModel.TravelTag.runs.rawValue], 1)
         tripsVM.toggleTag(TripsViewModel.TravelTag.football.rawValue)
-        listVM.syncTags(using: tripsVM, language: "pl")
+        listVM.syncTags(using: tripsVM, dayRange: .defaultOpen, language: "pl")
         tripsVM.commitDay(364)
-        await listVM.loadIfNeeded(using: tripsVM, language: "pl")
+        await listVM.loadIfNeeded(using: tripsVM, dayRange: .defaultOpen, language: "pl")
+        XCTAssertEqual(listVM.tagCounts[TripsViewModel.TravelTag.football.rawValue], 1)
+        XCTAssertEqual(listVM.tagCounts[TripsViewModel.TravelTag.runs.rawValue], 1)
+        await listVM.loadIfNeeded(using: tripsVM, dayRange: DayRange(startOffset: 364, endOffset: nil), language: "pl")
         XCTAssertEqual(listVM.tagCounts[TripsViewModel.TravelTag.football.rawValue], 0)
         XCTAssertEqual(listVM.tagCounts[TripsViewModel.TravelTag.runs.rawValue], 0)
     }

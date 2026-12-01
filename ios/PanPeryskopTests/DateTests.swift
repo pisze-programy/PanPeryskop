@@ -15,6 +15,15 @@ final class DateTests: XCTestCase {
         XCTAssertEqual(AppConstants.shortDayFormatter.string(from: d), "05.09")
     }
 
+    func testShortDayNoYearFormatter() {
+        let feb1 = cal.date(from: DateComponents(year: 2027, month: 2, day: 1))!
+        let jan15 = cal.date(from: DateComponents(year: 2027, month: 1, day: 15))!
+        let dec31 = cal.date(from: DateComponents(year: 2026, month: 12, day: 31))!
+        XCTAssertEqual(AppConstants.shortDayNoYearFormatter.string(from: feb1), "1.02")
+        XCTAssertEqual(AppConstants.shortDayNoYearFormatter.string(from: jan15), "15.01")
+        XCTAssertEqual(AppConstants.shortDayNoYearFormatter.string(from: dec31), "31.12")
+    }
+
     func testDayRangeCoversTheWarsawDay() {
         let vm = TripsViewModel()
         let today = cal.startOfDay(for: Date())
@@ -38,28 +47,164 @@ final class DateTests: XCTestCase {
         XCTAssertNil(DayLabels.relative(offset: 2))
     }
 
-    func testPillUsesShortDates() {
+    func testPillUsesCompactDatesWithoutYear() {
         XCTAssertEqual(DayLabels.pill(offset: 0), "Dziś")
         XCTAssertEqual(DayLabels.pill(offset: 1), "Jutro")
-        let expected = AppConstants.shortDayFormatter.string(from: DayLabels.date(offset: 5))
+        let expected = AppConstants.shortDayNoYearFormatter.string(from: DayLabels.date(offset: 5))
         XCTAssertEqual(DayLabels.pill(offset: 5), expected)
     }
 
-    func testTitleKeepsTheFullDate() {
-        let date = DayLabels.date(offset: 5)
-        let expected = "\(AppConstants.dayMonthText(date)), \(AppConstants.weekdayFullFormatter.string(from: date).capitalized)"
-        XCTAssertEqual(DayLabels.title(offset: 5), expected)
+    func testTitleUsesCompactDayAndCapitalizedWeekday() {
+        let feb1 = cal.date(from: DateComponents(year: 2027, month: 2, day: 1, hour: 12))!
+        let feb2 = cal.date(from: DateComponents(year: 2027, month: 2, day: 2, hour: 12))!
+        XCTAssertEqual(DayLabels.title(for: feb1, now: feb1), "1.02, Poniedziałek")
+        XCTAssertEqual(DayLabels.title(for: feb2, now: feb1), "2.02, Wtorek")
     }
 
-    func testCrossYear2027DayLabelsIncludeYear() {
-        let now = cal.date(from: DateComponents(year: 2026, month: 11, day: 30, hour: 12))!
+    func testCrossYear2027DayLabelsOmitYear() {
+        let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 12))!
         let jan2027 = cal.date(from: DateComponents(year: 2027, month: 1, day: 15, hour: 12))!
-        let offset = cal.dateComponents([.day], from: cal.startOfDay(for: now), to: cal.startOfDay(for: jan2027)).day!
-        XCTAssertEqual(DayLabels.short(offset: offset, now: now), "15.01.27")
-        XCTAssertEqual(DayLabels.pill(offset: offset, now: now), "15.01.27")
-        XCTAssertEqual(DayLabels.title(for: jan2027, now: now), "15 stycznia 2027, Piątek")
-        XCTAssertEqual(DayLabels.monthChipTitle(for: now, now: now), "Lis")
-        XCTAssertEqual(DayLabels.monthChipTitle(for: jan2027, now: now), "Sty 2027")
+        let feb2027 = cal.date(from: DateComponents(year: 2027, month: 2, day: 1, hour: 12))!
+        let offset = dayOffset(from: now, to: jan2027)
+        XCTAssertEqual(DayLabels.short(offset: offset, now: now), "15.01")
+        XCTAssertEqual(DayLabels.pill(offset: offset, now: now), "15.01")
+        XCTAssertEqual(DayLabels.title(for: jan2027, now: now), "15.01, Piątek")
+        XCTAssertEqual(DayLabels.monthTitle(for: now), "Grudzień 2026")
+        XCTAssertEqual(DayLabels.monthTitle(for: jan2027), "Styczeń 2027")
+        XCTAssertEqual(DayLabels.monthTitle(for: feb2027), "Luty 2027")
+    }
+
+    func testRangePillCoversOpenSingleAndBoundedRanges() {
+        let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 12))!
+        let dec31Offset = dayOffset(from: now, to: cal.date(from: DateComponents(year: 2026, month: 12, day: 31))!)
+        let jan15Offset = dayOffset(from: now, to: cal.date(from: DateComponents(year: 2027, month: 1, day: 15))!)
+        XCTAssertEqual(DayLabels.rangePill(.defaultOpen, now: now), "Od dziś")
+        XCTAssertEqual(DayLabels.rangePill(DayRange(startOffset: 1, endOffset: nil), now: now), "Od jutra")
+        XCTAssertEqual(DayLabels.rangePill(DayRange(startOffset: 5, endOffset: nil), now: now), "Od 6.12")
+        XCTAssertEqual(DayLabels.rangePill(DayRange(startOffset: 0, endOffset: 0), now: now), "Dziś")
+        XCTAssertEqual(DayLabels.rangePill(DayRange(startOffset: 1, endOffset: 1), now: now), "Jutro")
+        XCTAssertEqual(DayLabels.rangePill(DayRange(startOffset: 5, endOffset: 5), now: now), "6.12")
+        XCTAssertEqual(DayLabels.rangePill(DayRange(startOffset: 0, endOffset: dec31Offset), now: now), "Dziś – 31.12")
+        XCTAssertEqual(DayLabels.rangePill(DayRange(startOffset: 1, endOffset: dec31Offset), now: now), "Jutro – 31.12")
+        XCTAssertEqual(DayLabels.rangePill(DayRange(startOffset: 5, endOffset: jan15Offset), now: now), "6.12 – 15.01")
+    }
+
+    func testDayRangeBoundsClampingAndContains() {
+        let open = DayRange(startOffset: 5, endOffset: nil)
+        XCTAssertEqual(open.resolvedEnd(maxOffset: 30), 30)
+        XCTAssertFalse(open.contains(4))
+        XCTAssertTrue(open.contains(5))
+        XCTAssertTrue(open.contains(100))
+
+        let bounded = DayRange(startOffset: 5, endOffset: 10)
+        XCTAssertEqual(bounded.resolvedEnd(maxOffset: 30), 10)
+        XCTAssertEqual(bounded.resolvedEnd(maxOffset: 8), 8)
+        XCTAssertFalse(bounded.contains(4))
+        XCTAssertTrue(bounded.contains(5))
+        XCTAssertTrue(bounded.contains(7))
+        XCTAssertTrue(bounded.contains(10))
+        XCTAssertFalse(bounded.contains(11))
+
+        XCTAssertEqual(DayRange(startOffset: -3, endOffset: nil).clamped(maxOffset: 30), DayRange(startOffset: 0, endOffset: nil))
+        XCTAssertEqual(DayRange(startOffset: 40, endOffset: nil).clamped(maxOffset: 30), DayRange(startOffset: 30, endOffset: nil))
+        XCTAssertEqual(DayRange(startOffset: 10, endOffset: 5).clamped(maxOffset: 30), DayRange(startOffset: 10, endOffset: 10))
+        XCTAssertEqual(DayRange(startOffset: 10, endOffset: 50).clamped(maxOffset: 30), DayRange(startOffset: 10, endOffset: 30))
+    }
+
+    func testDayRangeDraftKoncept1TapStateMachine() {
+        let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 12))!
+
+        var draft = DayRangeDraft(range: .defaultOpen)
+        XCTAssertEqual(draft.phase, .freshStart)
+        draft.applyTap(9)
+        XCTAssertEqual(draft, DayRangeDraft(range: DayRange(startOffset: 9, endOffset: 9), phase: .pickingEnd))
+        XCTAssertEqual(DayListSheet.navigationTitle(baseTitle: "Wybierz zakres", draftRange: draft.range, now: now), "10.12")
+        draft.applyTap(14)
+        XCTAssertEqual(draft, DayRangeDraft(range: DayRange(startOffset: 9, endOffset: 14), phase: .freshStart))
+        XCTAssertEqual(DayListSheet.navigationTitle(baseTitle: "Wybierz zakres", draftRange: draft.range, now: now), "10.12 – 15.12")
+
+        var todayToEnd = DayRangeDraft(range: .defaultOpen)
+        todayToEnd.applyTap(0)
+        XCTAssertEqual(todayToEnd, DayRangeDraft(range: DayRange(startOffset: 0, endOffset: 0), phase: .pickingEnd))
+        XCTAssertEqual(DayListSheet.navigationTitle(baseTitle: "Wybierz zakres", draftRange: todayToEnd.range, now: now), "Dziś")
+        todayToEnd.applyTap(30)
+        XCTAssertEqual(todayToEnd, DayRangeDraft(range: DayRange(startOffset: 0, endOffset: 30), phase: .freshStart))
+        XCTAssertEqual(DayListSheet.navigationTitle(baseTitle: "Wybierz zakres", draftRange: todayToEnd.range, now: now), "Dziś – 31.12")
+
+        let replacedRange = DayRangeDraft(range: DayRange(startOffset: 9, endOffset: 14), phase: .freshStart)
+            .applyingTap(19)
+            .applyingTap(24)
+        XCTAssertEqual(replacedRange, DayRangeDraft(range: DayRange(startOffset: 19, endOffset: 24), phase: .freshStart))
+
+        let deselectedFromBounded = DayRangeDraft(range: DayRange(startOffset: 9, endOffset: 14), phase: .freshStart)
+            .applyingTap(9)
+        XCTAssertEqual(deselectedFromBounded, DayRangeDraft(range: DayRange(startOffset: 9, endOffset: 9), phase: .pickingEnd))
+        let backToDefault = deselectedFromBounded.applyingTap(9)
+        XCTAssertEqual(backToDefault, DayRangeDraft(range: .defaultOpen, phase: .freshStart))
+        XCTAssertEqual(DayListSheet.navigationTitle(baseTitle: "Wybierz zakres", draftRange: backToDefault.range, now: now), "Wybierz zakres")
+
+        let deselectedFromSingle = DayRangeDraft(range: DayRange(startOffset: 14, endOffset: 14), phase: .freshStart)
+            .applyingTap(14)
+        XCTAssertEqual(deselectedFromSingle, DayRangeDraft(range: .defaultOpen, phase: .freshStart))
+
+        let shiftedAnchor = DayRangeDraft(range: .defaultOpen)
+            .applyingTap(14)
+            .applyingTap(9)
+        XCTAssertEqual(shiftedAnchor, DayRangeDraft(range: DayRange(startOffset: 9, endOffset: 9), phase: .pickingEnd))
+        XCTAssertEqual(
+            shiftedAnchor.applyingTap(14),
+            DayRangeDraft(range: DayRange(startOffset: 9, endOffset: 14), phase: .freshStart)
+        )
+    }
+
+    func testStoredDayRangePersistenceExpiryAndClamping() {
+        let suiteName = "DateTests.StoredDayRange.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let key = "events_list_test_range"
+        let dec1 = cal.date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 12))!
+        let dec10 = cal.date(from: DateComponents(year: 2026, month: 12, day: 10, hour: 12))!
+        let dec31 = cal.date(from: DateComponents(year: 2026, month: 12, day: 31, hour: 12))!
+        let jan1 = cal.date(from: DateComponents(year: 2027, month: 1, day: 1, hour: 12))!
+
+        XCTAssertEqual(StoredDayRange.load(key: key, maxOffset: 364, now: dec1, defaults: defaults), .defaultOpen)
+
+        StoredDayRange.save(DayRange(startOffset: 0, endOffset: 30), key: key, now: dec1, defaults: defaults)
+        XCTAssertEqual(
+            StoredDayRange.load(key: key, maxOffset: 364, now: dec1, defaults: defaults),
+            DayRange(startOffset: 0, endOffset: 30)
+        )
+        XCTAssertEqual(
+            StoredDayRange.load(key: key, maxOffset: 364, now: dec10, defaults: defaults),
+            DayRange(startOffset: 0, endOffset: 21)
+        )
+        XCTAssertEqual(
+            StoredDayRange.load(key: key, maxOffset: 364, now: dec31, defaults: defaults),
+            DayRange(startOffset: 0, endOffset: 0)
+        )
+        XCTAssertEqual(
+            StoredDayRange.load(key: key, maxOffset: 364, now: jan1, defaults: defaults),
+            .defaultOpen
+        )
+        XCTAssertEqual(
+            StoredDayRange.load(key: key, maxOffset: 10, now: dec1, defaults: defaults),
+            DayRange(startOffset: 0, endOffset: 10)
+        )
+
+        StoredDayRange.save(DayRange(startOffset: 5, endOffset: nil), key: key, now: dec1, defaults: defaults)
+        XCTAssertEqual(
+            StoredDayRange.load(key: key, maxOffset: 364, now: dec1, defaults: defaults),
+            DayRange(startOffset: 5, endOffset: nil)
+        )
+        XCTAssertEqual(
+            StoredDayRange.load(key: key, maxOffset: 364, now: dec10, defaults: defaults),
+            .defaultOpen
+        )
+        XCTAssertEqual(
+            StoredDayRange.load(key: key, maxOffset: 3, now: dec1, defaults: defaults),
+            .defaultOpen
+        )
     }
 
     func testEventDateFormatterCoversRelativeWeekdaysSameYearAnd2027() {
@@ -76,20 +221,132 @@ final class DateTests: XCTestCase {
         XCTAssertEqual(EventDateFormatter.eventDay(dayMs(2027, 1, 15), now: now), "15 sty 2027")
     }
 
-    func testDayListSheetBuilds365GroupsAndFiltersAvailableDays() {
-        let now = cal.date(from: DateComponents(year: 2026, month: 11, day: 30, hour: 12))!
+    func testCalendarMonthGridBuilds365DayHorizonWithBlanksAndCounts() {
+        let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 15, hour: 12))!
         let offsets = Array(0..<AppConstants.localEventsHorizonDays)
-        let counts = ["2026-12-05": 4, "2027-01-15": 12]
-        let all = DayListSheet.buildGroups(offsets: offsets, availableDayCounts: counts, selected: 0, onlyAvailable: false, now: now)
-        let filtered = DayListSheet.buildGroups(offsets: offsets, availableDayCounts: counts, selected: 0, onlyAvailable: true, now: now)
-        XCTAssertGreaterThanOrEqual(all.count, 12)
-        XCTAssertEqual(filtered.flatMap(\.days).map(\.isoDay), ["2026-11-30", "2026-12-05", "2027-01-15"])
-        XCTAssertEqual(filtered.last?.chipTitle, "Sty 2027")
-        XCTAssertEqual(filtered.last?.days.first?.eventCount, 12)
-        XCTAssertTrue(DayListSheet.shouldAutoEnableOnlyAvailable(oldCounts: nil, newCounts: counts))
-        XCTAssertTrue(DayListSheet.shouldAutoEnableOnlyAvailable(oldCounts: [:], newCounts: counts))
-        XCTAssertFalse(DayListSheet.shouldAutoEnableOnlyAvailable(oldCounts: counts, newCounts: ["2026-12-05": 9]))
-        XCTAssertFalse(DayListSheet.shouldAutoEnableOnlyAvailable(oldCounts: nil, newCounts: [:]))
+        let counts = ["2026-12-10": 99, "2026-12-20": 4, "2027-01-15": 12]
+        let months = CalendarMonthGrid.buildMonths(offsets: offsets, availableDayCounts: counts, now: now)
+
+        XCTAssertEqual(months.count, 13)
+        let dec2026 = months[0]
+        XCTAssertEqual(dec2026.id, "2026-12")
+        XCTAssertEqual(dec2026.title, "Grudzień 2026")
+        XCTAssertEqual(dec2026.leadingBlanks, 1)
+        XCTAssertEqual(dec2026.days.count, 31)
+        XCTAssertEqual(dec2026.totalEvents, 4)
+        XCTAssertFalse(dec2026.days[13].isInHorizon)
+        XCTAssertNil(dec2026.days[13].eventCount)
+        XCTAssertTrue(dec2026.days[14].isInHorizon)
+        XCTAssertTrue(dec2026.days[14].isToday)
+        XCTAssertEqual(dec2026.days[14].offset, 0)
+        XCTAssertEqual(dec2026.days[14].eventCount, 0)
+        XCTAssertEqual(dec2026.days[19].offset, 5)
+        XCTAssertEqual(dec2026.days[19].eventCount, 4)
+
+        let jan2027 = months[1]
+        XCTAssertEqual(jan2027.title, "Styczeń 2027")
+        XCTAssertEqual(jan2027.leadingBlanks, 4)
+        XCTAssertEqual(jan2027.totalEvents, 12)
+
+        let feb2027 = months[2]
+        XCTAssertEqual(feb2027.title, "Luty 2027")
+        XCTAssertEqual(feb2027.leadingBlanks, 0)
+        XCTAssertEqual(feb2027.days.count, 28)
+        XCTAssertEqual(feb2027.totalEvents, 0)
+
+        let dec2027 = months[12]
+        XCTAssertTrue(dec2027.days[13].isInHorizon)
+        XCTAssertFalse(dec2027.days[14].isInHorizon)
+        XCTAssertEqual(
+            CalendarMonthGrid.cellEdges(dayIndex: 13, in: dec2027),
+            CalendarCellEdges(connectsLeft: true, connectsRight: false)
+        )
+        XCTAssertEqual(CalendarMonthGrid.monthIndex(for: 31, in: months), 1)
+        XCTAssertEqual(CalendarMonthGrid.monthId(for: 31, in: months), "2027-01")
+    }
+
+    func testCalendarMonthGridDistinguishesUnloadedLoadedEmptyAndPartialMaxCountedIsoDay() {
+        let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 15, hour: 12))!
+        let offsets = Array(0..<AppConstants.localEventsHorizonDays)
+
+        let unloaded = CalendarMonthGrid.buildMonths(offsets: offsets, availableDayCounts: nil, now: now)
+        XCTAssertEqual(unloaded.count, 13)
+        XCTAssertNil(unloaded[0].totalEvents)
+        XCTAssertNil(unloaded[0].days[14].eventCount)
+        XCTAssertFalse(unloaded[0].hasAnyEventCount)
+
+        let loadedEmpty = CalendarMonthGrid.buildMonths(offsets: offsets, availableDayCounts: [:], now: now)
+        XCTAssertEqual(loadedEmpty[0].totalEvents, 0)
+        XCTAssertNil(loadedEmpty[0].days[13].eventCount)
+        XCTAssertEqual(loadedEmpty[0].days[14].eventCount, 0)
+        XCTAssertEqual(loadedEmpty[1].totalEvents, 0)
+
+        let partialCounts = ["2026-12-20": 4, "2027-01-10": 3, "2027-02-05": 9]
+        let partial = CalendarMonthGrid.buildMonths(
+            offsets: offsets,
+            availableDayCounts: partialCounts,
+            maxCountedIsoDay: "2027-01-10",
+            now: now
+        )
+        XCTAssertEqual(partial[0].totalEvents, 4)
+        XCTAssertEqual(partial[0].days[19].eventCount, 4)
+        XCTAssertNil(partial[1].totalEvents)
+        XCTAssertTrue(partial[1].hasAnyEventCount)
+        XCTAssertEqual(partial[1].days[9].eventCount, 3)
+        XCTAssertNil(partial[1].days[10].eventCount)
+        XCTAssertNil(partial[2].totalEvents)
+        XCTAssertFalse(partial[2].hasAnyEventCount)
+        XCTAssertNil(partial[2].days[4].eventCount)
+    }
+
+    func testCalendarSelectionHighlightsEdgesAndPolishEventPluralization() {
+        let single = CalendarSelection.single(5)
+        XCTAssertEqual(single.highlight(for: 5), .single)
+        XCTAssertEqual(single.highlight(for: 4), .none)
+        XCTAssertEqual(single.highlight(for: nil), .none)
+
+        let defaultOpen = CalendarSelection.range(.defaultOpen)
+        XCTAssertEqual(defaultOpen.highlight(for: 0), .none)
+        XCTAssertEqual(defaultOpen.highlight(for: 1), .none)
+        XCTAssertEqual(defaultOpen.highlight(for: 30), .none)
+
+        let singleRange = CalendarSelection.range(DayRange(startOffset: 5, endOffset: 5))
+        XCTAssertEqual(singleRange.highlight(for: 5), .single)
+        XCTAssertEqual(singleRange.highlight(for: 4), .none)
+        XCTAssertEqual(singleRange.highlight(for: 6), .none)
+
+        let bounded = CalendarSelection.range(DayRange(startOffset: 5, endOffset: 10))
+        XCTAssertEqual(bounded.highlight(for: 4), .none)
+        XCTAssertEqual(bounded.highlight(for: 5), .rangeStart)
+        XCTAssertEqual(bounded.highlight(for: 7), .rangeMiddle)
+        XCTAssertEqual(bounded.highlight(for: 10), .rangeEnd)
+        XCTAssertEqual(bounded.highlight(for: 11), .none)
+
+        let futureOpen = CalendarSelection.range(DayRange(startOffset: 5, endOffset: nil))
+        XCTAssertEqual(futureOpen.highlight(for: 4), .none)
+        XCTAssertEqual(futureOpen.highlight(for: 5), .rangeStart)
+        XCTAssertEqual(futureOpen.highlight(for: 6), .rangeMiddle)
+        XCTAssertEqual(futureOpen.highlight(for: nil), .none)
+
+        let decNow = cal.date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 12))!
+        let decMonth = CalendarMonthGrid.buildMonths(offsets: Array(0..<31), availableDayCounts: nil, now: decNow)[0]
+        XCTAssertEqual(CalendarMonthGrid.cellEdges(dayIndex: 0, in: decMonth), CalendarCellEdges(connectsLeft: false, connectsRight: true))
+        XCTAssertEqual(CalendarMonthGrid.cellEdges(dayIndex: 5, in: decMonth), CalendarCellEdges(connectsLeft: true, connectsRight: false))
+        XCTAssertEqual(CalendarMonthGrid.cellEdges(dayIndex: 6, in: decMonth), CalendarCellEdges(connectsLeft: false, connectsRight: true))
+        XCTAssertEqual(CalendarMonthGrid.cellEdges(dayIndex: 8, in: decMonth), CalendarCellEdges(connectsLeft: true, connectsRight: true))
+        XCTAssertEqual(CalendarMonthGrid.cellEdges(dayIndex: 30, in: decMonth), CalendarCellEdges(connectsLeft: true, connectsRight: false))
+
+        XCTAssertEqual(CalendarMonthGrid.compactCountText(0), "·")
+        XCTAssertEqual(CalendarMonthGrid.compactCountText(12), "12")
+        XCTAssertEqual(CalendarMonthGrid.compactCountText(1200), "999+")
+        XCTAssertEqual(CalendarMonthGrid.eventsCountLabel(0), "0 wydarzeń")
+        XCTAssertEqual(CalendarMonthGrid.eventsCountLabel(1), "1 wydarzenie")
+        XCTAssertEqual(CalendarMonthGrid.eventsCountLabel(2), "2 wydarzenia")
+        XCTAssertEqual(CalendarMonthGrid.eventsCountLabel(5), "5 wydarzeń")
+        XCTAssertEqual(CalendarMonthGrid.eventsCountLabel(12), "12 wydarzeń")
+        XCTAssertEqual(CalendarMonthGrid.eventsCountLabel(21), "21 wydarzeń")
+        XCTAssertEqual(CalendarMonthGrid.eventsCountLabel(22), "22 wydarzenia")
+        XCTAssertEqual(CalendarMonthGrid.eventsCountLabel(661), "661 wydarzeń")
     }
 
     func testPostValidForTodayMapAllowsSameWarsawDayBeforeSixAM() throws {
@@ -107,6 +364,10 @@ final class DateTests: XCTestCase {
         XCTAssertTrue(yesterdayPost.isValidForTodayMap(now: now, todayIso: "2026-12-01"))
         XCTAssertFalse(tomorrowPost.isValidForTodayMap(now: now, todayIso: "2026-12-01"))
         XCTAssertFalse(expiredPost.isValidForTodayMap(now: now, todayIso: "2026-12-01"))
+    }
+
+    private func dayOffset(from start: Date, to end: Date) -> Int {
+        cal.dateComponents([.day], from: cal.startOfDay(for: start), to: cal.startOfDay(for: end)).day!
     }
 
     private func makePost(createdAt: Date) throws -> Post {

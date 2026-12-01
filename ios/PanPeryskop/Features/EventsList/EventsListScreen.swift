@@ -8,12 +8,24 @@ struct EventsListScreen: View {
     @Binding var isShowingSublist: Bool
     let popToRootToken: Int
 
+    private static let localRangePrefsKey = "events_list_local_range"
+    private static let europaRangePrefsKey = "events_list_europa_range"
+
     @StateObject private var localListViewModel = LocalEventsListViewModel()
     @StateObject private var europaListViewModel = EuropaEventsListViewModel()
+    @State private var localDayRange = StoredDayRange.load(
+        key: EventsListScreen.localRangePrefsKey,
+        maxOffset: LocalEventsListViewModel.maxDayOffset
+    )
+    @State private var europaDayRange = StoredDayRange.load(
+        key: EventsListScreen.europaRangePrefsKey,
+        maxOffset: TripsViewModel.maxDayOffset
+    )
     @State private var path: [ListRoute] = []
     @State private var showCityList = false
     @State private var showLocalDayList = false
     @State private var showTripsDayList = false
+    @State private var showCityBreakDayList = false
     @State private var browserTarget: BrowserTarget?
 
     private enum ListRoute: Hashable {
@@ -58,14 +70,24 @@ struct EventsListScreen: View {
         }
         .sheet(isPresented: $showLocalDayList) {
             DayListSheet(
-                title: "Wybierz dzień",
+                title: "Wybierz zakres",
                 offsets: MapViewModel.dayOffsets,
-                selected: mapViewModel.selectedDayOffset,
+                selectedRange: localDayRange,
                 availableDayCounts: localAvailableDayCounts,
-                onSelect: { mapViewModel.commitDay($0) }
+                onSelectRange: commitLocalDayRange
             )
         }
         .sheet(isPresented: $showTripsDayList) {
+            DayListSheet(
+                title: "Wybierz zakres",
+                offsets: TripsViewModel.dayOffsets,
+                selectedRange: europaDayRange,
+                availableDayCounts: europaAvailableDayCounts,
+                maxCountedIsoDay: europaListViewModel.maxCountedIsoDay,
+                onSelectRange: commitEuropaDayRange
+            )
+        }
+        .sheet(isPresented: $showCityBreakDayList) {
             DayListSheet(
                 title: "Wybierz dzień",
                 offsets: TripsViewModel.dayOffsets,
@@ -90,6 +112,7 @@ struct EventsListScreen: View {
             LocalEventsListView(
                 mapViewModel: mapViewModel,
                 listViewModel: localListViewModel,
+                dayRange: localDayRange,
                 onCityTap: { showCityList = true },
                 onDayTap: { showLocalDayList = true },
                 onSelectPost: handleSelectPost
@@ -98,6 +121,7 @@ struct EventsListScreen: View {
             EuropaEventsListView(
                 tripsViewModel: tripsViewModel,
                 listViewModel: europaListViewModel,
+                dayRange: europaDayRange,
                 onCityTap: { showCityList = true },
                 onDayTap: { showTripsDayList = true },
                 onOpenAllCities: { path.append(.cityBreak) }
@@ -112,7 +136,7 @@ struct EventsListScreen: View {
             CityBreakListView(
                 tripsViewModel: tripsViewModel,
                 onCityTap: { showCityList = true },
-                onDayTap: { showTripsDayList = true },
+                onDayTap: { showCityBreakDayList = true },
                 onBack: { popToRoot() }
             )
             .toolbar(.hidden, for: .navigationBar)
@@ -143,10 +167,35 @@ struct EventsListScreen: View {
         mapLoadedScope: String?
     ) -> [String: Int]? {
         if localHasLoadedScope && localLoadedScope == currentScope {
-            return localCounts.isEmpty ? nil : localCounts
+            return localCounts
         }
-        guard mapLoadedScope == currentScope, !mapCounts.isEmpty else { return nil }
+        guard mapLoadedScope == currentScope else { return nil }
         return mapCounts
+    }
+
+    private var europaAvailableDayCounts: [String: Int]? {
+        Self.resolvedEuropaAvailableDayCounts(
+            listCounts: europaListViewModel.availableDayCounts,
+            hasLoadedCounts: europaListViewModel.hasLoadedCalendarCounts
+        )
+    }
+
+    static func resolvedEuropaAvailableDayCounts(
+        listCounts: [String: Int],
+        hasLoadedCounts: Bool
+    ) -> [String: Int]? {
+        guard hasLoadedCounts else { return nil }
+        return listCounts
+    }
+
+    private func commitLocalDayRange(_ range: DayRange) {
+        localDayRange = range
+        StoredDayRange.save(range, key: Self.localRangePrefsKey)
+    }
+
+    private func commitEuropaDayRange(_ range: DayRange) {
+        europaDayRange = range
+        StoredDayRange.save(range, key: Self.europaRangePrefsKey)
     }
 
     private func syncSublistState() {

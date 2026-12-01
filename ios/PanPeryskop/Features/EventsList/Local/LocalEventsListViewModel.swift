@@ -55,6 +55,7 @@ final class LocalEventsListViewModel: ObservableObject {
     private var nextCursor: String?
     private var currentCity: City?
     private var currentStartOffset = 0
+    private var currentEndOffset: Int?
     private var currentTagsParam: String?
     private var currentFromDay = ""
     private var currentToDay = ""
@@ -74,30 +75,30 @@ final class LocalEventsListViewModel: ObservableObject {
     func loadIfNeeded(
         city: City,
         tags: String?,
-        startDayOffset: Int = 0,
+        dayRange: DayRange = .defaultOpen,
         visibleTags: [TagPill] = []
     ) {
-        let start = Self.clampedStart(startDayOffset)
+        let clampedRange = dayRange.clamped(maxOffset: Self.maxDayOffset)
         let nextFilter = Self.effectiveFilterTagIds(tags, visibleTags: visibleTags)
         let nextTagsParam = Self.serverTagsParam(from: nextFilter)
         filterTagIds = nextFilter
-        if isSameScopeActiveOrLoaded(cityId: city.id, startOffset: start, tagsParam: nextTagsParam) {
+        if isSameScopeActiveOrLoaded(cityId: city.id, dayRange: clampedRange, tagsParam: nextTagsParam) {
             return
         }
-        startInitialLoad(city: city, startOffset: start, tagsParam: nextTagsParam, preserveSections: false)
+        startInitialLoad(city: city, dayRange: clampedRange, tagsParam: nextTagsParam, preserveSections: false)
     }
 
     func loadInitial(
         city: City,
         tags: String?,
-        startDayOffset: Int = 0,
+        dayRange: DayRange = .defaultOpen,
         visibleTags: [TagPill] = []
     ) {
-        let start = Self.clampedStart(startDayOffset)
+        let clampedRange = dayRange.clamped(maxOffset: Self.maxDayOffset)
         let nextFilter = Self.effectiveFilterTagIds(tags, visibleTags: visibleTags)
         let nextTagsParam = Self.serverTagsParam(from: nextFilter)
         filterTagIds = nextFilter
-        startInitialLoad(city: city, startOffset: start, tagsParam: nextTagsParam, preserveSections: false)
+        startInitialLoad(city: city, dayRange: clampedRange, tagsParam: nextTagsParam, preserveSections: false)
     }
 
     func syncTags(_ nextFilterTagIds: Set<String>?) {
@@ -105,22 +106,23 @@ final class LocalEventsListViewModel: ObservableObject {
         filterTagIds = nextFilterTagIds
         let nextTagsParam = Self.serverTagsParam(from: nextFilterTagIds)
         guard let city = currentCity else { return }
-        startInitialLoad(city: city, startOffset: currentStartOffset, tagsParam: nextTagsParam, preserveSections: false)
+        let activeRange = DayRange(startOffset: currentStartOffset, endOffset: currentEndOffset)
+        startInitialLoad(city: city, dayRange: activeRange, tagsParam: nextTagsParam, preserveSections: false)
     }
 
     func refresh(
         city: City,
         tags: String?,
-        startDayOffset: Int = 0,
+        dayRange: DayRange = .defaultOpen,
         visibleTags: [TagPill] = []
     ) async {
-        let start = Self.clampedStart(startDayOffset)
+        let clampedRange = dayRange.clamped(maxOffset: Self.maxDayOffset)
         let nextFilter = Self.effectiveFilterTagIds(tags, visibleTags: visibleTags)
         let nextTagsParam = Self.serverTagsParam(from: nextFilter)
         filterTagIds = nextFilter
         let task = beginInitialLoad(
             city: city,
-            startOffset: start,
+            dayRange: clampedRange,
             tagsParam: nextTagsParam,
             preserveSections: true
         )
@@ -131,16 +133,17 @@ final class LocalEventsListViewModel: ObservableObject {
         currentSection: LocalDaySection,
         city: City,
         tags: String?,
-        startDayOffset: Int = 0
+        dayRange: DayRange = .defaultOpen
     ) {
         guard hasMore, !isInitialLoading, !isLoadingMore, !hasLoadMoreFailed else { return }
-        loadMore(city: city, tags: tags, startDayOffset: startDayOffset)
+        loadMore(city: city, tags: tags, dayRange: dayRange)
     }
 
-    func loadMore(city: City, tags: String?, startDayOffset: Int = 0) {
-        let start = Self.clampedStart(startDayOffset)
+    func loadMore(city: City, tags: String?, dayRange: DayRange = .defaultOpen) {
+        let clampedRange = dayRange.clamped(maxOffset: Self.maxDayOffset)
         guard currentCity?.id == city.id,
-              currentStartOffset == start,
+              currentStartOffset == clampedRange.startOffset,
+              currentEndOffset == clampedRange.endOffset,
               hasMore,
               let cursor = nextCursor,
               !isInitialLoading,
@@ -165,14 +168,19 @@ final class LocalEventsListViewModel: ObservableObject {
         }
     }
 
-    func retryLoadMore(city: City, tags: String?, startDayOffset: Int = 0) {
+    func retryLoadMore(city: City, tags: String?, dayRange: DayRange = .defaultOpen) {
         hasLoadMoreFailed = false
-        loadMore(city: city, tags: tags, startDayOffset: startDayOffset)
+        loadMore(city: city, tags: tags, dayRange: dayRange)
     }
 
-    private func isSameScopeActiveOrLoaded(cityId: String, startOffset: Int, tagsParam: String?) -> Bool {
+    private func isSameScopeActiveOrLoaded(
+        cityId: String,
+        dayRange: DayRange,
+        tagsParam: String?
+    ) -> Bool {
         guard currentCity?.id == cityId,
-              currentStartOffset == startOffset,
+              currentStartOffset == dayRange.startOffset,
+              currentEndOffset == dayRange.endOffset,
               currentTagsParam == tagsParam,
               errorMessage == nil else { return false }
         return hasLoadedScope || isInitialLoading || isLoadingMore
@@ -180,13 +188,13 @@ final class LocalEventsListViewModel: ObservableObject {
 
     private func startInitialLoad(
         city: City,
-        startOffset: Int,
+        dayRange: DayRange,
         tagsParam: String?,
         preserveSections: Bool
     ) {
         _ = beginInitialLoad(
             city: city,
-            startOffset: startOffset,
+            dayRange: dayRange,
             tagsParam: tagsParam,
             preserveSections: preserveSections
         )
@@ -194,7 +202,7 @@ final class LocalEventsListViewModel: ObservableObject {
 
     private func beginInitialLoad(
         city: City,
-        startOffset: Int,
+        dayRange: DayRange,
         tagsParam: String?,
         preserveSections: Bool
     ) -> Task<Void, Never> {
@@ -202,18 +210,23 @@ final class LocalEventsListViewModel: ObservableObject {
         generation += 1
         let token = generation
         let referenceDate = Date()
-        let fromDay = Self.dayString(offset: startOffset, from: referenceDate)
+        let clampedRange = dayRange.clamped(maxOffset: Self.maxDayOffset)
+        let resolvedEndOffset = clampedRange.resolvedEnd(maxOffset: Self.maxDayOffset)
+        let fromDay = Self.dayString(offset: clampedRange.startOffset, from: referenceDate)
+        let toDay = Self.dayString(offset: resolvedEndOffset, from: referenceDate)
         let calendarFromDay = Self.dayString(offset: 0, from: referenceDate)
-        let toDay = Self.dayString(offset: Self.maxDayOffset, from: referenceDate)
+        let calendarToDay = Self.dayString(offset: Self.maxDayOffset, from: referenceDate)
         let tagScopeChanged = currentCity?.id != city.id
-            || currentStartOffset != startOffset
+            || currentStartOffset != clampedRange.startOffset
+            || currentEndOffset != clampedRange.endOffset
             || currentFromDay != fromDay
+            || currentToDay != toDay
         let calendarScopeChanged = loadedCalendarCityId != city.id
             || loadedCalendarTagsParam != tagsParam
             || loadedCalendarDay != calendarFromDay
         prepareInitialState(
             city: city,
-            startOffset: startOffset,
+            dayRange: clampedRange,
             tagsParam: tagsParam,
             fromDay: fromDay,
             toDay: toDay,
@@ -226,8 +239,9 @@ final class LocalEventsListViewModel: ObservableObject {
         startMetadataLoads(
             cityId: city.id,
             fromDay: fromDay,
-            calendarFromDay: calendarFromDay,
             toDay: toDay,
+            calendarFromDay: calendarFromDay,
+            calendarToDay: calendarToDay,
             tagsParam: tagsParam,
             reloadCalendar: calendarScopeChanged || preserveSections || (!hasLoadedCalendarScope && calendarTask == nil),
             reloadTagCounts: tagScopeChanged || preserveSections || (serverTagCounts.isEmpty && tagCountsTask == nil)
@@ -267,7 +281,7 @@ final class LocalEventsListViewModel: ObservableObject {
 
     private func prepareInitialState(
         city: City,
-        startOffset: Int,
+        dayRange: DayRange,
         tagsParam: String?,
         fromDay: String,
         toDay: String,
@@ -278,7 +292,8 @@ final class LocalEventsListViewModel: ObservableObject {
         preserveSections: Bool
     ) {
         currentCity = city
-        currentStartOffset = startOffset
+        currentStartOffset = dayRange.startOffset
+        currentEndOffset = dayRange.endOffset
         currentTagsParam = tagsParam
         currentFromDay = fromDay
         currentToDay = toDay
@@ -385,8 +400,9 @@ final class LocalEventsListViewModel: ObservableObject {
     private func startMetadataLoads(
         cityId: String,
         fromDay: String,
-        calendarFromDay: String,
         toDay: String,
+        calendarFromDay: String,
+        calendarToDay: String,
         tagsParam: String?,
         reloadCalendar: Bool,
         reloadTagCounts: Bool
@@ -395,7 +411,7 @@ final class LocalEventsListViewModel: ObservableObject {
             startCalendarLoad(
                 cityId: cityId,
                 fromDay: calendarFromDay,
-                toDay: toDay,
+                toDay: calendarToDay,
                 tagsParam: tagsParam
             )
         }
@@ -516,10 +532,6 @@ final class LocalEventsListViewModel: ObservableObject {
     nonisolated static func serverTagsParam(from filterTagIds: Set<String>?) -> String? {
         guard let filterTagIds, !filterTagIds.isEmpty else { return nil }
         return filterTagIds.sorted().joined(separator: ",")
-    }
-
-    private static func clampedStart(_ startDayOffset: Int) -> Int {
-        min(max(0, startDayOffset), maxDayOffset)
     }
 
     private static func dayString(offset: Int, from referenceDate: Date) -> String {

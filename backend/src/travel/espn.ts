@@ -12,7 +12,6 @@ import { TravelEvent } from './store';
 export const ESPN_NEAR_TERM_DAYS = 14;
 
 const VALID_TEAM_ID = /^[a-zA-Z0-9_-]+$/;
-const FETCH_CONCURRENCY = 4;
 
 export function validTeamId(raw: string | undefined): string | null {
   if (!raw || !VALID_TEAM_ID.test(raw)) return null;
@@ -221,15 +220,17 @@ async function resolveEspnGeo(
   return geo ? { lat: geo.lat, lng: geo.lng } : null;
 }
 
+interface EspnHydrateOptions {
+  store?: GeoStore;
+  skipNetwork?: boolean;
+  resolveGeo?: EspnRangeOptions['resolveGeo'];
+  minMs?: number;
+  maxMs?: number;
+}
+
 async function hydrateEspnEvent(
   raw: EspnEvent,
-  opts: {
-    store?: GeoStore;
-    skipNetwork?: boolean;
-    resolveGeo?: EspnRangeOptions['resolveGeo'];
-    minMs?: number;
-    maxMs?: number;
-  },
+  opts: EspnHydrateOptions,
 ): Promise<TravelEvent | null> {
   const parsed = parseEspnEvent(raw);
   if (!parsed) return null;
@@ -242,13 +243,7 @@ async function hydrateEspnEvent(
 
 async function appendHydratedEspn(
   raw: EspnEvent,
-  opts: {
-    store?: GeoStore;
-    skipNetwork?: boolean;
-    resolveGeo?: EspnRangeOptions['resolveGeo'];
-    minMs?: number;
-    maxMs?: number;
-  },
+  opts: EspnHydrateOptions,
   out: TravelEvent[],
 ): Promise<void> {
   const event = await hydrateEspnEvent(raw, opts);
@@ -280,32 +275,26 @@ function nearTermDayList(fromDay: string, toDay: string, maxDays: number): strin
   return Array.from({ length: maxDays }, (_, i) => addDaysWarsaw(fromDay, i)).filter((day) => day <= toDay);
 }
 
-async function runPool<T, R>(items: T[], limit: number, worker: (item: T) => Promise<R>): Promise<R[]> {
-  const results = new Array<R>(items.length);
-  let cursor = 0;
-  const runWorker = async () => {
-    while (cursor < items.length) {
-      const idx = cursor++;
-      results[idx] = await worker(items[idx]);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, runWorker));
-  return results;
+async function hydrateUniqueEspn(
+  raw: EspnEvent,
+  seen: Set<string>,
+  out: TravelEvent[],
+  hydrateOpts: EspnHydrateOptions,
+): Promise<void> {
+  if (!raw?.id || seen.has(raw.id)) return;
+  seen.add(raw.id);
+  await appendHydratedEspn(raw, hydrateOpts, out);
 }
 
-function addUniqueRawEspn(ev: EspnEvent, seen: Set<string>, out: EspnEvent[]): void {
-  if (!ev?.id || seen.has(ev.id)) return;
-  seen.add(ev.id);
-  out.push(ev);
-}
-
-function flattenUniqueEspn(batches: EspnEvent[][]): EspnEvent[] {
-  const seen = new Set<string>();
-  const out: EspnEvent[] = [];
-  for (const ev of batches.flat()) {
-    addUniqueRawEspn(ev, seen, out);
+async function hydrateEspnBatch(
+  batch: EspnEvent[],
+  seen: Set<string>,
+  out: TravelEvent[],
+  hydrateOpts: EspnHydrateOptions,
+): Promise<void> {
+  for (const raw of batch) {
+    await hydrateUniqueEspn(raw, seen, out, hydrateOpts);
   }
-  return out;
 }
 
 function buildLeagueYearTasks(slugs: readonly string[], years: number[]): Array<{ slug: string; year: number }> {
@@ -324,18 +313,21 @@ export async function fetchEspnRange(
 
   const leagueTasks = buildLeagueYearTasks(slugs, yearsInRange(fromDay, toDay));
   const nearDayList = nearTermDayList(fromDay, toDay, nearDays);
-
-  const [leagueBatches, nearBatches] = await Promise.all([
-    runPool(leagueTasks, FETCH_CONCURRENCY, (task) => fetchLeague(task.slug, task.year)),
-    runPool(nearDayList, FETCH_CONCURRENCY, (day) => fetchDayRaw(day)),
-  ]);
-
-  const uniqueRaw = flattenUniqueEspn([...leagueBatches, ...nearBatches]);
-  const minMs = warsawMidnightMs(fromDay);
-  const maxMs = warsawMidnightMs(addDaysWarsaw(toDay, 1)) - 1;
+  const hydrateOpts: EspnHydrateOptions = {
+    store: opts.store,
+    skipNetwork: opts.skipNetwork,
+    resolveGeo: opts.resolveGeo,
+    minMs: warsawMidnightMs(fromDay),
+    maxMs: warsawMidnightMs(addDaysWarsaw(toDay, 1)) - 1,
+  };
+  const seen = new Set<string>();
   const out: TravelEvent[] = [];
-  for (const raw of uniqueRaw) {
-    await appendHydratedEspn(raw, { ...opts, minMs, maxMs }, out);
+
+  for (const task of leagueTasks) {
+    await hydrateEspnBatch(await fetchLeague(task.slug, task.year), seen, out, hydrateOpts);
+  }
+  for (const day of nearDayList) {
+    await hydrateEspnBatch(await fetchDayRaw(day), seen, out, hydrateOpts);
   }
   return out;
 }

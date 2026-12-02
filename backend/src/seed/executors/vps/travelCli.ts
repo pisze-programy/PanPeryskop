@@ -192,7 +192,9 @@ async function fetchProviderManifest(
   const source = SOURCES[provider];
   const manifest = await runTravelProvider(source, { runType: ctx.runType, store });
   if (provider !== MARATONYPOLSKIE_TRAVEL_PROVIDER) return manifest;
-  return dedupeMaratonyManifest(manifest, ctx.handle, ctx.wmEvents);
+  const deduped = dedupeMaratonyManifest(manifest, ctx.handle, ctx.wmEvents);
+  ctx.wmEvents = [];
+  return deduped;
 }
 
 async function runSingleEventProvider(provider: string, ctx: ProviderRunContext): Promise<void> {

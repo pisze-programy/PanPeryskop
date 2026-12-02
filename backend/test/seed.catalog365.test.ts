@@ -50,6 +50,8 @@ import { fetchWithRetry, type ScopeCtx } from '../src/seed/executors/vps/runtime
 import {
   collectKupCandidatesByDay,
   isMainModule,
+  listPendingDaysForFilter,
+  matchesProviderFilter,
   parseMaxPushArg,
   providerHorizonBounds,
   reconcileDayAndPreparePushes,
@@ -150,7 +152,7 @@ test('dual-horizon config keeps cinema at 8d and expands catalog providers to 36
   assert.equal(CONFIG.seed.window.intervalDays, 3);
   assert.equal(CONFIG.seed.window.refillAhead, 7);
   assert.equal(CONFIG.seed.catalogHorizonDays, 365);
-  assert.equal(CONFIG.seed.defaultMaxPush, 4000);
+  assert.equal(CONFIG.seed.defaultMaxPush, 8000);
 
   const today = '2026-11-30';
   const helios = providerHorizonBounds(ProviderId.HELIOS, today);
@@ -161,7 +163,7 @@ test('dual-horizon config keeps cinema at 8d and expands catalog providers to 36
   assert.equal(going.bounds.fromDay, '2026-11-30');
   assert.equal(going.bounds.toDay, '2027-11-30');
 
-  assert.equal(parseMaxPushArg([]), 4000);
+  assert.equal(parseMaxPushArg([]), 8000);
   assert.equal(parseMaxPushArg(['--max-push=150']), 150);
   assert.throws(() => parseMaxPushArg(['--max-push=0']));
 });
@@ -1154,5 +1156,145 @@ test('GET /stories sets Vary: Authorization and omits Cache-Control whenever Aut
   } finally {
     clearTagCountsCache();
     sqlite.close();
+  }
+});
+
+function installPriorityMockFetch(pushedExternalIds: string[]): () => void {
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith('/admin/seed/blacklist/active')) {
+      return new Response(JSON.stringify({ rules: [] }), { status: 200 });
+    }
+    if (url.endsWith('/admin/seed/posts/upsert')) {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { posts?: Array<{ externalId: string }>; rejects?: unknown[] };
+      const posts = body.posts ?? [];
+      pushedExternalIds.push(...posts.map((p) => p.externalId));
+      return new Response(JSON.stringify({ ok: true, inserted: posts.length, updated: 0, rejected: body.rejects?.length ?? 0 }), {
+        status: 200,
+      });
+    }
+    if (url.endsWith('/admin/seed/report')) {
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    return new Response('Not Found', { status: 404 });
+  }) as typeof fetch;
+  return () => {
+    globalThis.fetch = prevFetch;
+  };
+}
+
+async function stagePriorityRow(
+  handle: ReturnType<typeof openLocalDb>,
+  venueSession: VenueSession,
+  day: string,
+  provider: ProviderId,
+  externalId: string,
+  title: string,
+): Promise<void> {
+  const candidate = makeCandidate({
+    source: provider,
+    externalId,
+    title,
+    venue: `Venue ${externalId}`,
+    startMs: warsawMidnightMs(day) + 19 * 3_600_000,
+  });
+  await writeRawRows(handle.d1, { day, batchId: 'b-prio', unitId: `u-${externalId}`, provider, candidates: [candidate] }, 50, venueSession);
+}
+
+test('matchesProviderFilter and listPendingDaysForFilter partition cinema and non-cinema days', async () => {
+  assert.equal(matchesProviderFilter(ProviderId.HELIOS, 'all'), true);
+  assert.equal(matchesProviderFilter(ProviderId.HELIOS, 'cinema'), true);
+  assert.equal(matchesProviderFilter(ProviderId.HELIOS, 'non-cinema'), false);
+  assert.equal(matchesProviderFilter(ProviderId.MULTIKINO, 'cinema'), true);
+  assert.equal(matchesProviderFilter(ProviderId.CINEMACITY, 'cinema'), true);
+  assert.equal(matchesProviderFilter(ProviderId.TICKETMASTER, 'non-cinema'), true);
+  assert.equal(matchesProviderFilter(ProviderId.TICKETMASTER, 'cinema'), false);
+
+  const handle = openLocalDb(':memory:');
+  try {
+    const venueSession = new VenueSession(handle.d1);
+    const today = '2026-12-01';
+    await stagePriorityRow(handle, venueSession, today, ProviderId.HELIOS, 'h-d0', 'Film 0');
+    await stagePriorityRow(handle, venueSession, addDaysWarsaw(today, 2), ProviderId.TICKETMASTER, 'tm-d2', 'Gig 2');
+    await stagePriorityRow(handle, venueSession, addDaysWarsaw(today, 4), ProviderId.MULTIKINO, 'mk-d4', 'Film 4');
+    await stagePriorityRow(handle, venueSession, addDaysWarsaw(today, 30), ProviderId.EBILET, 'eb-d30', 'Show 30');
+
+    assert.deepEqual(listPendingDaysForFilter(handle, today, 'all', addDaysWarsaw(today, 2)), ['2026-12-01', '2026-12-03']);
+    assert.deepEqual(listPendingDaysForFilter(handle, today, 'non-cinema'), ['2026-12-03', '2026-12-31']);
+    assert.deepEqual(listPendingDaysForFilter(handle, today, 'cinema'), ['2026-12-01', '2026-12-05']);
+  } finally {
+    handle.close();
+  }
+});
+
+test('reconcile prioritizes near-term (today..today+2) and +365d non-cinema ahead of today+4 cinema', async () => {
+  const handle = openLocalDb(':memory:');
+  const stateDir = mkdtempSync(join(tmpdir(), 'pp-reconcile-prio-'));
+  const pushedExternalIds: string[] = [];
+  const restoreFetch = installPriorityMockFetch(pushedExternalIds);
+
+  try {
+    const venueSession = new VenueSession(handle.d1);
+    const today = '2026-12-01';
+    const d2 = addDaysWarsaw(today, 2);
+    const d4 = addDaysWarsaw(today, 4);
+    const d30 = addDaysWarsaw(today, 30);
+
+    await stagePriorityRow(handle, venueSession, today, ProviderId.HELIOS, 'helios-d0', 'Near Film 0');
+    await stagePriorityRow(handle, venueSession, today, ProviderId.TICKETMASTER, 'tm-d0', 'Near Gig 0');
+    await stagePriorityRow(handle, venueSession, d2, ProviderId.CINEMACITY, 'cc-d2', 'Near Film 2');
+    await stagePriorityRow(handle, venueSession, d4, ProviderId.GOING, 'going-d4', 'Mid Gig 4');
+    await stagePriorityRow(handle, venueSession, d4, ProviderId.MULTIKINO, 'mk-d4', 'Mid Film 4a');
+    await stagePriorityRow(handle, venueSession, d4, ProviderId.HELIOS, 'helios-d4', 'Mid Film 4b');
+    await stagePriorityRow(handle, venueSession, d30, ProviderId.EBILET, 'ebilet-d30', 'Far Gig 30a');
+    await stagePriorityRow(handle, venueSession, d30, ProviderId.KUPBILECIK, 'kup-d30', 'Far Gig 30b');
+
+    const baseOpts = {
+      mode: 'reconcile' as const,
+      env: {},
+      base: 'http://worker.local',
+      token: 'seed-tok',
+      adminSecret: '',
+      stateDir,
+      providerFilter: null,
+      maxPush: 6,
+    };
+
+    await runModeWithHandle(handle, { ...baseOpts, force: true, today, utcDay: today });
+
+    assert.deepEqual(pushedExternalIds.slice(0, 3).sort(), ['cc-d2', 'helios-d0', 'tm-d0']);
+    assert.equal(pushedExternalIds[3], 'going-d4');
+    assert.deepEqual(pushedExternalIds.slice(4, 6).sort(), ['ebilet-d30', 'kup-d30']);
+    assert.equal(pushedExternalIds.length, 6);
+
+    const skippedCinema = (
+      handle.sqlite
+        .prepare("SELECT external_id, status, pushed_hash FROM local_raw WHERE day = ? AND provider IN ('multikino', 'helios') ORDER BY external_id ASC")
+        .all(d4) as Array<{ external_id: string; status: string; pushed_hash: string | null }>
+    ).map((r) => ({ ...r }));
+    assert.deepEqual(skippedCinema, [
+      { external_id: 'helios-d4', status: 'winner', pushed_hash: null },
+      { external_id: 'mk-d4', status: 'winner', pushed_hash: null },
+    ]);
+    assert.equal(hasDeferredReconcileWork(handle, today), true);
+
+    await runModeWithHandle(handle, { ...baseOpts, force: false, today, utcDay: addDaysWarsaw(today, 1) });
+
+    assert.equal(pushedExternalIds.length, 8);
+    assert.deepEqual(pushedExternalIds.slice(6).sort(), ['helios-d4', 'mk-d4']);
+    const drainedCinema = handle.sqlite
+      .prepare("SELECT external_id, status, pushed_hash FROM local_raw WHERE day = ? AND provider IN ('multikino', 'helios') ORDER BY external_id ASC")
+      .all(d4) as Array<{ external_id: string; status: string; pushed_hash: string | null }>;
+    assert.equal(drainedCinema.length, 2);
+    assert.equal(drainedCinema[0]?.status, 'done');
+    assert.ok(drainedCinema[0]?.pushed_hash);
+    assert.equal(drainedCinema[1]?.status, 'done');
+    assert.ok(drainedCinema[1]?.pushed_hash);
+    assert.equal(hasDeferredReconcileWork(handle, today), false);
+  } finally {
+    restoreFetch();
+    handle.close();
+    rmSync(stateDir, { recursive: true, force: true });
   }
 });

@@ -327,6 +327,101 @@ test('fetchEspnRange merges per-league yearly fixtures and 14-day near sweep wit
   assert.equal(meta2027.awayId, '363');
 });
 
+test('fetchEspnRange streams league tasks then near days sequentially, filters minMs..maxMs, and preserves fields', async () => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const order: string[] = [];
+  const makeMatch = (id: string, date: string): EspnEvent => ({
+    id,
+    uid: `s:600~l:700~e:${id}`,
+    date,
+    links: [{ rel: ['summary'], href: `https://espn.com/${id}` }],
+    competitions: [
+      {
+        venue: { fullName: 'Emirates Stadium', address: { city: 'London', country: 'England' } },
+        competitors: [
+          {
+            team: {
+              id: '359',
+              displayName: 'Arsenal',
+              abbreviation: 'ARS',
+              color: 'EF0107',
+              logo: 'https://a.espncdn.com/i/teamlogos/soccer/500/359.png',
+            },
+          },
+          {
+            team: {
+              id: '363',
+              displayName: 'Chelsea',
+              abbreviation: 'CHE',
+              color: '034694',
+              logo: 'https://a.espncdn.com/i/teamlogos/soccer/500/363.png',
+            },
+          },
+        ],
+      },
+    ],
+  });
+  const trackSequential = async <T>(label: string, produce: () => T): Promise<T> => {
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    order.push(label);
+    await Promise.resolve();
+    const value = produce();
+    inFlight -= 1;
+    return value;
+  };
+  const leagueFixtures: Record<string, EspnEvent[]> = {
+    'eng.1:2026': [
+      makeMatch('before-min', '2026-11-30T22:59:59Z'),
+      makeMatch('kept-league', '2026-12-01T18:00:00Z'),
+      makeMatch('', '2026-12-01T19:00:00Z'),
+    ],
+    'esp.1:2026': [
+      makeMatch('kept-league', '2026-12-01T18:00:00Z'),
+      makeMatch('after-max', '2026-12-02T23:00:00Z'),
+    ],
+  };
+
+  const events = await fetchEspnRange('2026-12-01', '2026-12-02', {
+    leagueSlugs: ['eng.1', 'esp.1'],
+    nearTermDays: 2,
+    resolveGeo: async () => ({ lat: 51.5549, lng: -0.1084 }),
+    fetchLeagueYear: (slug, year) => trackSequential(`league:${slug}:${year}`, () => leagueFixtures[`${slug}:${year}`] ?? []),
+    fetchDayRaw: (day) =>
+      trackSequential(`day:${day}`, () => [
+        makeMatch('kept-league', '2026-12-01T18:00:00Z'),
+        makeMatch(`near-${day}`, `${day}T20:00:00Z`),
+      ]),
+  });
+
+  assert.equal(maxInFlight, 1);
+  assert.deepEqual(order, ['league:eng.1:2026', 'league:esp.1:2026', 'day:2026-12-01', 'day:2026-12-02']);
+  assert.deepEqual(
+    events.map((e) => e.externalId),
+    ['kept-league', 'near-2026-12-01', 'near-2026-12-02'],
+  );
+  const kept = events[0];
+  assert.equal(kept.provider, 'espn');
+  assert.equal(kept.title, 'Arsenal vs Chelsea');
+  assert.equal(kept.city, 'London');
+  assert.equal(kept.country, 'England');
+  assert.equal(kept.lat, 51.5549);
+  assert.equal(kept.lng, -0.1084);
+  assert.equal(kept.startMs, Date.parse('2026-12-01T18:00:00Z'));
+  assert.equal(kept.tag, 'pilka-nozna');
+  assert.match(kept.link ?? '', /^https:\/\/www\.google\.com\/search\?/);
+  const meta = JSON.parse(kept.meta!);
+  assert.equal(meta.venue, 'Emirates Stadium');
+  assert.equal(meta.homeCode, 'ARS');
+  assert.equal(meta.awayCode, 'CHE');
+  assert.equal(meta.homeColor, 'EF0107');
+  assert.equal(meta.awayColor, '034694');
+  assert.equal(meta.homeId, '359');
+  assert.equal(meta.awayId, '363');
+  assert.equal(meta.matchUrl, 'https://espn.com/kept-league');
+});
+
 test('zero-alloc PackedSchedule bitmask and lat/lng delta box match exact boundary rules', () => {
   const start = epochDay('2026-11-30');
   const mask = packMask(['2026-12-14', '2026-12-16', '2027-04-01'], start, 365);

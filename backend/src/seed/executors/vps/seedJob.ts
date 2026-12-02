@@ -1031,9 +1031,19 @@ export async function buildPostFromWinner(
   };
 }
 
+export type ReconcileProviderFilter = 'all' | 'non-cinema' | 'cinema';
+
 export interface ReconcileDayOptions {
   maxPushes?: number;
   goingTdMap?: Record<string, string>;
+  providerFilter?: ReconcileProviderFilter;
+  skipReconcile?: boolean;
+}
+
+export function matchesProviderFilter(provider: string, filter: ReconcileProviderFilter = 'all'): boolean {
+  if (filter === 'all') return true;
+  const cinema = isCinemaSource(provider as ProviderId);
+  return filter === 'cinema' ? cinema : !cinema;
 }
 
 async function processWinnerRow(
@@ -1085,16 +1095,17 @@ export async function reconcileDayAndPreparePushes(
   unchanged: number;
   capped: boolean;
 }> {
-  await reconcileDay(handle.d1, day, batchId);
+  if (!opts.skipReconcile) await reconcileDay(handle.d1, day, batchId);
 
   const winners = handle.sqlite
     .prepare(`SELECT * FROM local_raw WHERE day = ? AND status = 'winner' ORDER BY id ASC`)
     .all(day) as unknown as LocalRawWinnerRow[];
+  const filteredWinners = winners.filter((row) => matchesProviderFilter(row.provider, opts.providerFilter));
   const providerMap = new Map<string, SeedProvider>(SEED_PROVIDERS.map((p) => [p.id, p]));
   const pushes: PreparedPostPush[] = [];
   const unchangedIds: { id: string; pushedHash: string }[] = [];
   let capped = false;
-  for (const row of winners) {
+  for (const row of filteredWinners) {
     const hitCap = await processWinnerRow(handle, env, row, blacklistRules, providerMap, venueSession, pushes, unchangedIds, opts);
     capped = capped || hitCap;
   }
@@ -1244,14 +1255,31 @@ async function pushRejectsInBatches(
   return rejected;
 }
 
-function listPendingReconcileDays(handle: LocalDbHandle, today: string): string[] {
+const CINEMA_PROVIDER_IDS = Object.values(ProviderId).filter((id) => isCinemaSource(id));
+
+function providerSqlClause(filter: ReconcileProviderFilter): { sql: string; params: string[] } {
+  if (filter === 'all') return { sql: '', params: [] };
+  const placeholders = CINEMA_PROVIDER_IDS.map(() => '?').join(', ');
+  const op = filter === 'cinema' ? 'IN' : 'NOT IN';
+  return { sql: ` AND provider ${op} (${placeholders})`, params: [...CINEMA_PROVIDER_IDS] };
+}
+
+export function listPendingDaysForFilter(
+  handle: LocalDbHandle,
+  today: string,
+  filter: ReconcileProviderFilter,
+  maxDay?: string,
+): string[] {
+  const maxClause = maxDay ? ' AND day <= ?' : '';
+  const maxParams = maxDay ? [maxDay] : [];
+  const providerFilter = providerSqlClause(filter);
   const rows = handle.sqlite
     .prepare(
       `SELECT DISTINCT day FROM local_raw
-        WHERE day >= ? AND status IN ('raw', 'winner')
+        WHERE day >= ?${maxClause} AND status IN ('raw', 'winner')${providerFilter.sql}
         ORDER BY day ASC`,
     )
-    .all(today) as Array<{ day: string }>;
+    .all(today, ...maxParams, ...providerFilter.params) as Array<{ day: string }>;
   return rows.map((r) => r.day);
 }
 
@@ -1314,6 +1342,43 @@ async function recordCappedReconcileSkip(
   setLocalMeta(handle.sqlite, 'last_seed_day', markCadenceDay);
 }
 
+interface DrainPassContext {
+  handle: LocalDbHandle;
+  env: Record<string, string>;
+  batchId: string;
+  blacklistRules: BlacklistRule[];
+  venueSession: VenueSession;
+  goingTdMap: Record<string, string> | undefined;
+  pushBudget: number;
+  reconciledDays: Set<string>;
+  allPushes: PreparedPostPush[];
+  unchanged: number;
+}
+
+async function drainReconcilePass(
+  ctx: DrainPassContext,
+  filter: ReconcileProviderFilter,
+  fromDay: string,
+  maxDay?: string,
+): Promise<void> {
+  if (ctx.allPushes.length >= ctx.pushBudget) return;
+  const days = listPendingDaysForFilter(ctx.handle, fromDay, filter, maxDay);
+  let idx = 0;
+  while (idx < days.length && ctx.allPushes.length < ctx.pushBudget) {
+    const day = days[idx];
+    const dayRes = await reconcileDayAndPreparePushes(ctx.handle, ctx.env, day, ctx.batchId, ctx.blacklistRules, ctx.venueSession, {
+      maxPushes: ctx.pushBudget - ctx.allPushes.length,
+      goingTdMap: ctx.goingTdMap,
+      providerFilter: filter,
+      skipReconcile: ctx.reconciledDays.has(day),
+    });
+    ctx.reconciledDays.add(day);
+    ctx.allPushes.push(...dayRes.pushes);
+    ctx.unchanged += dayRes.unchanged;
+    idx += 1;
+  }
+}
+
 async function runReconcileMode(
   handle: LocalDbHandle,
   env: Record<string, string>,
@@ -1342,25 +1407,26 @@ async function runReconcileMode(
   const blacklistRules = await fetchActiveBlacklist(base, token);
   const venueSession = new VenueSession(handle.d1);
   const goingTdMap = readGoingTdMap(stateDir);
-  const days = listPendingReconcileDays(handle, today);
+  const ctx: DrainPassContext = {
+    handle,
+    env,
+    batchId: state.batchId,
+    blacklistRules,
+    venueSession,
+    goingTdMap,
+    pushBudget,
+    reconciledDays: new Set<string>(),
+    allPushes: [],
+    unchanged: 0,
+  };
+  // Keep today..today+2 complete before prioritizing +365d non-cinema over distant cinema screenings.
+  await drainReconcilePass(ctx, 'all', today, addDaysWarsaw(today, 2));
+  const afterNearDay = addDaysWarsaw(today, 3);
+  await drainReconcilePass(ctx, 'non-cinema', afterNearDay);
+  await drainReconcilePass(ctx, 'cinema', afterNearDay);
 
-  const allPushes: PreparedPostPush[] = [];
-  let unchanged = 0;
-  let dayIdx = 0;
-  // Cap pushes per UTC day so cold +365d backfills and cron drains stay inside D1's 100k writes/day free tier.
-  while (dayIdx < days.length && allPushes.length < pushBudget) {
-    const remaining = pushBudget - allPushes.length;
-    const dayRes = await reconcileDayAndPreparePushes(handle, env, days[dayIdx], state.batchId, blacklistRules, venueSession, {
-      maxPushes: remaining,
-      goingTdMap,
-    });
-    allPushes.push(...dayRes.pushes);
-    unchanged += dayRes.unchanged;
-    dayIdx += 1;
-  }
-
-  const pushTotals = await pushPushesInBatches(handle, base, token, allPushes, utcDay, effectiveCap);
-  if (allPushes.length === 0 && !ignoreDailyCap) {
+  const pushTotals = await pushPushesInBatches(handle, base, token, ctx.allPushes, utcDay, effectiveCap);
+  if (ctx.allPushes.length === 0 && !ignoreDailyCap) {
     recordReconcilePushCount(handle.sqlite, utcDay, 0, effectiveCap);
   }
   const { rejects: allRejects, displacedIds: allDisplacedIds } = listPendingRejects(handle, today);
@@ -1371,14 +1437,14 @@ async function runReconcileMode(
   if (cadenceDayToMark) setLocalMeta(handle.sqlite, 'last_seed_day', cadenceDayToMark);
   const pushedToday = getReconcilePushedOnUtcDay(handle, utcDay);
   log(
-    `reconcile done: inserted=${pushTotals.inserted} updated=${pushTotals.updated} unchanged=${unchanged} rejected=${rejected} deferred=${deferred} pushedToday=${pushedToday}/${effectiveCap} failures=${failures.length}`,
+    `reconcile done: inserted=${pushTotals.inserted} updated=${pushTotals.updated} unchanged=${ctx.unchanged} rejected=${rejected} deferred=${deferred} pushedToday=${pushedToday}/${effectiveCap} failures=${failures.length}`,
   );
 }
 
 function parseMode(argv: string[]): SeedMode {
   const raw = argValue(argv, 'mode');
   if (raw === 'proxy' || raw === 'direct' || raw === 'reconcile') return raw;
-  throw new Error('usage: seed-job.mjs --mode=proxy|direct|reconcile [--force] [--day=YYYY-MM-DD] [--max-push=4000] [--ignore-daily-cap]');
+  throw new Error('usage: seed-job.mjs --mode=proxy|direct|reconcile [--force] [--day=YYYY-MM-DD] [--max-push=8000] [--ignore-daily-cap]');
 }
 
 function safeRealpath(target: string): string {

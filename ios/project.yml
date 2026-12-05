@@ -35,11 +35,17 @@ targets:
       - path: PanPeryskop
         excludes:
           - "Resources/CityThumbs"
+          - "Resources/Club"
           - "Resources/Crests"
+          - "Resources/Maratony"
           - "Resources/Restaurant"
       - path: PanPeryskop/Resources/CityThumbs
         type: folder
+      - path: PanPeryskop/Resources/Club
+        type: folder
       - path: PanPeryskop/Resources/Crests
+        type: folder
+      - path: PanPeryskop/Resources/Maratony
         type: folder
       - path: PanPeryskop/Resources/Restaurant
         type: folder

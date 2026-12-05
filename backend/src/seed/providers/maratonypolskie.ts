@@ -147,12 +147,27 @@ export interface MpDetail {
 
 const EMPTY_DETAIL: MpDetail = { distance: null, officialLink: null, loggedIn: false };
 
+function parseDetailDistance(html: string): string | null {
+  const row = html.match(/pikto\/dyst2\.png[\s\S]*?(?:<\/TR>|pikto\/|$)/i)?.[0];
+  if (!row) return null;
+  const raw = row.match(/<FONT SIZE=5>([^<]+)/i)?.[1]?.trim() ?? '';
+  if (!raw || /^dystanse$/i.test(raw)) return null;
+  return raw;
+}
+
+function parseDetailLink(html: string): string | null {
+  const idx = html.search(/pikto\/inter2\.png/i);
+  if (idx < 0) return null;
+  const slice = html.slice(idx, idx + 600);
+  const stop = slice.search(/ZAWODY DODAŁ/i);
+  const cell = stop >= 0 ? slice.slice(0, stop) : slice;
+  return cell.match(/<a[^>]+href=["']?(https?:\/\/[^"'\s>]+)/i)?.[1]?.trim() ?? null;
+}
+
 export function parseDetail(html: string): MpDetail {
-  const distanceMatch = html.match(/pikto\/dyst2\.png[\s\S]*?<FONT SIZE=5>([^<]+)/i);
-  const linkMatch = html.match(/pikto\/inter2\.png[\s\S]*?<a[^>]+href=["']?([^"'\s>]+)/i);
   return {
-    distance: distanceMatch ? distanceMatch[1].trim() : null,
-    officialLink: linkMatch ? linkMatch[1].trim() : null,
+    distance: parseDetailDistance(html),
+    officialLink: parseDetailLink(html),
     loggedIn: /WYLOGUJ/i.test(html),
   };
 }

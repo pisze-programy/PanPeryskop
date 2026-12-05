@@ -60,6 +60,22 @@ final class BundledMediaStoreTests: XCTestCase {
         XCTAssertNotNil(RemoteImageStore.shared.cached(prodThumbURL))
     }
 
+    func testLoadsBundledDefaultPostersOffline() async {
+        let urls = [
+            "http://127.0.0.1:1/media/posts/defaults/maratony-poster.jpg",
+            "http://127.0.0.1:1/media/posts/defaults/maratony-poster-thumb.jpg",
+            "http://127.0.0.1:1/media/posts/defaults/techno-party-club.jpg",
+            "http://127.0.0.1:1/media/posts/defaults/techno-party-club-thumb.jpg",
+        ]
+        for raw in urls {
+            let url = URL(string: raw)!
+            XCTAssertTrue(BundledMediaStore.matches(url), raw)
+            XCTAssertNotNil(BundledMediaStore.bundleURL(for: url), raw)
+            let image = await RemoteImageStore.shared.load(url)
+            XCTAssertNotNil(image, raw)
+        }
+    }
+
     private func assertMatches(_ raw: String, expected: String) {
         let url = URL(string: raw)!
         XCTAssertTrue(BundledMediaStore.matches(url), raw)

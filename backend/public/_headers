@@ -1,0 +1,3 @@
+/media/posts/defaults/*
+  Cache-Control: public, max-age=2592000, immutable
+  Access-Control-Allow-Origin: *

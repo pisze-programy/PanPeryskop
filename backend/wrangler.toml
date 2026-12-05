@@ -72,3 +72,6 @@ custom_domain = true
 [[routes]]
 pattern = "panperyskop.app/*"
 zone_name = "panperyskop.app"
+
+[assets]
+directory = "./public"

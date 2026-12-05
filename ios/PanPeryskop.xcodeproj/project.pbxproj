@@ -81,6 +81,8 @@
 		434184C100406DDD24F39A98 /* Crests in Resources */ = {isa = PBXBuildFile; fileRef = 50BADF1B75F3721B458DC92B /* Crests */; };
 		445842E80ADEB75D8DCEC9DF /* InAppBrowserView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 81A1D27EF60659004BFCF63B /* InAppBrowserView.swift */; };
 		447CB9B6E33F985A796FD83B /* MapCategory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 823DAF3FECAD28727A4D487F /* MapCategory.swift */; };
+		4505BA5E0832EFBC5DA1E8E3 /* Maratony in Resources */ = {isa = PBXBuildFile; fileRef = 6433471F6E652787D7F448BB /* Maratony */; };
+		459F1C7FB98D649154BF5D83 /* Club in Resources */ = {isa = PBXBuildFile; fileRef = D8B02F769B583692D160649B /* Club */; };
 		480F368395D72342AE04F978 /* TravelPinStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = EAC527F0F11A426976042BDB /* TravelPinStyle.swift */; };
 		49397EF796E57CD651510C23 /* StoryBrowserOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = D29D6330C75C194FF4322E01 /* StoryBrowserOverlay.swift */; };
 		4A1EAF5C32C803E76503B082 /* BundledMediaStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A1E847F8073999F38057375 /* BundledMediaStoreTests.swift */; };
@@ -370,6 +372,7 @@
 		5CC3D5D50D1D5E23E9F0587F /* PlacesListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlacesListView.swift; sourceTree = "<group>"; };
 		5D9E114A2FF13FB58E4EDFA5 /* OnboardingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingView.swift; sourceTree = "<group>"; };
 		641E1D7CBB39153278EA2074 /* TripsDaySliderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TripsDaySliderView.swift; sourceTree = "<group>"; };
+		6433471F6E652787D7F448BB /* Maratony */ = {isa = PBXFileReference; lastKnownFileType = folder; name = Maratony; path = PanPeryskop/Resources/Maratony; sourceTree = SOURCE_ROOT; };
 		64D8FF569D3B7CFFCC657D54 /* CityThumbs */ = {isa = PBXFileReference; lastKnownFileType = folder; name = CityThumbs; path = PanPeryskop/Resources/CityThumbs; sourceTree = SOURCE_ROOT; };
 		659FCB106E39479FD8F22778 /* MapChrome.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MapChrome.swift; sourceTree = "<group>"; };
 		65A89CE32F6245A582A20A93 /* MapPinViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MapPinViews.swift; sourceTree = "<group>"; };
@@ -486,6 +489,7 @@
 		D713E44E4D96CAC2C2A70E93 /* StoryInfoCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StoryInfoCard.swift; sourceTree = "<group>"; };
 		D7804B40F897EB064C34DF64 /* CarrierFlightCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CarrierFlightCard.swift; sourceTree = "<group>"; };
 		D7A1DAADEEE61C8D43D82302 /* FirebaseConfigTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FirebaseConfigTests.swift; sourceTree = "<group>"; };
+		D8B02F769B583692D160649B /* Club */ = {isa = PBXFileReference; lastKnownFileType = folder; name = Club; path = PanPeryskop/Resources/Club; sourceTree = SOURCE_ROOT; };
 		D8B7CDDB52434EC288003AFD /* EventRowThumbnail.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EventRowThumbnail.swift; sourceTree = "<group>"; };
 		DA3AD3522E1482DBC267C058 /* pl */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = pl; path = pl.lproj/Localizable.strings; sourceTree = "<group>"; };
 		DAFC4CD2AAD3579569DF3566 /* StickyBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StickyBar.swift; sourceTree = "<group>"; };
@@ -561,7 +565,9 @@
 			isa = PBXGroup;
 			children = (
 				64D8FF569D3B7CFFCC657D54 /* CityThumbs */,
+				D8B02F769B583692D160649B /* Club */,
 				50BADF1B75F3721B458DC92B /* Crests */,
+				6433471F6E652787D7F448BB /* Maratony */,
 				02B8357CF3916EB0891F6FC1 /* Restaurant */,
 				47474A9108ACCDF7E2C4B210 /* Packages */,
 				E5C7870980264F060A5E9A86 /* PanPeryskop */,
@@ -1100,9 +1106,11 @@
 			files = (
 				0D51FDA1694C2ECA08DA3F5E /* Assets.xcassets in Resources */,
 				2B323AAB55B783C8966D0BB9 /* CityThumbs in Resources */,
+				459F1C7FB98D649154BF5D83 /* Club in Resources */,
 				434184C100406DDD24F39A98 /* Crests in Resources */,
 				FE64D63516463C698E60E754 /* GoogleService-Info.plist in Resources */,
 				F45978C7EBDE8E545CBADE21 /* Localizable.strings in Resources */,
+				4505BA5E0832EFBC5DA1E8E3 /* Maratony in Resources */,
 				71CDADC5D9F533CDA1AF553A /* PrivacyInfo.xcprivacy in Resources */,
 				FC21EE4A012C3E317E0328F5 /* Restaurant in Resources */,
 				7A32C8AA192F3F1D43D9EA1A /* catalogue.json in Resources */,

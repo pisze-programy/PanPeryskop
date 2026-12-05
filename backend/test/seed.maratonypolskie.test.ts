@@ -44,7 +44,12 @@ test('parseDetail: the logged-in page gives the distance and the official link',
 });
 
 test('parseDetail: a logged-out page hides the distance and the link', () => {
-  const d = parseDetail('<FONT SIZE=2>Zaloguj się aby zobaczyć informacje');
+  const html = `
+    <TR><TD><img src='pikto/dyst2.png'></TD><TD><FONT SIZE=5>Dystanse<FONT SIZE=1><BR>Zaloguj się aby zobaczyć informacje</TD></TR>
+    <TR><TD><img src='pikto/inter2.png'></TD><TD><FONT SIZE=1>Zaloguj się aby zobaczyć informacje</TD></TR>
+    <TABLE><TR><TD>ZAWODY DODAŁ</TD></TR><TR><TD><a href='?dzial=2&action=13&code=164751'>Runking.info</a></TD></TR></TABLE>
+  `;
+  const d = parseDetail(html);
   assert.equal(d.distance, null);
   assert.equal(d.officialLink, null);
   assert.equal(d.loggedIn, false);

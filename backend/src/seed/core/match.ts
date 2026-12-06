@@ -16,12 +16,22 @@ export function diacriticFold(s: string): string {
     .replace(/[\u0300-\u036f]/g, '');
 }
 
-// Stop words + venue/city noise that never distinguish events.
 const STOP = new Set([
   'w', 'i', 'na', 'z', 'do', 'o', 'a', 'the', 'and', 'or', 'vs',
-  '2026', '2025', '2024', 'poznan', 'warszawa', 'poland', 'polska',
+  '2028', '2027', '2026', '2025', '2024', 'poland', 'polska',
+  'poznan', 'poznaniu', 'warszawa', 'warszawie', 'gdansk', 'gdansku',
+  'krakow', 'krakowie', 'lodz', 'lodzi', 'wroclaw', 'wroclawiu',
+  'szczecin', 'szczecinie', 'bydgoszcz', 'bydgoszczy', 'lublin', 'lublinie',
+  'katowice', 'katowicach', 'bialystok', 'bialymstoku', 'sopot', 'sopocie',
+  'gdynia', 'gdyni', 'torun', 'toruniu', 'kielce', 'kielcach',
+  'rzeszow', 'rzeszowie', 'olsztyn', 'olsztynie', 'bielsko', 'biala',
+  'zielona', 'gora', 'koszalin', 'koszalinie', 'czestochowa', 'czestochowie',
+  'opole', 'opolu', 'radom', 'radomiu', 'gliwice', 'gliwicach',
+  'zabrze', 'zabrzu', 'sosnowiec', 'sosnowcu', 'tarnow', 'tarnowie',
+  'plock', 'plocku', 'elblag', 'elblagu', 'gorzow', 'wloclawek',
+  'kalisz', 'slupsk', 'rybnik', 'chorzow', 'tychy', 'zakopane', 'pila', 'pile',
   'bilety', 'bilet', 'jest', 'tak', 'nie', 'sala', 'hala', 'pozn', 'kino', 'nad',
-  'seans', 'seansy', 'premiera', 'dnia', 'czesc',
+  'seans', 'seansy', 'premiera', 'dnia', 'czesc', 'spektakl', 'przedstawienie',
 ]);
 const NOISE = new Set([
   'ukrainski', 'ukrainska', 'ukrainskie', 'ukrainskiej', 'ukrainian',
@@ -29,16 +39,24 @@ const NOISE = new Set([
   '2d', '3d', '4d', 'imax', 'xd', 'dts', 'vr', 'ukr',
   'wersji', 'wersja', 'wersje', 'rozszerzone', 'rozszerzona', 'rozszerzonej',
 ]);
+const GENRE_PREFIX_RE = /^(spektakl|przedstawienie|koncert|kabaret|musical|balet|opera|recital)\s*[:\-–—]\s*/i;
 
-/** Title tokens (length>=3, no stop/noise, venue-name tokens subtracted). */
-export function titleTokens(title: string, venue?: string): Set<string> {
-  const words = diacriticFold(title).match(TOKEN_RE) ?? [];
-  const sub = venue ? new Set(diacriticFold(venue).match(TOKEN_RE) ?? []) : new Set<string>();
+function collectTitleTokens(words: string[], excluded: Set<string>): Set<string> {
   const out = new Set<string>();
   for (const w of words) {
-    if (w.length >= 3 && !STOP.has(w) && !NOISE.has(w) && !sub.has(w)) out.add(w);
+    if (w.length < 3 || STOP.has(w) || NOISE.has(w) || excluded.has(w)) continue;
+    out.add(w);
   }
   return out;
+}
+
+export function titleTokens(title: string, venue?: string): Set<string> {
+  const cleaned = (title || '').trim().replace(GENRE_PREFIX_RE, '');
+  const words = diacriticFold(cleaned).match(TOKEN_RE) ?? [];
+  const sub = venue ? new Set(diacriticFold(venue).match(TOKEN_RE) ?? []) : new Set<string>();
+  const filtered = collectTitleTokens(words, sub);
+  if (filtered.size > 0 || sub.size === 0) return filtered;
+  return collectTitleTokens(words, new Set<string>());
 }
 
 export function flatNorm(s: string): string {
@@ -100,16 +118,97 @@ export function venueBase(name: string): string {
   return stripped || name.trim();
 }
 
-// Venue must MATCH for a dedupe (ratio>=0.8). When one side has no venue/TBA,
-// geo (<1.5km) is used instead — geo is confirmatory, never minusowy.
+const VENUE_GENERIC = new Set([
+  'klub', 'teatr', 'scena', 'sala', 'sali', 'hala', 'hali', 'centrum',
+  'dom', 'domu', 'palac', 'palacu', 'palacyk', 'kino', 'muzeum', 'galeria',
+  'kosciol', 'kosciola', 'kosciele', 'parafia', 'katedra', 'bazylika', 'kaplica',
+  'widowiskowo', 'widowiskowa', 'widowiskowe', 'sportowa', 'sportowo',
+  'koncertowa', 'koncertowe', 'teatralna', 'teatralny', 'kinowa',
+  'audytoryjna', 'glowna', 'duza', 'mala', 'kameralna', 'uklad',
+  'im', 'ul', 'al', 'os', 'pl', 'sw', 'pod', 'nad', 'przy', 'we', 'ze', 'od', 'po',
+]);
+
+function isVenueTokenDistinctive(w: string): boolean {
+  if (VENUE_GENERIC.has(w) || STOP.has(w)) return false;
+  if (w.length >= 3) return true;
+  return w.length >= 2 && /\d/.test(w);
+}
+
+function venueDistinctiveTokens(normVenue: string): string[] {
+  return (normVenue.match(TOKEN_RE) ?? []).filter(isVenueTokenDistinctive);
+}
+
+function commonPrefixLen(a: string, b: string): number {
+  const limit = Math.min(a.length, b.length);
+  let i = 0;
+  while (i < limit && a[i] === b[i]) i++;
+  return i;
+}
+
+function tokensStemMatch(a: string, b: string): boolean {
+  if (a === b) return true;
+  const minLen = Math.min(a.length, b.length);
+  if (minLen < 5) return false;
+  return commonPrefixLen(a, b) >= Math.max(5, minLen - 2);
+}
+
+function matchesAcronym(abbr: string, words: string[]): boolean {
+  if (abbr.length < 3 || abbr.length > 6 || !/^[a-z]+$/.test(abbr)) return false;
+  const initials = words.filter((w) => w.length >= 2).map((w) => w[0]).join('');
+  return initials.includes(abbr);
+}
+
+function tokenMatchesList(token: string, list: string[], allWords: string[]): boolean {
+  if (list.some((w) => tokensStemMatch(token, w))) return true;
+  return matchesAcronym(token, allWords);
+}
+
+function compactedVenueMatch(va: string, vb: string, da: string[], db: string[]): boolean {
+  const ca = da.join('');
+  const cb = db.join('');
+  const fa = va.replaceAll(' ', '');
+  const fb = vb.replaceAll(' ', '');
+  if (ca.length >= 6 && fb.includes(ca)) return true;
+  return cb.length >= 6 && fa.includes(cb);
+}
+
+function venuesLexicallyMatch(va: string, vb: string): boolean {
+  const da = venueDistinctiveTokens(va);
+  const db = venueDistinctiveTokens(vb);
+  if (da.length === 0 || db.length === 0) return false;
+  if (compactedVenueMatch(va, vb, da, db)) return true;
+  const wa = va.match(TOKEN_RE) ?? [];
+  const wb = vb.match(TOKEN_RE) ?? [];
+  if (da.length <= db.length) return da.every((t) => tokenMatchesList(t, db, wb));
+  return db.every((t) => tokenMatchesList(t, da, wa));
+}
+
+function venuesShareDistinctive(va: string, vb: string): boolean {
+  const da = venueDistinctiveTokens(va);
+  const db = venueDistinctiveTokens(vb);
+  if (da.length === 0 || db.length === 0) return false;
+  const wa = va.match(TOKEN_RE) ?? [];
+  const wb = vb.match(TOKEN_RE) ?? [];
+  return da.some((t) => tokenMatchesList(t, db, wb)) || db.some((t) => tokenMatchesList(t, da, wa));
+}
+
+function pairDistKm(a: GeoVenue, b: GeoVenue): number | null {
+  if (typeof a.lat !== 'number' || typeof b.lat !== 'number') return null;
+  if (typeof a.lng !== 'number' || typeof b.lng !== 'number') return null;
+  return distKm(a.lat, a.lng, b.lat, b.lng);
+}
+
+// Keep geo-only fallback strictly for TBA venues so distinct co-located venues stay separate.
 export function venuesMatch(a: GeoVenue, b: GeoVenue): boolean {
-  const va = flatNorm(venueBase(a.venue)).trim(), vb = flatNorm(venueBase(b.venue)).trim();
-  const aTba = isTba(a.venue), bTba = isTba(b.venue);
-  if (!aTba && !bTba && va && vb) return seqRatio(va, vb) >= 0.8;
-  if ((aTba || bTba || !va || !vb) && typeof a.lat === 'number' && typeof b.lat === 'number') {
-    return distKm(a.lat, a.lng ?? 0, b.lat, b.lng ?? 0) < 1.5;
-  }
-  return false;
+  const va = flatNorm(venueBase(a.venue)).trim();
+  const vb = flatNorm(venueBase(b.venue)).trim();
+  const d = pairDistKm(a, b);
+  if (isTba(a.venue) || isTba(b.venue) || !va || !vb) return d !== null && d < 1.5;
+  if (seqRatio(va, vb) >= 0.8) return d === null || d <= 5.0;
+  if (d !== null && d > 5.0) return false;
+  if (venuesLexicallyMatch(va, vb)) return true;
+  if (d === null || d > 0.5) return false;
+  return venuesShareDistinctive(va, vb);
 }
 
 /** Venue closeness for the rescue filter (venue strings only). */

@@ -6,6 +6,7 @@ import { titleTokens } from '../src/seed/core/match';
 interface RawRow {
   id: string; provider: string; external_id: string; title: string;
   raw_venue: string; city: string | null; canonical_venue_id: string | null;
+  lat?: number | null; lng?: number | null;
   start_min: number; showtimes: string; showtime_booking: string;
   price_pln: number | null; is_sold_out: number; link_url: string | null;
   booking_key: string | null; status: string; winner_raw_id: string | null;
@@ -399,4 +400,127 @@ test('sameEvent: two sources on one gig fold, though their hours differ', () => 
   const same = row('ebilet', 'BIRDS IN ROW', 'Voodoo Club', 1200);
   const otherShow = row('ebilet', 'BIRDS IN ROW', 'Voodoo Club', 1260);
   assert.equal(sameEvent(same, tokens(same), otherShow, tokens(otherShow)), false, 'same source keeps the tight guard');
+});
+
+test('reconcile: overlapping showtimes merge even when start_min differs by >90 min', async () => {
+  const db = new MockReconDB() as unknown as D1Database & MockReconDB;
+  db.seedRaw(row({
+    id: 'k1', provider: 'kupbilecik', external_id: 'kup-1',
+    title: 'Balet Dziadek do orzechów', raw_venue: 'Palladium',
+    lat: 52.231, lng: 21.013, start_min: 720, showtimes: '["12:00","15:00","17:30"]',
+  }));
+  db.seedRaw(row({
+    id: 'g1', provider: 'going', external_id: 'going-1',
+    title: 'Balet Dziadek do orzechów', raw_venue: 'Teatr Palladium - układ teatralny',
+    lat: 52.231, lng: 21.013, start_min: 1050, showtimes: '["17:30"]',
+  }));
+  const s = await reconcileDay(db, DAY, 'b1');
+  assert.equal(s.winners, 1);
+  assert.equal(s.duplicates, 1);
+});
+
+test('reconcile: zero-trigram building alias merges via geo bucket when co-located (<=0.15km)', async () => {
+  const db = new MockReconDB() as unknown as D1Database & MockReconDB;
+  db.seedRaw(row({
+    id: 'e1', provider: 'ebilet', external_id: 'eb-1',
+    title: 'ABBA – Mamma Mia! Klasycznie przy świecach', raw_venue: 'Bazar Poznański',
+    lat: 52.4083, lng: 16.9296, start_min: 1140, showtimes: '["19:00"]',
+  }));
+  db.seedRaw(row({
+    id: 'v1', provider: 'eventim', external_id: 'ev-1',
+    title: 'ABBA – Mamma Mia! Klasycznie przy świecach', raw_venue: 'Sala Biała',
+    lat: 52.4083, lng: 16.9296, start_min: 1140, showtimes: '["19:00"]',
+  }));
+  const s = await reconcileDay(db, DAY, 'b1');
+  assert.equal(s.winners, 1);
+  assert.equal(s.duplicates, 1);
+});
+
+test('reconcile: false-positive traps stay separate (0.39km different venues, 2/3 shared title, 2h gap, city-center fallback)', async () => {
+  const db = new MockReconDB() as unknown as D1Database & MockReconDB;
+  db.seedRaw(row({
+    id: 't1a', provider: 'kupbilecik', external_id: 'kup-t1a',
+    title: 'Królewski Balet Klasyczny - Dziadek do orzechów', raw_venue: 'Scena Relax',
+    lat: 52.2335, lng: 21.0125, start_min: 900, showtimes: '["15:00"]',
+  }));
+  db.seedRaw(row({
+    id: 't1b', provider: 'going', external_id: 'going-t1b',
+    title: 'Balet Dziadek do orzechów', raw_venue: 'Palladium',
+    lat: 52.2305, lng: 21.0155, start_min: 930, showtimes: '["15:30"]',
+  }));
+  db.seedRaw(row({
+    id: 't4a', provider: 'kupbilecik', external_id: 'kup-t4a',
+    title: 'Akademia Pani Baletki: Mikołajkowa Kraina Dźwięków', raw_venue: 'Dom Technika NOT',
+    lat: 54.355, lng: 18.650, start_min: 570, showtimes: '["09:30"]',
+  }));
+  db.seedRaw(row({
+    id: 't4b', provider: 'eventim', external_id: 'ev-t4b',
+    title: 'Akademia Pani Nutki', raw_venue: 'Dom Technika NOT',
+    lat: 54.355, lng: 18.650, start_min: 660, showtimes: '["11:00"]',
+  }));
+  db.seedRaw(row({
+    id: 't5a', provider: 'kupbilecik', external_id: 'kup-t5a',
+    title: 'Koncert przy świecach - Love Songs', raw_venue: 'Sala Kinowa NOT',
+    lat: 54.355, lng: 18.650, start_min: 1080, showtimes: '["18:00"]',
+  }));
+  db.seedRaw(row({
+    id: 't5b', provider: 'eventim', external_id: 'ev-t5b',
+    title: 'Koncert przy świecach - FilmLove', raw_venue: 'Sala Teatralna NOT',
+    lat: 54.355, lng: 18.650, start_min: 1200, showtimes: '["20:00"]',
+  }));
+  db.seedRaw(row({
+    id: 't6a', provider: 'ebilet', external_id: 'eb-t6a',
+    title: 'Pół żartem', raw_venue: 'Teatr Capitol',
+    lat: 52.242, lng: 21.003, start_min: 1020, showtimes: '["17:00"]',
+  }));
+  db.seedRaw(row({
+    id: 't6b', provider: 'eventim', external_id: 'ev-t6b',
+    title: 'Pół żartem', raw_venue: 'Teatr Capitol',
+    lat: 52.242, lng: 21.003, start_min: 1140, showtimes: '["19:00"]',
+  }));
+  db.seedRaw(row({
+    id: 't7a', provider: 'ebilet', external_id: 'eb-t7a',
+    title: 'Sylwester Warszawa 2026/2027', raw_venue: 'Klub Proxima',
+    lat: 52.2297, lng: 21.0122, start_min: 1200, showtimes: '["20:00"]',
+  }));
+  db.seedRaw(row({
+    id: 't7b', provider: 'eventim', external_id: 'ev-t7b',
+    title: 'Sylwester Warszawa 2026/2027', raw_venue: 'Klub Hybrydy',
+    lat: 52.2297, lng: 21.0122, start_min: 1200, showtimes: '["20:00"]',
+  }));
+  const s = await reconcileDay(db, DAY, 'b1');
+  assert.equal(s.winners, 10);
+  assert.equal(s.duplicates, 0);
+});
+
+test('reconcile: distinct nearby churches and same-chain cafe branches stay separate without failures', async () => {
+  const db = new MockReconDB() as unknown as D1Database & MockReconDB;
+  db.seedRaw(row({
+    id: 'c1', provider: 'eventim', external_id: 'eventim-45110867289',
+    title: 'KONCERT ŚWIĄTECZNY – KOLĘDY ŚWIATA',
+    raw_venue: 'Kościół św. Jana i Pawła Męczenników w Katowicach-Dąb',
+    lat: 50.2649, lng: 19.0238, start_min: 1140, showtimes: '["19:00"]',
+  }));
+  db.seedRaw(row({
+    id: 'c2', provider: 'kupbilecik', external_id: 'kupbilecik-202834-20261225',
+    title: 'Koncert Świąteczny - Kolędy Świata',
+    raw_venue: 'Kościół Ewangelicko- Augsburski',
+    lat: 50.258865, lng: 19.026854, start_min: 1140, showtimes: '["19:00"]',
+  }));
+  db.seedRaw(row({
+    id: 'm1', provider: 'meetup', external_id: 'meetup-317628887',
+    title: 'Polish with native Speaking Club',
+    raw_venue: 'Green Caffè Nero in Varso tower',
+    lat: 52.22898, lng: 21.00018, start_min: 960, showtimes: '["16:00"]',
+  }));
+  db.seedRaw(row({
+    id: 'm2', provider: 'meetup', external_id: 'meetup-317662343',
+    title: 'English with native Speaking Club',
+    raw_venue: 'Green Caffe Nero - Rondo ONZ',
+    lat: 52.233807, lng: 20.998795, start_min: 1080, showtimes: '["18:00"]',
+  }));
+  const s = await reconcileDay(db, DAY, 'b1');
+  assert.equal(s.winners, 4);
+  assert.equal(s.duplicates, 0);
+  assert.equal(s.failures, 0);
 });

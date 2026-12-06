@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { venueBase, venuesMatch, venuesClose } from '../src/seed/core/match';
+import { venueBase, venuesMatch, venuesClose, titleTokens, containment } from '../src/seed/core/match';
 import { aggregateDayCandidates } from '../src/seed/core/aggregate';
 
 const v = (venue: string) => ({ venue, lat: null, lng: null });
@@ -77,4 +77,63 @@ test('aggregate: distinct buildings stay separate posts', () => {
   const b = { ...a, externalId: 'eventim-x', venue: 'Klub Proxima', link: 'https://example.com/x' };
   const out = aggregateDayCandidates([a, b] as never);
   assert.equal(out.length, 2, 'two venues, two posts');
+});
+
+const gv = (venue: string, lat: number | null, lng: number | null) => ({ venue, lat, lng });
+
+test('venuesMatch: prefix, suffix, inflection, acronym, and compacted venue names match', () => {
+  assert.equal(venuesMatch(gv('Palladium', 52.231, 21.013), gv('Teatr Palladium - układ teatralny', 52.234, 21.013)), true);
+  assert.equal(venuesMatch(gv('Hala URANIA', 53.776, 20.493), gv('Hala Widowiskowo - Sportowa URANIA', 53.776, 20.493)), true);
+  assert.equal(venuesMatch(gv('Klub Pod Minogą', 52.405, 16.927), gv('Scena Pod Minogą', 52.405, 16.927)), true);
+  assert.equal(venuesMatch(gv('Klub A2', 51.095, 17.018), gv('A2 Centrum Koncertowe', 51.112, 17.039)), true);
+  assert.equal(venuesMatch(gv('Stary Klasztor', 51.110, 17.039), gv('Sala Gotycka w Starym Klasztorze', 51.110, 17.039)), true);
+  assert.equal(venuesMatch(gv('Filharmonia Warmińsko – Mazurska', 53.774, 20.487), gv('Sala koncertowa Filharmonii Warmińsko-Mazurskiej', 53.774, 20.487)), true);
+  assert.equal(venuesMatch(gv('MCK - Sala Audytoryjna', 50.266, 19.026), gv('Międzynarodowe Centrum Kongresowe w Katowicach', 50.266, 19.025)), true);
+  assert.equal(venuesMatch(gv('NOSPR Katowice', 50.263, 19.028), gv('Narodowa Orkiestra Symfoniczna Polskiego Radia', 50.263, 19.028)), true);
+  assert.equal(venuesMatch(gv('CKK Jordanki', 53.012, 18.600), gv('Centrum Kulturalno-Kongresowe Jordanki', 53.012, 18.599)), true);
+  assert.equal(venuesMatch(gv('Amber Expo', 54.388, 18.636), gv('Centrum Wystawienniczo-Kongresowe AMBEREXPO', 54.386, 18.636)), true);
+  assert.equal(venuesMatch(gv('Dom Technika NOT', 54.355, 18.650), gv('Scena Teatralna NOT', 54.350, 18.660)), true);
+});
+
+test('venuesMatch: nearby distinct venues stay separate', () => {
+  assert.equal(venuesMatch(gv('Scena Relax', 52.2335, 21.0125), gv('Palladium', 52.2305, 21.0155)), false);
+  assert.equal(venuesMatch(gv('Pałac Młodzieży', 50.256, 19.018), gv('Katowice Miasto Ogrodów', 50.256, 19.030)), false);
+  assert.equal(venuesMatch(gv('Teatr Polski', 52.239, 21.020), gv('Scena Mała Warszawa', 52.248, 21.025)), false);
+  assert.equal(venuesMatch(gv('Teatr Capitol', 52.242, 21.003), gv('Scena Foksal 11', 52.233, 21.021)), false);
+  assert.equal(
+    venuesMatch(
+      gv('Kościół św. Jana i Pawła Męczenników w Katowicach-Dąb', 50.2649, 19.0238),
+      gv('Kościół Ewangelicko- Augsburski', 50.258865, 19.026854),
+    ),
+    false,
+  );
+  assert.equal(
+    venuesMatch(
+      gv('Green Caffè Nero in Varso tower', 52.22898, 21.00018),
+      gv('Green Caffe Nero - Rondo ONZ', 52.233807, 20.998795),
+    ),
+    false,
+  );
+});
+
+test('titleTokens: strips genre prefix, city noise, and falls back when venue subtraction empties set', () => {
+  const a = titleTokens('Spektakl: Przyjazne dusze', 'Teatr Capitol');
+  const b = titleTokens('Przyjazne dusze - świetna obsada', 'Teatr Capitol');
+  assert.equal(containment(a, b, 0.8), true);
+
+  const c = titleTokens('Daria ze Śląska | Kraków', 'Klub Studio');
+  const d = titleTokens('Daria Ze Śląska "Halo. Co jest grane? Tour"', 'Klub Studio');
+  assert.equal(containment(c, d, 0.8), true);
+
+  const e = titleTokens('Strefa 57', 'Strefa 57 k/ Krakowa (Przytkowice)');
+  const f = titleTokens('Strefa 57', 'Strefa 57');
+  assert.equal(e.size > 0, true);
+  assert.equal(containment(e, f, 0.8), true);
+});
+
+test('titleTokens: generic single-word Spektakl never matches another show', () => {
+  const generic = titleTokens('Spektakl', 'Teatr Kamienica');
+  const real = titleTokens('Portret Doriana Graya - spektakl taneczny', 'Teatr Kamienica');
+  assert.equal(generic.size, 0);
+  assert.equal(containment(generic, real, 0.8), false);
 });

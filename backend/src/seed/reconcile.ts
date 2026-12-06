@@ -16,7 +16,8 @@
 // A loser that maps to a locked or facebook-curated post is NOT auto-demoted —
 // it goes to reconciliation_failures for manual review instead.
 import { ProviderId, ShowtimeBooking } from './core/types';
-import { containment, isCinemaSource, isUkrainian, titleTokens, venuesMatch, flatNorm, isTba } from './core/match';
+import { containment, distKm, isCinemaSource, isUkrainian, titleTokens, venuesMatch, flatNorm, isTba } from './core/match';
+import { CITIES } from '../admin/cities';
 import { priorityOf } from './providers/registry';
 import { now, getOrCreateSeedUser } from './pipeline/queue/state';
 import { countOpenUnitsForDay, MAX_UNIT_ATTEMPTS } from './pipeline/queue/units';
@@ -72,6 +73,8 @@ export interface RawRow {
   raw_venue: string;
   city: string | null;
   canonical_venue_id: string | null;
+  lat?: number | null;
+  lng?: number | null;
   start_min: number;
   showtimes: string[];
   showtime_booking: ShowtimeBooking[];
@@ -105,15 +108,15 @@ function safeJsonArray<T>(s: string | null | undefined): T[] {
 async function loadRawRows(db: D1Database, day: string): Promise<RawRow[]> {
   const { results } = await db
     .prepare(
-      `SELECT id, provider, external_id, title, raw_venue, city, canonical_venue_id,
+      `SELECT id, provider, external_id, title, raw_venue, city, canonical_venue_id, lat, lng,
               start_min, showtimes, showtime_booking, price_pln, is_sold_out, link_url, booking_key, status
          FROM seed_raw WHERE day=? AND status IN ('raw','winner','done')`,
     )
     .bind(day)
     .all<{
       id: string; provider: string; external_id: string; title: string; raw_venue: string;
-      city: string | null; canonical_venue_id: string | null; start_min: number;
-      showtimes: string | null; showtime_booking: string | null; price_pln: number | null;
+      city: string | null; canonical_venue_id: string | null; lat?: number | null; lng?: number | null;
+      start_min: number; showtimes: string | null; showtime_booking: string | null; price_pln: number | null;
       is_sold_out: number; link_url: string | null; booking_key: string | null; status: string;
     }>();
   return (results || []).map((r) => ({
@@ -124,6 +127,8 @@ async function loadRawRows(db: D1Database, day: string): Promise<RawRow[]> {
     raw_venue: r.raw_venue,
     city: r.city,
     canonical_venue_id: r.canonical_venue_id,
+    lat: typeof r.lat === 'number' ? r.lat : null,
+    lng: typeof r.lng === 'number' ? r.lng : null,
     start_min: r.start_min,
     showtimes: safeJsonArray<string>(r.showtimes),
     showtime_booking: safeJsonArray<ShowtimeBooking>(r.showtime_booking),
@@ -135,25 +140,70 @@ async function loadRawRows(db: D1Database, day: string): Promise<RawRow[]> {
   }));
 }
 
-/** Do two rows name the same venue? An equal canonical id is decisive; a
- *  different id is NOT (the non-fuzzy stub keeps "Hydrozagadka" and "Klub
- *  Hydrozagadka" apart), so the raw names are matched. */
-function venuesAgree(a: RawRow, b: RawRow): boolean {
-  if (a.canonical_venue_id && b.canonical_venue_id && a.canonical_venue_id === b.canonical_venue_id) return true;
-  return venuesMatch(
-    { venue: a.raw_venue, lat: null, lng: null },
-    { venue: b.raw_venue, lat: null, lng: null },
-  );
+const GEO_ALIAS_MAX_KM = 0.15;
+const CITY_CENTER_GUARD_KM = 0.05;
+const GEO_BUCKET_DEG = 0.005;
+
+function isCityCenterFallback(lat: number, lng: number): boolean {
+  return CITIES.some((c) => distKm(lat, lng, c.lat, c.lng) <= CITY_CENTER_GUARD_KM);
 }
 
-/** Same event? Venue gating first (canonical id, else fuzzy), then title, then time. */
+// Building/room aliases at the same address share no lexical tokens across providers.
+function tightGeoAlias(a: RawRow, b: RawRow): boolean {
+  if (a.provider === b.provider) return false;
+  if (typeof a.lat !== 'number' || typeof a.lng !== 'number') return false;
+  if (typeof b.lat !== 'number' || typeof b.lng !== 'number') return false;
+  if (distKm(a.lat, a.lng, b.lat, b.lng) > GEO_ALIAS_MAX_KM) return false;
+  return !isCityCenterFallback(a.lat, a.lng) && !isCityCenterFallback(b.lat, b.lng);
+}
+
+function venuesAgree(a: RawRow, b: RawRow): boolean {
+  if (a.canonical_venue_id && b.canonical_venue_id && a.canonical_venue_id === b.canonical_venue_id) return true;
+  const geoA = { venue: a.raw_venue, lat: a.lat ?? null, lng: a.lng ?? null };
+  const geoB = { venue: b.raw_venue, lat: b.lat ?? null, lng: b.lng ?? null };
+  if (venuesMatch(geoA, geoB)) return true;
+  return tightGeoAlias(a, b);
+}
+
+function hhmmToMin(s: string): number | null {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(s);
+  if (!m) return null;
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+
+function parseShowtimes(showtimes: string[]): number[] {
+  return showtimes.map(hhmmToMin).filter((m): m is number => m !== null);
+}
+
+function rowMinutes(r: RawRow): number[] {
+  if (!Array.isArray(r.showtimes) || r.showtimes.length === 0) return [r.start_min];
+  return [...new Set([r.start_min, ...parseShowtimes(r.showtimes)])];
+}
+
+function timesWithinGuard(a: RawRow, b: RawRow, guard: number): boolean {
+  const minsA = rowMinutes(a);
+  const minsB = rowMinutes(b);
+  return minsA.some((ta) => minsB.some((tb) => Math.abs(ta - tb) <= guard));
+}
+
+function addGeoRow(addTo: (key: string, id: string) => void, cy: number, cx: number, id: string): void {
+  for (const dx of [-1, 0, 1]) addTo(`g:${cy}:${cx + dx}`, id);
+}
+
+function addGeoBuckets(addTo: (key: string, id: string) => void, r: RawRow): void {
+  if (typeof r.lat !== 'number' || typeof r.lng !== 'number') return;
+  const cy = Math.floor(r.lat / GEO_BUCKET_DEG);
+  const cx = Math.floor(r.lng / GEO_BUCKET_DEG);
+  for (const dy of [-1, 0, 1]) addGeoRow(addTo, cy + dy, cx, r.id);
+}
+
 export function sameEvent(a: RawRow, tokensA: Set<string>, b: RawRow, tokensB: Set<string>): boolean {
   if (!venuesAgree(a, b)) return false;
   const sameSource = a.provider === b.provider;
   if (!containment(tokensA, tokensB, sameSource ? 1.0 : 0.8)) return false;
   if (a.booking_key && b.booking_key && a.booking_key === b.booking_key) return true;
   const guard = sameSource ? RECONCILE_TIME_GUARD_MIN : RECONCILE_TIME_GUARD_CROSS_MIN;
-  return Math.abs(a.start_min - b.start_min) <= guard;
+  return timesWithinGuard(a, b, guard);
 }
 
 /** Same-source pair that passes 0.8 but fails the 1.0 bar: suspicious, merge nothing.
@@ -300,6 +350,7 @@ export async function reconcileDay(db: D1Database, day: string, batchId: string)
     } else {
       addTo('shared', r.id);
     }
+    addGeoBuckets(addTo, r);
   }
   const seenPair = new Set<string>();
   for (const ids of buckets.values()) {

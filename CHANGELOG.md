@@ -4,6 +4,36 @@ All notable changes to PanPeryskop. Format based on
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/); versions follow
 [SemVer](https://semver.org/).
 
+## [1.5.0] — build 123, 2026-12-06
+
+### Added
+
+- Recurring 12-card horizontal discovery shelves in the Local events list,
+  sorted in chronological order after row 10 with global deduplication and
+  stable pagination anchors.
+- Full-width 188 pt editorial banners with smart aspect-ratio framing and
+  high-resolution `/stories/by-ids` hydration.
+- Per-city Search Discovery Hub (`Kategorie`, `Polecane`, `Artyści`,
+  `Popularne miejsca`, `Nowe`, and category shelves) replacing the empty
+  `< 2` character state.
+
+### Changed
+
+- Moved unified warm-gold signal badges inline to the tag line as the first
+  tag, matched trailing chevron tint, and added top and bottom highlight card
+  spacing.
+
+### Fixed
+
+- Hardened `InAppBrowserView`: adaptive dark/light loading overlay, progress
+  bar, TradeDoubler `url(...)` and Awin `?ued=` host unwrapping, `didCommit`
+  paint reveal, Cloudflare challenge allowance, bounded WebContent crash
+  reload, 9s Safari fallback, protocol-relative URL rejection, and trimmed
+  same-day showtimes on direct taps.
+- Added cross-provider Polish stem deduplication (`stemContainment` and filler
+  strip) with winner tag merging and chronological sorting on
+  `GET /stories/highlights`.
+
 ## [1.5.0] — build 122, 2026-12-06
 
 ### Added

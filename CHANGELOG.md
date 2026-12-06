@@ -4,7 +4,7 @@ All notable changes to PanPeryskop. Format based on
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/); versions follow
 [SemVer](https://semver.org/).
 
-## [1.4.0] — build 121, 2026-12-06
+## [1.5.0] — build 122, 2026-12-06
 
 ### Added
 

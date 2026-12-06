@@ -66,5 +66,98 @@ enum Theme {
                 ? Color(red: 0.97, green: 0.44, blue: 0.44)
                 : Color(red: 0.73, green: 0.11, blue: 0.11)
         }
+
+        struct SignalBadgeStyle: Sendable {
+            let foreground: Color
+            let fill: Color
+            let stroke: Color
+        }
+
+        enum Highlight {
+            static let title = Color.white.opacity(0.96)
+            static let secondary = Color.white.opacity(0.72)
+            static let chevron = Color.white.opacity(0.45)
+            static let shadowRadius: CGFloat = 8
+            static let shadowY: CGFloat = 3
+
+            static func backgroundColors(_ scheme: ColorScheme) -> [Color] {
+                scheme == .dark
+                    ? [Color(red: 0.16, green: 0.18, blue: 0.22), Color(red: 0.13, green: 0.14, blue: 0.18)]
+                    : [Color(red: 0.11, green: 0.12, blue: 0.14), Color(red: 0.15, green: 0.16, blue: 0.19)]
+            }
+
+            static func accentWash(_ scheme: ColorScheme) -> Color? {
+                scheme == .dark ? Color.accentColor.opacity(0.08) : nil
+            }
+
+            static func stroke(_ scheme: ColorScheme) -> Color {
+                scheme == .dark ? Color.white.opacity(0.20) : Color.white.opacity(0.10)
+            }
+
+            static func strokeWidth(_ scheme: ColorScheme) -> CGFloat {
+                scheme == .dark ? 1 : 0.5
+            }
+
+            static func shadow(_ scheme: ColorScheme) -> Color {
+                scheme == .dark ? Color.black.opacity(0.30) : Color.black.opacity(0.14)
+            }
+        }
+
+        static func signalBadge(
+            _ badge: EventSignalBadge,
+            scheme: ColorScheme,
+            onInvertedSurface: Bool = true
+        ) -> SignalBadgeStyle {
+            if onInvertedSurface || scheme == .dark {
+                return invertedSignalBadge(badge)
+            }
+            return lightSignalBadge(badge)
+        }
+
+        private static func invertedSignalBadge(_ badge: EventSignalBadge) -> SignalBadgeStyle {
+            switch badge {
+            case .popular:
+                return SignalBadgeStyle(
+                    foreground: Color(red: 1.0, green: 0.72, blue: 0.30),
+                    fill: Color(red: 1.0, green: 0.62, blue: 0.12).opacity(0.18),
+                    stroke: Color(red: 1.0, green: 0.68, blue: 0.22).opacity(0.34)
+                )
+            case .featured:
+                return SignalBadgeStyle(
+                    foreground: Color(red: 0.84, green: 0.87, blue: 1.0),
+                    fill: Color(red: 0.58, green: 0.64, blue: 0.98).opacity(0.18),
+                    stroke: Color(red: 0.72, green: 0.77, blue: 1.0).opacity(0.32)
+                )
+            case .new:
+                return SignalBadgeStyle(
+                    foreground: Color(red: 0.68, green: 0.88, blue: 1.0),
+                    fill: Color(red: 0.39, green: 0.72, blue: 1.0).opacity(0.16),
+                    stroke: Color(red: 0.56, green: 0.82, blue: 1.0).opacity(0.30)
+                )
+            }
+        }
+
+        private static func lightSignalBadge(_ badge: EventSignalBadge) -> SignalBadgeStyle {
+            switch badge {
+            case .popular:
+                return SignalBadgeStyle(
+                    foreground: Color(red: 0.64, green: 0.28, blue: 0.02),
+                    fill: Color(red: 0.96, green: 0.56, blue: 0.08).opacity(0.14),
+                    stroke: Color(red: 0.85, green: 0.45, blue: 0.04).opacity(0.26)
+                )
+            case .featured:
+                return SignalBadgeStyle(
+                    foreground: Color(red: 0.24, green: 0.28, blue: 0.64),
+                    fill: Color(red: 0.35, green: 0.40, blue: 0.85).opacity(0.12),
+                    stroke: Color(red: 0.35, green: 0.40, blue: 0.85).opacity(0.24)
+                )
+            case .new:
+                return SignalBadgeStyle(
+                    foreground: Color(red: 0.04, green: 0.36, blue: 0.64),
+                    fill: Color(red: 0.08, green: 0.54, blue: 0.90).opacity(0.12),
+                    stroke: Color(red: 0.08, green: 0.54, blue: 0.90).opacity(0.24)
+                )
+            }
+        }
     }
 }

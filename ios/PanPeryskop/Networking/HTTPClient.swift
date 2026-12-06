@@ -36,6 +36,50 @@ struct HTTPClient {
         return request
     }
 
+    private func publicRequest(_ path: String, params: [String: String] = [:]) -> URLRequest {
+        var components = URLComponents(string: "\(baseURL)\(path)")!
+        if !params.isEmpty {
+            components.queryItems = params
+                .sorted { $0.key < $1.key }
+                .map { URLQueryItem(name: $0.key, value: $0.value) }
+        }
+        var request = URLRequest(url: components.url!)
+        request.httpMethod = "GET"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        return request
+    }
+
+    // Omit Authorization on public endpoints so Cloudflare edge cache serves hits.
+    func getPublic<T: Decodable>(
+        _ path: String,
+        params: [String: String] = [:],
+        timeout: TimeInterval? = nil
+    ) async throws -> T {
+        let result = try await getPublicData(path, params: params, ifNoneMatch: nil, timeout: timeout)
+        return try decoder.decode(T.self, from: result.data ?? Data())
+    }
+
+    func getPublicData(
+        _ path: String,
+        params: [String: String] = [:],
+        ifNoneMatch: String? = nil,
+        timeout: TimeInterval? = nil
+    ) async throws -> (data: Data?, etag: String?) {
+        var request = publicRequest(path, params: params)
+        if let header = ifNoneMatch.flatMap(Self.formattedIfNoneMatch) {
+            request.setValue(header, forHTTPHeaderField: "If-None-Match")
+        }
+        if let timeout { request.timeoutInterval = timeout }
+        let (data, response) = try await session.data(for: request)
+        let http = response as? HTTPURLResponse
+        let responseEtag = http?.value(forHTTPHeaderField: "ETag")
+        if http?.statusCode == 304 {
+            return (data: nil, etag: responseEtag ?? ifNoneMatch)
+        }
+        try validate(response: response, data: data)
+        return (data: data, etag: responseEtag)
+    }
+
     func get<T: Decodable>(_ path: String, params: [String: String] = [:], timeout: TimeInterval? = nil) async throws -> T {
         var request = authorizedRequest(path, params: params)
         if let timeout { request.timeoutInterval = timeout }

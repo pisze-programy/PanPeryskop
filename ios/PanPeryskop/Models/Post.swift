@@ -1,7 +1,7 @@
 import Foundation
 import CoreLocation
 
-struct Post: Codable, Identifiable, Equatable {
+struct Post: Codable, Identifiable, Equatable, Sendable {
     let id: String
     let user_id: String
     let type: MediaType
@@ -39,6 +39,146 @@ struct Post: Codable, Identifiable, Equatable {
     /// Seed source (external_id prefix: 'kupbilecik', 'going', …). Nil for user posts.
     let source: String?
     let meta: String?
+    let rankScore: Double?
+    let signalFlags: Int?
+    let badges: [String]?
+    let sourcesCount: Int?
+    let firstSeenAt: Double?
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case user_id
+        case type
+        case lat
+        case lng
+        case description
+        case media_key
+        case thumb_key
+        case created_at
+        case likes_count
+        case views_count
+        case shares_count
+        case dislikes_count
+        case grid_cell_id
+        case liked
+        case disliked
+        case watched
+        case author_name
+        case media_url
+        case thumb_url
+        case author_avatar_url
+        case is_sponsored
+        case category
+        case link_url
+        case is_sold_out
+        case showtimes
+        case showtime_booking
+        case travelPin
+        case tags
+        case distinction
+        case source
+        case meta
+        case rankScore = "rank_score"
+        case signalFlags = "signal_flags"
+        case badges
+        case sourcesCount = "sources_count"
+        case firstSeenAt = "first_seen_at"
+    }
+
+    init(
+        id: String,
+        user_id: String,
+        type: MediaType,
+        lat: Double,
+        lng: Double,
+        description: String,
+        media_key: String?,
+        thumb_key: String?,
+        created_at: Int64,
+        likes_count: Int,
+        views_count: Int,
+        shares_count: Int,
+        dislikes_count: Int,
+        grid_cell_id: String?,
+        liked: Bool,
+        disliked: Bool,
+        watched: Bool,
+        author_name: String,
+        media_url: String?,
+        thumb_url: String?,
+        author_avatar_url: String?,
+        is_sponsored: Bool?,
+        category: String?,
+        link_url: String?,
+        is_sold_out: Bool?,
+        showtimes: [String]?,
+        showtime_booking: [ShowtimeBooking]? = nil,
+        travelPin: TravelPinStyle? = nil,
+        tags: [String]?,
+        distinction: String?,
+        source: String?,
+        meta: String?,
+        rankScore: Double? = nil,
+        signalFlags: Int? = nil,
+        badges: [String]? = nil,
+        sourcesCount: Int? = nil,
+        firstSeenAt: Double? = nil
+    ) {
+        self.id = id
+        self.user_id = user_id
+        self.type = type
+        self.lat = lat
+        self.lng = lng
+        self.description = description
+        self.media_key = media_key
+        self.thumb_key = thumb_key
+        self.created_at = created_at
+        self.likes_count = likes_count
+        self.views_count = views_count
+        self.shares_count = shares_count
+        self.dislikes_count = dislikes_count
+        self.grid_cell_id = grid_cell_id
+        self.liked = liked
+        self.disliked = disliked
+        self.watched = watched
+        self.author_name = author_name
+        self.media_url = media_url
+        self.thumb_url = thumb_url
+        self.author_avatar_url = author_avatar_url
+        self.is_sponsored = is_sponsored
+        self.category = category
+        self.link_url = link_url
+        self.is_sold_out = is_sold_out
+        self.showtimes = showtimes
+        self.showtime_booking = showtime_booking
+        self.travelPin = travelPin
+        self.tags = tags
+        self.distinction = distinction
+        self.source = source
+        self.meta = meta
+        self.rankScore = rankScore
+        self.signalFlags = signalFlags
+        self.badges = badges
+        self.sourcesCount = sourcesCount
+        self.firstSeenAt = firstSeenAt
+    }
+
+    var primarySignalBadge: EventSignalBadge? {
+        primarySignalBadge(at: Date())
+    }
+
+    func primarySignalBadge(at now: Date) -> EventSignalBadge? {
+        EventSignalBadge.resolve(
+            badges: badges,
+            rankScore: rankScore,
+            signalFlags: signalFlags,
+            sourcesCount: sourcesCount,
+            firstSeenAtMs: firstSeenAt,
+            isSoldOut: is_sold_out == true,
+            source: source,
+            now: now
+        )
+    }
 
     private static let eventInfoRegex = try! NSRegularExpression(
         pattern: #"^(.+?):\s*(\d{1,2}):(\d{2}),\s*(.+)$"#
@@ -230,7 +370,8 @@ struct Post: Codable, Identifiable, Equatable {
             liked: liked ?? self.liked, disliked: disliked ?? self.disliked, watched: watched ?? self.watched,
             author_name: author_name, media_url: media_url, thumb_url: thumb_url,
             author_avatar_url: author_avatar_url,
-            is_sponsored: is_sponsored, category: category, link_url: link_url, is_sold_out: is_sold_out, showtimes: showtimes, showtime_booking: showtime_booking, travelPin: travelPin, tags: tags, distinction: distinction, source: source, meta: meta
+            is_sponsored: is_sponsored, category: category, link_url: link_url, is_sold_out: is_sold_out, showtimes: showtimes, showtime_booking: showtime_booking, travelPin: travelPin, tags: tags, distinction: distinction, source: source, meta: meta,
+            rankScore: rankScore, signalFlags: signalFlags, badges: badges, sourcesCount: sourcesCount, firstSeenAt: firstSeenAt
         )
     }
 

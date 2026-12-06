@@ -1,0 +1,231 @@
+import Foundation
+
+struct LocalSearchItem: Codable, Sendable, Identifiable, Hashable {
+    let id: String
+    let ds: String
+    let d: String
+    let tm: [String]
+    let tg: [String]
+    let s: String?
+    let th: String?
+    let so: Int
+    let rk: Double
+    let fl: Int
+    let sc: Int
+    let fs: Double?
+    let lu: String?
+
+    private static let seededDayHourWarsaw = 6
+    private static let showtimeGraceSeconds: TimeInterval = AppConstants.secondsPerHour
+
+    private struct ClubVenueStub: Encodable {
+        let venue: String
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, ds, d, tm, tg, s, th, so, rk, fl, sc, fs, lu
+    }
+
+    init(
+        id: String,
+        ds: String,
+        d: String,
+        tm: [String] = [],
+        tg: [String] = [],
+        s: String? = nil,
+        th: String? = nil,
+        so: Int = 0,
+        rk: Double = 0,
+        fl: Int = 0,
+        sc: Int = 1,
+        fs: Double? = nil,
+        lu: String? = nil
+    ) {
+        self.id = id
+        self.ds = ds
+        self.d = d
+        self.tm = tm
+        self.tg = tg
+        self.s = s
+        self.th = th
+        self.so = so
+        self.rk = rk
+        self.fl = fl
+        self.sc = sc
+        self.fs = fs
+        self.lu = lu
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        ds = try container.decode(String.self, forKey: .ds)
+        d = try container.decode(String.self, forKey: .d)
+        tm = try container.decodeIfPresent([String].self, forKey: .tm) ?? []
+        tg = try container.decodeIfPresent([String].self, forKey: .tg) ?? []
+        s = try container.decodeIfPresent(String.self, forKey: .s)
+        th = try container.decodeIfPresent(String.self, forKey: .th)
+        so = Self.decodeSoldOutFlag(from: container)
+        rk = try container.decodeIfPresent(Double.self, forKey: .rk) ?? 0
+        fl = try container.decodeIfPresent(Int.self, forKey: .fl) ?? 0
+        sc = max(1, try container.decodeIfPresent(Int.self, forKey: .sc) ?? 1)
+        fs = try container.decodeIfPresent(Double.self, forKey: .fs)
+        lu = try container.decodeIfPresent(String.self, forKey: .lu)
+    }
+
+    var isSoldOut: Bool { so != 0 }
+
+    // Search index ships first_seen_at in Unix seconds, while Post uses milliseconds.
+    var firstSeenAtMs: Double? {
+        guard let fs, fs.isFinite, fs > 0 else { return nil }
+        return fs * 1000
+    }
+
+    func toPreviewPost(baseURL: URL) -> Post {
+        let firstSeenMs = firstSeenAtMs
+        let badge = EventSignalBadge.resolve(
+            badges: nil,
+            rankScore: rk,
+            signalFlags: fl,
+            sourcesCount: sc,
+            firstSeenAtMs: firstSeenMs,
+            isSoldOut: isSoldOut,
+            source: s
+        )
+        return Post(
+            id: id,
+            user_id: "search-index",
+            type: .photo,
+            lat: 0,
+            lng: 0,
+            description: ds,
+            media_key: nil,
+            thumb_key: nil,
+            created_at: Self.warsawDayTimestampMs(d),
+            likes_count: 0,
+            views_count: 0,
+            shares_count: 0,
+            dislikes_count: 0,
+            grid_cell_id: nil,
+            liked: false,
+            disliked: false,
+            watched: false,
+            author_name: s ?? "",
+            media_url: nil,
+            thumb_url: Self.resolvedThumbnailString(th, baseURL: baseURL),
+            author_avatar_url: nil,
+            is_sponsored: false,
+            category: AppConstants.categoryEvents,
+            link_url: nil,
+            is_sold_out: isSoldOut,
+            showtimes: tm.isEmpty ? nil : tm,
+            showtime_booking: nil,
+            travelPin: nil,
+            tags: tg.isEmpty ? nil : tg,
+            distinction: nil,
+            source: s,
+            meta: Self.encodedVenueMeta(lu),
+            rankScore: rk,
+            signalFlags: fl,
+            badges: badge.map { [$0.rawValue] } ?? [],
+            sourcesCount: sc,
+            firstSeenAt: firstSeenMs
+        )
+    }
+
+    func isLive(todayIso: String, now: Date) -> Bool {
+        if d > todayIso { return true }
+        if d < todayIso { return false }
+        guard !tm.isEmpty else { return true }
+        let known = tm.filter { $0 != AppConstants.unknownTime }
+        guard !known.isEmpty else { return true }
+        return tm.contains { Self.isShowtimeLive($0, on: d, now: now) }
+    }
+
+    private static func decodeSoldOutFlag(from container: KeyedDecodingContainer<CodingKeys>) -> Int {
+        if let intValue = try? container.decodeIfPresent(Int.self, forKey: .so) {
+            return intValue
+        }
+        if let boolValue = try? container.decodeIfPresent(Bool.self, forKey: .so) {
+            return boolValue ? 1 : 0
+        }
+        return 0
+    }
+
+    private static func resolvedThumbnailString(_ raw: String?, baseURL: URL) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            return trimmed
+        }
+        return URL(string: trimmed, relativeTo: baseURL)?.absoluteString
+    }
+
+    private static func encodedVenueMeta(_ venue: String?) -> String? {
+        guard let trimmed = venue?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        guard let data = try? JSONEncoder().encode(ClubVenueStub(venue: trimmed)) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    // Seeded events use 06:00 Warsaw time so day grouping stays stable across DST transitions.
+    private static func warsawDayTimestampMs(_ isoDay: String) -> Int64 {
+        guard let date = warsawDate(day: isoDay, hour: seededDayHourWarsaw, minute: 0) else { return 0 }
+        return Int64(date.timeIntervalSince1970 * 1000)
+    }
+
+    private static func isShowtimeLive(_ time: String, on isoDay: String, now: Date) -> Bool {
+        if time == AppConstants.unknownTime { return true }
+        guard let parsed = parseHourMinute(time) else { return false }
+        guard let start = warsawDate(day: isoDay, hour: parsed.hour, minute: parsed.minute) else { return false }
+        return start.addingTimeInterval(showtimeGraceSeconds) > now
+    }
+
+    private static func parseHourMinute(_ raw: String) -> (hour: Int, minute: Int)? {
+        let parts = raw.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2, let hour = Int(parts[0]), let minute = Int(parts[1]) else { return nil }
+        guard (0...23).contains(hour), (0...59).contains(minute) else { return nil }
+        return (hour, minute)
+    }
+
+    private static func warsawDate(day isoDay: String, hour: Int, minute: Int) -> Date? {
+        let parts = isoDay.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 3,
+              let year = Int(parts[0]),
+              let month = Int(parts[1]),
+              let day = Int(parts[2])
+        else { return nil }
+        var components = DateComponents()
+        components.calendar = AppConstants.warsawCalendar
+        components.timeZone = AppConstants.warsawTimeZone
+        components.year = year
+        components.month = month
+        components.day = day
+        components.hour = hour
+        components.minute = minute
+        components.second = 0
+        return AppConstants.warsawCalendar.date(from: components)
+    }
+}
+
+struct LocalSearchIndexResponse: Codable, Sendable {
+    let city: String
+    let v: Int
+    let generatedAt: Int64
+    let count: Int
+    let items: [LocalSearchItem]
+}
+
+struct LocalHighlightsResponse: Codable, Sendable {
+    let city: String
+    let featured: [Post]
+    let newest: [Post]
+    let generatedAt: Int64
+}
+
+struct LocalStoriesByIDsResponse: Codable, Sendable {
+    let stories: [Post]
+}

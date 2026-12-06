@@ -29,6 +29,7 @@ export const CITIES: CityDef[] = [
   { id: 'zielona-gora', name: 'Zielona Góra', lat: 51.9356, lng: 15.5062 },
   { id: 'koszalin', name: 'Koszalin', lat: 54.1943, lng: 16.1715 },
   { id: 'czestochowa', name: 'Częstochowa', lat: 50.8118, lng: 19.1203 },
+  { id: 'kolobrzeg', name: 'Kołobrzeg', lat: 54.1759, lng: 15.5833 },
 ];
 
 export function cityById(id: string): CityDef | undefined {

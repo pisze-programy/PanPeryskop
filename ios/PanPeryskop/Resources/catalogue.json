@@ -1,6 +1,5 @@
 {
-  "version": "80423b644523d1f1dd0587575be6d97ed6ef06db40dedc9f634c24d9cf17facb",
-  "generatedAt": "2026-11-26T15:43:43.998Z",
+  "version": "2e131b21f7303732aab3940f626ac8ce046c4bc1d995e9d8d9edf5728a7e2d50",
   "schemaVersion": 1,
   "minAppBuild": 36,
   "cities": [
@@ -109,6 +108,16 @@
       "name": "Koszalin",
       "lat": 54.1943,
       "lng": 16.1715,
+      "airports": [
+        "SZZ",
+        "GDN"
+      ]
+    },
+    {
+      "id": "kolobrzeg",
+      "name": "Kołobrzeg",
+      "lat": 54.1759,
+      "lng": 15.5833,
       "airports": [
         "SZZ",
         "GDN"

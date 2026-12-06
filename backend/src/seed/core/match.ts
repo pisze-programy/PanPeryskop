@@ -26,6 +26,7 @@ const STOP = new Set([
   'gdynia', 'gdyni', 'torun', 'toruniu', 'kielce', 'kielcach',
   'rzeszow', 'rzeszowie', 'olsztyn', 'olsztynie', 'bielsko', 'biala',
   'zielona', 'gora', 'koszalin', 'koszalinie', 'czestochowa', 'czestochowie',
+  'kolobrzeg', 'kolobrzegu',
   'opole', 'opolu', 'radom', 'radomiu', 'gliwice', 'gliwicach',
   'zabrze', 'zabrzu', 'sosnowiec', 'sosnowcu', 'tarnow', 'tarnowie',
   'plock', 'plocku', 'elblag', 'elblagu', 'gorzow', 'wloclawek',

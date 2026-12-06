@@ -54,6 +54,7 @@ struct CategoryPill: View {
 /// Map picker pill (city / airport) — opens a picker sheet.
 struct MapPickerPill: View {
     let title: String
+    var horizontalPadding: CGFloat = 20
     let action: () -> Void
 
     var body: some View {
@@ -68,7 +69,7 @@ struct MapPickerPill: View {
                 Image(systemName: "chevron.down")
                     .font(.caption2.weight(.semibold))
             }
-            .padding(.horizontal, 20)
+            .padding(.horizontal, horizontalPadding)
             .padding(.vertical, Theme.Spacing.s)
             .background(.ultraThinMaterial, in: Capsule())
             .overlay(Capsule().stroke(Theme.Palette.hairline, lineWidth: 1))

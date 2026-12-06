@@ -8,9 +8,11 @@ struct LocalEventsListView: View {
     let onDayTap: () -> Void
     let onSelectPost: (Post, String?) -> Void
 
+    @FocusState private var isSearchFocused: Bool
+
     private static let bottomContentInset: CGFloat = 170
-    private static let filterTrailingExtraPadding: CGFloat = 6
     private static let prefetchThreshold = 3
+    private static let topShelfScrollThreshold: CGFloat = 20
 
     private var rawVisibleTags: [TagPill] {
         mapViewModel.tags.filter { $0.id != LocalEventsListViewModel.restaurantTagId }
@@ -47,9 +49,8 @@ struct LocalEventsListView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            filterBar
-            Divider()
-            scrollContent
+            filterSearchBar
+            activeFeedContent
         }
         .background(Color(.systemGroupedBackground).ignoresSafeArea())
         .onAppear {
@@ -69,8 +70,58 @@ struct LocalEventsListView: View {
             )
         }
         .onChange(of: tagSelectionKey) { _, _ in
-            listViewModel.syncTags(effectiveFilterTagIds)
+            listViewModel.syncTags(effectiveFilterTagIds, visibleTags: rawVisibleTags)
         }
+    }
+
+    private var filterSearchBar: some View {
+        LocalFilterSearchBar(
+            dayRange: dayRange,
+            cityName: mapViewModel.selectedCity.name,
+            visibleTags: visibleTags,
+            tagCounts: listViewModel.tagCounts,
+            isTagSelected: isVisibleTagSelected,
+            isSearchPresented: listViewModel.isSearchPresented,
+            query: $listViewModel.searchQuery,
+            isSearchFocused: $isSearchFocused,
+            onDayTap: onDayTap,
+            onCityTap: onCityTap,
+            onToggleTag: toggleVisibleTag,
+            onOpenSearch: listViewModel.openSearch,
+            onCancelSearch: listViewModel.dismissSearch
+        )
+    }
+
+    @ViewBuilder
+    private var activeFeedContent: some View {
+        if listViewModel.isSearchPresented {
+            searchResultsContent
+        } else {
+            scrollContent
+        }
+    }
+
+    private var searchResultsContent: some View {
+        LocalSearchResultsView(
+            trimmedQuery: listViewModel.collapsedSearchQuery,
+            results: listViewModel.searchResultPosts,
+            allTags: mapViewModel.tags,
+            visibleTags: rawVisibleTags,
+            filterTagIds: effectiveFilterTagIds,
+            dayRange: dayRange,
+            inFilterCount: listViewModel.inFilterSearchCount,
+            outsideFilterCount: listViewModel.outsideFilterSearchCount,
+            ignoreFiltersInSearch: listViewModel.ignoreFiltersInSearch,
+            isLoadingSearchIndex: listViewModel.isLoadingSearchIndex,
+            isSearchDebouncing: listViewModel.isSearchDebouncing,
+            searchError: listViewModel.searchError,
+            bottomContentInset: Self.bottomContentInset,
+            onSelectPost: onSelectPost,
+            onShowAll: { listViewModel.setIgnoreFiltersInSearch(true) },
+            onRestoreFilter: { listViewModel.setIgnoreFiltersInSearch(false) },
+            onClearSearch: clearSearchAndFocus,
+            onRetryIndex: listViewModel.retrySearchIndex
+        )
     }
 
     private var scrollContent: some View {
@@ -81,6 +132,11 @@ struct LocalEventsListView: View {
             .padding(.top, Theme.Spacing.xs)
             .padding(.bottom, Self.bottomContentInset)
         }
+        .onScrollGeometryChange(for: Bool.self) { geometry in
+            geometry.contentOffset.y + geometry.contentInsets.top > Self.topShelfScrollThreshold
+        } action: { _, scrolledPastTop in
+            listViewModel.updateScrolledPastTop(scrolledPastTop)
+        }
         .refreshable {
             await listViewModel.refresh(
                 city: mapViewModel.selectedCity,
@@ -88,40 +144,6 @@ struct LocalEventsListView: View {
                 dayRange: dayRange,
                 visibleTags: rawVisibleTags
             )
-        }
-    }
-
-    private var filterBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: Theme.Spacing.s) {
-                MapPickerPill(
-                    title: DayLabels.rangePill(dayRange),
-                    action: onDayTap
-                )
-                MapPickerPill(title: mapViewModel.selectedCity.name, action: onCityTap)
-                    .padding(.trailing, Theme.Spacing.xs)
-                ForEach(visibleTags) { tag in
-                    filterChip(for: tag)
-                }
-            }
-            .padding(.leading, Theme.Spacing.l)
-            .padding(.trailing, Theme.Spacing.l + Self.filterTrailingExtraPadding)
-            .padding(.top, Theme.Spacing.m)
-            .padding(.bottom, Theme.Spacing.m)
-        }
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.systemGroupedBackground))
-    }
-
-    private func filterChip(for tag: TagPill) -> some View {
-        Chip(
-            label: tag.label,
-            isSelected: isVisibleTagSelected(tag.id),
-            badgeCount: listViewModel.tagCounts[tag.id] ?? 0,
-            showsBadgeWhenEmpty: true
-        ) {
-            toggleVisibleTag(tag.id)
         }
     }
 
@@ -157,17 +179,39 @@ struct LocalEventsListView: View {
 
     @ViewBuilder
     private var sectionsList: some View {
-        ForEach(listViewModel.sections) { section in
-            daySectionView(section)
+        featuredShelfBlock
+        ForEach(Array(listViewModel.sections.enumerated()), id: \.element.id) { index, section in
+            daySectionView(section, highlightedIDs: listViewModel.highlightedIDs)
+            midFeedShelf(after: index, sectionId: section.id)
         }
         loadMoreFooter
     }
 
-    private func daySectionView(_ section: LocalDaySection) -> some View {
+    @ViewBuilder
+    private var featuredShelfBlock: some View {
+        if listViewModel.featuredShelfPosts.count >= DiscoveryShelfView.minimumCards {
+            DiscoveryShelfView(title: "Polecane", posts: listViewModel.featuredShelfPosts) { post in
+                onSelectPost(post, nil)
+            }
+            .padding(.top, Theme.Spacing.s)
+        }
+    }
+
+    @ViewBuilder
+    private func midFeedShelf(after index: Int, sectionId: String) -> some View {
+        if index == listViewModel.midFeedShelfDayIndex {
+            DiscoveryShelfView(title: "Nowe", posts: listViewModel.newestShelfPosts) { post in
+                onSelectPost(post, nil)
+            }
+            .padding(.top, sectionId == lastSectionId ? Theme.Spacing.l : 0)
+        }
+    }
+
+    private func daySectionView(_ section: LocalDaySection, highlightedIDs: Set<String>) -> some View {
         let lastPostId = section.posts.last?.id
         return Section {
             ForEach(section.posts) { post in
-                eventRow(for: post)
+                eventRow(for: post, isHighlighted: highlightedIDs.contains(post.id))
                     .padding(.bottom, interSectionBottomPadding(postId: post.id, lastPostId: lastPostId, sectionId: section.id))
             }
         } header: {
@@ -180,12 +224,22 @@ struct LocalEventsListView: View {
         return Theme.Spacing.l
     }
 
-    private func eventRow(for post: Post) -> some View {
-        EventRowCard(post: post, tags: mapViewModel.tags, onSelect: onSelectPost)
-            .padding(.horizontal, Theme.Spacing.l)
-            .onAppear {
-                prefetchIfNeeded(postId: post.id)
-            }
+    private func eventRow(for post: Post, isHighlighted: Bool) -> some View {
+        EventRowCard(
+            post: post,
+            tags: mapViewModel.tags,
+            isHighlighted: isHighlighted,
+            onSelect: onSelectPost
+        )
+        .padding(.horizontal, Theme.Spacing.l)
+        .onAppear {
+            prefetchIfNeeded(postId: post.id)
+        }
+    }
+
+    private func clearSearchAndFocus() {
+        listViewModel.searchQuery = ""
+        isSearchFocused = true
     }
 
     private func prefetchIfNeeded(postId: String) {

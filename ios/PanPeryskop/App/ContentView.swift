@@ -15,12 +15,13 @@ struct ContentView: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             mapTab
+                .ignoresSafeArea(.keyboard)
             listTab
             profileTab
             bottomOverlay
+                .ignoresSafeArea(.keyboard)
             storyViewerOverlay
         }
-        .ignoresSafeArea(.keyboard)
         .task {
             await handleInitialTask()
         }

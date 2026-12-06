@@ -27,6 +27,7 @@ struct EventsListScreen: View {
     @State private var showTripsDayList = false
     @State private var showCityBreakDayList = false
     @State private var browserTarget: BrowserTarget?
+    @State private var resolvePostTask: Task<Void, Never>?
 
     private enum ListRoute: Hashable {
         case cityBreak
@@ -53,6 +54,8 @@ struct EventsListScreen: View {
         }
         .onDisappear {
             isShowingSublist = false
+            resolvePostTask?.cancel()
+            resolvePostTask = nil
         }
         .onChange(of: path) { _, _ in
             syncSublistState()
@@ -222,8 +225,30 @@ struct EventsListScreen: View {
     }
 
     private func handleSelectPost(_ post: Post, showtime: String?) {
-        guard let target = post.externalLinkTarget(selectedShowtime: showtime) else { return }
-        ProductAnalytics.contentOpened(kind: .event, id: post.id)
+        resolvePostTask?.cancel()
+        resolvePostTask = nil
+        if let target = post.externalLinkTarget(selectedShowtime: showtime) {
+            openExternalTarget(target, postId: post.id)
+            return
+        }
+        resolvePostTask = Task {
+            let resolved = await localListViewModel.resolveFullPost(for: post)
+            guard !Task.isCancelled else { return }
+            resolvePostTask = nil
+            openResolvedPost(resolved, fallbackId: post.id, showtime: showtime)
+        }
+    }
+
+    private func openResolvedPost(_ post: Post?, fallbackId: String, showtime: String?) {
+        guard let post, let target = post.externalLinkTarget(selectedShowtime: showtime) else {
+            ToastManager.shared.show("Nie udało się otworzyć wydarzenia", seconds: 2)
+            return
+        }
+        openExternalTarget(target, postId: post.id.isEmpty ? fallbackId : post.id)
+    }
+
+    private func openExternalTarget(_ target: ExternalLinkTarget, postId: String) {
+        ProductAnalytics.contentOpened(kind: .event, id: postId)
         switch target {
         case .inApp(let url, let allowAnyHost):
             browserTarget = BrowserTarget(url: url, allowAnyHost: allowAnyHost)

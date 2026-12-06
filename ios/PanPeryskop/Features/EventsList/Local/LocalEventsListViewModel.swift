@@ -50,7 +50,11 @@ final class LocalEventsListViewModel: ObservableObject {
     }
 
     private var loadedPostsByDay: [String: [Post]] = [:]
+    private var loadedPostsById: [String: Post] = [:]
     private var seenPostIds: Set<String> = []
+    private lazy var discovery = LocalDiscoveryStore { [weak self] in
+        self?.objectWillChange.send()
+    }
     private var serverTagCounts: [String: Int] = [:]
     private var nextCursor: String?
     private var currentCity: City?
@@ -72,6 +76,51 @@ final class LocalEventsListViewModel: ObservableObject {
     private var calendarTask: Task<Void, Never>?
     private var tagCountsTask: Task<Void, Never>?
 
+    var featuredShelfPosts: [Post] { discovery.featuredShelfPosts }
+    var newestShelfPosts: [Post] { discovery.newestShelfPosts }
+    var highlightedIDs: Set<String> { discovery.highlightedIDs }
+    var midFeedShelfDayIndex: Int? { discovery.midFeedShelfDayIndex }
+    var isSearchPresented: Bool { discovery.isSearchPresented }
+    var collapsedSearchQuery: String { discovery.collapsedSearchQuery }
+    var ignoreFiltersInSearch: Bool { discovery.ignoreFiltersInSearch }
+    var searchResultPosts: [Post] { discovery.searchResultPosts }
+    var inFilterSearchCount: Int { discovery.inFilterCount }
+    var outsideFilterSearchCount: Int { discovery.outsideFilterCount }
+    var isLoadingSearchIndex: Bool { discovery.isLoadingSearchIndex }
+    var isSearchDebouncing: Bool { discovery.isSearchDebouncing }
+    var searchError: String? { discovery.searchError }
+
+    var searchQuery: String {
+        get { discovery.searchQuery }
+        set { discovery.setSearchQuery(newValue) }
+    }
+
+    func updateScrolledPastTop(_ scrolledPastTop: Bool) {
+        discovery.updateScrolledPastTop(scrolledPastTop)
+    }
+
+    func openSearch() {
+        discovery.openSearch()
+    }
+
+    func dismissSearch() {
+        discovery.dismissSearch()
+    }
+
+    func setIgnoreFiltersInSearch(_ ignore: Bool) {
+        discovery.setIgnoreFiltersInSearch(ignore)
+    }
+
+    func retrySearchIndex() {
+        discovery.retrySearchIndex()
+    }
+
+    func resolveFullPost(for post: Post) async -> Post? {
+        await discovery.resolveFullPost(for: post) { [weak self] id in
+            self?.loadedPostsById[id]
+        }
+    }
+
     func loadIfNeeded(
         city: City,
         tags: String?,
@@ -82,6 +131,13 @@ final class LocalEventsListViewModel: ObservableObject {
         let nextFilter = Self.effectiveFilterTagIds(tags, visibleTags: visibleTags)
         let nextTagsParam = Self.serverTagsParam(from: nextFilter)
         filterTagIds = nextFilter
+        syncDiscoveryContext(
+            cityId: city.id,
+            dayRange: clampedRange,
+            filterTagIds: nextFilter,
+            visibleTags: visibleTags,
+            forceRefreshHighlights: false
+        )
         if isSameScopeActiveOrLoaded(cityId: city.id, dayRange: clampedRange, tagsParam: nextTagsParam) {
             return
         }
@@ -98,10 +154,19 @@ final class LocalEventsListViewModel: ObservableObject {
         let nextFilter = Self.effectiveFilterTagIds(tags, visibleTags: visibleTags)
         let nextTagsParam = Self.serverTagsParam(from: nextFilter)
         filterTagIds = nextFilter
+        syncDiscoveryContext(
+            cityId: city.id,
+            dayRange: clampedRange,
+            filterTagIds: nextFilter,
+            visibleTags: visibleTags,
+            forceRefreshHighlights: false
+        )
         startInitialLoad(city: city, dayRange: clampedRange, tagsParam: nextTagsParam, preserveSections: false)
     }
 
-    func syncTags(_ nextFilterTagIds: Set<String>?) {
+    func syncTags(_ nextFilterTagIds: Set<String>?, visibleTags: [TagPill]? = nil) {
+        let visibleIds = visibleTags.map { Set($0.map(\.id)) }
+        discovery.syncTags(nextFilterTagIds, visibleTagIds: visibleIds)
         guard filterTagIds != nextFilterTagIds else { return }
         filterTagIds = nextFilterTagIds
         let nextTagsParam = Self.serverTagsParam(from: nextFilterTagIds)
@@ -120,6 +185,13 @@ final class LocalEventsListViewModel: ObservableObject {
         let nextFilter = Self.effectiveFilterTagIds(tags, visibleTags: visibleTags)
         let nextTagsParam = Self.serverTagsParam(from: nextFilter)
         filterTagIds = nextFilter
+        syncDiscoveryContext(
+            cityId: city.id,
+            dayRange: clampedRange,
+            filterTagIds: nextFilter,
+            visibleTags: visibleTags,
+            forceRefreshHighlights: true
+        )
         let task = beginInitialLoad(
             city: city,
             dayRange: clampedRange,
@@ -339,8 +411,10 @@ final class LocalEventsListViewModel: ObservableObject {
     private func resetSectionsIfNeeded(preserveSections: Bool) {
         guard !preserveSections else { return }
         loadedPostsByDay = [:]
+        loadedPostsById = [:]
         seenPostIds = []
         sections = []
+        discovery.updateSections([])
     }
 
     private func applyInitialBatch(_ result: BatchFetchResult, preserveSections: Bool) {
@@ -351,6 +425,7 @@ final class LocalEventsListViewModel: ObservableObject {
             return
         }
         loadedPostsByDay = [:]
+        loadedPostsById = [:]
         seenPostIds = []
         appendPosts(result.posts)
         nextCursor = result.nextCursor
@@ -474,6 +549,7 @@ final class LocalEventsListViewModel: ObservableObject {
         guard post.isLocalListEvent, seenPostIds.insert(post.id).inserted else { return }
         let isoDay = Self.isoDay(for: post)
         loadedPostsByDay[isoDay, default: []].append(post)
+        loadedPostsById[post.id] = post
         touchedDays.insert(isoDay)
     }
 
@@ -493,6 +569,23 @@ final class LocalEventsListViewModel: ObservableObject {
     private func publishSections(_ nextSections: [LocalDaySection]) {
         guard sections != nextSections else { return }
         sections = nextSections
+        discovery.updateSections(nextSections)
+    }
+
+    private func syncDiscoveryContext(
+        cityId: String,
+        dayRange: DayRange,
+        filterTagIds: Set<String>?,
+        visibleTags: [TagPill],
+        forceRefreshHighlights: Bool
+    ) {
+        discovery.syncContext(
+            cityId: cityId,
+            dayRange: dayRange,
+            filterTagIds: filterTagIds,
+            visibleTagIds: Set(visibleTags.map(\.id)),
+            forceRefreshHighlights: forceRefreshHighlights
+        )
     }
 
     private func rebuildTagCounts() {

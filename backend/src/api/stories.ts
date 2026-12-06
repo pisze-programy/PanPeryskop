@@ -18,7 +18,14 @@ import { mediaUrl, originFromRequest, resolvePostMedia } from '../core/media';
 import { tagCatalog, type TagEntry } from '../core/tagCatalog';
 import { cityBbox } from '../admin/cities';
 import { addDaysWarsaw, todayWarsaw, warsawLocalMs } from '../seed/core/dates';
+import {
+  badgesFromSignals,
+  sanitizeSignalFlags,
+  sanitizeSourcesCount,
+  type StoryBadge,
+} from '../seed/core/signals';
 import { PROVIDER_CONFIGS } from '../seed/providers/registry';
+import { clearStoriesDiscoveryCache, registerStoriesDiscoveryRoutes } from './storiesDiscovery';
 
 export const storiesRoutes = new Hono<{ Bindings: Env }>();
 
@@ -155,12 +162,14 @@ const storiesCache = new Map<string, CachedStoriesEntry>();
 
 export function clearStoriesCache(): void {
   storiesCache.clear();
+  clearStoriesDiscoveryCache();
 }
 
 export function clearTagCountsCache(): void {
   tagCountsCache.clear();
   calendarCache.clear();
   storiesCache.clear();
+  clearStoriesDiscoveryCache();
   tagCatalogCache = null;
 }
 
@@ -413,6 +422,19 @@ export interface StoryJson {
   author_avatar_url: string | null;
   media_url: string | null;
   thumb_url: string | null;
+  rank_score: number;
+  signal_flags: number;
+  sources_count: number;
+  first_seen_at: number | null;
+  badges: StoryBadge[];
+}
+
+function finiteNumberOr(value: number | null | undefined, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function normalizeFirstSeenAt(value: number | null | undefined): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
 export function storyJson(
@@ -428,6 +450,19 @@ export function storyJson(
   const showtimeBooking = r._parsedBooking !== undefined
     ? r._parsedBooking
     : (r.showtime_booking ? (JSON.parse(r.showtime_booking) as BookingEntry[]) : null);
+  const source = r.external_id === null || r.external_id === '' ? null : r.external_id.split('-')[0];
+  const rankScore = finiteNumberOr(r.rank_score, 0);
+  const signalFlags = sanitizeSignalFlags(r.signal_flags);
+  const sourcesCount = sanitizeSourcesCount(r.sources_count);
+  const firstSeenAt = normalizeFirstSeenAt(r.first_seen_at);
+  const badges = badgesFromSignals({
+    rankScore,
+    signalFlags,
+    sourcesCount,
+    firstSeenAt,
+    isSoldOut: r.is_sold_out === 1,
+    source,
+  });
   return {
     id: r.id,
     user_id: r.user_id,
@@ -454,7 +489,7 @@ export function storyJson(
     showtime_booking: showtimeBooking,
     tags: r.tags ? JSON.parse(r.tags) : null,
     distinction: r.distinction === undefined ? null : r.distinction,
-    source: r.external_id === null || r.external_id === '' ? null : r.external_id.split('-')[0],
+    source,
     meta: r.meta,
     liked: false,
     disliked: r.disliked === 1,
@@ -463,6 +498,11 @@ export function storyJson(
     author_avatar_url: mediaUrl(origin, r.author_avatar_key),
     media_url: media.media_url,
     thumb_url: media.thumb_url,
+    rank_score: rankScore,
+    signal_flags: signalFlags,
+    sources_count: sourcesCount,
+    first_seen_at: firstSeenAt,
+    badges,
   };
 }
 
@@ -1386,4 +1426,10 @@ storiesRoutes.get('/heatmap', async (c) => {
     .all<HeatmapCell>();
 
   return c.json(results);
+});
+
+registerStoriesDiscoveryRoutes(storiesRoutes, {
+  applyEventLiveness,
+  hydrateStoriesByIds,
+  storyJson,
 });

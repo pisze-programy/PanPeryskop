@@ -77,6 +77,10 @@ export interface StoryRow extends PostRow {
   watched?: number;
   disliked?: number;
   showtimes?: string | null;
+  rank_score?: number | null;
+  signal_flags?: number | null;
+  sources_count?: number | null;
+  first_seen_at?: number | null;
 }
 
 export const CATEGORY_LIVE = 'live';

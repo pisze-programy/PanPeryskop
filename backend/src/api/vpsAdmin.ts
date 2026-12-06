@@ -23,6 +23,7 @@ export const vpsAdminRoutes = new Hono<{ Bindings: Env }>();
 export const CONTENT_UPLOAD_MAX_PAGES = 15;
 export const VIATOR_DEST_MAX_ITEMS = 500;
 export const VPS_POSTS_UPSERT_MAX = 40;
+export const VPS_POSTS_SIGNALS_MAX = 80;
 export const VPS_REPORT_MAX_FAILURES = 50;
 
 const VIATOR_BATCH_CAP = 90;
@@ -97,6 +98,19 @@ export interface VpsPostPayload {
   mediaKey?: string | null;
   thumbKey?: string | null;
   meta?: string | null;
+  rankScore?: number;
+  signalFlags?: number;
+  sourcesCount?: number;
+  firstSeenAt?: number | null;
+}
+
+export interface SignalUpdateItem {
+  id?: string;
+  externalId?: string;
+  rankScore: number;
+  signalFlags: number;
+  sourcesCount: number;
+  firstSeenAt?: number | null;
 }
 
 export interface VpsRejectInput {
@@ -550,6 +564,58 @@ function parsePostStatus(v: unknown): string {
   return v === STATUS_PENDING ? STATUS_PENDING : STATUS_APPROVED;
 }
 
+type OptionalParseResult<T> = { ok: true; value: T } | { ok: false };
+
+function parseRankScore(v: unknown): number | null {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return null;
+  if (v < 0 || v > 100) return null;
+  return v;
+}
+
+function parseSignalFlags(v: unknown): number | null {
+  if (typeof v !== 'number' || !Number.isInteger(v) || v < 0) return null;
+  return v;
+}
+
+function parseSourcesCount(v: unknown): number | null {
+  if (typeof v !== 'number' || !Number.isInteger(v) || v < 1) return null;
+  return v;
+}
+
+function parseOptionalRankScore(v: unknown): OptionalParseResult<number | undefined> {
+  if (v === undefined) return { ok: true, value: undefined };
+  const parsed = parseRankScore(v);
+  return parsed === null ? { ok: false } : { ok: true, value: parsed };
+}
+
+function parseOptionalSignalFlags(v: unknown): OptionalParseResult<number | undefined> {
+  if (v === undefined) return { ok: true, value: undefined };
+  const parsed = parseSignalFlags(v);
+  return parsed === null ? { ok: false } : { ok: true, value: parsed };
+}
+
+function parseOptionalSourcesCount(v: unknown): OptionalParseResult<number | undefined> {
+  if (v === undefined) return { ok: true, value: undefined };
+  const parsed = parseSourcesCount(v);
+  return parsed === null ? { ok: false } : { ok: true, value: parsed };
+}
+
+function parseOptionalFirstSeenAt(v: unknown): OptionalParseResult<number | null | undefined> {
+  if (v === undefined) return { ok: true, value: undefined };
+  if (v === null) return { ok: true, value: null };
+  if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) return { ok: false };
+  return { ok: true, value: Math.floor(v) };
+}
+
+function parseOptionalLookupKey(v: unknown): OptionalParseResult<string | undefined> {
+  if (v === undefined) return { ok: true, value: undefined };
+  if (typeof v !== 'string') return { ok: false };
+  const trimmed = v.trim();
+  if (trimmed.length === 0) return { ok: true, value: undefined };
+  if (trimmed.length > MAX_EXTERNAL_ID_LEN) return { ok: false };
+  return { ok: true, value: trimmed };
+}
+
 function parseVpsPost(raw: unknown): VpsPostPayload | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const o = raw as Record<string, unknown>;
@@ -560,6 +626,11 @@ function parseVpsPost(raw: unknown): VpsPostPayload | null {
   const createdAt = parseFiniteNum(o.createdAt);
   if (lat === null || lng === null || createdAt === null) return null;
   if (typeof o.description !== 'string' || o.description.length === 0) return null;
+  const rankScore = parseOptionalRankScore(o.rankScore);
+  const signalFlags = parseOptionalSignalFlags(o.signalFlags);
+  const sourcesCount = parseOptionalSourcesCount(o.sourcesCount);
+  const firstSeenAt = parseOptionalFirstSeenAt(o.firstSeenAt);
+  if (!rankScore.ok || !signalFlags.ok || !sourcesCount.ok || !firstSeenAt.ok) return null;
   return {
     externalId,
     type: typeof o.type === 'string' && o.type ? o.type : POST_TYPE_PHOTO,
@@ -583,6 +654,10 @@ function parseVpsPost(raw: unknown): VpsPostPayload | null {
     mediaKey: optNullableString(o.mediaKey),
     thumbKey: optNullableString(o.thumbKey),
     meta: optNullableString(o.meta),
+    rankScore: rankScore.value,
+    signalFlags: signalFlags.value,
+    sourcesCount: sourcesCount.value,
+    firstSeenAt: firstSeenAt.value,
   };
 }
 
@@ -633,8 +708,10 @@ function buildUpsertStatement(
   userId: string,
   post: VpsPostPayload,
   existing: ExistingPostRow | undefined,
+  nowMs: number,
 ): { stmt: D1PreparedStatement; isUpdate: boolean } {
   const isUpdate = existing !== undefined;
+  const firstSeenAt = isUpdate ? (post.firstSeenAt ?? null) : (post.firstSeenAt ?? nowMs);
   const stmt = prepareSavePostStmt(db, {
     userId,
     postId: existing ? existing.id : nanoid(24),
@@ -661,6 +738,10 @@ function buildUpsertStatement(
     externalMediaUrl: post.externalMediaUrl ?? null,
     externalThumbUrl: post.externalThumbUrl ?? null,
     meta: post.meta ?? null,
+    rankScore: post.rankScore,
+    signalFlags: post.signalFlags,
+    sourcesCount: post.sourcesCount,
+    firstSeenAt,
   });
   return { stmt, isUpdate };
 }
@@ -691,11 +772,12 @@ vpsAdminRoutes.post('/seed/posts/upsert', async (c) => {
     return c.json({ ok: true, inserted: 0, updated: 0, rejected: 0, total: 0 });
   }
 
+  const nowMs = Date.now();
   const { userId, existingByExt } = await prefetchSeedAndExisting(
     c.env.DB,
     posts.map((p) => p.externalId),
   );
-  const built = posts.map((post) => buildUpsertStatement(c.env.DB, userId, post, existingByExt.get(post.externalId)));
+  const built = posts.map((post) => buildUpsertStatement(c.env.DB, userId, post, existingByExt.get(post.externalId), nowMs));
   const rejectStmts = rejects.map((item) => buildRejectStmt(c.env.DB, item));
   const results = await c.env.DB.batch([...built.map((b) => b.stmt), ...rejectStmts]);
 
@@ -707,6 +789,96 @@ vpsAdminRoutes.post('/seed/posts/upsert', async (c) => {
   clearEventSummaryCache();
   invalidateBlacklistCandidateCache(c.env.DB);
   return c.json({ ok: true, inserted, updated, rejected, total: posts.length });
+});
+
+function parseSignalUpdateItem(raw: unknown): SignalUpdateItem | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  const id = parseOptionalLookupKey(o.id);
+  const externalId = parseOptionalLookupKey(o.externalId);
+  if (!id.ok || !externalId.ok) return null;
+  if (!id.value && !externalId.value) return null;
+  const rankScore = parseRankScore(o.rankScore);
+  const signalFlags = parseSignalFlags(o.signalFlags);
+  const sourcesCount = parseSourcesCount(o.sourcesCount);
+  const firstSeenAt = parseOptionalFirstSeenAt(o.firstSeenAt);
+  if (rankScore === null || signalFlags === null || sourcesCount === null || !firstSeenAt.ok) return null;
+  return {
+    id: id.value,
+    externalId: externalId.value,
+    rankScore,
+    signalFlags,
+    sourcesCount,
+    firstSeenAt: firstSeenAt.value ?? null,
+  };
+}
+
+const SIGNAL_UPDATE_BY_ID_SQL = `UPDATE posts
+   SET rank_score = ?,
+       signal_flags = ?,
+       sources_count = ?,
+       first_seen_at = COALESCE(first_seen_at, ?)
+ WHERE id = ?
+   AND (
+     rank_score <> ?
+     OR signal_flags <> ?
+     OR sources_count <> ?
+     OR (first_seen_at IS NULL AND ? IS NOT NULL)
+   )`;
+
+const SIGNAL_UPDATE_BY_EXTERNAL_ID_SQL = `UPDATE posts
+   SET rank_score = ?,
+       signal_flags = ?,
+       sources_count = ?,
+       first_seen_at = COALESCE(first_seen_at, ?)
+ WHERE external_id = ?
+   AND (
+     rank_score <> ?
+     OR signal_flags <> ?
+     OR sources_count <> ?
+     OR (first_seen_at IS NULL AND ? IS NOT NULL)
+   )`;
+
+// Update only unindexed columns so SQLite skips secondary index maintenance.
+function buildSignalUpdateStmt(db: D1Database, item: SignalUpdateItem): D1PreparedStatement {
+  const firstSeenAt = item.firstSeenAt ?? null;
+  const sql = item.id ? SIGNAL_UPDATE_BY_ID_SQL : SIGNAL_UPDATE_BY_EXTERNAL_ID_SQL;
+  const lookup = item.id ?? item.externalId!;
+  return db
+    .prepare(sql)
+    .bind(
+      item.rankScore,
+      item.signalFlags,
+      item.sourcesCount,
+      firstSeenAt,
+      lookup,
+      item.rankScore,
+      item.signalFlags,
+      item.sourcesCount,
+      firstSeenAt,
+    );
+}
+
+vpsAdminRoutes.post('/seed/posts/signals', async (c) => {
+  if (!(await hasSeedAuth(c))) return c.json({ error: 'Forbidden' }, 403);
+  const body = await c.req.json<{ items?: unknown }>().catch(() => null);
+  if (!body || !Array.isArray(body.items)) return c.json({ error: 'items[] required' }, 400);
+  if (body.items.length === 0) return c.json({ error: 'items[] must not be empty' }, 400);
+  if (body.items.length > VPS_POSTS_SIGNALS_MAX) {
+    return c.json({ error: `max ${VPS_POSTS_SIGNALS_MAX} items per request` }, 400);
+  }
+  const items = parseAllStrict(body.items, parseSignalUpdateItem);
+  if (!items) return c.json({ error: 'Invalid signal item' }, 400);
+
+  const results = await c.env.DB.batch(items.map((item) => buildSignalUpdateStmt(c.env.DB, item)));
+  const updated = results.reduce((sum, r) => sum + Number(r.meta?.changes ?? 0), 0);
+  const unchanged = Math.max(0, items.length - updated);
+  const rowsWritten = results.reduce(
+    (sum, r) => sum + Number((r.meta as { rows_written?: number } | undefined)?.rows_written ?? 0),
+    0,
+  );
+  if (updated > 0) clearStoriesCache();
+  return c.json({ ok: true, updated, unchanged, rowsWritten });
 });
 
 function parseNonNegInt(v: unknown): number {

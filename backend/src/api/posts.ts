@@ -31,6 +31,10 @@ export interface SavePostInput {
   externalMediaUrl?: string | null;
   externalThumbUrl?: string | null;
   meta?: string | null;
+  rankScore?: number;
+  signalFlags?: number;
+  sourcesCount?: number;
+  firstSeenAt?: number | null;
 }
 
 export function prepareSavePostStmt(db: D1Database, input: SavePostInput): D1PreparedStatement {
@@ -50,8 +54,12 @@ export function prepareSavePostStmt(db: D1Database, input: SavePostInput): D1Pre
   const externalThumbUrl = input.externalThumbUrl ?? null;
   const meta = input.meta ?? null;
   const geoTile = geoTileId(input.lat, input.lng);
+  const firstSeenAt = input.firstSeenAt ?? null;
 
   if (input.isUpdate) {
+    const rankScore = input.rankScore ?? null;
+    const signalFlags = input.signalFlags ?? null;
+    const sourcesCount = input.sourcesCount ?? null;
     return db
       .prepare(
         `UPDATE posts
@@ -67,28 +75,37 @@ export function prepareSavePostStmt(db: D1Database, input: SavePostInput): D1Pre
              showtime_booking = CASE WHEN time_locked = 1 THEN showtime_booking ELSE ? END,
              tags = CASE WHEN tags_locked = 1 THEN tags ELSE ? END,
              partner_id = ?, partner_name = ?, price_pln = ?, source_url = ?, meta = ?,
-             geo_tile = CASE WHEN geo_locked = 1 THEN geo_tile ELSE ? END
+             geo_tile = CASE WHEN geo_locked = 1 THEN geo_tile ELSE ? END,
+             rank_score = COALESCE(?, rank_score),
+             signal_flags = COALESCE(?, signal_flags),
+             sources_count = COALESCE(?, sources_count),
+             first_seen_at = COALESCE(first_seen_at, ?)
          WHERE id = ?`,
       )
       .bind(
         input.type, input.lat, input.lng, input.description, input.mediaKey, input.thumbKey,
         externalMediaUrl, externalThumbUrl, sponsored, category, input.linkUrl, input.createdAt,
         input.externalId, status, soldOut, eventDate, showtimes, showtimeBooking, tags,
-        partnerId, partnerName, price, sourceUrl, meta, geoTile, input.postId,
+        partnerId, partnerName, price, sourceUrl, meta, geoTile,
+        rankScore, signalFlags, sourcesCount, firstSeenAt, input.postId,
       );
   }
 
   const cellId = gridCellId(input.lat, input.lng);
+  const rankScore = input.rankScore ?? 0;
+  const signalFlags = input.signalFlags ?? 0;
+  const sourcesCount = input.sourcesCount ?? 1;
   return db
     .prepare(
-      `INSERT INTO posts (id, user_id, type, lat, lng, description, status, media_key, thumb_key, external_media_url, external_thumb_url, created_at, grid_cell_id, is_sponsored, category, link_url, source_url, external_id, is_sold_out, event_date, showtimes, showtime_booking, tags, partner_id, partner_name, price_pln, meta, geo_tile)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO posts (id, user_id, type, lat, lng, description, status, media_key, thumb_key, external_media_url, external_thumb_url, created_at, grid_cell_id, is_sponsored, category, link_url, source_url, external_id, is_sold_out, event_date, showtimes, showtime_booking, tags, partner_id, partner_name, price_pln, meta, geo_tile, rank_score, signal_flags, sources_count, first_seen_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       input.postId, input.userId, input.type, input.lat, input.lng, input.description, status,
       input.mediaKey, input.thumbKey, externalMediaUrl, externalThumbUrl, input.createdAt, cellId,
       sponsored, category, input.linkUrl, sourceUrl, input.externalId, soldOut, eventDate,
       showtimes, showtimeBooking, tags, partnerId, partnerName, price, meta, geoTile,
+      rankScore, signalFlags, sourcesCount, firstSeenAt,
     );
 }
 
@@ -193,5 +210,8 @@ postsRoutes.get('/:id', async (c) => {
 
   if (!post) return c.json({ error: 'Not found' }, 404);
 
+  if (post.category === CATEGORY_EVENTS || post.category === CATEGORY_FOOD) {
+    c.header('Cache-Control', 'public, max-age=300');
+  }
   return c.json(storyJson({ ...post, author_name: post.author_name || 'unknown', disliked: 0, watched: 0 }, c));
 });

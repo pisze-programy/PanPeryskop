@@ -16,7 +16,21 @@
 // A loser that maps to a locked or facebook-curated post is NOT auto-demoted —
 // it goes to reconciliation_failures for manual review instead.
 import { ProviderId, ShowtimeBooking } from './core/types';
-import { containment, distKm, isCinemaSource, isUkrainian, titleTokens, venuesMatch, flatNorm, isTba } from './core/match';
+import {
+  containment,
+  crossProviderTitleTokens,
+  distKm,
+  isCinemaSource,
+  isUkrainian,
+  stemContainment,
+  titleTokens,
+  venuesMatch,
+  flatNorm,
+  isTba,
+} from './core/match';
+import { mergeTags } from './core/tags';
+
+export { mergeTags };
 import { CITIES } from '../admin/cities';
 import { priorityOf } from './providers/registry';
 import { now, getOrCreateSeedUser } from './pipeline/queue/state';
@@ -79,6 +93,7 @@ export interface RawRow {
   start_min: number;
   showtimes: string[];
   showtime_booking: ShowtimeBooking[];
+  tags: string[] | null;
   price_pln: number | null;
   is_sold_out: number;
   link_url: string | null;
@@ -95,9 +110,15 @@ export interface RawRow {
 interface PriorDuplicateRow {
   winner_raw_id: string | null;
   provider: string;
+  tags?: string | null;
   raw_rank_score?: number | null;
   raw_signal_flags?: number | null;
   first_seen_at?: number | null;
+}
+
+interface ProviderTaggedRow {
+  provider: string;
+  tags: string[] | null;
 }
 
 interface MergedGroupSignals {
@@ -141,11 +162,44 @@ function safeFirstSeen(value: number | null | undefined): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.trunc(value) : null;
 }
 
+function parseTagsColumn(raw: string | null | undefined): string[] | null {
+  const list = safeJsonArray<unknown>(raw)
+    .filter((item): item is string => typeof item === 'string')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+  return list.length > 0 ? list : null;
+}
+
+function serializeTags(tags: string[] | null): string | null {
+  return tags && tags.length > 0 ? JSON.stringify(tags) : null;
+}
+
+function hasSpecificTag(tags: readonly string[] | null | undefined): boolean {
+  return Array.isArray(tags) && tags.some((tag) => tag !== 'inne' && tag.trim().length > 0);
+}
+
+function isTagUpgrade(current: readonly string[] | null, merged: readonly string[] | null): boolean {
+  return !hasSpecificTag(current) && hasSpecificTag(merged);
+}
+
+function tagsChanged(current: string[] | null, merged: string[] | null): boolean {
+  return serializeTags(current) !== serializeTags(merged);
+}
+
+function mergeGroupTags(activeMembers: RawRow[], priorDupes: PriorDuplicateRow[]): string[] | null {
+  const combined: ProviderTaggedRow[] = [
+    ...activeMembers.map((m) => ({ provider: m.provider, tags: m.tags })),
+    ...priorDupes.map((d) => ({ provider: d.provider, tags: parseTagsColumn(d.tags) })),
+  ];
+  combined.sort((x, y) => priorityOf(x.provider as ProviderId) - priorityOf(y.provider as ProviderId));
+  return mergeTags(combined);
+}
+
 async function loadRawRows(db: D1Database, day: string): Promise<RawRow[]> {
   const { results } = await db
     .prepare(
       `SELECT id, provider, external_id, title, raw_venue, city, canonical_venue_id, lat, lng,
-              start_min, showtimes, showtime_booking, price_pln, is_sold_out, link_url, booking_key, status,
+              start_min, showtimes, showtime_booking, tags, price_pln, is_sold_out, link_url, booking_key, status,
               raw_rank_score, raw_signal_flags, sources_count, first_seen_at
          FROM seed_raw WHERE day=? AND status IN ('raw','winner','done')`,
     )
@@ -153,8 +207,8 @@ async function loadRawRows(db: D1Database, day: string): Promise<RawRow[]> {
     .all<{
       id: string; provider: string; external_id: string; title: string; raw_venue: string;
       city: string | null; canonical_venue_id: string | null; lat?: number | null; lng?: number | null;
-      start_min: number; showtimes: string | null; showtime_booking: string | null; price_pln: number | null;
-      is_sold_out: number; link_url: string | null; booking_key: string | null; status: string;
+      start_min: number; showtimes: string | null; showtime_booking: string | null; tags?: string | null;
+      price_pln: number | null; is_sold_out: number; link_url: string | null; booking_key: string | null; status: string;
       raw_rank_score?: number | null; raw_signal_flags?: number | null;
       sources_count?: number | null; first_seen_at?: number | null;
     }>();
@@ -171,6 +225,7 @@ async function loadRawRows(db: D1Database, day: string): Promise<RawRow[]> {
     start_min: r.start_min,
     showtimes: safeJsonArray<string>(r.showtimes),
     showtime_booking: safeJsonArray<ShowtimeBooking>(r.showtime_booking),
+    tags: parseTagsColumn(r.tags),
     price_pln: r.price_pln,
     is_sold_out: r.is_sold_out ? 1 : 0,
     link_url: r.link_url,
@@ -197,7 +252,7 @@ function appendPriorDuplicate(map: Map<string, PriorDuplicateRow[]>, row: PriorD
 async function loadPriorDuplicates(db: D1Database, day: string): Promise<Map<string, PriorDuplicateRow[]>> {
   const { results } = await db
     .prepare(
-      `SELECT winner_raw_id, provider, raw_rank_score, raw_signal_flags, first_seen_at
+      `SELECT winner_raw_id, provider, tags, raw_rank_score, raw_signal_flags, first_seen_at
          FROM seed_raw WHERE status='duplicate' AND day=? AND winner_raw_id IS NOT NULL`,
     )
     .bind(day)
@@ -336,6 +391,73 @@ function buildSignalOnlyUpdate(
     .bind(merged.rawRankScore, merged.rawSignalFlags, merged.sourcesCount, merged.firstSeenAt, t, winnerId);
 }
 
+function buildSoloReopenUpdate(
+  db: D1Database,
+  winnerId: string,
+  merged: MergedGroupSignals,
+  tagsValue: string | null,
+  t: number,
+): D1PreparedStatement {
+  return db
+    .prepare(
+      `UPDATE seed_raw
+          SET status='winner', raw_rank_score=?, raw_signal_flags=?, sources_count=?, first_seen_at=?, tags=?, updated_at=?
+        WHERE id=?`,
+    )
+    .bind(merged.rawRankScore, merged.rawSignalFlags, merged.sourcesCount, merged.firstSeenAt, tagsValue, t, winnerId);
+}
+
+function buildSettledWinnerUpdate(
+  db: D1Database,
+  winnerId: string,
+  merged: MergedGroupSignals,
+  tagsValue: string | null,
+  t: number,
+): D1PreparedStatement {
+  return db
+    .prepare(
+      `UPDATE seed_raw
+          SET raw_rank_score=?, raw_signal_flags=?, sources_count=?, first_seen_at=?, tags=?, updated_at=?
+        WHERE id=?`,
+    )
+    .bind(merged.rawRankScore, merged.rawSignalFlags, merged.sourcesCount, merged.firstSeenAt, tagsValue, t, winnerId);
+}
+
+function reconcileDoneSoloRow(
+  db: D1Database,
+  solo: RawRow,
+  merged: MergedGroupSignals,
+  mergedTags: string[] | null,
+  signalsChanged: boolean,
+  t: number,
+  updateStmts: D1PreparedStatement[],
+  summary: ReconcileSummary,
+): void {
+  if (isTagUpgrade(solo.tags, mergedTags)) {
+    updateStmts.push(buildSoloReopenUpdate(db, solo.id, merged, serializeTags(mergedTags), t));
+    summary.winners += 1;
+    return;
+  }
+  if (signalsChanged) updateStmts.push(buildSignalOnlyUpdate(db, solo.id, merged, t));
+}
+
+function reconcileWinnerSoloRow(
+  db: D1Database,
+  solo: RawRow,
+  merged: MergedGroupSignals,
+  mergedTags: string[] | null,
+  signalsChanged: boolean,
+  tagDiff: boolean,
+  t: number,
+  updateStmts: D1PreparedStatement[],
+): void {
+  if (tagDiff) {
+    updateStmts.push(buildSettledWinnerUpdate(db, solo.id, merged, serializeTags(mergedTags), t));
+    return;
+  }
+  if (signalsChanged) updateStmts.push(buildSignalOnlyUpdate(db, solo.id, merged, t));
+}
+
 function reconcileSoloRow(
   db: D1Database,
   solo: RawRow,
@@ -346,23 +468,19 @@ function reconcileSoloRow(
 ): void {
   const priorDupes = priorByWinner.get(solo.id) ?? [];
   const merged = mergeGroupSignals(solo, [], priorDupes);
-  const changed = groupSignalsChanged(solo, merged);
-  const settled = solo.status === 'done' || solo.status === 'winner';
-  if (settled && !changed) return;
-  if (settled) {
-    updateStmts.push(buildSignalOnlyUpdate(db, solo.id, merged, t));
+  const mergedTags = mergeGroupTags([solo], priorDupes);
+  const signalsChanged = groupSignalsChanged(solo, merged);
+  const tagDiff = tagsChanged(solo.tags, mergedTags);
+  if (solo.status === 'done') {
+    reconcileDoneSoloRow(db, solo, merged, mergedTags, signalsChanged, t, updateStmts, summary);
     return;
   }
-  if (changed) {
-    updateStmts.push(
-      db
-        .prepare(
-          `UPDATE seed_raw
-              SET status='winner', raw_rank_score=?, raw_signal_flags=?, sources_count=?, first_seen_at=?, updated_at=?
-            WHERE id=?`,
-        )
-        .bind(merged.rawRankScore, merged.rawSignalFlags, merged.sourcesCount, merged.firstSeenAt, t, solo.id),
-    );
+  if (solo.status === 'winner') {
+    reconcileWinnerSoloRow(db, solo, merged, mergedTags, signalsChanged, tagDiff, t, updateStmts);
+    return;
+  }
+  if (signalsChanged || tagDiff) {
+    updateStmts.push(buildSoloReopenUpdate(db, solo.id, merged, serializeTags(mergedTags), t));
     summary.winners += 1;
     return;
   }
@@ -430,27 +548,30 @@ function appendWinnerUpdateStmt(
   winner: RawRow,
   activeMembers: RawRow[],
   merged: MergedGroupSignals,
+  mergedTags: string[] | null,
   t: number,
   updateStmts: D1PreparedStatement[],
   summary: ReconcileSummary,
 ): void {
-  if (winner.status === 'done' && !groupSignalsChanged(winner, merged)) return;
-  if (winner.status === 'done') {
+  const keepDone = winner.status === 'done' && !isTagUpgrade(winner.tags, mergedTags);
+  if (keepDone && !groupSignalsChanged(winner, merged)) return;
+  if (keepDone) {
     updateStmts.push(buildSignalOnlyUpdate(db, winner.id, merged, t));
     return;
   }
   const fields = mergeWinnerFields(activeMembers, winner.start_min);
+  const tagsValue = serializeTags(mergedTags);
   updateStmts.push(
     db
       .prepare(
         `UPDATE seed_raw
             SET status='winner', showtimes=?, showtime_booking=?, price_pln=?, is_sold_out=?, start_min=?,
-                raw_rank_score=?, raw_signal_flags=?, sources_count=?, first_seen_at=?, updated_at=?
+                raw_rank_score=?, raw_signal_flags=?, sources_count=?, first_seen_at=?, tags=?, updated_at=?
           WHERE id=?`,
       )
       .bind(
         fields.showtimesJson, fields.bookingJson, fields.price, fields.soldOut, fields.startMin,
-        merged.rawRankScore, merged.rawSignalFlags, merged.sourcesCount, merged.firstSeenAt, t, winner.id,
+        merged.rawRankScore, merged.rawSignalFlags, merged.sourcesCount, merged.firstSeenAt, tagsValue, t, winner.id,
       ),
   );
   summary.winners += 1;
@@ -477,7 +598,8 @@ async function reconcileMultiMemberGroup(
   const activeMembers = [winner, ...absorbedLosers];
   const linkedPrior = collectLinkedPriorDupes(priorByWinner, activeMembers);
   const merged = mergeGroupSignals(winner, absorbedLosers, linkedPrior);
-  appendWinnerUpdateStmt(db, winner, activeMembers, merged, t, updateStmts, summary);
+  const mergedTags = mergeGroupTags(activeMembers, linkedPrior);
+  appendWinnerUpdateStmt(db, winner, activeMembers, merged, mergedTags, t, updateStmts, summary);
   updateStmts.push(...loserStmts);
 }
 
@@ -559,10 +681,32 @@ function addGeoBuckets(addTo: (key: string, id: string) => void, r: RawRow): voi
   for (const dy of [-1, 0, 1]) addGeoRow(addTo, cy + dy, cx, r.id);
 }
 
-export function sameEvent(a: RawRow, tokensA: Set<string>, b: RawRow, tokensB: Set<string>): boolean {
+function titlesMatch(
+  a: RawRow,
+  tokensA: Set<string>,
+  b: RawRow,
+  tokensB: Set<string>,
+  sameSource: boolean,
+  crossTokensA?: Set<string>,
+  crossTokensB?: Set<string>,
+): boolean {
+  if (sameSource) return containment(tokensA, tokensB, 1.0);
+  const left = crossTokensA ?? crossProviderTitleTokens(a.title, a.raw_venue);
+  const right = crossTokensB ?? crossProviderTitleTokens(b.title, b.raw_venue);
+  return stemContainment(left, right, 0.8);
+}
+
+export function sameEvent(
+  a: RawRow,
+  tokensA: Set<string>,
+  b: RawRow,
+  tokensB: Set<string>,
+  crossTokensA?: Set<string>,
+  crossTokensB?: Set<string>,
+): boolean {
   if (!venuesAgree(a, b)) return false;
   const sameSource = a.provider === b.provider;
-  if (!containment(tokensA, tokensB, sameSource ? 1.0 : 0.8)) return false;
+  if (!titlesMatch(a, tokensA, b, tokensB, sameSource, crossTokensA, crossTokensB)) return false;
   if (a.booking_key && b.booking_key && a.booking_key === b.booking_key) return true;
   const guard = sameSource ? RECONCILE_TIME_GUARD_MIN : RECONCILE_TIME_GUARD_CROSS_MIN;
   return timesWithinGuard(a, b, guard);
@@ -674,6 +818,7 @@ export async function reconcileDay(db: D1Database, day: string, batchId: string)
   if (rows.length === 0) return summary;
 
   const tokens = new Map(rows.map((r) => [r.id, titleTokens(r.title, r.raw_venue)] as const));
+  const crossTokens = new Map(rows.map((r) => [r.id, crossProviderTitleTokens(r.title, r.raw_venue)] as const));
 
   // Union-find over non-cinema rows.
   const parent = new Map(rows.map((r) => [r.id, r.id]));
@@ -723,7 +868,7 @@ export async function reconcileDay(db: D1Database, day: string, batchId: string)
         const pk = a.id < b.id ? `${a.id}|${b.id}` : `${b.id}|${a.id}`;
         if (seenPair.has(pk)) continue;
         seenPair.add(pk);
-        if (sameEvent(a, tokens.get(a.id)!, b, tokens.get(b.id)!)) union(a.id, b.id);
+        if (sameEvent(a, tokens.get(a.id)!, b, tokens.get(b.id)!, crossTokens.get(a.id)!, crossTokens.get(b.id)!)) union(a.id, b.id);
         else if (ambiguousPair(a, tokens.get(a.id)!, b, tokens.get(b.id)!)) ambiguities.push([a, b]);
       }
     }

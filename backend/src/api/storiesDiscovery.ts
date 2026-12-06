@@ -1,4 +1,5 @@
 import type { Hono } from 'hono';
+import { CONFIG } from '../config/index';
 import { cityBbox } from '../admin/cities';
 import { originFromRequest } from '../core/media';
 import {
@@ -40,6 +41,8 @@ const MAX_PER_VENUE = 2;
 const TITLE_KEY_MAX_LEN = 32;
 const ETAG_EXACT_HASH_LIMIT = 8192;
 const ETAG_SAMPLE_POINTS = 4096;
+const UNKNOWN_SORT_TIME = '99:99';
+const SHOWTIME_HHMM_RE = /^\d{1,2}:\d{2}$/;
 
 interface CityBbox {
   swLat: number;
@@ -476,7 +479,13 @@ function buildSearchIndexSliceStmt(
          'fl', p.signal_flags,
          'sc', p.sources_count,
          'fs', CASE WHEN p.first_seen_at IS NOT NULL THEN CAST(p.first_seen_at / 1000 AS INTEGER) END,
-         'lu', CASE WHEN p.meta IS NOT NULL AND json_valid(p.meta) AND json_type(p.meta, '$.venue') = 'text' THEN json_extract(p.meta, '$.venue') END
+         'lu', CASE WHEN p.meta IS NOT NULL AND json_valid(p.meta) AND json_type(p.meta, '$.venue') = 'text' THEN json_extract(p.meta, '$.venue') END,
+         'ar', CASE
+           WHEN p.meta IS NOT NULL AND json_valid(p.meta) THEN COALESCE(
+             CASE WHEN json_type(p.meta, '$.artist') = 'text' THEN NULLIF(trim(json_extract(p.meta, '$.artist')), '') END,
+             CASE WHEN json_type(p.meta, '$.lineup[0]') = 'text' THEN NULLIF(trim(json_extract(p.meta, '$.lineup[0]')), '') END
+           )
+         END
        ) AS item_json
        FROM posts p
        WHERE p.status = '${STATUS_APPROVED}'
@@ -492,11 +501,55 @@ function buildSearchIndexSliceStmt(
   return db.prepare(sql).bind(tile, fromDay, toDay, bbox.swLat, bbox.neLat, bbox.swLng, bbox.neLng);
 }
 
-function hydrateOrderedStories<TJson>(
+function normalizeKnownShowtime(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!SHOWTIME_HHMM_RE.test(trimmed)) return null;
+  const padded = trimmed.length === 4 ? `0${trimmed}` : trimmed;
+  return padded === CONFIG.time.unknownTime ? null : padded;
+}
+
+function parseRawShowtimesArray(raw: string | null | undefined): unknown[] | null {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function earliestLiveShowtime(row: Pick<StoryRow, 'showtimes' | 'description'>): string {
+  const parsed = parseRawShowtimesArray(row.showtimes);
+  if (parsed && parsed.length > 0) {
+    const known = parsed
+      .map(normalizeKnownShowtime)
+      .filter((time): time is string => time !== null)
+      .sort(compareStringsAsc);
+    return known[0] ?? UNKNOWN_SORT_TIME;
+  }
+  const fromDesc = normalizeKnownShowtime(parseEventDescription(row.description)?.time);
+  return fromDesc ?? UNKNOWN_SORT_TIME;
+}
+
+function compareHighlightChrono(a: StoryRow, b: StoryRow): number {
+  const dateDiff = compareEventDateAsc(a.event_date, b.event_date);
+  if (dateDiff !== 0) return dateDiff;
+  const timeDiff = compareStringsAsc(earliestLiveShowtime(a), earliestLiveShowtime(b));
+  if (timeDiff !== 0) return timeDiff;
+  return compareStringsAsc(a.id, b.id);
+}
+
+function hydrateChronoStories<TRow extends StoryRow, TJson>(
   ids: string[],
-  byId: Map<string, TJson>,
+  byId: Map<string, TRow>,
+  serialize: (row: TRow) => TJson,
 ): TJson[] {
-  return ids.map((id) => byId.get(id)).filter((story): story is TJson => story !== undefined);
+  return ids
+    .map((id) => byId.get(id))
+    .filter((row): row is TRow => row !== undefined)
+    .sort(compareHighlightChrono)
+    .map(serialize);
 }
 
 async function computeHighlightsPayload<TRow extends StoryRow, TJson>(
@@ -529,10 +582,11 @@ async function computeHighlightsPayload<TRow extends StoryRow, TJson>(
 
   const hydrated = await deps.hydrateStoriesByIds(c.env.DB, [...featuredIds, ...newestIds]);
   const liveHydrated = hydrated.filter((row) => safeLiveness(deps, row, today));
-  const byId = new Map(liveHydrated.map((row) => [row.id, deps.storyJson(row, c, origin)]));
+  const byId = new Map(liveHydrated.map((row) => [row.id, row]));
+  const serialize = (row: TRow) => deps.storyJson(row, c, origin);
 
-  const featured = hydrateOrderedStories(featuredIds, byId);
-  const newest = hydrateOrderedStories(newestIds, byId);
+  const featured = hydrateChronoStories(featuredIds, byId, serialize);
+  const newest = hydrateChronoStories(newestIds, byId, serialize);
   const featuredJson = JSON.stringify(featured);
   const newestJson = JSON.stringify(newest);
   const digest = fastFnv1aHex(`${featuredJson}|${newestJson}`);

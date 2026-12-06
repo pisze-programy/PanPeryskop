@@ -2,8 +2,29 @@ import { SeedCandidate, ProviderId } from './types';
 import { toWarsawIso } from './dates';
 import { priorityOf } from '../providers/registry';
 import {
-  titleTokens, linkKey, isUkrainian, venuesMatch, containment, isTba, isCinemaSource,
+  titleTokens,
+  crossProviderTitleTokens,
+  linkKey,
+  isUkrainian,
+  venuesMatch,
+  containment,
+  stemContainment,
+  isTba,
+  isCinemaSource,
 } from './match';
+import { mergeTags } from './tags';
+
+function candidatesTitleMatch(
+  a: SeedCandidate,
+  b: SeedCandidate,
+  tokensA: Set<string>,
+  tokensB: Set<string>,
+  crossA: Set<string>,
+  crossB: Set<string>,
+): boolean {
+  if (a.source === b.source) return containment(tokensA, tokensB, 1.0);
+  return stemContainment(crossA, crossB, 0.8);
+}
 
 // Canonical-link preference: when several sources carry the same event, the one
 // with the LOWEST rank wins — its link/geo becomes canonical. Lower is better.
@@ -35,6 +56,7 @@ export function dedupe(events: SeedCandidate[]): SeedCandidate[] {
   for (const arr of byDay.values()) {
     const n = arr.length;
     const tokensOf = arr.map((e) => titleTokens(e.title, e.venue));
+    const crossTokensOf = arr.map((e) => crossProviderTitleTokens(e.title, e.venue));
 
     const parent = arr.map((_, i) => i);
     const find = (x: number): number => {
@@ -65,8 +87,10 @@ export function dedupe(events: SeedCandidate[]): SeedCandidate[] {
     // and must stay separate.
     for (let a = 0; a < n; a++) for (let b = a + 1; b < n; b++) {
       if (find(a) === find(b)) continue;
-      const minContainment = arr[a].source === arr[b].source ? 1.0 : 0.8;
-      if (containment(tokensOf[a], tokensOf[b], minContainment) && venuesMatch(arr[a], arr[b])) union(a, b);
+      if (
+        candidatesTitleMatch(arr[a], arr[b], tokensOf[a], tokensOf[b], crossTokensOf[a], crossTokensOf[b]) &&
+        venuesMatch(arr[a], arr[b])
+      ) union(a, b);
     }
 
     // Pick the canonical per group: lowest priority, then the non-UA version,
@@ -87,6 +111,8 @@ export function dedupe(events: SeedCandidate[]): SeedCandidate[] {
       // price reach the post even when ebilet loses dedupe to a higher-rank source.
       const prices = members.map((m) => m.price).filter((p): p is number => typeof p === 'number');
       if (prices.length > 0) winner.price = Math.min(...prices);
+      const mergedTags = mergeTags(members);
+      if (mergedTags !== null) winner.tags = mergedTags;
       out.push(winner);
     }
   }

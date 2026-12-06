@@ -4,20 +4,21 @@ import assert from 'node:assert/strict';
 import { dedupe, buildDescription, todayWarsaw, tomorrowWarsaw, warsawMidnightMs, toWarsawIso } from '../src/seed';
 import { ProviderId } from '../src/seed/core/types';
 
-function cand(over: Partial<{ source: ProviderId; externalId: string; title: string; startMs: number; venue: string; address: string; city: string; link: string; lat: number; lng: number }>) {
+function cand(over: Partial<{ source: ProviderId; externalId: string; title: string; startMs: number; venue: string; address: string; city: string; link: string; lat: number; lng: number; tags: string[] }>) {
   const externalId = over.externalId ?? 'x-1';
   return {
     source: over.source ?? ProviderId.GOING,
     externalId,
     title: over.title ?? 'Event',
     startMs: over.startMs ?? 1_782_765_000_000, // 2026-08-14T18:30:00Z
-    lat: 52.2, lng: 21.0,
+    lat: over.lat ?? 52.2, lng: over.lng ?? 21.0,
     city: over.city ?? 'Warszawa',
     venue: over.venue ?? 'Venue',
     address: over.address ?? 'ul. Testowa 1, 00-001',
     link: over.link ?? `https://example.com/${externalId}`,
     mediaUrl: 'https://example.com/media.webp',
     thumbUrl: 'https://example.com/media_m.webp',
+    ...(over.tags !== undefined ? { tags: over.tags } : {}),
   };
 }
 
@@ -275,4 +276,71 @@ test('tomorrowWarsaw: rolls over month end', () => {
 
 test('todayWarsaw: matches a strict YYYY-MM-DD shape', () => {
   assert.match(todayWarsaw(), /^\d{4}-\d{2}-\d{2}$/);
+});
+
+test('dedupe: cross-provider Poznan Dziadek do orzechow merges via stem matching and merges tags', () => {
+  const t = Date.parse('2026-12-14T16:30:00+01:00');
+  const kup = cand({
+    source: ProviderId.KUPBILECIK,
+    externalId: 'kupbilecik-200267-20261214',
+    title: 'Królewski Balet Klasyczny - Dziadek do orzechów',
+    startMs: t,
+    lat: 52.415808,
+    lng: 16.931525,
+    city: 'Poznań',
+    venue: 'Collegium Da Vinci - Aula Artis',
+    tags: ['teatr'],
+  });
+  const eb = cand({
+    source: ProviderId.EBILET,
+    externalId: 'ebilet-71721-20261214',
+    title: 'Dziadek do Orzechów w wykonaniu Królewskiego Baletu Klasycznego',
+    startMs: t,
+    lat: 52.415792,
+    lng: 16.931607,
+    city: 'Poznań',
+    venue: 'Collegium Da Vinci - Aula Artis',
+    tags: ['inne'],
+  });
+  const out = dedupe([eb, kup]);
+  assert.equal(out.length, 1);
+  assert.equal(out[0].externalId, 'kupbilecik-200267-20261214');
+  assert.deepEqual(out[0].tags, ['teatr']);
+});
+
+test('dedupe: merges specific tag from lower-priority duplicate and strips cross-provider filler', () => {
+  const going = cand({
+    source: ProviderId.GOING,
+    externalId: 'going-1',
+    title: 'Bez nazwisk proszę w programie',
+    venue: 'Scena Relax',
+    tags: ['inne'],
+  });
+  const kup = cand({
+    source: ProviderId.KUPBILECIK,
+    externalId: 'kup-1',
+    title: 'Bez nazwisk proszę - komedia',
+    venue: 'Scena Relax',
+    tags: ['teatr'],
+  });
+  const out = dedupe([going, kup]);
+  assert.equal(out.length, 1);
+  assert.equal(out[0].externalId, 'going-1');
+  assert.deepEqual(out[0].tags, ['teatr']);
+});
+
+test('dedupe: same-source inflected titles stay separate', () => {
+  const a = cand({
+    source: ProviderId.KUPBILECIK,
+    externalId: 'kup-a',
+    title: 'Spektakl komediowy',
+    venue: 'Teatr Komedia',
+  });
+  const b = cand({
+    source: ProviderId.KUPBILECIK,
+    externalId: 'kup-b',
+    title: 'Herman, Topa i Dziuba w Komedii Teatralnej',
+    venue: 'Teatr Komedia',
+  });
+  assert.equal(dedupe([a, b]).length, 2);
 });

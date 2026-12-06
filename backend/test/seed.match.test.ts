@@ -1,6 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { venueBase, venuesMatch, venuesClose, titleTokens, containment } from '../src/seed/core/match';
+import {
+  venueBase,
+  venuesMatch,
+  venuesClose,
+  titleTokens,
+  crossProviderTitleTokens,
+  containment,
+  stemContainment,
+} from '../src/seed/core/match';
 import { aggregateDayCandidates } from '../src/seed/core/aggregate';
 
 const v = (venue: string) => ({ venue, lat: null, lng: null });
@@ -136,4 +144,46 @@ test('titleTokens: generic single-word Spektakl never matches another show', () 
   const real = titleTokens('Portret Doriana Graya - spektakl taneczny', 'Teatr Kamienica');
   assert.equal(generic.size, 0);
   assert.equal(containment(generic, real, 0.8), false);
+});
+
+test('stemContainment: merges Poznan Dziadek do orzechow pair while keeping exact containment unchanged', () => {
+  const kupTitle = 'Królewski Balet Klasyczny - Dziadek do orzechów';
+  const ebTitle = 'Dziadek do Orzechów w wykonaniu Królewskiego Baletu Klasycznego';
+  const venue = 'Collegium Da Vinci - Aula Artis';
+
+  assert.equal(containment(titleTokens(kupTitle, venue), titleTokens(ebTitle, venue), 0.8), false);
+  assert.equal(stemContainment(crossProviderTitleTokens(kupTitle, venue), crossProviderTitleTokens(ebTitle, venue), 0.8), true);
+  assert.equal(stemContainment(titleTokens(kupTitle, venue), titleTokens(ebTitle, venue), 0.8), true);
+});
+
+test('crossProviderTitleTokens: strips Polish filler phrases without changing titleTokens', () => {
+  const raw = 'Teatr zaprasza na Bez nazwisk proszę w nowym programie prezentują goście';
+  const exact = titleTokens(raw);
+  const cross = crossProviderTitleTokens(raw);
+
+  assert.equal(exact.has('zaprasza'), true);
+  assert.equal(exact.has('programie'), true);
+  assert.equal(exact.has('prezentuja'), true);
+  assert.equal(cross.has('zaprasza'), false);
+  assert.equal(cross.has('nowym'), false);
+  assert.equal(cross.has('programie'), false);
+  assert.equal(cross.has('prezentuja'), false);
+  assert.equal(cross.has('nazwisk'), true);
+  assert.equal(cross.has('prosze'), true);
+});
+
+test('stemContainment: enforces 1-word exactness, digit rejection, length diff cap, and one-to-one pairing', () => {
+  assert.equal(stemContainment(new Set(['komediowy']), new Set(['komedii']), 0.8), false);
+  assert.equal(stemContainment(new Set(['komediowy']), new Set(['herman', 'topa', 'dziuba', 'komedii', 'teatralnej']), 0.8), false);
+  assert.equal(stemContainment(new Set(['sylwester']), new Set(['sylwestrowa']), 0.8), false);
+  assert.equal(stemContainment(new Set(['odyseja']), new Set(['odyseja', 'koncert']), 0.8), true);
+
+  assert.equal(stemContainment(new Set(['koncert', 'stage1']), new Set(['koncert', 'stage2']), 0.8), false);
+  assert.equal(stemContainment(new Set(['koncert', 'voyage']), new Set(['koncert', 'voyage35']), 0.8), false);
+  assert.equal(stemContainment(new Set(['koncert', 'balet']), new Set(['koncert', 'baletowego']), 0.8), false);
+
+  assert.equal(
+    stemContainment(new Set(['klasyczny', 'klasyczne', 'dziadek']), new Set(['klasycznego', 'dziadek', 'orzechow']), 0.8),
+    false,
+  );
 });

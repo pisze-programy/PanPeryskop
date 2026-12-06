@@ -51,9 +51,26 @@ function collectTitleTokens(words: string[], excluded: Set<string>): Set<string>
   return out;
 }
 
+const CROSS_PROVIDER_FILLER_RE =
+  /\b(w\s+wykonaniu|prezentuje|prezentuja|zaprasza\s+na|zapraszamy\s+na|w\s+nowym\s+programie|w\s+programie)\b/gi;
+
+export function stripCrossProviderFiller(folded: string): string {
+  return folded.replace(CROSS_PROVIDER_FILLER_RE, ' ');
+}
+
 export function titleTokens(title: string, venue?: string): Set<string> {
   const cleaned = (title || '').trim().replace(GENRE_PREFIX_RE, '');
   const words = diacriticFold(cleaned).match(TOKEN_RE) ?? [];
+  const sub = venue ? new Set(diacriticFold(venue).match(TOKEN_RE) ?? []) : new Set<string>();
+  const filtered = collectTitleTokens(words, sub);
+  if (filtered.size > 0 || sub.size === 0) return filtered;
+  return collectTitleTokens(words, new Set<string>());
+}
+
+export function crossProviderTitleTokens(title: string, venue?: string): Set<string> {
+  const cleaned = (title || '').trim().replace(GENRE_PREFIX_RE, '');
+  const folded = stripCrossProviderFiller(diacriticFold(cleaned));
+  const words = folded.match(TOKEN_RE) ?? [];
   const sub = venue ? new Set(diacriticFold(venue).match(TOKEN_RE) ?? []) : new Set<string>();
   const filtered = collectTitleTokens(words, sub);
   if (filtered.size > 0 || sub.size === 0) return filtered;
@@ -269,6 +286,67 @@ export function containment(a: Set<string>, b: Set<string>, min = 0.8): boolean 
   let shared = 0;
   for (const w of a) if (b.has(w)) shared++;
   return shared >= 1 && shared / Math.min(a.size, b.size) >= min;
+}
+
+interface StemPair {
+  ai: number;
+  bi: number;
+  prefixLen: number;
+  lenDiff: number;
+}
+
+function titleStemPrefixLen(x: string, y: string): number {
+  if (/\d/.test(x) || /\d/.test(y)) return 0;
+  const minLen = Math.min(x.length, y.length);
+  const maxLen = Math.max(x.length, y.length);
+  if (minLen < 5 || maxLen - minLen > 4) return 0;
+  const prefixLen = commonPrefixLen(x, y);
+  return prefixLen >= Math.max(5, minLen - 2) ? prefixLen : 0;
+}
+
+function appendStemPair(pairs: StemPair[], ai: number, bi: number, x: string, y: string): void {
+  const prefixLen = titleStemPrefixLen(x, y);
+  if (prefixLen === 0) return;
+  pairs.push({ ai, bi, prefixLen, lenDiff: Math.abs(x.length - y.length) });
+}
+
+function collectStemPairsForToken(pairs: StemPair[], ai: number, x: string, right: string[]): void {
+  for (let bi = 0; bi < right.length; bi++) appendStemPair(pairs, ai, bi, x, right[bi]);
+}
+
+function collectStemPairs(left: string[], right: string[]): StemPair[] {
+  const pairs: StemPair[] = [];
+  for (let ai = 0; ai < left.length; ai++) collectStemPairsForToken(pairs, ai, left[ai], right);
+  return pairs.sort((p, q) => q.prefixLen - p.prefixLen || p.lenDiff - q.lenDiff || p.ai - q.ai || p.bi - q.bi);
+}
+
+function claimStemPair(pair: StemPair, usedLeft: Set<number>, usedRight: Set<number>): number {
+  if (usedLeft.has(pair.ai) || usedRight.has(pair.bi)) return 0;
+  usedLeft.add(pair.ai);
+  usedRight.add(pair.bi);
+  return 1;
+}
+
+function countOneToOneStemMatches(left: string[], right: string[]): number {
+  if (left.length === 0 || right.length === 0) return 0;
+  const pairs = collectStemPairs(left, right);
+  const usedLeft = new Set<number>();
+  const usedRight = new Set<number>();
+  let matched = 0;
+  for (const pair of pairs) matched += claimStemPair(pair, usedLeft, usedRight);
+  return matched;
+}
+
+export function stemContainment(a: Set<string>, b: Set<string>, min = 0.8): boolean {
+  if (a.size === 0 || b.size === 0) return false;
+  const denom = Math.min(a.size, b.size);
+  // Single-word titles require exact match so generic Polish stems never collide.
+  if (denom < 2) return containment(a, b, min);
+  const unmatchedA = [...a].filter((w) => !b.has(w));
+  const unmatchedB = [...b].filter((w) => !a.has(w));
+  const exact = a.size - unmatchedA.length;
+  const matched = exact + countOneToOneStemMatches(unmatchedA, unmatchedB);
+  return matched >= 1 && matched / denom >= min;
 }
 
 export function isCinemaSource(source: ProviderId): boolean {

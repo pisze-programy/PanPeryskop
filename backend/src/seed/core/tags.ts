@@ -30,3 +30,36 @@ export function tagLabel(id: string): string {
 export function isCanonicalTag(value: string): value is CanonicalTag {
   return CANONICAL_TAG_SET.has(value);
 }
+
+export interface TaggedMember {
+  tags?: readonly string[] | null;
+}
+
+const GENERIC_TAG = 'inne';
+
+function appendCleanTag(out: string[], seen: Set<string>, raw: unknown): void {
+  if (typeof raw !== 'string') return;
+  const tag = raw.trim();
+  if (!tag || seen.has(tag)) return;
+  seen.add(tag);
+  out.push(tag);
+}
+
+function cleanTagsOf(member: TaggedMember): string[] {
+  if (!Array.isArray(member.tags)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of member.tags) appendCleanTag(out, seen, raw);
+  return out;
+}
+
+function specificTagsOf(tags: string[]): string[] {
+  return tags.filter((tag) => tag !== GENERIC_TAG);
+}
+
+export function mergeTags(sortedMembers: readonly TaggedMember[]): string[] | null {
+  const cleanedLists = sortedMembers.map(cleanTagsOf);
+  const firstSpecific = cleanedLists.map(specificTagsOf).find((list) => list.length > 0);
+  if (firstSpecific) return firstSpecific;
+  return cleanedLists.some((list) => list.includes(GENERIC_TAG)) ? [GENERIC_TAG] : null;
+}

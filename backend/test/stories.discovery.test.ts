@@ -672,12 +672,12 @@ test('GET /stories/highlights avoids Warszawa 21.0 meridian clipping, filters so
     assert.equal(body.generatedAt, BASE_NOW_MS);
     assert.deepEqual(
       body.featured.map((s) => s.id),
-      ['east-narodowy', 'standup-a', 'standup-b'],
+      ['standup-a', 'standup-b', 'east-narodowy'],
     );
-    assert.deepEqual(body.featured[0].badges, ['popular']);
+    assert.deepEqual(body.featured[2].badges, ['popular']);
     assert.deepEqual(
       body.newest.map((s) => s.id),
-      ['new-72h-1', 'new-72h-2', 'new-10d-fallback'],
+      ['new-10d-fallback', 'new-72h-1', 'new-72h-2'],
     );
     assert.equal(body.newest.every((s) => s.first_seen_at !== null), true);
     assert.equal(body.newest.some((s) => s.id === 'east-narodowy'), false);
@@ -850,6 +850,7 @@ test('GET /stories/search-index returns compact JSON, survives malformed JSON fi
         sc: 2,
         fs: 1_796_400_123,
         lu: 'Klub Stodoła',
+        ar: 'Adam',
       });
       assert.deepEqual(byId.get('far-malformed'), {
         id: 'far-malformed',
@@ -865,10 +866,12 @@ test('GET /stories/search-index returns compact JSON, survives malformed JSON fi
         sc: 1,
         fs: null,
         lu: null,
+        ar: null,
       });
       assert.equal(byId.get('media-key-fallback')?.th, '/media/media/manual.jpg');
       assert.equal(byId.get('media-key-fallback')?.s, 'manual');
       assert.equal(byId.get('media-key-fallback')?.lu, null);
+      assert.equal(byId.get('media-key-fallback')?.ar, null);
 
       fx.resetCalls();
       const notModified = await storiesRoutes.request(
@@ -1002,4 +1005,127 @@ test('storyJson keeps backward-compatible defaults when signal columns are absen
     const cinema = storyJson({ ...legacyRow, external_id: 'helios-1', rank_score: 99, sources_count: 3 }, ctx);
     assert.deepEqual(cinema.badges, []);
   });
+});
+
+test('GET /stories/highlights selects top ranked cards first then sorts featured and newest chronologically', async () => {
+  clearStoriesCache();
+  const fx = createSqliteFixture();
+
+  insertPost(fx.sqlite, {
+    id: 'feat-far-top',
+    eventDate: addDaysWarsaw(BASE_DAY, 90),
+    showtimes: '["18:00"]',
+    description: 'Son Lux: 18:00, Tama, Warszawa',
+    rankScore: 95,
+  });
+  insertPost(fx.sqlite, {
+    id: 'feat-mid',
+    eventDate: addDaysWarsaw(BASE_DAY, 60),
+    showtimes: '["20:00"]',
+    description: 'YONAKA: 20:00, Niebo, Warszawa',
+    rankScore: 80,
+  });
+  insertPost(fx.sqlite, {
+    id: 'feat-today-late',
+    eventDate: BASE_DAY,
+    showtimes: '["09:00","21:00"]',
+    description: 'Wieczorny Jazz: 09:00, Jassmine, Warszawa',
+    rankScore: 70,
+  });
+  insertPost(fx.sqlite, {
+    id: 'feat-today-early',
+    eventDate: BASE_DAY,
+    showtimes: '["19:00"]',
+    description: 'Tarja Turunen: 19:00, Stodoła, Warszawa',
+    rankScore: 60,
+  });
+  insertPost(fx.sqlite, {
+    id: 'feat-today-unknown',
+    eventDate: BASE_DAY,
+    showtimes: '["00:00"]',
+    description: 'Całodniowe Targi: 00:00, Expo, Warszawa',
+    rankScore: 55,
+  });
+  insertPost(fx.sqlite, {
+    id: 'feat-near-low-excluded',
+    eventDate: addDaysWarsaw(BASE_DAY, 1),
+    showtimes: '["17:00"]',
+    description: 'Niski Ranking: 17:00, Bar Studio, Warszawa',
+    rankScore: 10,
+  });
+
+  insertPost(fx.sqlite, {
+    id: 'new-b',
+    eventDate: addDaysWarsaw(BASE_DAY, 4),
+    showtimes: '["19:00"]',
+    description: 'Nowe B: 19:00, Klub B, Warszawa',
+    firstSeenAt: BASE_NOW_MS - 1 * HOUR_MS,
+  });
+  insertPost(fx.sqlite, {
+    id: 'new-a',
+    eventDate: addDaysWarsaw(BASE_DAY, 4),
+    showtimes: '["19:00"]',
+    description: 'Nowe A: 19:00, Klub A, Warszawa',
+    firstSeenAt: BASE_NOW_MS - 2 * HOUR_MS,
+  });
+  insertPost(fx.sqlite, {
+    id: 'new-sooner',
+    eventDate: addDaysWarsaw(BASE_DAY, 3),
+    showtimes: '["20:00"]',
+    description: 'Nowe Wcześniej: 20:00, Klub C, Warszawa',
+    firstSeenAt: BASE_NOW_MS - 5 * HOUR_MS,
+  });
+  insertPost(fx.sqlite, {
+    id: 'new-later-day',
+    eventDate: addDaysWarsaw(BASE_DAY, 12),
+    showtimes: '["16:00"]',
+    description: 'Nowe Później: 16:00, Klub D, Warszawa',
+    firstSeenAt: BASE_NOW_MS - 30 * 60_000,
+  });
+
+  await withMockedNow(BASE_NOW_MS, async () => {
+    const res = await storiesRoutes.request('/highlights?city=warszawa&limit=5&days=366', {}, fx.env);
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as {
+      featured: Array<{ id: string }>;
+      newest: Array<{ id: string }>;
+    };
+    assert.deepEqual(
+      body.featured.map((s) => s.id),
+      ['feat-today-early', 'feat-today-late', 'feat-today-unknown', 'feat-mid', 'feat-far-top'],
+    );
+    assert.deepEqual(
+      body.newest.map((s) => s.id),
+      ['new-sooner', 'new-a', 'new-b', 'new-later-day'],
+    );
+  });
+  clearStoriesCache();
+});
+
+test('GET /stories/search-index exposes ar from meta.artist with fallback to meta.lineup[0]', async () => {
+  clearStoriesCache();
+  const fx = createSqliteFixture();
+  insertPost(fx.sqlite, {
+    id: 'ar-artist',
+    meta: '{"artist":"Urszula","lineup":["Support"]}',
+  });
+  insertPost(fx.sqlite, {
+    id: 'ar-blank-artist',
+    meta: '{"artist":"   ","lineup":["Headliner"]}',
+  });
+  insertPost(fx.sqlite, {
+    id: 'ar-non-text',
+    meta: '{"artist":123,"lineup":[456]}',
+  });
+
+  await withMockedNow(BASE_NOW_MS, async () => {
+    const res = await storiesRoutes.request('/search-index?city=warszawa', {}, fx.env);
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { items: Array<{ id: string; ar: string | null }> };
+    const byId = new Map(body.items.map((item) => [item.id, item.ar]));
+    assert.equal(byId.get('ar-artist'), 'Urszula');
+    assert.equal(byId.get('ar-blank-artist'), 'Headliner');
+    assert.equal(byId.get('ar-non-text'), null);
+  });
+  clearStoriesCache();
 });

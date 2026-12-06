@@ -1,13 +1,27 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { reconcileDay, RECONCILE_TIME_GUARD_MIN, sweepStuckRaw, daysReadyToReconcile, MAX_RAW_ATTEMPTS, sameEvent } from '../src/seed/reconcile';
+import {
+  reconcileDay,
+  RECONCILE_TIME_GUARD_MIN,
+  sweepStuckRaw,
+  daysReadyToReconcile,
+  MAX_RAW_ATTEMPTS,
+  sameEvent,
+  mergeTags,
+} from '../src/seed/reconcile';
 import { titleTokens } from '../src/seed/core/match';
+import { openLocalDb } from '../src/seed/executors/vps/localDb';
+import { writeRawRows } from '../src/seed/pipeline/queue/raw';
+import { VenueSession } from '../src/seed/venues/venueStore';
+import { ProviderId } from '../src/seed/core/types';
+import { warsawMidnightMs } from '../src/seed/core/dates';
 
 interface RawRow {
   id: string; provider: string; external_id: string; title: string;
   raw_venue: string; city: string | null; canonical_venue_id: string | null;
   lat?: number | null; lng?: number | null;
   start_min: number; showtimes: string; showtime_booking: string;
+  tags?: string | null;
   price_pln: number | null; is_sold_out: number; link_url: string | null;
   booking_key: string | null; status: string; winner_raw_id: string | null;
   updated_at?: number; attempts?: number;
@@ -45,7 +59,10 @@ class MockReconDB {
           },
           async all<T>(): Promise<{ results: T[] }> {
             if (sql.includes('FROM seed_raw WHERE day=')) {
-              return { results: [...db.raw.values()].filter((r) => r.status === 'raw' || r.status === 'done') as T[] };
+              return { results: [...db.raw.values()].filter((r) => r.status === 'raw' || r.status === 'winner' || r.status === 'done') as T[] };
+            }
+            if (sql.includes("FROM seed_raw WHERE status='duplicate'")) {
+              return { results: [...db.raw.values()].filter((r) => r.status === 'duplicate' && r.winner_raw_id !== null) as T[] };
             }
             if (sql.includes('FROM posts') && sql.includes('external_id IN (')) {
               const ids = new Set(args.map(String));
@@ -86,13 +103,18 @@ class MockReconDB {
             if (sql.includes("SET status='winner'")) {
               const row = db.raw.get(String(args[args.length - 1]));
               if (!row) return { meta: { changes: 0 } };
-              const [showtimes, booking, price, sold, start] = args as [string, string, number | null, number, number];
               row.status = 'winner';
-              (row as unknown as Record<string, unknown>).showtimes = showtimes;
-              (row as unknown as Record<string, unknown>).showtime_booking = booking;
-              row.price_pln = price;
-              row.is_sold_out = sold;
-              row.start_min = start;
+              if (sql.includes('showtimes=?')) {
+                const [showtimes, booking, price, sold, start] = args as [string, string, number | null, number, number];
+                (row as unknown as Record<string, unknown>).showtimes = showtimes;
+                (row as unknown as Record<string, unknown>).showtime_booking = booking;
+                row.price_pln = price;
+                row.is_sold_out = sold;
+                row.start_min = start;
+              }
+              if (sql.includes('tags=?')) {
+                row.tags = args[args.length - 3] as string | null;
+              }
               return { meta: { changes: 1 } };
             }
             if (sql.includes("SET status='duplicate'")) {
@@ -523,4 +545,193 @@ test('reconcile: distinct nearby churches and same-chain cafe branches stay sepa
   assert.equal(s.winners, 4);
   assert.equal(s.duplicates, 0);
   assert.equal(s.failures, 0);
+});
+
+test('mergeTags: picks first specific tags by priority order, drops inne, falls back to inne or null', () => {
+  assert.deepEqual(mergeTags([{ tags: ['inne'] }, { tags: ['teatr'] }]), ['teatr']);
+  assert.deepEqual(mergeTags([{ tags: ['teatr'] }, { tags: ['inne'] }]), ['teatr']);
+  assert.deepEqual(mergeTags([{ tags: ['teatr', 'inne'] }, { tags: ['muzyka'] }]), ['teatr']);
+  assert.deepEqual(mergeTags([{ tags: null }, { tags: ['muzyka'] }]), ['muzyka']);
+  assert.deepEqual(mergeTags([{ tags: null }, { tags: ['inne'] }]), ['inne']);
+  assert.equal(mergeTags([{ tags: null }, { tags: null }]), null);
+  assert.equal(mergeTags([{ tags: [] }, { tags: undefined }]), null);
+});
+
+test('reconcile: Poznan Dziadek do orzechow cross-provider pair merges and preserves teatr tag', async () => {
+  const db = new MockReconDB() as unknown as D1Database & MockReconDB;
+  db.seedRaw(row({
+    id: 'rk',
+    provider: 'kupbilecik',
+    external_id: 'kupbilecik-200267-20261214',
+    title: 'Królewski Balet Klasyczny - Dziadek do orzechów',
+    raw_venue: 'Collegium Da Vinci - Aula Artis',
+    city: 'Poznań',
+    lat: 52.415808,
+    lng: 16.931525,
+    start_min: 16 * 60 + 30,
+    showtimes: '["16:30","19:30"]',
+    tags: '["teatr"]',
+    price_pln: 140,
+  }));
+  db.seedRaw(row({
+    id: 're',
+    provider: 'ebilet',
+    external_id: 'ebilet-71721-20261214',
+    title: 'Dziadek do Orzechów w wykonaniu Królewskiego Baletu Klasycznego',
+    raw_venue: 'Collegium Da Vinci - Aula Artis',
+    city: 'Poznań',
+    lat: 52.415792447393706,
+    lng: 16.931606964979323,
+    start_min: 16 * 60 + 30,
+    showtimes: '["16:30","19:30"]',
+    tags: '["inne"]',
+    price_pln: 171.9,
+  }));
+  db.posts.set('ebilet-71721-20261214', { id: 'pe', external_id: 'ebilet-71721-20261214', status: 'approved', locked: false });
+
+  const s = await reconcileDay(db, '2026-12-14', 'b1');
+  assert.deepEqual(s, { day: '2026-12-14', winners: 1, duplicates: 1, failures: 0, rejectedPosts: 1 });
+  assert.equal(db.raw.get('rk')!.status, 'winner');
+  assert.equal(db.raw.get('rk')!.tags, '["teatr"]');
+  assert.equal(db.raw.get('rk')!.price_pln, 140);
+  assert.equal(db.raw.get('re')!.status, 'duplicate');
+  assert.equal(db.raw.get('re')!.winner_raw_id, 'rk');
+  assert.equal(db.posts.get('ebilet-71721-20261214')!.status, 'rejected');
+});
+
+test('reconcile: same-source inflected titles stay separate and keep ambiguousPair exact', async () => {
+  const db = new MockReconDB() as unknown as D1Database & MockReconDB;
+  db.seedRaw(row({
+    id: 's1',
+    provider: 'kupbilecik',
+    external_id: 'kup-s1',
+    title: 'Spektakl komediowy',
+    raw_venue: 'Teatr Komedia',
+    canonical_venue_id: 'teatrkomedia',
+    start_min: 1140,
+    showtimes: '["19:00"]',
+  }));
+  db.seedRaw(row({
+    id: 's2',
+    provider: 'kupbilecik',
+    external_id: 'kup-s2',
+    title: 'Herman, Topa i Dziuba w Komedii Teatralnej',
+    raw_venue: 'Teatr Komedia',
+    canonical_venue_id: 'teatrkomedia',
+    start_min: 1140,
+    showtimes: '["19:00"]',
+  }));
+  db.seedRaw(row({
+    id: 'e1',
+    provider: 'eventim',
+    external_id: 'ev-e1',
+    title: 'Królewski Balet Klasyczny - Dziadek do orzechów',
+    raw_venue: 'Aula Artis',
+    canonical_venue_id: 'aulaartis',
+    start_min: 1020,
+    showtimes: '["17:00"]',
+  }));
+  db.seedRaw(row({
+    id: 'e2',
+    provider: 'eventim',
+    external_id: 'ev-e2',
+    title: 'Dziadek do Orzechów w wykonaniu Królewskiego Baletu Klasycznego',
+    raw_venue: 'Aula Artis',
+    canonical_venue_id: 'aulaartis',
+    start_min: 1020,
+    showtimes: '["17:00"]',
+  }));
+  const s = await reconcileDay(db, DAY, 'b1');
+  assert.equal(s.winners, 4);
+  assert.equal(s.duplicates, 0);
+  assert.equal(s.failures, 0);
+});
+
+test('reconcile: SQLite reopens done winner once on tag upgrade and leaves null->inne done', async () => {
+  const handle = openLocalDb(':memory:');
+  try {
+    const day = '2026-12-14';
+    const startMs = warsawMidnightMs(day) + 19 * 3_600_000;
+    const venueSession = new VenueSession(handle.d1);
+    const makeCand = (source: ProviderId, externalId: string, title: string, venue: string, tags?: string[]) => ({
+      source,
+      externalId,
+      title,
+      startMs,
+      lat: 52.4158,
+      lng: 16.9315,
+      city: 'Poznań',
+      venue,
+      link: `https://example.pl/${externalId}`,
+      mediaUrl: 'https://example.pl/img.webp',
+      thumbUrl: 'https://example.pl/img.webp',
+      times: ['19:00'],
+      tags,
+    });
+
+    await writeRawRows(
+      handle.d1,
+      {
+        day,
+        batchId: 'b1',
+        unitId: 'u1',
+        provider: ProviderId.GOING,
+        candidates: [
+          makeCand(ProviderId.GOING, 'going-up-1', 'Królewski Balet Klasyczny - Dziadek do orzechów', 'Aula Artis', ['inne']),
+          makeCand(ProviderId.GOING, 'going-gen-1', 'Balet Van Gogh', 'Teatr Wielki', undefined),
+        ],
+      },
+      50,
+      venueSession,
+    );
+    await reconcileDay(handle.d1, day, 'b1');
+    handle.sqlite.prepare("UPDATE local_raw SET status = 'done' WHERE external_id IN ('going-up-1', 'going-gen-1')").run();
+
+    await writeRawRows(
+      handle.d1,
+      {
+        day,
+        batchId: 'b2',
+        unitId: 'u2',
+        provider: ProviderId.KUPBILECIK,
+        candidates: [
+          makeCand(ProviderId.KUPBILECIK, 'kup-up-1', 'Dziadek do Orzechów w wykonaniu Królewskiego Baletu Klasycznego', 'Aula Artis', ['teatr']),
+          makeCand(ProviderId.KUPBILECIK, 'kup-gen-1', 'Balet Van Gogh', 'Teatr Wielki', ['inne']),
+        ],
+      },
+      50,
+      venueSession,
+    );
+    const s2 = await reconcileDay(handle.d1, day, 'b2');
+    assert.equal(s2.winners, 1);
+    assert.equal(s2.duplicates, 2);
+
+    const upgraded = handle.sqlite
+      .prepare("SELECT status, tags FROM local_raw WHERE external_id = 'going-up-1'")
+      .get() as { status: string; tags: string | null };
+    assert.deepEqual({ ...upgraded }, { status: 'winner', tags: '["teatr"]' });
+
+    const genericOnly = handle.sqlite
+      .prepare("SELECT status, tags FROM local_raw WHERE external_id = 'going-gen-1'")
+      .get() as { status: string; tags: string | null };
+    assert.deepEqual({ ...genericOnly }, { status: 'done', tags: null });
+
+    handle.sqlite.prepare("UPDATE local_raw SET status = 'done' WHERE external_id = 'going-up-1'").run();
+    const s3 = await reconcileDay(handle.d1, day, 'b3');
+    assert.equal(s3.winners, 0);
+    const stillDone = handle.sqlite
+      .prepare("SELECT status, tags FROM local_raw WHERE external_id = 'going-up-1'")
+      .get() as { status: string; tags: string | null };
+    assert.deepEqual({ ...stillDone }, { status: 'done', tags: '["teatr"]' });
+
+    handle.sqlite.prepare("UPDATE local_raw SET tags = NULL WHERE external_id = 'going-up-1'").run();
+    const s4 = await reconcileDay(handle.d1, day, 'b4');
+    assert.equal(s4.winners, 1);
+    const soloReopened = handle.sqlite
+      .prepare("SELECT status, tags FROM local_raw WHERE external_id = 'going-up-1'")
+      .get() as { status: string; tags: string | null };
+    assert.deepEqual({ ...soloReopened }, { status: 'winner', tags: '["teatr"]' });
+  } finally {
+    handle.close();
+  }
 });

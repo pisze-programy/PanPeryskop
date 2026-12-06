@@ -14,6 +14,7 @@ struct LocalSearchItem: Codable, Sendable, Identifiable, Hashable {
     let sc: Int
     let fs: Double?
     let lu: String?
+    let ar: String?
 
     private static let seededDayHourWarsaw = 6
     private static let showtimeGraceSeconds: TimeInterval = AppConstants.secondsPerHour
@@ -23,7 +24,7 @@ struct LocalSearchItem: Codable, Sendable, Identifiable, Hashable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, ds, d, tm, tg, s, th, so, rk, fl, sc, fs, lu
+        case id, ds, d, tm, tg, s, th, so, rk, fl, sc, fs, lu, ar
     }
 
     init(
@@ -39,7 +40,8 @@ struct LocalSearchItem: Codable, Sendable, Identifiable, Hashable {
         fl: Int = 0,
         sc: Int = 1,
         fs: Double? = nil,
-        lu: String? = nil
+        lu: String? = nil,
+        ar: String? = nil
     ) {
         self.id = id
         self.ds = ds
@@ -54,6 +56,7 @@ struct LocalSearchItem: Codable, Sendable, Identifiable, Hashable {
         self.sc = sc
         self.fs = fs
         self.lu = lu
+        self.ar = ar
     }
 
     init(from decoder: Decoder) throws {
@@ -71,6 +74,7 @@ struct LocalSearchItem: Codable, Sendable, Identifiable, Hashable {
         sc = max(1, try container.decodeIfPresent(Int.self, forKey: .sc) ?? 1)
         fs = try container.decodeIfPresent(Double.self, forKey: .fs)
         lu = try container.decodeIfPresent(String.self, forKey: .lu)
+        ar = try container.decodeIfPresent(String.self, forKey: .ar)
     }
 
     var isSoldOut: Bool { so != 0 }
@@ -166,7 +170,12 @@ struct LocalSearchItem: Codable, Sendable, Identifiable, Hashable {
         return 0
     }
 
-    private static func resolvedThumbnailString(_ raw: String?, baseURL: URL) -> String? {
+    static func resolvedThumbnailURL(_ raw: String?, baseURL: URL) -> URL? {
+        guard let string = resolvedThumbnailString(raw, baseURL: baseURL) else { return nil }
+        return URL(string: string)
+    }
+
+    static func resolvedThumbnailString(_ raw: String?, baseURL: URL) -> String? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
             return nil
         }

@@ -43,9 +43,12 @@ struct IndexedToken: Sendable, Hashable {
 struct PreparedSearchDocument: Sendable, Identifiable {
     let item: LocalSearchItem
     let normalizedTitle: String
+    let normalizedArtist: String
     let normalizedVenue: String
     let titleTokens: [IndexedToken]
     let titleCompounds: [IndexedToken]
+    let artistTokens: [IndexedToken]
+    let artistCompounds: [IndexedToken]
     let venueTokens: [IndexedToken]
     let venueCompounds: [IndexedToken]
     let sourceToken: IndexedToken?
@@ -58,12 +61,16 @@ struct PreparedSearchDocument: Sendable, Identifiable {
         self.item = item
         let split = PolishFuzzyMatcher.splitEventDescription(item.ds)
         let titleExtracted = PolishFuzzyMatcher.extractTokensAndCompounds(from: split.title)
+        let artistExtracted = PolishFuzzyMatcher.extractTokensAndCompounds(from: item.ar ?? "")
         let combinedVenue = PolishFuzzyMatcher.combineVenue(parsed: split.venue, extra: item.lu)
         let venueExtracted = PolishFuzzyMatcher.extractTokensAndCompounds(from: combinedVenue)
         self.normalizedTitle = titleExtracted.tokens.map(\.text).joined(separator: " ")
+        self.normalizedArtist = artistExtracted.tokens.map(\.text).joined(separator: " ")
         self.normalizedVenue = venueExtracted.tokens.map(\.text).joined(separator: " ")
         self.titleTokens = titleExtracted.tokens
         self.titleCompounds = titleExtracted.compounds
+        self.artistTokens = artistExtracted.tokens
+        self.artistCompounds = artistExtracted.compounds
         self.venueTokens = venueExtracted.tokens
         self.venueCompounds = venueExtracted.compounds
         self.sourceToken = PolishFuzzyMatcher.makeOptionalToken(item.s)
@@ -273,6 +280,12 @@ enum PolishFuzzyMatcher: Sendable {
         let key = normalize(token)
         guard let list = diminutiveMap[key] else { return [] }
         return Set(list.map(\.text))
+    }
+
+    static func isKnownFirstName(_ token: String) -> Bool {
+        let key = normalize(token).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return false }
+        return knownFirstNames.contains(key)
     }
 
     static func synonymTags(for token: String) -> [String] {
@@ -599,14 +612,27 @@ enum PolishFuzzyMatcher: Sendable {
 
     private static func exactPhraseQuality(doc: PreparedSearchDocument, phrase: String) -> TokenMatchQuality? {
         guard !phrase.isEmpty else { return nil }
-        if doc.normalizedTitle == phrase {
-            return TokenMatchQuality(tier: .exactPhrase, score: 10_000)
+        let titleMatch = phraseQuality(in: doc.normalizedTitle, phrase: phrase, exact: 10_000, prefix: 9_500, inner: 8_500)
+        let artistMatch = phraseQuality(in: doc.normalizedArtist, phrase: phrase, exact: 9_800, prefix: 9_200, inner: 8_300)
+        return bestQuality(titleMatch, artistMatch)
+    }
+
+    private static func phraseQuality(
+        in field: String,
+        phrase: String,
+        exact: Int,
+        prefix: Int,
+        inner: Int
+    ) -> TokenMatchQuality? {
+        guard !field.isEmpty else { return nil }
+        if field == phrase {
+            return TokenMatchQuality(tier: .exactPhrase, score: exact)
         }
-        if doc.normalizedTitle.hasPrefix(phrase) && isWordBoundary(in: doc.normalizedTitle, after: phrase) {
-            return TokenMatchQuality(tier: .exactPhrase, score: 9_500)
+        if field.hasPrefix(phrase) && isWordBoundary(in: field, after: phrase) {
+            return TokenMatchQuality(tier: .exactPhrase, score: prefix)
         }
-        if phrase.contains(" ") && containsWholePhrase(phrase, in: doc.normalizedTitle) {
-            return TokenMatchQuality(tier: .exactPhrase, score: 8_500)
+        if phrase.contains(" ") && containsWholePhrase(phrase, in: field) {
+            return TokenMatchQuality(tier: .exactPhrase, score: inner)
         }
         return nil
     }
@@ -743,6 +769,8 @@ enum PolishFuzzyMatcher: Sendable {
         var best: TokenMatchQuality?
         best = bestQuality(best, directMatch(token, in: doc.titleTokens, exactScore: 7_500, prefixScore: 6_800))
         best = bestQuality(best, directMatch(token, in: doc.titleCompounds, exactScore: 7_300, prefixScore: 6_500))
+        best = bestQuality(best, directMatch(token, in: doc.artistTokens, exactScore: 7_400, prefixScore: 6_700))
+        best = bestQuality(best, directMatch(token, in: doc.artistCompounds, exactScore: 7_200, prefixScore: 6_400))
         best = bestQuality(best, directMatch(token, in: doc.venueTokens, exactScore: 6_200, prefixScore: 5_600))
         best = bestQuality(best, directMatch(token, in: doc.venueCompounds, exactScore: 6_000, prefixScore: 5_400))
         best = bestQuality(best, sourceDirectMatch(token, source: doc.sourceToken))
@@ -814,6 +842,9 @@ enum PolishFuzzyMatcher: Sendable {
         if containsExact(variant, in: doc.titleTokens) {
             return TokenMatchQuality(tier: .semantic, score: 4_800)
         }
+        if containsExact(variant, in: doc.artistTokens) {
+            return TokenMatchQuality(tier: .semantic, score: 4_700)
+        }
         if containsExact(variant, in: doc.venueTokens) {
             return TokenMatchQuality(tier: .semantic, score: 4_400)
         }
@@ -838,6 +869,8 @@ enum PolishFuzzyMatcher: Sendable {
         var best: TokenMatchQuality?
         best = bestQuality(best, fuzzyInList(term, candidates: doc.titleTokens, baseScore: 3_000, workspace: &workspace))
         best = bestQuality(best, fuzzyInList(term, candidates: doc.titleCompounds, baseScore: 2_800, workspace: &workspace))
+        best = bestQuality(best, fuzzyInList(term, candidates: doc.artistTokens, baseScore: 2_900, workspace: &workspace))
+        best = bestQuality(best, fuzzyInList(term, candidates: doc.artistCompounds, baseScore: 2_700, workspace: &workspace))
         best = bestQuality(best, fuzzyInList(term, candidates: doc.venueTokens, baseScore: 2_400, workspace: &workspace))
         best = bestQuality(best, fuzzyInList(term, candidates: doc.venueCompounds, baseScore: 2_200, workspace: &workspace))
         return best
@@ -904,6 +937,8 @@ enum PolishFuzzyMatcher: Sendable {
         var best: TokenMatchQuality?
         best = bestQuality(best, surnameMatchInList(target, candidates: doc.titleTokens, workspace: &workspace))
         best = bestQuality(best, surnameMatchInList(target, candidates: doc.titleCompounds, workspace: &workspace))
+        best = bestQuality(best, surnameMatchInList(target, candidates: doc.artistTokens, workspace: &workspace))
+        best = bestQuality(best, surnameMatchInList(target, candidates: doc.artistCompounds, workspace: &workspace))
         return best
     }
 

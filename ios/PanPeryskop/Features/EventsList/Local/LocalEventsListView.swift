@@ -12,7 +12,6 @@ struct LocalEventsListView: View {
 
     private static let bottomContentInset: CGFloat = 170
     private static let prefetchThreshold = 3
-    private static let topShelfScrollThreshold: CGFloat = 20
 
     private var rawVisibleTags: [TagPill] {
         mapViewModel.tags.filter { $0.id != LocalEventsListViewModel.restaurantTagId }
@@ -106,6 +105,7 @@ struct LocalEventsListView: View {
         LocalSearchResultsView(
             trimmedQuery: listViewModel.collapsedSearchQuery,
             results: listViewModel.searchResultPosts,
+            discoveryHub: listViewModel.discoveryHub,
             allTags: mapViewModel.tags,
             visibleTags: rawVisibleTags,
             filterTagIds: effectiveFilterTagIds,
@@ -118,6 +118,7 @@ struct LocalEventsListView: View {
             searchError: listViewModel.searchError,
             bottomContentInset: Self.bottomContentInset,
             onSelectPost: onSelectPost,
+            onSelectQuery: selectSearchQuery,
             onShowAll: { listViewModel.setIgnoreFiltersInSearch(true) },
             onRestoreFilter: { listViewModel.setIgnoreFiltersInSearch(false) },
             onClearSearch: clearSearchAndFocus,
@@ -132,11 +133,6 @@ struct LocalEventsListView: View {
             }
             .padding(.top, Theme.Spacing.xs)
             .padding(.bottom, Self.bottomContentInset)
-        }
-        .onScrollGeometryChange(for: Bool.self) { geometry in
-            geometry.contentOffset.y + geometry.contentInsets.top > Self.topShelfScrollThreshold
-        } action: { _, scrolledPastTop in
-            listViewModel.updateScrolledPastTop(scrolledPastTop)
         }
         .refreshable {
             await listViewModel.refresh(
@@ -180,49 +176,81 @@ struct LocalEventsListView: View {
 
     @ViewBuilder
     private var sectionsList: some View {
-        featuredShelfBlock
-        ForEach(Array(listViewModel.sections.enumerated()), id: \.element.id) { index, section in
-            daySectionView(section, highlightedIDs: listViewModel.highlightedIDs)
-            midFeedShelf(after: index, sectionId: section.id)
+        ForEach(Array(listViewModel.sections.enumerated()), id: \.element.id) { sectionIndex, section in
+            let trailing = listViewModel.trailingDiscoveryModules(afterSectionIndex: sectionIndex)
+            daySectionView(
+                section,
+                sectionIndex: sectionIndex,
+                hasTrailingModules: !trailing.isEmpty,
+                highlightedIDs: listViewModel.highlightedIDs
+            )
+            discoveryModulesBlock(trailing, isInline: false)
         }
         loadMoreFooter
     }
 
-    @ViewBuilder
-    private var featuredShelfBlock: some View {
-        if listViewModel.featuredShelfPosts.count >= DiscoveryShelfView.minimumCards {
-            DiscoveryShelfView(title: "Polecane", posts: listViewModel.featuredShelfPosts) { post in
-                onSelectPost(post, nil)
-            }
-            .padding(.top, Theme.Spacing.s)
-        }
-    }
-
-    @ViewBuilder
-    private func midFeedShelf(after index: Int, sectionId: String) -> some View {
-        if index == listViewModel.midFeedShelfDayIndex {
-            DiscoveryShelfView(title: "Nowe", posts: listViewModel.newestShelfPosts) { post in
-                onSelectPost(post, nil)
-            }
-            .padding(.top, sectionId == lastSectionId ? Theme.Spacing.l : 0)
-        }
-    }
-
-    private func daySectionView(_ section: LocalDaySection, highlightedIDs: Set<String>) -> some View {
-        let lastPostId = section.posts.last?.id
+    private func daySectionView(
+        _ section: LocalDaySection,
+        sectionIndex: Int,
+        hasTrailingModules: Bool,
+        highlightedIDs: Set<String>
+    ) -> some View {
+        let lastRowIndex = section.posts.count - 1
         return Section {
-            ForEach(section.posts) { post in
+            ForEach(Array(section.posts.enumerated()), id: \.element.id) { rowIndex, post in
                 eventRow(for: post, isHighlighted: highlightedIDs.contains(post.id))
-                    .padding(.bottom, interSectionBottomPadding(postId: post.id, lastPostId: lastPostId, sectionId: section.id))
+                    .padding(.bottom, interSectionBottomPadding(
+                        rowIndex: rowIndex,
+                        lastRowIndex: lastRowIndex,
+                        sectionId: section.id,
+                        hasTrailingModules: hasTrailingModules
+                    ))
+                discoveryModulesBlock(
+                    listViewModel.inlineDiscoveryModules(sectionIndex: sectionIndex, rowIndex: rowIndex),
+                    isInline: true
+                )
             }
         } header: {
             StickyDayHeaderView(title: section.title)
         }
     }
 
-    private func interSectionBottomPadding(postId: String, lastPostId: String?, sectionId: String) -> CGFloat {
-        guard postId == lastPostId, sectionId != lastSectionId else { return 0 }
-        return Theme.Spacing.l
+    @ViewBuilder
+    private func discoveryModulesBlock(_ modules: [ResolvedDiscoveryModule], isInline: Bool) -> some View {
+        ForEach(modules) { module in
+            discoveryModuleView(module, isInline: isInline)
+        }
+    }
+
+    @ViewBuilder
+    private func discoveryModuleView(_ module: ResolvedDiscoveryModule, isInline: Bool) -> some View {
+        switch module {
+        case .shelf(_, let title, let posts):
+            DiscoveryShelfView(title: title, posts: posts) { post in
+                onSelectPost(post, nil)
+            }
+            .padding(.top, isInline ? Theme.Spacing.m : Theme.Spacing.xs)
+        case .banner(_, let post, let badgeLabel, let badgeSymbol, let badgeKind):
+            DiscoveryBannerView(
+                post: post,
+                badgeLabel: badgeLabel,
+                badgeSymbol: badgeSymbol,
+                badgeKind: badgeKind
+            ) {
+                onSelectPost(post, nil)
+            }
+            .padding(.bottom, isInline ? 0 : Theme.Spacing.s)
+        }
+    }
+
+    private func interSectionBottomPadding(
+        rowIndex: Int,
+        lastRowIndex: Int,
+        sectionId: String,
+        hasTrailingModules: Bool
+    ) -> CGFloat {
+        guard rowIndex == lastRowIndex, sectionId != lastSectionId else { return 0 }
+        return hasTrailingModules ? Theme.Spacing.s : Theme.Spacing.l
     }
 
     private func eventRow(for post: Post, isHighlighted: Bool) -> some View {
@@ -236,6 +264,11 @@ struct LocalEventsListView: View {
         .onAppear {
             prefetchIfNeeded(postId: post.id)
         }
+    }
+
+    private func selectSearchQuery(_ query: String) {
+        isSearchFocused = false
+        listViewModel.selectHubQuery(query)
     }
 
     private func clearSearchAndFocus() {

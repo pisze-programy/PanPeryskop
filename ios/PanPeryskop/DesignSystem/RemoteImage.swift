@@ -3,6 +3,7 @@ import SwiftUI
 struct RemoteImage: View {
     let url: URL?
     var fadesIn = true
+    var alignment: Alignment = .center
 
     @State private var image: UIImage?
     @State private var loadedURL: URL?
@@ -10,7 +11,7 @@ struct RemoteImage: View {
     var body: some View {
         Rectangle()
             .fill(.clear)
-            .overlay { content }
+            .overlay(alignment: alignment) { content }
             .clipped()
             .task(id: url) { await loadImage() }
     }

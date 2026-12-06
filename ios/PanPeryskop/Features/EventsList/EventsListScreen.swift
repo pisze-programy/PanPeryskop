@@ -28,6 +28,7 @@ struct EventsListScreen: View {
     @State private var showCityBreakDayList = false
     @State private var browserTarget: BrowserTarget?
     @State private var resolvePostTask: Task<Void, Never>?
+    @State private var resolvingPostId: String?
 
     private enum ListRoute: Hashable {
         case cityBreak
@@ -48,14 +49,16 @@ struct EventsListScreen: View {
                 }
         }
         .background(Color(.systemGroupedBackground).ignoresSafeArea())
+        .overlay(alignment: .bottom) {
+            resolvingIndicator
+        }
         .onAppear {
             syncSublistState()
             syncTripsCityIfNeeded(for: category)
         }
         .onDisappear {
             isShowingSublist = false
-            resolvePostTask?.cancel()
-            resolvePostTask = nil
+            cancelPostResolution()
         }
         .onChange(of: path) { _, _ in
             syncSublistState()
@@ -224,18 +227,43 @@ struct EventsListScreen: View {
         tripsViewModel.syncCity(mapViewModel.selectedCity)
     }
 
-    private func handleSelectPost(_ post: Post, showtime: String?) {
+    @ViewBuilder
+    private var resolvingIndicator: some View {
+        if resolvingPostId != nil {
+            ProgressView()
+                .controlSize(.small)
+                .padding(.horizontal, Theme.Spacing.m)
+                .padding(.vertical, Theme.Spacing.s)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().stroke(Theme.Palette.hairline, lineWidth: 0.75))
+                .shadow(color: Theme.Palette.shadow, radius: 6, y: 2)
+                .padding(.bottom, 108)
+                .allowsHitTesting(false)
+                .transition(.opacity)
+        }
+    }
+
+    private func cancelPostResolution() {
         resolvePostTask?.cancel()
         resolvePostTask = nil
+        resolvingPostId = nil
+    }
+
+    private func handleSelectPost(_ post: Post, showtime: String?) {
+        if resolvingPostId == post.id && resolvePostTask != nil { return }
+        cancelPostResolution()
         if let target = post.externalLinkTarget(selectedShowtime: showtime) {
             openExternalTarget(target, postId: post.id)
             return
         }
+        let targetId = post.id
+        resolvingPostId = targetId
         resolvePostTask = Task {
             let resolved = await localListViewModel.resolveFullPost(for: post)
             guard !Task.isCancelled else { return }
             resolvePostTask = nil
-            openResolvedPost(resolved, fallbackId: post.id, showtime: showtime)
+            resolvingPostId = nil
+            openResolvedPost(resolved, fallbackId: targetId, showtime: showtime)
         }
     }
 

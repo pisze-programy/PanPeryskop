@@ -6,7 +6,7 @@ struct DiscoveryShelfView: View {
     let onSelect: (Post) -> Void
 
     static let minimumCards = 3
-    static let maximumCards = 8
+    static let maximumCards = 12
     private static let cardSpacing: CGFloat = 10
 
     private var visiblePosts: [Post] {

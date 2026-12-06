@@ -3,6 +3,8 @@ import SwiftUI
 struct EventSignalBadgeView: View {
     let badge: EventSignalBadge
     var onInvertedSurface: Bool = true
+    var labelOverride: String? = nil
+    var symbolOverride: String? = nil
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -19,10 +21,10 @@ struct EventSignalBadgeView: View {
             onInvertedSurface: onInvertedSurface
         )
         HStack(spacing: Self.iconSpacing) {
-            Image(systemName: badge.symbolName)
+            Image(systemName: symbolOverride ?? badge.symbolName)
                 .imageScale(.small)
                 .accessibilityHidden(true)
-            Text(badge.displayLabel)
+            Text(labelOverride ?? badge.displayLabel)
                 .textCase(.uppercase)
                 .lineLimit(1)
         }

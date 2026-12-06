@@ -3,6 +3,7 @@ import SwiftUI
 struct LocalSearchResultsView: View {
     let trimmedQuery: String
     let results: [Post]
+    let discoveryHub: ResolvedDiscoveryHub?
     let allTags: [TagPill]
     let visibleTags: [TagPill]
     let filterTagIds: Set<String>?
@@ -15,12 +16,60 @@ struct LocalSearchResultsView: View {
     let searchError: String?
     let bottomContentInset: CGFloat
     let onSelectPost: (Post, String?) -> Void
+    let onSelectQuery: (String) -> Void
     let onShowAll: () -> Void
     let onRestoreFilter: () -> Void
     let onClearSearch: () -> Void
     let onRetryIndex: () -> Void
 
     var body: some View {
+        if trimmedQuery.count < PolishFuzzyMatcher.minimumQueryLength {
+            shortQueryContent
+        } else {
+            resultsScrollView
+        }
+    }
+
+    @ViewBuilder
+    private var shortQueryContent: some View {
+        if let discoveryHub, !discoveryHub.isEmpty {
+            SearchDiscoveryHubView(
+                hub: discoveryHub,
+                bottomContentInset: bottomContentInset,
+                onSelectPost: { post in onSelectPost(post, nil) },
+                onSelectQuery: onSelectQuery
+            )
+        } else {
+            placeholderScrollView
+        }
+    }
+
+    private var placeholderScrollView: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: Theme.Spacing.m) {
+                shortQueryFallbackBody
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, Theme.Spacing.m)
+            .padding(.bottom, bottomContentInset)
+        }
+        .scrollDismissesKeyboard(.interactively)
+    }
+
+    @ViewBuilder
+    private var shortQueryFallbackBody: some View {
+        if isLoadingSearchIndex {
+            loadingView
+        } else if let searchError {
+            ErrorState(message: searchError, onRetry: onRetryIndex)
+                .padding(.horizontal, Theme.Spacing.l)
+                .padding(.top, Theme.Spacing.xl)
+        } else {
+            shortQueryHint
+        }
+    }
+
+    private var resultsScrollView: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Spacing.m) {
                 contentBody
@@ -34,9 +83,7 @@ struct LocalSearchResultsView: View {
 
     @ViewBuilder
     private var contentBody: some View {
-        if trimmedQuery.count < PolishFuzzyMatcher.minimumQueryLength {
-            shortQueryHint
-        } else if isLoadingSearchIndex && results.isEmpty {
+        if isLoadingSearchIndex && results.isEmpty {
             loadingView
         } else if let searchError, hasNoMatches {
             ErrorState(message: searchError, onRetry: onRetryIndex)

@@ -1,11 +1,72 @@
 import Foundation
 
+enum ResolvedDiscoveryModule: Identifiable, Sendable, Equatable {
+    case shelf(id: String, title: String, posts: [Post])
+    case banner(
+        id: String,
+        post: Post,
+        badgeLabel: String,
+        badgeSymbol: String,
+        badgeKind: EventSignalBadge
+    )
+
+    var id: String {
+        switch self {
+        case .shelf(let id, _, _): return id
+        case .banner(let id, _, _, _, _): return id
+        }
+    }
+
+    var isBanner: Bool {
+        if case .banner = self { return true }
+        return false
+    }
+}
+
+struct ResolvedDiscoveryShelf: Identifiable, Sendable, Equatable {
+    let id: String
+    let title: String
+    let posts: [Post]
+}
+
+struct ResolvedDiscoveryArtist: Identifiable, Sendable, Equatable {
+    let artist: DiscoveryHubArtist
+    let imageURL: URL?
+
+    var id: String { artist.id }
+}
+
+struct ResolvedDiscoveryVenue: Identifiable, Sendable, Equatable {
+    let venue: DiscoveryHubVenue
+    let imageURL: URL?
+
+    var id: String { venue.id }
+}
+
+struct ResolvedDiscoveryHub: Sendable, Equatable {
+    let categories: [DiscoveryHubCategory]
+    let mixShelf: ResolvedDiscoveryShelf?
+    let artists: [ResolvedDiscoveryArtist]
+    let venues: [ResolvedDiscoveryVenue]
+    let newestShelf: ResolvedDiscoveryShelf?
+    let categoryShelves: [ResolvedDiscoveryShelf]
+
+    var isEmpty: Bool {
+        categories.isEmpty
+            && mixShelf == nil
+            && artists.isEmpty
+            && venues.isEmpty
+            && newestShelf == nil
+            && categoryShelves.isEmpty
+    }
+}
+
 @MainActor
 final class LocalDiscoveryStore {
-    private(set) var featuredShelfPosts: [Post] = []
-    private(set) var newestShelfPosts: [Post] = []
+    private(set) var feedModules: [ResolvedDiscoveryModule] = []
+    private(set) var feedInsertionMap: [DiscoveryFeedInsertion: [ResolvedDiscoveryModule]] = [:]
+    private(set) var discoveryHub: ResolvedDiscoveryHub?
     private(set) var highlightedIDs: Set<String> = []
-    private(set) var midFeedShelfDayIndex: Int?
     private(set) var isSearchPresented = false
     private(set) var searchQuery = ""
     private(set) var ignoreFiltersInSearch = false
@@ -16,14 +77,9 @@ final class LocalDiscoveryStore {
     private(set) var isSearchDebouncing = false
     private(set) var searchError: String?
 
-    nonisolated static let minimumShelfCards = 3
-    nonisolated static let maximumShelfCards = 8
+    nonisolated static let minimumShelfCards = DiscoveryFeedPlanner.minimumShelfCards
+    nonisolated static let maximumShelfCards = DiscoveryFeedPlanner.maximumShelfCards
 
-    nonisolated private static let cinemaTagId = "filmy"
-    nonisolated private static let maxNarrowDaySpan = 2
-    nonisolated private static let maxPerTitle = 1
-    nonisolated private static let maxPerVenue = 2
-    nonisolated private static let titleStemMaxLength = 32
     private static let searchDebounceMs = 60
     private static let searchErrorText = "Nie udało się załadować wyszukiwarki. Spróbuj ponownie."
     private static let fallbackBaseURL = URL(string: "https://api.panperyskop.app")!
@@ -32,13 +88,6 @@ final class LocalDiscoveryStore {
         let etag: String?
         let items: [LocalSearchItem]
         let prepared: [PreparedSearchDocument]
-    }
-
-    private struct DiversityState {
-        var seenIDs: Set<String> = []
-        var titleCounts: [String: Int] = [:]
-        var venueCounts: [String: Int] = [:]
-        var selected: [Post] = []
     }
 
     private struct FilterWindow {
@@ -56,21 +105,21 @@ final class LocalDiscoveryStore {
     private let onWillChange: () -> Void
     private let baseURL: URL
     private var currentCityId: String?
+    private var currentCityName = ""
     private var currentDayRange: DayRange = .defaultOpen
     private var currentFilterTagIds: Set<String>?
     private var currentVisibleTagIds: Set<String> = []
-    private var sectionCounts: [(day: String, count: Int)] = []
-    private var hasScrolledPastTop = false
-    private var pendingFeaturedShelfPosts: [Post]?
-    private var highlightsCache: [String: LocalHighlightsResponse] = [:]
+    private var sectionCounts: [Int] = []
+    private var plannedModules: [DiscoveryFeedModule] = []
+    private var plannedBannerIDs: Set<String> = []
     private var searchIndexCache: [String: SearchIndexEntry] = [:]
     private var resolvedPostsCache: [String: Post] = [:]
-    private var highlightsGeneration = 0
+    private var attemptedBannerHydrationIDs: Set<String> = []
     private var searchIndexGeneration = 0
-    private var highlightsLoadingCityId: String?
+    private var bannerHydrationGeneration = 0
     private var searchIndexLoadingCityId: String?
-    private var highlightsTask: Task<Void, Never>?
     private var searchIndexTask: Task<Void, Never>?
+    private var bannerHydrationTask: Task<Void, Never>?
     private var searchDebounceTask: Task<Void, Never>?
 
     init(
@@ -89,23 +138,40 @@ final class LocalDiscoveryStore {
         collapsedSearchQuery.count >= PolishFuzzyMatcher.minimumQueryLength
     }
 
+    func inlineModules(sectionIndex: Int, rowIndex: Int) -> [ResolvedDiscoveryModule] {
+        feedInsertionMap[DiscoveryFeedInsertion(sectionIndex: sectionIndex, afterRowIndex: rowIndex)] ?? []
+    }
+
+    func trailingModules(afterSectionIndex sectionIndex: Int) -> [ResolvedDiscoveryModule] {
+        feedInsertionMap[DiscoveryFeedInsertion(sectionIndex: sectionIndex, afterRowIndex: nil)] ?? []
+    }
+
     func syncContext(
         cityId: String,
+        cityName: String = "",
         dayRange: DayRange,
         filterTagIds: Set<String>?,
         visibleTagIds: Set<String>,
-        forceRefreshHighlights: Bool = false
+        forceRefresh: Bool = false
     ) {
         let cityChanged = currentCityId != cityId
+        let nameChanged = currentCityName != cityName
         currentCityId = cityId
+        currentCityName = cityName
         currentDayRange = dayRange
         currentFilterTagIds = filterTagIds
         currentVisibleTagIds = visibleTagIds
         handleCityTransitionIfNeeded(cityChanged, cityId: cityId)
+        if forceRefresh {
+            attemptedBannerHydrationIDs.removeAll()
+        }
         resetOverrideIfUnfiltered()
-        recomputeShelves(allowDeferral: false)
-        loadHighlightsIfNeeded(cityId: cityId, force: forceRefreshHighlights)
-        refreshSearchAfterContextChange(cityChanged: cityChanged, cityId: cityId)
+        if cityChanged || nameChanged || discoveryHub == nil {
+            rebuildDiscoveryHub()
+        }
+        rebuildFeedModules()
+        prefetchSearchIndexIfNeeded(cityId: cityId, force: forceRefresh)
+        refreshSearchAfterContextChange()
     }
 
     func syncTags(_ filterTagIds: Set<String>?, visibleTagIds: Set<String>? = nil) {
@@ -114,30 +180,25 @@ final class LocalDiscoveryStore {
         currentFilterTagIds = filterTagIds
         currentVisibleTagIds = nextVisible
         resetOverrideIfUnfiltered()
-        recomputeShelves(allowDeferral: false)
+        rebuildFeedModules()
         recomputeSearchImmediatelyIfActive()
     }
 
     func updateSections(_ sections: [LocalDaySection]) {
         let pairs = sections.map { (day: $0.isoDay, posts: $0.posts) }
-        sectionCounts = sections.map { (day: $0.isoDay, count: $0.posts.count) }
+        sectionCounts = sections.map(\.posts.count)
         let nextHighlighted = HighlightDistributor.highlightedIDs(for: pairs)
         setIfChanged(\.highlightedIDs, to: nextHighlighted)
-        updateMidFeedShelfIndex()
-    }
-
-    func updateScrolledPastTop(_ scrolledPastTop: Bool) {
-        guard hasScrolledPastTop != scrolledPastTop else { return }
-        hasScrolledPastTop = scrolledPastTop
-        guard !scrolledPastTop else { return }
-        commitPendingFeaturedShelf()
+        let upgradedBanner = cacheLoadedBannerPosts(from: sections)
+        publishResolvedFeedLayout(refreshBannerResolution: upgradedBanner)
     }
 
     func openSearch() {
         setIfChanged(\.isSearchPresented, to: true)
-        recomputeShelves(allowDeferral: false)
-        if let cityId = currentCityId {
-            ensureSearchIndexLoaded(cityId: cityId)
+        rebuildFeedModules()
+        ensureSearchIndexLoadedIfUncached()
+        if discoveryHub == nil {
+            rebuildDiscoveryHub()
         }
         recomputeSearchImmediatelyIfActive()
     }
@@ -147,10 +208,8 @@ final class LocalDiscoveryStore {
         setIfChanged(\.isSearchPresented, to: false)
         setIfChanged(\.searchQuery, to: "")
         setIfChanged(\.ignoreFiltersInSearch, to: false)
-        setIfChanged(\.searchError, to: nil)
         clearSearchMatches()
-        hasScrolledPastTop = false
-        recomputeShelves(allowDeferral: false)
+        rebuildFeedModules()
     }
 
     func setSearchQuery(_ raw: String) {
@@ -162,6 +221,17 @@ final class LocalDiscoveryStore {
         }
         ensureSearchIndexLoadedIfIdle()
         scheduleDebouncedSearch()
+    }
+
+    func selectHubQuery(_ raw: String) {
+        setIfChanged(\.searchQuery, to: raw)
+        cancelSearchDebounce()
+        guard Self.collapsedQuery(raw).count >= PolishFuzzyMatcher.minimumQueryLength else {
+            clearSearchMatches()
+            return
+        }
+        ensureSearchIndexLoadedIfIdle()
+        executeSearchNow()
     }
 
     func setIgnoreFiltersInSearch(_ ignore: Bool) {
@@ -210,19 +280,14 @@ final class LocalDiscoveryStore {
     }
 
     nonisolated static func isNarrowDayRange(_ range: DayRange) -> Bool {
-        guard let endOffset = range.endOffset else { return false }
-        let inclusiveSpan = max(0, endOffset - range.startOffset) + 1
-        return inclusiveSpan <= maxNarrowDaySpan
+        DiscoveryFeedPlanner.isNarrowDayRange(range)
     }
 
     nonisolated static func isCinemaOnlyFilter(
         _ filterTagIds: Set<String>?,
         visibleTagIds: Set<String> = []
     ) -> Bool {
-        if let filterTagIds {
-            return filterTagIds == [cinemaTagId]
-        }
-        return visibleTagIds == [cinemaTagId]
+        DiscoveryFeedPlanner.isCinemaOnlyFilter(filterTagIds, visibleTagIds: visibleTagIds)
     }
 
     nonisolated static func shouldShowShelves(
@@ -231,21 +296,12 @@ final class LocalDiscoveryStore {
         filterTagIds: Set<String>?,
         visibleTagIds: Set<String> = []
     ) -> Bool {
-        guard !isSearchPresented else { return false }
-        guard !isNarrowDayRange(dayRange) else { return false }
-        return !isCinemaOnlyFilter(filterTagIds, visibleTagIds: visibleTagIds)
-    }
-
-    nonisolated static func selectShelfPosts(
-        from candidates: [Post],
-        filterTagIds: Set<String>?,
-        excluding excludedIDs: Set<String> = []
-    ) -> [Post] {
-        var state = DiversityState()
-        for post in candidates {
-            appendShelfCandidate(post, filterTagIds: filterTagIds, excludedIDs: excludedIDs, state: &state)
-        }
-        return state.selected.count >= minimumShelfCards ? state.selected : []
+        DiscoveryFeedPlanner.shouldShowModules(
+            isSearchPresented: isSearchPresented,
+            dayRange: dayRange,
+            filterTagIds: filterTagIds,
+            visibleTagIds: visibleTagIds
+        )
     }
 
     private var shelvesAllowed: Bool {
@@ -268,20 +324,21 @@ final class LocalDiscoveryStore {
 
     private func handleCityTransitionIfNeeded(_ cityChanged: Bool, cityId: String) {
         guard cityChanged else { return }
-        highlightsGeneration += 1
-        highlightsTask?.cancel()
-        highlightsTask = nil
-        highlightsLoadingCityId = nil
         searchIndexGeneration += 1
         searchIndexTask?.cancel()
         searchIndexTask = nil
         searchIndexLoadingCityId = nil
+        bannerHydrationGeneration += 1
+        bannerHydrationTask?.cancel()
+        bannerHydrationTask = nil
         cancelSearchDebounce()
-        hasScrolledPastTop = false
-        pendingFeaturedShelfPosts = nil
+        plannedModules = []
+        plannedBannerIDs = []
+        attemptedBannerHydrationIDs.removeAll()
         setIfChanged(\.ignoreFiltersInSearch, to: false)
         setIfChanged(\.searchError, to: nil)
         setIfChanged(\.isLoadingSearchIndex, to: false)
+        setIfChanged(\.discoveryHub, to: nil)
         clearSearchMatchesIfUncached(cityId: cityId)
     }
 
@@ -295,97 +352,14 @@ final class LocalDiscoveryStore {
         setIfChanged(\.ignoreFiltersInSearch, to: false)
     }
 
-    private func loadHighlightsIfNeeded(cityId: String, force: Bool) {
-        if !force, highlightsCache[cityId] != nil {
-            return
-        }
-        if !force, highlightsTask != nil, highlightsLoadingCityId == cityId {
-            return
-        }
-        highlightsGeneration += 1
-        let token = highlightsGeneration
-        highlightsLoadingCityId = cityId
-        highlightsTask?.cancel()
-        highlightsTask = Task { [weak self] in
-            let response = try? await APIClient.fetchHighlights(cityId: cityId)
-            guard !Task.isCancelled, let self, token == self.highlightsGeneration else { return }
-            self.highlightsTask = nil
-            self.highlightsLoadingCityId = nil
-            guard let response else { return }
-            self.storeHighlights(response, for: cityId)
-        }
+    private func prefetchSearchIndexIfNeeded(cityId: String, force: Bool) {
+        guard force || searchIndexCache[cityId] == nil else { return }
+        ensureSearchIndexLoaded(cityId: cityId)
     }
 
-    private func storeHighlights(_ response: LocalHighlightsResponse, for cityId: String) {
-        highlightsCache[cityId] = response
-        cacheHydratedPosts(response.featured)
-        cacheHydratedPosts(response.newest)
-        guard currentCityId == cityId else { return }
-        recomputeShelves(allowDeferral: true)
-    }
-
-    private func cacheHydratedPosts(_ posts: [Post]) {
-        for post in posts where post.link_url != nil || post.showtime_booking != nil {
-            resolvedPostsCache[post.id] = post
-        }
-    }
-
-    private func recomputeShelves(allowDeferral: Bool) {
-        guard shelvesAllowed, let cityId = currentCityId, let response = highlightsCache[cityId] else {
-            pendingFeaturedShelfPosts = nil
-            setIfChanged(\.featuredShelfPosts, to: [])
-            setIfChanged(\.newestShelfPosts, to: [])
-            updateMidFeedShelfIndex()
-            return
-        }
-        let nextFeatured = Self.selectShelfPosts(
-            from: response.featured,
-            filterTagIds: currentFilterTagIds
-        )
-        let nextNewest = Self.selectShelfPosts(
-            from: response.newest,
-            filterTagIds: currentFilterTagIds,
-            excluding: Set(nextFeatured.map(\.id))
-        )
-        applyFeaturedShelf(nextFeatured, allowDeferral: allowDeferral)
-        setIfChanged(\.newestShelfPosts, to: nextNewest)
-        updateMidFeedShelfIndex()
-    }
-
-    private func applyFeaturedShelf(_ nextFeatured: [Post], allowDeferral: Bool) {
-        if allowDeferral, hasScrolledPastTop, featuredShelfPosts.isEmpty, !nextFeatured.isEmpty {
-            pendingFeaturedShelfPosts = nextFeatured
-            return
-        }
-        pendingFeaturedShelfPosts = nil
-        setIfChanged(\.featuredShelfPosts, to: nextFeatured)
-    }
-
-    private func commitPendingFeaturedShelf() {
-        guard let pending = pendingFeaturedShelfPosts else { return }
-        pendingFeaturedShelfPosts = nil
-        guard shelvesAllowed else { return }
-        setIfChanged(\.featuredShelfPosts, to: pending)
-    }
-
-    private func updateMidFeedShelfIndex() {
-        let nextIndex = computeMidFeedShelfIndex()
-        setIfChanged(\.midFeedShelfDayIndex, to: nextIndex)
-    }
-
-    private func computeMidFeedShelfIndex() -> Int? {
-        guard shelvesAllowed, newestShelfPosts.count >= Self.minimumShelfCards else {
-            return nil
-        }
-        return HighlightDistributor.midFeedShelfInsertionDayIndex(for: sectionCounts)
-    }
-
-    private func refreshSearchAfterContextChange(cityChanged: Bool, cityId: String) {
-        guard isSearchPresented else { return }
-        if cityChanged {
-            ensureSearchIndexLoaded(cityId: cityId)
-        }
-        recomputeSearchImmediatelyIfActive()
+    private func ensureSearchIndexLoadedIfUncached() {
+        guard let cityId = currentCityId, searchIndexCache[cityId] == nil else { return }
+        ensureSearchIndexLoaded(cityId: cityId)
     }
 
     private func ensureSearchIndexLoadedIfIdle() {
@@ -421,10 +395,16 @@ final class LocalDiscoveryStore {
         case .updated(let entry):
             searchIndexCache[cityId] = entry
             setIfChanged(\.searchError, to: nil)
+            guard currentCityId == cityId else { return }
+            rebuildDiscoveryHub()
+            rebuildFeedModules()
             recomputeSearchImmediatelyIfActive()
         case .notModified(let newEtag):
             refreshCachedEtag(newEtag, for: cityId)
             setIfChanged(\.searchError, to: nil)
+            guard currentCityId == cityId else { return }
+            if discoveryHub == nil { rebuildDiscoveryHub() }
+            if plannedModules.isEmpty { rebuildFeedModules() }
             recomputeSearchImmediatelyIfActive()
         case .failed:
             handleSearchIndexFailure(cityId: cityId)
@@ -443,6 +423,171 @@ final class LocalDiscoveryStore {
     private func handleSearchIndexFailure(cityId: String) {
         guard searchIndexCache[cityId] == nil else { return }
         setIfChanged(\.searchError, to: Self.searchErrorText)
+    }
+
+    private func rebuildFeedModules() {
+        guard shelvesAllowed, let cityId = currentCityId, let entry = searchIndexCache[cityId] else {
+            plannedModules = []
+            plannedBannerIDs = []
+            setIfChanged(\.feedModules, to: [])
+            setIfChanged(\.feedInsertionMap, to: [:])
+            return
+        }
+        let now = Date()
+        let selected = DiscoveryFeedPlanner.selectModules(
+            items: entry.items,
+            dayRange: currentDayRange,
+            filterTagIds: currentFilterTagIds,
+            visibleTagIds: currentVisibleTagIds,
+            maxDayOffset: LocalEventsListViewModel.maxDayOffset,
+            now: now
+        )
+        plannedModules = selected
+        plannedBannerIDs = Set(selected.compactMap(\.bannerItemID))
+        publishResolvedFeedLayout(refreshBannerResolution: true, now: now)
+        hydrateBannersIfNeeded(for: selected, cityId: cityId)
+    }
+
+    private func publishResolvedFeedLayout(refreshBannerResolution: Bool, now: Date = Date()) {
+        guard shelvesAllowed, !plannedModules.isEmpty else {
+            setIfChanged(\.feedModules, to: [])
+            setIfChanged(\.feedInsertionMap, to: [:])
+            return
+        }
+        let resolved: [ResolvedDiscoveryModule]
+        if refreshBannerResolution || feedModules.count != plannedModules.count {
+            let todayIso = AppConstants.isoDayFormatter.string(from: now)
+            resolved = plannedModules.map { resolveModule($0, todayIso: todayIso, now: now) }
+            setIfChanged(\.feedModules, to: resolved)
+        } else {
+            resolved = feedModules
+        }
+        let byID = Dictionary(uniqueKeysWithValues: resolved.map { ($0.id, $0) })
+        let rawInsertions = DiscoveryFeedPlanner.placeModules(plannedModules, sectionCounts: sectionCounts)
+        let mapped = rawInsertions.mapValues { list in
+            list.compactMap { byID[$0.id] }
+        }
+        setIfChanged(\.feedInsertionMap, to: mapped)
+    }
+
+    private func resolveModule(
+        _ module: DiscoveryFeedModule,
+        todayIso: String,
+        now: Date
+    ) -> ResolvedDiscoveryModule {
+        switch module {
+        case .shelf(let id, let title, let items):
+            let posts = items.map { $0.toPreviewPost(baseURL: baseURL, todayIso: todayIso, now: now) }
+            return .shelf(id: id, title: title, posts: posts)
+        case .banner(let id, let item, let label, let symbol, let kind):
+            let post = resolvedBannerPost(for: item, todayIso: todayIso, now: now)
+            return .banner(id: id, post: post, badgeLabel: label, badgeSymbol: symbol, badgeKind: kind)
+        }
+    }
+
+    private func resolvedBannerPost(for item: LocalSearchItem, todayIso: String, now: Date) -> Post {
+        if let hydrated = resolvedPostsCache[item.id] {
+            return Self.trimmingExpiredShowtimes(hydrated, todayIso: todayIso, now: now)
+        }
+        return item.toPreviewPost(baseURL: baseURL, todayIso: todayIso, now: now)
+    }
+
+    private func cacheLoadedBannerPosts(from sections: [LocalDaySection]) -> Bool {
+        guard !plannedBannerIDs.isEmpty else { return false }
+        var upgraded = false
+        for section in sections {
+            upgraded = cacheBannerMatches(in: section.posts) || upgraded
+        }
+        return upgraded
+    }
+
+    private func cacheBannerMatches(in posts: [Post]) -> Bool {
+        var upgraded = false
+        for post in posts where plannedBannerIDs.contains(post.id) {
+            upgraded = storeBannerIfBetter(post) || upgraded
+        }
+        return upgraded
+    }
+
+    private func storeBannerIfBetter(_ post: Post) -> Bool {
+        guard resolvedPostsCache[post.id] == nil else { return false }
+        guard post.media_url != nil || hasLinkData(post) else { return false }
+        resolvedPostsCache[post.id] = post
+        return true
+    }
+
+    private func hydrateBannersIfNeeded(for modules: [DiscoveryFeedModule], cityId: String) {
+        let missing = modules
+            .compactMap(\.bannerItemID)
+            .filter { resolvedPostsCache[$0] == nil && !attemptedBannerHydrationIDs.contains($0) }
+        guard !missing.isEmpty else { return }
+        attemptedBannerHydrationIDs.formUnion(missing)
+        bannerHydrationGeneration += 1
+        let token = bannerHydrationGeneration
+        bannerHydrationTask?.cancel()
+        bannerHydrationTask = Task { [weak self] in
+            let stories = (try? await APIClient.fetchStoriesByIDs(missing)) ?? []
+            guard !Task.isCancelled, let self, token == self.bannerHydrationGeneration else { return }
+            self.bannerHydrationTask = nil
+            self.applyHydratedBanners(stories, cityId: cityId)
+        }
+    }
+
+    private func applyHydratedBanners(_ stories: [Post], cityId: String) {
+        guard !stories.isEmpty else { return }
+        for story in stories {
+            resolvedPostsCache[story.id] = story
+        }
+        guard currentCityId == cityId else { return }
+        publishResolvedFeedLayout(refreshBannerResolution: true)
+    }
+
+    private func rebuildDiscoveryHub() {
+        guard let cityId = currentCityId, let entry = searchIndexCache[cityId] else {
+            setIfChanged(\.discoveryHub, to: nil)
+            return
+        }
+        let now = Date()
+        let todayIso = AppConstants.isoDayFormatter.string(from: now)
+        let data = DiscoveryHubBuilder.build(
+            items: entry.items,
+            cityName: currentCityName,
+            todayIso: todayIso,
+            now: now
+        )
+        let resolved = resolveHub(data, todayIso: todayIso, now: now)
+        setIfChanged(\.discoveryHub, to: resolved)
+    }
+
+    private func resolveHub(_ data: DiscoveryHubData, todayIso: String, now: Date) -> ResolvedDiscoveryHub {
+        ResolvedDiscoveryHub(
+            categories: data.categories,
+            mixShelf: data.mixShelf.map { resolveHubShelf($0, todayIso: todayIso, now: now) },
+            artists: data.artists.map {
+                ResolvedDiscoveryArtist(
+                    artist: $0,
+                    imageURL: LocalSearchItem.resolvedThumbnailURL($0.imageURL, baseURL: baseURL)
+                )
+            },
+            venues: data.venues.map {
+                ResolvedDiscoveryVenue(
+                    venue: $0,
+                    imageURL: LocalSearchItem.resolvedThumbnailURL($0.imageURL, baseURL: baseURL)
+                )
+            },
+            newestShelf: data.newestShelf.map { resolveHubShelf($0, todayIso: todayIso, now: now) },
+            categoryShelves: data.categoryShelves.map { resolveHubShelf($0, todayIso: todayIso, now: now) }
+        )
+    }
+
+    private func resolveHubShelf(_ shelf: DiscoveryHubShelf, todayIso: String, now: Date) -> ResolvedDiscoveryShelf {
+        let posts = shelf.items.map { $0.toPreviewPost(baseURL: baseURL, todayIso: todayIso, now: now) }
+        return ResolvedDiscoveryShelf(id: shelf.id, title: shelf.title, posts: posts)
+    }
+
+    private func refreshSearchAfterContextChange() {
+        guard isSearchPresented else { return }
+        recomputeSearchImmediatelyIfActive()
     }
 
     private func scheduleDebouncedSearch() {
@@ -656,71 +801,8 @@ final class LocalDiscoveryStore {
         return isoDay <= toIso
     }
 
-    nonisolated private static func appendShelfCandidate(
-        _ post: Post,
-        filterTagIds: Set<String>?,
-        excludedIDs: Set<String>,
-        state: inout DiversityState
-    ) {
-        guard state.selected.count < maximumShelfCards else { return }
-        guard isEligibleShelfPost(post, filterTagIds: filterTagIds, excludedIDs: excludedIDs) else { return }
-        guard !state.seenIDs.contains(post.id) else { return }
-        let titleKey = normalizedTitleStem(for: post)
-        let venueKey = normalizedVenueKey(for: post)
-        guard respectsDiversityCap(titleKey: titleKey, venueKey: venueKey, state: state) else { return }
-        state.seenIDs.insert(post.id)
-        incrementCount(titleKey, in: &state.titleCounts)
-        incrementCount(venueKey, in: &state.venueCounts)
-        state.selected.append(post)
-    }
-
-    nonisolated private static func isEligibleShelfPost(
-        _ post: Post,
-        filterTagIds: Set<String>?,
-        excludedIDs: Set<String>
-    ) -> Bool {
-        guard !excludedIDs.contains(post.id) else { return false }
-        guard post.isLocalListEvent else { return false }
-        guard post.is_sold_out != true else { return false }
-        guard !EventSignalBadge.isCinemaSource(post.source) else { return false }
-        return tagsMatchFilter(post.tags ?? [], filterTagIds: filterTagIds)
-    }
-
     nonisolated private static func tagsMatchFilter(_ tags: [String], filterTagIds: Set<String>?) -> Bool {
         guard let filterTagIds, !filterTagIds.isEmpty else { return true }
         return tags.contains { filterTagIds.contains($0) }
-    }
-
-    nonisolated private static func respectsDiversityCap(
-        titleKey: String,
-        venueKey: String,
-        state: DiversityState
-    ) -> Bool {
-        if !titleKey.isEmpty, state.titleCounts[titleKey, default: 0] >= maxPerTitle {
-            return false
-        }
-        if !venueKey.isEmpty, state.venueCounts[venueKey, default: 0] >= maxPerVenue {
-            return false
-        }
-        return true
-    }
-
-    nonisolated private static func incrementCount(_ key: String, in counts: inout [String: Int]) {
-        guard !key.isEmpty else { return }
-        counts[key, default: 0] += 1
-    }
-
-    nonisolated private static func normalizedTitleStem(for post: Post) -> String {
-        let joined = PolishFuzzyMatcher.tokenize(post.eventInfo.title).joined(separator: " ")
-        return String(joined.prefix(titleStemMaxLength)).trimmingCharacters(in: .whitespaces)
-    }
-
-    nonisolated private static func normalizedVenueKey(for post: Post) -> String {
-        let candidate = post.clubNight?.venue ?? (post.isRun ? post.runCity : post.eventInfo.venue)
-        guard let raw = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
-            return ""
-        }
-        let primary = raw.split(separator: ",", maxSplits: 1).first.map(String.init) ?? raw
-        return PolishFuzzyMatcher.tokenize(primary).joined(separator: " ")
     }
 }

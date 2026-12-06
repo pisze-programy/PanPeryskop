@@ -4,6 +4,7 @@ struct StoryBadgesView: View {
     let post: Post
     let tags: [TagPill]
     var showsSponsored: Bool = true
+    var truncatesOverflow: Bool = false
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var showPriceInfo = false
@@ -22,15 +23,41 @@ struct StoryBadgesView: View {
         }
     }
 
+    @ViewBuilder
     private func badgeStrip(_ items: [EventBadge]) -> some View {
         let row = badgesHStack(items)
-        return ViewThatFits(in: .horizontal) {
+        if truncatesOverflow {
+            truncatedBadgeRow(items, fullRow: row)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            scrollableBadgeRow(row)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func scrollableBadgeRow(_ row: some View) -> some View {
+        ViewThatFits(in: .horizontal) {
             row
             ScrollView(.horizontal, showsIndicators: false) {
                 row
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func truncatedBadgeRow(_ items: [EventBadge], fullRow: some View) -> some View {
+        ViewThatFits(in: .horizontal) {
+            fullRow
+            firstTruncatedBadge(items)
+        }
+    }
+
+    @ViewBuilder
+    private func firstTruncatedBadge(_ items: [EventBadge]) -> some View {
+        if let first = items.first {
+            badgeView(first)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
     }
 
     private struct EventBadge: Identifiable {

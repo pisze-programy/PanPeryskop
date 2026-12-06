@@ -18,7 +18,7 @@ extension Post {
         if let time = resolvedShowtime(for: selectedShowtime), let booking = bookingURL(for: time) {
             return booking
         }
-        return link_url.flatMap(URL.init)
+        return Self.normalizedWebURL(link_url)
     }
 
     func externalLinkTarget(selectedShowtime: String? = nil) -> ExternalLinkTarget? {
@@ -42,6 +42,21 @@ extension Post {
             return selectedShowtime
         }
         return showtimes?.first
+    }
+
+    static func normalizedWebURL(_ raw: String?) -> URL? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard hasAllowedSchemePrefix(trimmed) else { return nil }
+        return URL.normalized(trimmed)
+    }
+
+    private static func hasAllowedSchemePrefix(_ raw: String) -> Bool {
+        let lower = raw.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            return true
+        }
+        return URL(string: raw)?.scheme == nil && !raw.contains(":")
     }
 
     private static func isWebURL(_ url: URL) -> Bool {

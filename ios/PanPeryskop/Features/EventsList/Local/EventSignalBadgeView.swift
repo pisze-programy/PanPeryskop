@@ -7,9 +7,9 @@ struct EventSignalBadgeView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     static let pillHeight: CGFloat = 18
-    private static let horizontalPadding: CGFloat = 7
+    private static let horizontalPadding: CGFloat = 6
     private static let verticalPadding: CGFloat = 2
-    private static let iconSpacing: CGFloat = 3.5
+    private static let iconSpacing: CGFloat = 3
     private static let strokeWidth: CGFloat = 0.5
 
     var body: some View {
@@ -23,6 +23,7 @@ struct EventSignalBadgeView: View {
                 .imageScale(.small)
                 .accessibilityHidden(true)
             Text(badge.displayLabel)
+                .textCase(.uppercase)
                 .lineLimit(1)
         }
         .font(.caption2.weight(.semibold))

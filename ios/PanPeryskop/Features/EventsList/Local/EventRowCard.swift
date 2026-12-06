@@ -13,6 +13,7 @@ struct EventRowCard: View {
 
     private static let borderOpacity: Double = 0.06
     private static let accentWashRadius: CGFloat = 220
+    private static let badgeLineSpacing: CGFloat = 6
 
     var body: some View {
         HStack(alignment: .top, spacing: Theme.Spacing.m) {
@@ -31,6 +32,7 @@ struct EventRowCard: View {
             x: 0,
             y: showsHighlight ? Theme.Palette.Highlight.shadowY : 0
         )
+        .padding(.vertical, showsHighlight ? Theme.Palette.Highlight.verticalMargin : 0)
         .onChange(of: post.id) { _, _ in
             selectedShowtime = nil
         }
@@ -75,7 +77,7 @@ struct EventRowCard: View {
 
     private var borderColor: Color {
         showsHighlight
-            ? Theme.Palette.Highlight.stroke(colorScheme)
+            ? Theme.Palette.Highlight.stroke(colorScheme, badge: signalBadge)
             : Color.primary.opacity(Self.borderOpacity)
     }
 
@@ -91,9 +93,14 @@ struct EventRowCard: View {
         isHighlighted && post.is_sold_out != true && !EventSignalBadge.isCinemaSource(post.source)
     }
 
-    private var eyebrowBadge: EventSignalBadge? {
+    private var signalBadge: EventSignalBadge? {
         guard showsHighlight else { return nil }
         return post.primarySignalBadge
+    }
+
+    private var signalBadgeStyle: Theme.Palette.SignalBadgeStyle? {
+        guard let badge = signalBadge else { return nil }
+        return Theme.Palette.signalBadge(badge, scheme: colorScheme, onInvertedSurface: true)
     }
 
     private var resolvedCompactDate: String? {
@@ -104,7 +111,7 @@ struct EventRowCard: View {
     }
 
     private var titleLineLimit: Int {
-        (eyebrowBadge != nil || resolvedCompactDate != nil) ? 2 : 3
+        resolvedCompactDate == nil ? 3 : 2
     }
 
     private var thumbnailView: some View {
@@ -142,20 +149,12 @@ struct EventRowCard: View {
 
     private var textColumn: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-            eyebrowLine
             titleText
             runDistanceLine
             Spacer(minLength: Theme.Spacing.s)
             bottomMetadataGroup
         }
         .frame(maxWidth: .infinity, minHeight: EventRowThumbnail.posterHeight, alignment: .topLeading)
-    }
-
-    @ViewBuilder
-    private var eyebrowLine: some View {
-        if let badge = eyebrowBadge {
-            EventSignalBadgeView(badge: badge, onInvertedSurface: true)
-        }
     }
 
     @ViewBuilder
@@ -192,9 +191,31 @@ struct EventRowCard: View {
 
     @ViewBuilder
     private var badgesLine: some View {
-        if showsBadges {
-            StoryBadgesView(post: post, tags: tags, showsSponsored: false)
-                .padding(.top, 2)
+        if showsBadgesLine {
+            HStack(alignment: .center, spacing: Self.badgeLineSpacing) {
+                signalBadgeTag
+                storyBadgesStrip
+            }
+            .padding(.top, 2)
+        }
+    }
+
+    @ViewBuilder
+    private var signalBadgeTag: some View {
+        if let badge = signalBadge {
+            EventSignalBadgeView(badge: badge, onInvertedSurface: true)
+        }
+    }
+
+    @ViewBuilder
+    private var storyBadgesStrip: some View {
+        if showsStoryBadges {
+            StoryBadgesView(
+                post: post,
+                tags: tags,
+                showsSponsored: false,
+                truncatesOverflow: signalBadge != nil
+            )
         }
     }
 
@@ -226,7 +247,11 @@ struct EventRowCard: View {
     }
 
     private var chevronStyle: AnyShapeStyle {
-        showsHighlight ? AnyShapeStyle(Theme.Palette.Highlight.chevron) : AnyShapeStyle(.tertiary)
+        guard showsHighlight else { return AnyShapeStyle(.tertiary) }
+        if let style = signalBadgeStyle {
+            return AnyShapeStyle(style.foreground)
+        }
+        return AnyShapeStyle(Theme.Palette.Highlight.chevron)
     }
 
     private var compactDateStyle: AnyShapeStyle {
@@ -234,7 +259,7 @@ struct EventRowCard: View {
     }
 
     private var hasBottomMetadata: Bool {
-        resolvedCompactDate != nil || resolvedVenue != nil || showsBadges
+        resolvedCompactDate != nil || resolvedVenue != nil || showsBadgesLine
     }
 
     private var validShowtimes: [String] {
@@ -265,7 +290,11 @@ struct EventRowCard: View {
         return trimmed
     }
 
-    private var showsBadges: Bool {
+    private var showsBadgesLine: Bool {
+        signalBadge != nil || showsStoryBadges
+    }
+
+    private var showsStoryBadges: Bool {
         if post.is_sold_out == true { return true }
         let knownIds = Set(tags.map(\.id))
         return (post.tags ?? []).contains { knownIds.contains($0) }

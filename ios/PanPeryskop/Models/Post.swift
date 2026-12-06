@@ -344,7 +344,7 @@ struct Post: Codable, Identifiable, Equatable, Sendable {
             // kupbilecik whose showtimes live on separate pages). Opened as-is —
             // the same allow-list rules as link_url apply.
             guard let url = booking.params["url"] else { return nil }
-            return URL(string: url)
+            return Self.normalizedWebURL(url)
         default:
             return nil
         }

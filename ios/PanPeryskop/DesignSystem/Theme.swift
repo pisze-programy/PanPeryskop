@@ -76,9 +76,10 @@ enum Theme {
         enum Highlight {
             static let title = Color.white.opacity(0.96)
             static let secondary = Color.white.opacity(0.72)
-            static let chevron = Color.white.opacity(0.45)
+            static let chevron = Color(red: 1.0, green: 0.88, blue: 0.66).opacity(0.72)
             static let shadowRadius: CGFloat = 8
             static let shadowY: CGFloat = 3
+            static let verticalMargin: CGFloat = 6
 
             static func backgroundColors(_ scheme: ColorScheme) -> [Color] {
                 scheme == .dark
@@ -90,8 +91,12 @@ enum Theme {
                 scheme == .dark ? Color.accentColor.opacity(0.08) : nil
             }
 
-            static func stroke(_ scheme: ColorScheme) -> Color {
-                scheme == .dark ? Color.white.opacity(0.20) : Color.white.opacity(0.10)
+            static func stroke(_ scheme: ColorScheme, badge: EventSignalBadge? = nil) -> Color {
+                guard let badge else {
+                    return scheme == .dark ? Color.white.opacity(0.20) : Color.white.opacity(0.10)
+                }
+                let badgeStroke = signalBadge(badge, scheme: scheme, onInvertedSurface: true).stroke
+                return badgeStroke.opacity(scheme == .dark ? 0.55 : 0.45)
             }
 
             static func strokeWidth(_ scheme: ColorScheme) -> CGFloat {
@@ -114,49 +119,45 @@ enum Theme {
             return lightSignalBadge(badge)
         }
 
+        private static let invertedGoldBadge = SignalBadgeStyle(
+            foreground: Color(red: 1.0, green: 0.76, blue: 0.30),
+            fill: Color(red: 1.0, green: 0.66, blue: 0.14).opacity(0.18),
+            stroke: Color(red: 1.0, green: 0.74, blue: 0.28).opacity(0.42)
+        )
+
+        private static let invertedSkyBadge = SignalBadgeStyle(
+            foreground: Color(red: 0.45, green: 0.84, blue: 1.0),
+            fill: Color(red: 0.32, green: 0.74, blue: 1.0).opacity(0.16),
+            stroke: Color(red: 0.45, green: 0.82, blue: 1.0).opacity(0.38)
+        )
+
+        private static let lightGoldBadge = SignalBadgeStyle(
+            foreground: Color(red: 0.58, green: 0.28, blue: 0.02),
+            fill: Color(red: 0.96, green: 0.58, blue: 0.08).opacity(0.14),
+            stroke: Color(red: 0.85, green: 0.46, blue: 0.04).opacity(0.30)
+        )
+
+        private static let lightSkyBadge = SignalBadgeStyle(
+            foreground: Color(red: 0.04, green: 0.36, blue: 0.64),
+            fill: Color(red: 0.08, green: 0.54, blue: 0.90).opacity(0.12),
+            stroke: Color(red: 0.08, green: 0.54, blue: 0.90).opacity(0.24)
+        )
+
         private static func invertedSignalBadge(_ badge: EventSignalBadge) -> SignalBadgeStyle {
             switch badge {
-            case .popular:
-                return SignalBadgeStyle(
-                    foreground: Color(red: 1.0, green: 0.72, blue: 0.30),
-                    fill: Color(red: 1.0, green: 0.62, blue: 0.12).opacity(0.18),
-                    stroke: Color(red: 1.0, green: 0.68, blue: 0.22).opacity(0.34)
-                )
-            case .featured:
-                return SignalBadgeStyle(
-                    foreground: Color(red: 0.84, green: 0.87, blue: 1.0),
-                    fill: Color(red: 0.58, green: 0.64, blue: 0.98).opacity(0.18),
-                    stroke: Color(red: 0.72, green: 0.77, blue: 1.0).opacity(0.32)
-                )
+            case .popular, .featured:
+                return invertedGoldBadge
             case .new:
-                return SignalBadgeStyle(
-                    foreground: Color(red: 0.68, green: 0.88, blue: 1.0),
-                    fill: Color(red: 0.39, green: 0.72, blue: 1.0).opacity(0.16),
-                    stroke: Color(red: 0.56, green: 0.82, blue: 1.0).opacity(0.30)
-                )
+                return invertedSkyBadge
             }
         }
 
         private static func lightSignalBadge(_ badge: EventSignalBadge) -> SignalBadgeStyle {
             switch badge {
-            case .popular:
-                return SignalBadgeStyle(
-                    foreground: Color(red: 0.64, green: 0.28, blue: 0.02),
-                    fill: Color(red: 0.96, green: 0.56, blue: 0.08).opacity(0.14),
-                    stroke: Color(red: 0.85, green: 0.45, blue: 0.04).opacity(0.26)
-                )
-            case .featured:
-                return SignalBadgeStyle(
-                    foreground: Color(red: 0.24, green: 0.28, blue: 0.64),
-                    fill: Color(red: 0.35, green: 0.40, blue: 0.85).opacity(0.12),
-                    stroke: Color(red: 0.35, green: 0.40, blue: 0.85).opacity(0.24)
-                )
+            case .popular, .featured:
+                return lightGoldBadge
             case .new:
-                return SignalBadgeStyle(
-                    foreground: Color(red: 0.04, green: 0.36, blue: 0.64),
-                    fill: Color(red: 0.08, green: 0.54, blue: 0.90).opacity(0.12),
-                    stroke: Color(red: 0.08, green: 0.54, blue: 0.90).opacity(0.24)
-                )
+                return lightSkyBadge
             }
         }
     }

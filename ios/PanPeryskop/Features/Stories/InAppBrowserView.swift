@@ -22,6 +22,68 @@ enum AllowedWebDomains {
     }
 }
 
+private enum AffiliateRedirect {
+    private static let redirectDomains: Set<String> = [
+        "pdt.tradedoubler.com",
+        "awin1.com",
+    ]
+    private static let targetQueryKeys: Set<String> = ["url", "ued"]
+
+    static func isRedirect(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        return redirectDomains.contains { host == $0 || host.hasSuffix("." + $0) }
+    }
+
+    static func isDestination(_ url: URL?) -> Bool {
+        guard let url, let scheme = url.scheme?.lowercased() else { return false }
+        guard scheme == "http" || scheme == "https" else { return false }
+        return !isRedirect(url)
+    }
+
+    static func displayLabel(current: URL?, fallback: URL) -> String {
+        let active = current ?? fallback
+        if isRedirect(active) {
+            return unwrappedHost(from: active) ?? unwrappedHost(from: fallback) ?? "Przekierowanie…"
+        }
+        return strippedHost(of: active) ?? "Ładowanie…"
+    }
+
+    static func externalOpenURL(current: URL?, fallback: URL, hasPainted: Bool) -> URL {
+        guard let current else { return fallback }
+        // Keep the original GET tracking link if Safari opens during a transient POST hop.
+        if !hasPainted, isRedirect(current) {
+            return fallback
+        }
+        return current
+    }
+
+    private static func unwrappedHost(from url: URL) -> String? {
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        guard let raw = items.first(where: { targetQueryKeys.contains($0.name.lowercased()) })?.value else {
+            return nil
+        }
+        return parseWebHost(raw) ?? raw.removingPercentEncoding.flatMap(parseWebHost)
+    }
+
+    private static func parseWebHost(_ raw: String) -> String? {
+        guard let target = URL(string: raw),
+              let scheme = target.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              !isRedirect(target) else {
+            return nil
+        }
+        return strippedHost(of: target)
+    }
+
+    private static func strippedHost(of url: URL) -> String? {
+        guard let host = url.host?.lowercased(), !host.isEmpty else { return nil }
+        if host.hasPrefix("www.") {
+            return String(host.dropFirst(4))
+        }
+        return host
+    }
+}
+
 struct InAppBrowserView: View {
     let url: URL
     var bottomInset: CGFloat = 0
@@ -30,19 +92,116 @@ struct InAppBrowserView: View {
 
     @StateObject private var model = BrowserModel()
 
+    private static let progressBarHeight: CGFloat = 2
+    private static let minVisibleProgress: Double = 0.08
+    private static let escapeHorizontalPadding: CGFloat = 14
+    private static let escapeVerticalPadding: CGFloat = 7
+    private static let escapeStrokeOpacity: Double = 0.12
+    private static let overlayTransitionSeconds: Double = 0.2
+
     var body: some View {
         VStack(spacing: 0) {
-            BrowserWebView(url: url, model: model, allowAnyHost: allowAnyHost, onClose: onClose)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .overlay { if model.loadFailed { loadFailedView } }
+            webContainer
             Divider()
             toolbar
         }
         .background(Color(.systemBackground))
         .onAppear {
+            model.syncStallTimer()
             MetaSignals.outbound(url: url)
             ProductAnalytics.outbound(url: url)
         }
+        .onDisappear {
+            model.cancelStallTimer()
+        }
+    }
+
+    private var webContainer: some View {
+        BrowserWebView(url: url, model: model, allowAnyHost: allowAnyHost, onClose: onClose)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay { loadingOverlay }
+            .overlay(alignment: .bottom) { floatingStallOverlay }
+            .overlay(alignment: .top) { topProgressBar }
+            .overlay { failureOverlay }
+            .animation(.easeInOut(duration: Self.overlayTransitionSeconds), value: model.hasPaintedDestination)
+            .animation(.easeInOut(duration: Self.overlayTransitionSeconds), value: model.isStalled)
+    }
+
+    @ViewBuilder
+    private var topProgressBar: some View {
+        if model.showsProgressBar {
+            GeometryReader { proxy in
+                Rectangle()
+                    .fill(Color.accentColor)
+                    .frame(
+                        width: proxy.size.width * max(Self.minVisibleProgress, model.estimatedProgress),
+                        height: Self.progressBarHeight
+                    )
+                    .animation(.easeOut(duration: 0.18), value: model.estimatedProgress)
+            }
+            .frame(height: Self.progressBarHeight)
+            .allowsHitTesting(false)
+        }
+    }
+
+    @ViewBuilder
+    private var loadingOverlay: some View {
+        if !model.hasPaintedDestination && !model.loadFailed {
+            VStack(spacing: Theme.Spacing.m) {
+                ProgressView()
+                Text(loadingHostLabel)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .padding(.horizontal, Theme.Spacing.xl)
+                stallEscapeInOverlay
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(.systemBackground))
+        }
+    }
+
+    @ViewBuilder
+    private var stallEscapeInOverlay: some View {
+        if model.isStalled {
+            safariEscapeButton
+                .padding(.top, Theme.Spacing.xs)
+        }
+    }
+
+    @ViewBuilder
+    private var floatingStallOverlay: some View {
+        if model.hasPaintedDestination && !model.loadFailed && model.isStalled {
+            safariEscapeButton
+                .padding(.bottom, Theme.Spacing.m)
+        }
+    }
+
+    @ViewBuilder
+    private var failureOverlay: some View {
+        if model.loadFailed {
+            loadFailedView
+        }
+    }
+
+    private var safariEscapeButton: some View {
+        Button {
+            model.openInSystemBrowser(fallback: url)
+        } label: {
+            Label("Otwórz w Safari", systemImage: "safari")
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(.primary)
+                .padding(.horizontal, Self.escapeHorizontalPadding)
+                .padding(.vertical, Self.escapeVerticalPadding)
+                .background(.thinMaterial, in: Capsule())
+                .overlay(Capsule().stroke(Color.primary.opacity(Self.escapeStrokeOpacity), lineWidth: 0.5))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var loadingHostLabel: String {
+        AffiliateRedirect.displayLabel(current: model.currentURL, fallback: url)
     }
 
     private var loadFailedView: some View {
@@ -117,27 +276,43 @@ private struct BrowserWebView: UIViewRepresentable {
     var allowAnyHost: Bool = false
     var onClose: () -> Void = {}
 
+    private static let safariUserAgentSuffix = "Version/18.0 Mobile/15E148 Safari/604.1"
+
     func makeCoordinator() -> Coordinator {
         Coordinator(model: model, allowAnyHost: allowAnyHost, onClose: onClose)
     }
 
     func makeUIView(context: Context) -> WKWebView {
         let webView = WKWebView(frame: .zero, configuration: makeConfiguration())
+        webView.isOpaque = false
+        webView.backgroundColor = .systemBackground
+        webView.scrollView.backgroundColor = .systemBackground
         webView.uiDelegate = context.coordinator
         webView.navigationDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = true
         NoZoomWebView.lock(webView)
         context.coordinator.attach(webView)
-        webView.load(URLRequest(url: url))
+        context.coordinator.loadInitial(url, in: webView)
         return webView
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
         context.coordinator.onClose = onClose
+        context.coordinator.allowAnyHost = allowAnyHost
+        // Force relayout so sheet detent transitions never leave WKWebView with a stale frame.
+        uiView.setNeedsLayout()
+        guard context.coordinator.loadedURL != url else { return }
+        context.coordinator.loadUpdated(url, in: uiView)
+    }
+
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        coordinator.detach(from: uiView)
     }
 
     private func makeConfiguration() -> WKWebViewConfiguration {
         let configuration = WKWebViewConfiguration()
+        configuration.defaultWebpagePreferences.allowsContentJavaScript = true
+        configuration.applicationNameForUserAgent = Self.safariUserAgentSuffix
         // Deny geolocation and push silently so third-party ticket pages never trigger iOS prompts.
         configuration.userContentController.addUserScript(
             WKUserScript(source: Self.permissionStub, injectionTime: .atDocumentStart, forMainFrameOnly: false)
@@ -171,15 +346,35 @@ private struct BrowserWebView: UIViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, WKUIDelegate, WKNavigationDelegate {
         let model: BrowserModel
-        let allowAnyHost: Bool
+        var allowAnyHost: Bool
         var onClose: () -> Void
+        private(set) var loadedURL: URL?
         private var didAutoClose = false
-        private var observations: [NSKeyValueObservation] = []
+        // Invalidation is thread-safe and runs exclusively during deallocation.
+        nonisolated(unsafe) private var observations: [NSKeyValueObservation] = []
 
         init(model: BrowserModel, allowAnyHost: Bool, onClose: @escaping () -> Void) {
             self.model = model
             self.allowAnyHost = allowAnyHost
             self.onClose = onClose
+        }
+
+        deinit {
+            observations.forEach { $0.invalidate() }
+        }
+
+        func loadInitial(_ url: URL, in webView: WKWebView) {
+            loadedURL = url
+            webView.load(URLRequest(url: url))
+        }
+
+        func loadUpdated(_ url: URL, in webView: WKWebView) {
+            loadedURL = url
+            didAutoClose = false
+            Task { @MainActor [model] in
+                model.resetForNewURL()
+            }
+            webView.load(URLRequest(url: url))
         }
 
         func webView(
@@ -199,6 +394,27 @@ private struct BrowserWebView: UIViewRepresentable {
                 return
             }
             decisionHandler(.allow)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationResponse: WKNavigationResponse,
+            decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void
+        ) {
+            if isMainFrameHTTPError(navigationResponse) {
+                model.markFailed()
+                decisionHandler(.cancel)
+                return
+            }
+            decisionHandler(.allow)
+        }
+
+        private func isMainFrameHTTPError(_ response: WKNavigationResponse) -> Bool {
+            guard response.isForMainFrame,
+                  let http = response.response as? HTTPURLResponse else {
+                return false
+            }
+            return http.statusCode >= 400
         }
 
         private func isAllowedWebNavigation(to url: URL) -> Bool {
@@ -222,19 +438,45 @@ private struct BrowserWebView: UIViewRepresentable {
         func attach(_ webView: WKWebView) {
             model.webView = webView
             observations = [
-                webView.observe(\.canGoBack, options: [.new]) { [weak self] webView, _ in
-                    MainActor.assumeIsolated { self?.publishBack(from: webView) }
+                webView.observe(\.canGoBack, options: [.new]) { [weak self, weak webView] _, _ in
+                    Task { @MainActor [weak self, weak webView] in
+                        guard let self, let webView else { return }
+                        self.publishBack(from: webView)
+                    }
                 },
-                webView.observe(\.canGoForward, options: [.new]) { [weak self] webView, _ in
-                    MainActor.assumeIsolated { self?.publishForward(from: webView) }
+                webView.observe(\.canGoForward, options: [.new]) { [weak self, weak webView] _, _ in
+                    Task { @MainActor [weak self, weak webView] in
+                        guard let self, let webView else { return }
+                        self.publishForward(from: webView)
+                    }
                 },
-                webView.observe(\.url, options: [.new]) { [weak self] webView, _ in
-                    MainActor.assumeIsolated { self?.publishURL(from: webView) }
+                webView.observe(\.url, options: [.new]) { [weak self, weak webView] _, _ in
+                    Task { @MainActor [weak self, weak webView] in
+                        guard let self, let webView else { return }
+                        self.publishURL(from: webView)
+                    }
+                },
+                webView.observe(\.isLoading, options: [.new]) { [weak self, weak webView] _, _ in
+                    Task { @MainActor [weak self, weak webView] in
+                        guard let self, let webView else { return }
+                        self.publishLoading(from: webView)
+                    }
+                },
+                webView.observe(\.estimatedProgress, options: [.new]) { [weak self, weak webView] _, _ in
+                    Task { @MainActor [weak self, weak webView] in
+                        guard let self, let webView else { return }
+                        self.publishProgress(from: webView)
+                    }
                 },
             ]
-            publishBack(from: webView)
-            publishForward(from: webView)
-            publishURL(from: webView)
+        }
+
+        func detach(from webView: WKWebView) {
+            observations.forEach { $0.invalidate() }
+            observations.removeAll()
+            webView.navigationDelegate = nil
+            webView.uiDelegate = nil
+            model.cancelStallTimer()
         }
 
         private func publishBack(from webView: WKWebView) {
@@ -248,7 +490,27 @@ private struct BrowserWebView: UIViewRepresentable {
         }
 
         private func publishURL(from webView: WKWebView) {
+            guard model.currentURL != webView.url else { return }
             model.currentURL = webView.url
+        }
+
+        private func publishLoading(from webView: WKWebView) {
+            if model.isLoading != webView.isLoading {
+                model.isLoading = webView.isLoading
+            }
+            if !webView.isLoading,
+               !model.loadFailed,
+               model.hasCommittedPage,
+               AffiliateRedirect.isDestination(webView.url) {
+                model.markDestinationPainted()
+                return
+            }
+            model.syncStallTimer()
+        }
+
+        private func publishProgress(from webView: WKWebView) {
+            guard model.estimatedProgress != webView.estimatedProgress else { return }
+            model.estimatedProgress = webView.estimatedProgress
         }
 
         func webView(
@@ -278,10 +540,18 @@ private struct BrowserWebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
             model.loadFailed = false
+            model.syncStallTimer()
         }
 
         func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            // Skip blank affiliate redirect hops so off-allowlist bounces still auto-close.
+            guard AffiliateRedirect.isDestination(webView.url) else { return }
             model.hasCommittedPage = true
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            guard AffiliateRedirect.isDestination(webView.url) else { return }
+            model.finishDestinationLoad(stillLoading: webView.isLoading)
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
@@ -292,11 +562,20 @@ private struct BrowserWebView: UIViewRepresentable {
             reportFailure(error)
         }
 
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            model.resetForReload()
+            guard webView.url == nil, let loadedURL else {
+                webView.reload()
+                return
+            }
+            webView.load(URLRequest(url: loadedURL))
+        }
+
         private func reportFailure(_ error: Error) {
             let nsError = error as NSError
             let interrupted = nsError.domain == "WebKitErrorDomain" && nsError.code == 102
             guard nsError.code != NSURLErrorCancelled, !interrupted else { return }
-            model.loadFailed = true
+            model.markFailed()
         }
     }
 }
@@ -307,9 +586,82 @@ final class BrowserModel: ObservableObject {
     @Published var canGoForward = false
     @Published var loadFailed = false
     @Published var hasCommittedPage = false
-    var currentURL: URL?
+    @Published var hasPaintedDestination = false
+    @Published var isLoading = true
+    @Published var estimatedProgress: Double = 0
+    @Published var isStalled = false
+    @Published var currentURL: URL?
 
     weak var webView: WKWebView?
+    private var stallTask: Task<Void, Never>?
+    private static let stallTimeout: Duration = .seconds(9)
+
+    var showsProgressBar: Bool {
+        isLoading && estimatedProgress < 1 && !loadFailed
+    }
+
+    private var isWaitingOnLoad: Bool {
+        (!hasPaintedDestination || isLoading) && !loadFailed
+    }
+
+    func syncStallTimer() {
+        guard isWaitingOnLoad else {
+            cancelStallTimer()
+            return
+        }
+        guard stallTask == nil, !isStalled else { return }
+        stallTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: Self.stallTimeout)
+            guard !Task.isCancelled, let self, self.isWaitingOnLoad else { return }
+            self.isStalled = true
+            self.stallTask = nil
+        }
+    }
+
+    func cancelStallTimer() {
+        stallTask?.cancel()
+        stallTask = nil
+        guard isStalled else { return }
+        isStalled = false
+    }
+
+    func finishDestinationLoad(stillLoading: Bool) {
+        if !stillLoading {
+            isLoading = false
+            estimatedProgress = 1
+        }
+        markDestinationPainted()
+    }
+
+    func markDestinationPainted() {
+        if !hasCommittedPage {
+            hasCommittedPage = true
+        }
+        if !hasPaintedDestination {
+            hasPaintedDestination = true
+        }
+        syncStallTimer()
+    }
+
+    func markFailed() {
+        loadFailed = true
+        cancelStallTimer()
+    }
+
+    func resetForReload() {
+        loadFailed = false
+        hasPaintedDestination = false
+        isLoading = true
+        estimatedProgress = 0
+        cancelStallTimer()
+        syncStallTimer()
+    }
+
+    func resetForNewURL() {
+        hasCommittedPage = false
+        currentURL = nil
+        resetForReload()
+    }
 
     func goBack() {
         webView?.goBack()
@@ -320,6 +672,11 @@ final class BrowserModel: ObservableObject {
     }
 
     func openInSystemBrowser(fallback: URL) {
-        UIApplication.shared.open(currentURL ?? fallback)
+        let target = AffiliateRedirect.externalOpenURL(
+            current: currentURL,
+            fallback: fallback,
+            hasPainted: hasPaintedDestination
+        )
+        UIApplication.shared.open(target)
     }
 }

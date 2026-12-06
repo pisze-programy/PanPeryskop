@@ -4,6 +4,40 @@ All notable changes to PanPeryskop. Format based on
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/); versions follow
 [SemVer](https://semver.org/).
 
+## [1.4.0] — build 121, 2026-12-06
+
+### Added
+
+- Inline Polish fuzzy search in the Local events list. Matching handles Polish
+  diacritics, prefixes, typos, and tokens, with a conflict banner escape hatch
+  when active category or date filters hide results.
+- Horizontal discovery shelves in the Local events list: `Polecane` near the top
+  and `Nowe` mid-feed.
+- Adaptive highlighted event rows with signal badges and an inverted dark card
+  surface in Light mode.
+- Provider promotion, popularity, and newness signal extraction across eBilet,
+  Eventim, Going, KupBilecik, Meetup, and Resident Advisor (`0087_post_signals.sql`).
+- Backend discovery endpoints: `GET /stories/highlights`,
+  `GET /stories/search-index`, and `GET /stories/by-ids`.
+- Canonical `Biegi` tag. Moved MaratonyPolskie running events from `Inne` to
+  `Biegi`.
+- Kołobrzeg in the city catalog, bundled `catalogue.json`, and travel origins.
+- Bundled default `Maratony` and `Club` poster assets in the iOS app and static
+  Worker fallback assets.
+
+### Changed
+
+- Prioritized non-cinema `+365d` events during VPS calendar reconciliation so
+  cinema volume does not starve long-horizon updates. Streamed ESPN backfill
+  processing to bound VPS memory use.
+
+### Fixed
+
+- Trimmed expired same-day showtimes from Local search result previews.
+- Improved cross-provider venue, title, and showtime deduplication in the seed
+  matcher and reconciler.
+- Fixed MaratonyPolskie detail link parsing.
+
 ## [1.4.0] — build 120, 2026-12-01
 
 ### Added

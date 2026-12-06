@@ -9,7 +9,7 @@ import { nanoid } from 'nanoid';
 import { CONFIG } from '../../../config/index';
 import { POST_TYPE_PHOTO, STATUS_APPROVED, STATUS_PENDING } from '../../../core/models';
 import { presentUrl } from '../../../core/media';
-import type { FailureInput, VpsPostPayload, VpsRejectInput } from '../../../api/vpsAdmin';
+import type { FailureInput, SignalUpdateItem, VpsPostPayload, VpsRejectInput } from '../../../api/vpsAdmin';
 import { seedDue } from '../../cadence';
 import { aggregateDayCandidates } from '../../core/aggregate';
 import { blacklistReason, findBlacklist, ruleFromRow, type BlacklistRule } from '../../core/blacklist';
@@ -19,13 +19,23 @@ import { buildDescription, metaJson, showtimeBookingJson, showtimesJson, tagsJso
 import { configureNominatimPace, fallbackSeedGeo, resolveGeo } from '../../core/geo';
 import { goingLandingParts } from '../../core/goingTd';
 import { isCinemaSource } from '../../core/match';
+import { computeCombinedRankScore, mergeSignalFlags, sanitizeSourcesCount } from '../../core/signals';
 import { installNetStats, netSnapshot, setNetSource } from '../../core/netStats';
 import { ProviderId, type SeedCandidate, type SeedContext, type SeedProvider, type ShowtimeBooking } from '../../core/types';
 import { writeRawRows } from '../../pipeline/queue/raw';
 import { SEED_PROVIDERS } from '../../providers';
 import { fetchEbiletFeed, parseEbiletProduct, parseEbiletProductsInRange } from '../../providers/ebilet';
 import { parseEventimRowsInRange } from '../../providers/eventim';
-import { fetchKupCatalog, parseKupEvent, scanKupEvents, type KupEvent } from '../../providers/kupbilecik';
+import {
+  fetchKupCatalog,
+  finalizeKupTourCityCounts,
+  kupArtistKey,
+  kupTourSignals,
+  parseKupEvent,
+  recordKupTourCity,
+  scanKupEvents,
+  type KupEvent,
+} from '../../providers/kupbilecik';
 import { fetchMpRange } from '../../providers/maratonypolskie';
 import { fetchResidentadvisorWindow } from '../../providers/residentadvisor';
 import { fetchTicketmasterWindow } from '../../providers/ticketmaster';
@@ -43,6 +53,7 @@ import {
   loadVpsEnv,
   markLocalRawPushed,
   markLocalRawSeen,
+  markLocalRawSignalsSynced,
   openLocalDb,
   recordCleanCatalogSweep,
   recordReconcilePushCount,
@@ -50,6 +61,7 @@ import {
   setLocalMeta,
   utcDayOf,
   type LocalDbHandle,
+  type LocalRawPushMark,
 } from './localDb';
 import { cinemacitySource } from './runners/cinemacity';
 import { goingSource, readGoingTdMap, refreshGoingTdCache } from './runners/going';
@@ -61,12 +73,13 @@ import { assertDirectNoProxy, PROXY_ENV_KEY_SET } from './proxyGuard';
 import { fetchWithRetry, findRepoDir, gcNow, logLoad, resourcesOk, SEED_DIR, type ScopeCtx, type ScopeSource } from './runtime';
 
 export const VPS_UPSERT_BATCH = 35;
+export const VPS_SIGNALS_BATCH = 80;
 
 const DEFAULT_AWIN_FEED_ID = '99885';
 const AWIN_COLUMNS =
   'aw_deep_link,aw_product_id,aw_image_url,merchant_deep_link,Tickets%3Aevent_name,Tickets%3Aevent_date,' +
   'Tickets%3Avenue_name,Tickets%3Avenue_address,Tickets%3Alatitude,Tickets%3Alongitude,Tickets%3Agenre,' +
-  'Tickets%3Amin_price,Tickets%3Amax_price,merchant_category,custom_1';
+  'Tickets%3Amin_price,Tickets%3Amax_price,merchant_category,custom_1,in_stock';
 const EBILET_LAST_UPDATED_URL = 'https://api.tradedoubler.com/1.0/productsUnlimited/lastUpdated.json;fid=94944';
 const RAW_WRITE_BATCH = 50;
 const KUP_STREAM_CHUNK = 500;
@@ -132,12 +145,36 @@ export interface LocalRawWinnerRow {
   pending_reason: string | null;
   meta: string | null;
   pushed_hash: string | null;
+  raw_rank_score?: number | null;
+  raw_signal_flags?: number | null;
+  sources_count?: number | null;
+  first_seen_at?: number | null;
+  signals_hash?: string | null;
+}
+
+export interface SignalSourceRow {
+  id: string;
+  provider: string;
+  external_id: string;
+  showtimes: string | null;
+  raw_rank_score?: number | null;
+  raw_signal_flags?: number | null;
+  sources_count?: number | null;
+  first_seen_at?: number | null;
+  signals_hash?: string | null;
 }
 
 export interface PreparedPostPush {
   rawId: string;
   hash: string;
+  signalsHash: string;
   post: VpsPostPayload;
+}
+
+export interface PreparedSignalUpdate {
+  rawId: string;
+  signalsHash: string;
+  item: SignalUpdateItem;
 }
 
 interface DisplacedRow {
@@ -155,7 +192,56 @@ export function chunkArray<T>(items: T[], size: number): T[][] {
 }
 
 export function postPayloadHash(post: VpsPostPayload): string {
-  return createHash('sha1').update(JSON.stringify(post)).digest('hex');
+  // Exclude signal columns so rank updates route to /posts/signals instead of full posts/upsert rewrites.
+  const {
+    rankScore: _rankScore,
+    signalFlags: _signalFlags,
+    sourcesCount: _sourcesCount,
+    firstSeenAt: _firstSeenAt,
+    ...contentFields
+  } = post;
+  return createHash('sha1').update(JSON.stringify(contentFields)).digest('hex');
+}
+
+export function signalsPayloadHash(
+  signals: Pick<SignalUpdateItem, 'rankScore' | 'signalFlags' | 'sourcesCount' | 'firstSeenAt'>,
+): string {
+  return createHash('sha1')
+    .update(JSON.stringify([signals.rankScore, signals.signalFlags, signals.sourcesCount, signals.firstSeenAt ?? null]))
+    .digest('hex');
+}
+
+function cleanFirstSeenMs(value: number | null | undefined): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.trunc(value) : null;
+}
+
+function isDefaultSignals(item: SignalUpdateItem): boolean {
+  return item.rankScore === 0 && item.signalFlags === 0 && item.sourcesCount === 1 && (item.firstSeenAt ?? null) === null;
+}
+
+export function computeRowSignals(row: SignalSourceRow): SignalUpdateItem {
+  if (isCinemaSource(row.provider as ProviderId)) {
+    return { externalId: row.external_id, rankScore: 0, signalFlags: 0, sourcesCount: 1, firstSeenAt: null };
+  }
+  const rawScore = typeof row.raw_rank_score === 'number' && Number.isFinite(row.raw_rank_score) ? row.raw_rank_score : 0;
+  const sourcesCount = sanitizeSourcesCount(row.sources_count);
+  const signalFlags = mergeSignalFlags(row.raw_signal_flags, sourcesCount);
+  const showtimesCount = Math.max(1, parseJsonArray<string>(row.showtimes).length);
+  const rankScore = computeCombinedRankScore(rawScore, signalFlags, sourcesCount, showtimesCount);
+  return {
+    externalId: row.external_id,
+    rankScore,
+    signalFlags,
+    sourcesCount,
+    firstSeenAt: cleanFirstSeenMs(row.first_seen_at),
+  };
+}
+
+function needsSignalSync(row: SignalSourceRow, item: SignalUpdateItem, nextHash: string): boolean {
+  if (isCinemaSource(row.provider as ProviderId)) return false;
+  if (row.signals_hash === nextHash) return false;
+  if (row.signals_hash === null || row.signals_hash === undefined) return !isDefaultSignals(item);
+  return true;
 }
 
 function log(msg: string): void {
@@ -629,53 +715,87 @@ async function loadEbiletProductsDirect(
   return feed.products;
 }
 
-function appendKupChunkEvent(
-  ev: KupEvent,
-  dayStarts: Map<string, number>,
-  byDay: Map<string, SeedCandidate[]>,
-): void {
+interface KupCollectState {
+  dayStarts: Map<string, number>;
+  rawByDay: Map<string, SeedCandidate[]>;
+  citiesByArtist: Map<string, Set<string>>;
+  artistByExternalId: Map<string, string>;
+  nowMs: number;
+}
+
+function cachedKupDayStart(dayStarts: Map<string, number>, day: string): number {
+  const existing = dayStarts.get(day);
+  if (existing !== undefined) return existing;
+  const computed = warsawMidnightMs(day);
+  dayStarts.set(day, computed);
+  return computed;
+}
+
+function appendKupChunkEvent(ev: KupEvent, st: KupCollectState): void {
+  recordKupTourCity(st.citiesByArtist, ev);
   const day = String(ev.Date || '').slice(0, 10);
   if (!ISO_DAY_RE.test(day)) return;
-  let dayStart = dayStarts.get(day);
-  if (dayStart === undefined) {
-    dayStart = warsawMidnightMs(day);
-    dayStarts.set(day, dayStart);
-  }
-  const parsed = parseKupEvent(ev, day, dayStart);
+  const parsed = parseKupEvent(ev, day, cachedKupDayStart(st.dayStarts, day), { nowMs: st.nowMs });
   if (parsed.length === 0) return;
-  const list = byDay.get(day);
+  const artistKey = kupArtistKey(ev.Artist?.Name);
+  if (artistKey) st.artistByExternalId.set(parsed[0].externalId, artistKey);
+  const list = st.rawByDay.get(day);
   if (list) {
     list.push(...parsed);
     return;
   }
-  byDay.set(day, parsed);
+  st.rawByDay.set(day, parsed);
 }
 
-function appendKupChunk(
-  events: KupEvent[],
-  dayStarts: Map<string, number>,
-  byDay: Map<string, SeedCandidate[]>,
+function appendKupChunk(events: KupEvent[], st: KupCollectState): void {
+  for (const ev of events) appendKupChunkEvent(ev, st);
+}
+
+function applyKupTourSignalToCandidate(
+  cand: SeedCandidate,
+  artistByExternalId: Map<string, string>,
+  tourCityCounts: Map<string, number>,
 ): void {
-  for (const ev of events) appendKupChunkEvent(ev, dayStarts, byDay);
+  const artistKey = artistByExternalId.get(cand.externalId);
+  if (!artistKey) return;
+  const signals = kupTourSignals(tourCityCounts.get(artistKey) ?? 0);
+  cand.rawRankScore = signals.rawRankScore;
+  cand.rawSignalFlags = signals.rawSignalFlags;
+}
+
+function applyKupTourSignalsToList(
+  list: SeedCandidate[],
+  artistByExternalId: Map<string, string>,
+  tourCityCounts: Map<string, number>,
+): void {
+  for (const cand of list) applyKupTourSignalToCandidate(cand, artistByExternalId, tourCityCounts);
 }
 
 export async function collectKupCandidatesByDay(
   stream: ReadableStream<Uint8Array>,
   startDay: string,
-  horizonDays = CONFIG.seed.catalogHorizonDays,
-  chunkSize = KUP_STREAM_CHUNK,
+  horizonDays: number = CONFIG.seed.catalogHorizonDays,
+  chunkSize: number = KUP_STREAM_CHUNK,
+  nowMs = Date.now(),
 ): Promise<Map<string, SeedCandidate[]>> {
-  const dayStarts = new Map<string, number>();
-  const rawByDay = new Map<string, SeedCandidate[]>();
+  const st: KupCollectState = {
+    dayStarts: new Map<string, number>(),
+    rawByDay: new Map<string, SeedCandidate[]>(),
+    citiesByArtist: new Map<string, Set<string>>(),
+    artistByExternalId: new Map<string, string>(),
+    nowMs,
+  };
   await scanKupEvents(stream, horizonDays, {
     startDay,
     chunkSize,
     onChunk: (chunkEvents) => {
-      appendKupChunk(chunkEvents, dayStarts, rawByDay);
+      appendKupChunk(chunkEvents, st);
     },
   });
+  const tourCityCounts = finalizeKupTourCityCounts(st.citiesByArtist);
   const aggregated = new Map<string, SeedCandidate[]>();
-  for (const [day, list] of rawByDay) {
+  for (const [day, list] of st.rawByDay) {
+    applyKupTourSignalsToList(list, st.artistByExternalId, tourCityCounts);
     aggregated.set(day, aggregateDayCandidates(list));
   }
   return aggregated;
@@ -1007,6 +1127,7 @@ export async function buildPostFromWinner(
   const cand = rowToCandidate(affiliateLink ? { ...row, affiliate_link: affiliateLink } : row, dayStart, lat, lng, linkUrl);
   const hasPendingReason = row.pending_reason !== null && row.pending_reason !== '';
   const status = hasPendingReason || geoPending || provider?.pendingByDefault ? STATUS_PENDING : STATUS_APPROVED;
+  const signals = computeRowSignals(row);
   return {
     externalId: row.external_id,
     type: POST_TYPE_PHOTO,
@@ -1028,6 +1149,10 @@ export async function buildPostFromWinner(
     externalMediaUrl: presentUrl(row.media_url),
     externalThumbUrl: presentUrl(row.thumb_url),
     meta: metaJson(cand),
+    rankScore: signals.rankScore,
+    signalFlags: signals.signalFlags,
+    sourcesCount: signals.sourcesCount,
+    firstSeenAt: signals.firstSeenAt,
   };
 }
 
@@ -1046,6 +1171,73 @@ export function matchesProviderFilter(provider: string, filter: ReconcileProvide
   return filter === 'cinema' ? cinema : !cinema;
 }
 
+function recordUnchangedWinner(
+  row: LocalRawWinnerRow,
+  hash: string,
+  signals: SignalUpdateItem,
+  nextSignalsHash: string,
+  unchangedIds: LocalRawPushMark[],
+  signalUpdates: PreparedSignalUpdate[],
+): void {
+  if (needsSignalSync(row, signals, nextSignalsHash)) {
+    unchangedIds.push({ id: row.id, pushedHash: hash });
+    signalUpdates.push({ rawId: row.id, signalsHash: nextSignalsHash, item: signals });
+    return;
+  }
+  unchangedIds.push({ id: row.id, pushedHash: hash, signalsHash: nextSignalsHash });
+}
+
+function maybeAppendSignalUpdate(
+  row: SignalSourceRow,
+  filter: ReconcileProviderFilter,
+  seenIds: Set<string>,
+  out: PreparedSignalUpdate[],
+): void {
+  if (seenIds.has(row.id) || !matchesProviderFilter(row.provider, filter)) return;
+  const item = computeRowSignals(row);
+  const nextHash = signalsPayloadHash(item);
+  if (!needsSignalSync(row, item, nextHash)) return;
+  seenIds.add(row.id);
+  out.push({ rawId: row.id, signalsHash: nextHash, item });
+}
+
+function collectDoneSignalUpdatesForDay(
+  handle: LocalDbHandle,
+  day: string,
+  filter: ReconcileProviderFilter,
+  seenIds: Set<string>,
+  signalUpdates: PreparedSignalUpdate[],
+): void {
+  const rows = handle.sqlite
+    .prepare(
+      `SELECT id, provider, external_id, showtimes, raw_rank_score, raw_signal_flags,
+              sources_count, first_seen_at, signals_hash
+         FROM local_raw
+        WHERE day = ? AND status = 'done' AND pushed_hash IS NOT NULL
+        ORDER BY id ASC`,
+    )
+    .all(day) as unknown as SignalSourceRow[];
+  for (const row of rows) maybeAppendSignalUpdate(row, filter, seenIds, signalUpdates);
+}
+
+function collectRemainingDoneSignalUpdates(
+  handle: LocalDbHandle,
+  today: string,
+  seenIds: Set<string>,
+  signalUpdates: PreparedSignalUpdate[],
+): void {
+  const stmt = handle.sqlite.prepare(
+    `SELECT id, provider, external_id, showtimes, raw_rank_score, raw_signal_flags,
+            sources_count, first_seen_at, signals_hash
+       FROM local_raw
+      WHERE day >= ? AND status = 'done' AND pushed_hash IS NOT NULL
+      ORDER BY day ASC, id ASC`,
+  );
+  for (const row of stmt.iterate(today)) {
+    maybeAppendSignalUpdate(row as unknown as SignalSourceRow, 'non-cinema', seenIds, signalUpdates);
+  }
+}
+
 async function processWinnerRow(
   handle: LocalDbHandle,
   env: Record<string, string>,
@@ -1054,7 +1246,8 @@ async function processWinnerRow(
   providerMap: Map<string, SeedProvider>,
   venueSession: VenueSession,
   pushes: PreparedPostPush[],
-  unchangedIds: { id: string; pushedHash: string }[],
+  unchangedIds: LocalRawPushMark[],
+  signalUpdates: PreparedSignalUpdate[],
   opts: ReconcileDayOptions,
 ): Promise<boolean> {
   const bl = findBlacklist(blacklistRules, {
@@ -1072,11 +1265,13 @@ async function processWinnerRow(
   if (opts.maxPushes !== undefined && pushes.length >= opts.maxPushes) return true;
   const post = await buildPostFromWinner(handle, env, row, providerMap, venueSession, opts.goingTdMap);
   const hash = postPayloadHash(post);
+  const signals = computeRowSignals(row);
+  const nextSignalsHash = signalsPayloadHash(signals);
   if (row.pushed_hash === hash) {
-    unchangedIds.push({ id: row.id, pushedHash: hash });
+    recordUnchangedWinner(row, hash, signals, nextSignalsHash, unchangedIds, signalUpdates);
     return false;
   }
-  pushes.push({ rawId: row.id, hash, post });
+  pushes.push({ rawId: row.id, hash, signalsHash: nextSignalsHash, post });
   return false;
 }
 
@@ -1090,6 +1285,7 @@ export async function reconcileDayAndPreparePushes(
   opts: ReconcileDayOptions = {},
 ): Promise<{
   pushes: PreparedPostPush[];
+  signalUpdates: PreparedSignalUpdate[];
   rejects: VpsRejectInput[];
   displacedIds: string[];
   unchanged: number;
@@ -1097,18 +1293,24 @@ export async function reconcileDayAndPreparePushes(
 }> {
   if (!opts.skipReconcile) await reconcileDay(handle.d1, day, batchId);
 
+  const filter = opts.providerFilter ?? 'all';
   const winners = handle.sqlite
     .prepare(`SELECT * FROM local_raw WHERE day = ? AND status = 'winner' ORDER BY id ASC`)
     .all(day) as unknown as LocalRawWinnerRow[];
-  const filteredWinners = winners.filter((row) => matchesProviderFilter(row.provider, opts.providerFilter));
+  const filteredWinners = winners.filter((row) => matchesProviderFilter(row.provider, filter));
   const providerMap = new Map<string, SeedProvider>(SEED_PROVIDERS.map((p) => [p.id, p]));
   const pushes: PreparedPostPush[] = [];
-  const unchangedIds: { id: string; pushedHash: string }[] = [];
+  const unchangedIds: LocalRawPushMark[] = [];
+  const signalUpdates: PreparedSignalUpdate[] = [];
   let capped = false;
   for (const row of filteredWinners) {
-    const hitCap = await processWinnerRow(handle, env, row, blacklistRules, providerMap, venueSession, pushes, unchangedIds, opts);
+    const hitCap = await processWinnerRow(
+      handle, env, row, blacklistRules, providerMap, venueSession, pushes, unchangedIds, signalUpdates, opts,
+    );
     capped = capped || hitCap;
   }
+  const seenSignalIds = new Set(signalUpdates.map((u) => u.rawId));
+  collectDoneSignalUpdatesForDay(handle, day, filter, seenSignalIds, signalUpdates);
   markLocalRawPushed(handle.sqlite, unchangedIds);
 
   const displaced = handle.sqlite
@@ -1121,7 +1323,7 @@ export async function reconcileDayAndPreparePushes(
     externalId: r.external_id,
     reason: r.reason || 'higher-priority provider wins dedupe',
   }));
-  return { pushes, rejects, displacedIds: displaced.map((r) => r.id), unchanged: unchangedIds.length, capped };
+  return { pushes, signalUpdates, rejects, displacedIds: displaced.map((r) => r.id), unchanged: unchangedIds.length, capped };
 }
 
 async function fetchActiveBlacklist(base: string, token: string): Promise<BlacklistRule[]> {
@@ -1219,6 +1421,40 @@ async function postSeedReport(
   if (!res.ok) throw new Error(`seed/report -> ${res.status} ${(await res.text()).slice(0, 200)}`);
 }
 
+async function postSignalsBatch(
+  base: string,
+  token: string,
+  items: SignalUpdateItem[],
+): Promise<{ updated: number; unchanged: number; rowsWritten?: number }> {
+  const res = await fetch(`${base}/admin/seed/posts/signals`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ items }),
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!res.ok) throw new Error(`posts/signals -> ${res.status} ${(await res.text()).slice(0, 200)}`);
+  return (await res.json()) as { updated: number; unchanged: number; rowsWritten?: number };
+}
+
+export async function pushSignalsInBatches(
+  handle: LocalDbHandle,
+  base: string,
+  token: string,
+  updates: PreparedSignalUpdate[],
+): Promise<{ updated: number; unchanged: number; rowsWritten: number }> {
+  let updated = 0;
+  let unchanged = 0;
+  let rowsWritten = 0;
+  for (const chunk of chunkArray(updates, VPS_SIGNALS_BATCH)) {
+    const res = await postSignalsBatch(base, token, chunk.map((u) => u.item));
+    markLocalRawSignalsSynced(handle.sqlite, chunk.map((u) => ({ id: u.rawId, signalsHash: u.signalsHash })));
+    updated += res.updated;
+    unchanged += res.unchanged;
+    rowsWritten += res.rowsWritten ?? 0;
+  }
+  return { updated, unchanged, rowsWritten };
+}
+
 async function pushPushesInBatches(
   handle: LocalDbHandle,
   base: string,
@@ -1231,7 +1467,7 @@ async function pushPushesInBatches(
   let updated = 0;
   for (const chunk of chunkArray(pushes, VPS_UPSERT_BATCH)) {
     const res = await postUpsertBatch(base, token, chunk.map((c) => c.post), []);
-    markLocalRawPushed(handle.sqlite, chunk.map((c) => ({ id: c.rawId, pushedHash: c.hash })));
+    markLocalRawPushed(handle.sqlite, chunk.map((c) => ({ id: c.rawId, pushedHash: c.hash, signalsHash: c.signalsHash })));
     recordReconcilePushCount(handle.sqlite, utcDay, chunk.length, dailyCap);
     inserted += res.inserted;
     updated += res.updated;
@@ -1352,7 +1588,27 @@ interface DrainPassContext {
   pushBudget: number;
   reconciledDays: Set<string>;
   allPushes: PreparedPostPush[];
+  allSignalUpdates: PreparedSignalUpdate[];
+  seenSignalIds: Set<string>;
   unchanged: number;
+}
+
+function appendSingleSignalUpdate(
+  entry: PreparedSignalUpdate,
+  seenIds: Set<string>,
+  target: PreparedSignalUpdate[],
+): void {
+  if (seenIds.has(entry.rawId)) return;
+  seenIds.add(entry.rawId);
+  target.push(entry);
+}
+
+function appendUniqueSignalUpdates(
+  incoming: PreparedSignalUpdate[],
+  seenIds: Set<string>,
+  target: PreparedSignalUpdate[],
+): void {
+  for (const entry of incoming) appendSingleSignalUpdate(entry, seenIds, target);
 }
 
 async function drainReconcilePass(
@@ -1374,6 +1630,7 @@ async function drainReconcilePass(
     });
     ctx.reconciledDays.add(day);
     ctx.allPushes.push(...dayRes.pushes);
+    appendUniqueSignalUpdates(dayRes.signalUpdates, ctx.seenSignalIds, ctx.allSignalUpdates);
     ctx.unchanged += dayRes.unchanged;
     idx += 1;
   }
@@ -1417,6 +1674,8 @@ async function runReconcileMode(
     pushBudget,
     reconciledDays: new Set<string>(),
     allPushes: [],
+    allSignalUpdates: [],
+    seenSignalIds: new Set<string>(),
     unchanged: 0,
   };
   // Keep today..today+2 complete before prioritizing +365d non-cinema over distant cinema screenings.
@@ -1429,6 +1688,8 @@ async function runReconcileMode(
   if (ctx.allPushes.length === 0 && !ignoreDailyCap) {
     recordReconcilePushCount(handle.sqlite, utcDay, 0, effectiveCap);
   }
+  collectRemainingDoneSignalUpdates(handle, today, ctx.seenSignalIds, ctx.allSignalUpdates);
+  const signalTotals = await pushSignalsInBatches(handle, base, token, ctx.allSignalUpdates);
   const { rejects: allRejects, displacedIds: allDisplacedIds } = listPendingRejects(handle, today);
   const rejected = await pushRejectsInBatches(handle, base, token, allRejects, allDisplacedIds);
   const deferred = countDeferredWinners(handle, today);
@@ -1437,7 +1698,7 @@ async function runReconcileMode(
   if (cadenceDayToMark) setLocalMeta(handle.sqlite, 'last_seed_day', cadenceDayToMark);
   const pushedToday = getReconcilePushedOnUtcDay(handle, utcDay);
   log(
-    `reconcile done: inserted=${pushTotals.inserted} updated=${pushTotals.updated} unchanged=${ctx.unchanged} rejected=${rejected} deferred=${deferred} pushedToday=${pushedToday}/${effectiveCap} failures=${failures.length}`,
+    `reconcile done: inserted=${pushTotals.inserted} updated=${pushTotals.updated} unchanged=${ctx.unchanged} signals=${signalTotals.updated}/${ctx.allSignalUpdates.length} rejected=${rejected} deferred=${deferred} pushedToday=${pushedToday}/${effectiveCap} failures=${failures.length}`,
   );
 }
 

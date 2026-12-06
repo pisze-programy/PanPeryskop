@@ -82,6 +82,9 @@ export interface SeedCandidate {
   /** Deterministic venue id for FIXED venues (cinemas): `<provider>-<id>`. When
    *  set, the raw write uses it directly and skips the venue store entirely. */
   venueId?: string;
+  rawRankScore?: number;
+  rawSignalFlags?: number;
+  providerFirstSeenMs?: number | null;
 }
 
 export interface SeedProviderResult {

@@ -117,6 +117,11 @@ CREATE TABLE IF NOT EXISTS local_raw (
   pushed_at INTEGER,
   last_seen_batch_id TEXT,
   miss_count INTEGER NOT NULL DEFAULT 0,
+  raw_rank_score REAL NOT NULL DEFAULT 0,
+  raw_signal_flags INTEGER NOT NULL DEFAULT 0,
+  sources_count INTEGER NOT NULL DEFAULT 1,
+  first_seen_at INTEGER,
+  signals_hash TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -401,6 +406,11 @@ function ensureLocalSchemaUpgrades(sqlite: DatabaseSync): void {
   ensureColumn(sqlite, 'local_travel_events', 'pushed_hash', 'TEXT');
   ensureColumn(sqlite, 'local_raw', 'last_seen_batch_id', 'TEXT');
   ensureColumn(sqlite, 'local_raw', 'miss_count', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(sqlite, 'local_raw', 'raw_rank_score', 'REAL NOT NULL DEFAULT 0');
+  ensureColumn(sqlite, 'local_raw', 'raw_signal_flags', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(sqlite, 'local_raw', 'sources_count', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn(sqlite, 'local_raw', 'first_seen_at', 'INTEGER');
+  ensureColumn(sqlite, 'local_raw', 'signals_hash', 'TEXT');
 }
 
 export function openLocalDb(customPath?: string): LocalDbHandle {
@@ -536,17 +546,42 @@ function runInTransaction(sqlite: DatabaseSync, fn: () => void): void {
   }
 }
 
+export interface LocalRawPushMark {
+  id: string;
+  pushedHash: string;
+  signalsHash?: string;
+}
+
 export function markLocalRawPushed(
   sqlite: DatabaseSync,
-  updates: { id: string; pushedHash: string }[],
+  updates: LocalRawPushMark[],
   nowMs = Date.now(),
 ): void {
   if (updates.length === 0) return;
   const ps = sqlite.prepare(
-    `UPDATE local_raw SET status = 'done', pushed_hash = ?, pushed_at = ?, reason = NULL, updated_at = ? WHERE id = ?`,
+    `UPDATE local_raw
+        SET status = 'done',
+            pushed_hash = ?,
+            signals_hash = COALESCE(?, signals_hash),
+            pushed_at = ?,
+            reason = NULL,
+            updated_at = ?
+      WHERE id = ?`,
   );
   runInTransaction(sqlite, () => {
-    for (const u of updates) ps.run(u.pushedHash, nowMs, nowMs, u.id);
+    for (const u of updates) ps.run(u.pushedHash, u.signalsHash ?? null, nowMs, nowMs, u.id);
+  });
+}
+
+export function markLocalRawSignalsSynced(
+  sqlite: DatabaseSync,
+  updates: { id: string; signalsHash: string }[],
+  nowMs = Date.now(),
+): void {
+  if (updates.length === 0) return;
+  const ps = sqlite.prepare('UPDATE local_raw SET signals_hash = ?, updated_at = ? WHERE id = ?');
+  runInTransaction(sqlite, () => {
+    for (const u of updates) ps.run(u.signalsHash, nowMs, u.id);
   });
 }
 
@@ -574,7 +609,7 @@ export function hasDeferredReconcileWork(
 
 export function clearLocalRawPushed(sqlite: DatabaseSync, ids: string[], nowMs = Date.now()): void {
   if (ids.length === 0) return;
-  const ps = sqlite.prepare('UPDATE local_raw SET pushed_hash = NULL, updated_at = ? WHERE id = ?');
+  const ps = sqlite.prepare('UPDATE local_raw SET pushed_hash = NULL, signals_hash = NULL, updated_at = ? WHERE id = ?');
   runInTransaction(sqlite, () => {
     for (const id of ids) ps.run(nowMs, id);
   });
@@ -595,6 +630,7 @@ export function markLocalRawSeen(
             status = CASE WHEN status = 'removed' THEN 'raw' ELSE status END,
             reason = CASE WHEN status = 'removed' THEN NULL ELSE reason END,
             pushed_hash = CASE WHEN status = 'removed' THEN NULL ELSE pushed_hash END,
+            signals_hash = CASE WHEN status = 'removed' THEN NULL ELSE signals_hash END,
             updated_at = CASE WHEN status = 'removed' THEN ? ELSE updated_at END
       WHERE provider = ? AND day = ? AND external_id = ?`,
   );

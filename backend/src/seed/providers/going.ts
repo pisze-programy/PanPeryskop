@@ -3,6 +3,7 @@ import { SeedProvider, SeedContext, SeedCandidate, ProviderId } from '../core/ty
 import { getJson } from './http';
 import { upsertVenue } from '../venues/venueStore';
 import { goingSlugKey } from '../core/goingTd';
+import { roundRankScore, SIGNAL_POPULAR, SIGNAL_PROMOTED } from '../core/signals';
 
 export const GOING_SLICE_MS = 30 * 86_400_000;
 export const GOING_MIN_SLICE_MS = 3_600_000;
@@ -18,8 +19,10 @@ export const GOING_ATTRIBUTES = [
   'slug',
   'rundate_slug',
   'category_slug',
+  'tags_slugs',
   'partner_id',
   'partner_name',
+  'resource_weight',
 ] as const;
 
 const GOING_ATTRS_PARAM = encodeURIComponent(JSON.stringify(GOING_ATTRIBUTES));
@@ -36,9 +39,15 @@ interface GoingHit {
   rundate_slug?: string;
   category_name?: string;
   category_slug?: string;
+  tags_slugs?: string[];
   tags_names?: string[];
   partner_id?: number;
   partner_name?: string;
+  resource_weight?: number;
+  _rankingInfo?: {
+    promoted?: boolean;
+    userScore?: number;
+  };
 }
 
 export interface PlaceInfo {
@@ -67,12 +76,43 @@ export function clearGoingPlaceCache(): void {
 }
 
 const GOING_FILM_KW = /(reż|film|pokaz|kino|dokument|seans|festiwal filmowy|premiera|dyrygent|serial)/i;
+const GOING_COMEDY_TAG_RE = /^(stand-?up|kabaret|kabarety|komedia)$/i;
+const GOING_POPULAR_WEIGHT_MIN = 5000;
+const GOING_PROMOTED_SCORE = 35;
+const GOING_WEIGHT_SCORE_CAP = 45;
+const GOING_WEIGHT_LOG_FACTOR = 8;
+const GOING_RAW_SCORE_CAP = 60;
 
-export function goingTags(categorySlug: string | undefined, title: string | undefined): string[] | null {
+function hasGoingComedyTag(tagSlugs: string[] | null | undefined): boolean {
+  if (!Array.isArray(tagSlugs)) return false;
+  return tagSlugs.some((slug) => typeof slug === 'string' && GOING_COMEDY_TAG_RE.test(slug.trim()));
+}
+
+export function extractGoingSignals(
+  hit: Pick<GoingHit, 'resource_weight' | '_rankingInfo'>,
+): { rawRankScore: number; rawSignalFlags: number } {
+  const promoted = hit._rankingInfo?.promoted === true;
+  const rawWeight = hit.resource_weight;
+  const weight = typeof rawWeight === 'number' && Number.isFinite(rawWeight) && rawWeight > 0 ? rawWeight : 0;
+  const promoScore = promoted ? GOING_PROMOTED_SCORE : 0;
+  const weightScore = weight > 0 ? Math.min(GOING_WEIGHT_SCORE_CAP, Math.log10(1 + weight) * GOING_WEIGHT_LOG_FACTOR) : 0;
+  const rawSignalFlags = (promoted ? SIGNAL_PROMOTED : 0) | (weight >= GOING_POPULAR_WEIGHT_MIN ? SIGNAL_POPULAR : 0);
+  return {
+    rawRankScore: roundRankScore(Math.min(GOING_RAW_SCORE_CAP, promoScore + weightScore)),
+    rawSignalFlags,
+  };
+}
+
+export function goingTags(
+  categorySlug: string | undefined,
+  title: string | undefined,
+  tagSlugs?: string[] | null,
+): string[] | null {
   if (categorySlug === 'koncert') return ['muzyka'];
   if (categorySlug === 'teatr') return ['teatr'];
   if (categorySlug === 'inne') return ['inne'];
   if (categorySlug === 'sport') return ['inne'];
+  if (categorySlug === 'rozrywka') return hasGoingComedyTag(tagSlugs) ? ['komedia'] : null;
   if (categorySlug === 'kultura') return GOING_FILM_KW.test(title || '') ? ['filmy'] : null;
   return null;
 }
@@ -99,7 +139,7 @@ async function fetchAlgoliaSlicePage(
   const params =
     `query=&filters=type%3Arundate` +
     `&numericFilters=start_date_timestamp%3E%3D${fromMs}%2Cstart_date_timestamp%3C%3D${toMs}` +
-    `&attributesToRetrieve=${GOING_ATTRS_PARAM}&hitsPerPage=100&page=${page}`;
+    `&attributesToRetrieve=${GOING_ATTRS_PARAM}&getRankingInfo=true&hitsPerPage=100&page=${page}`;
   const res = await fetch(algoliaUrl, {
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded', Origin: CONFIG.providers.going.algoliaOrigin },
@@ -233,7 +273,8 @@ function buildGoingCandidate(
     return null;
   }
   const enc = encodeURIComponent(cloudPath).replace(/%2F/g, '/');
-  const goingTagList = goingTags(h.category_slug, h.name_pl);
+  const goingTagList = goingTags(h.category_slug, h.name_pl, h.tags_slugs ?? h.tags_names);
+  const signals = extractGoingSignals(h);
   return {
     source: ProviderId.GOING,
     externalId: `going-${id}`,
@@ -253,6 +294,8 @@ function buildGoingCandidate(
     tags: goingTagList === null ? undefined : goingTagList,
     partnerId: h.partner_id != null ? String(h.partner_id) : undefined,
     partnerName: h.partner_name,
+    rawRankScore: signals.rawRankScore,
+    rawSignalFlags: signals.rawSignalFlags,
   };
 }
 

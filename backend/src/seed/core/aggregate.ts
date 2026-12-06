@@ -41,6 +41,24 @@ function minKnownPrice(current: number | null, candidate: number | null | undefi
   return current;
 }
 
+function maxRawScore(current: number | undefined, candidate: number | undefined): number | undefined {
+  if (typeof candidate !== 'number' || !Number.isFinite(candidate)) return current;
+  if (current === undefined || candidate > current) return candidate;
+  return current;
+}
+
+function orSignalFlags(current: number | undefined, candidate: number | undefined): number | undefined {
+  if (typeof candidate !== 'number' || !Number.isFinite(candidate)) return current;
+  const clean = candidate > 0 ? Math.trunc(candidate) : 0;
+  return current === undefined ? clean : current | clean;
+}
+
+function minFirstSeenMs(current: number | null | undefined, candidate: number | null | undefined): number | null | undefined {
+  if (typeof candidate !== 'number' || !Number.isFinite(candidate) || candidate <= 0) return current;
+  if (typeof current !== 'number' || candidate < current) return candidate;
+  return current;
+}
+
 function compareBookingTime(a: ShowtimeBooking, b: ShowtimeBooking): number {
   if (a.time < b.time) return -1;
   return a.time > b.time ? 1 : 0;
@@ -53,16 +71,25 @@ function mergeCandidateGroup(arr: SeedCandidate[]): SeedCandidate {
   const times = new Set<string>();
   const bookings = new Map<string, ShowtimeBooking>();
   let price: number | null = null;
+  let rawRankScore: number | undefined;
+  let rawSignalFlags: number | undefined;
+  let providerFirstSeenMs: number | null | undefined;
   for (const m of arr) {
     addMemberTimes(times, m);
     addMemberBookings(bookings, times, m);
     price = minKnownPrice(price, m.price);
+    rawRankScore = maxRawScore(rawRankScore, m.rawRankScore);
+    rawSignalFlags = orSignalFlags(rawSignalFlags, m.rawSignalFlags);
+    providerFirstSeenMs = minFirstSeenMs(providerFirstSeenMs, m.providerFirstSeenMs);
   }
   const sortedBookings = [...bookings.values()].sort(compareBookingTime);
   winner.times = [...times].sort();
   winner.showtimeBooking = sortedBookings.length > 0 ? sortedBookings : undefined;
   winner.price = price;
   winner.isSoldOut = arr.every((m) => m.isSoldOut);
+  if (rawRankScore !== undefined) winner.rawRankScore = rawRankScore;
+  if (rawSignalFlags !== undefined) winner.rawSignalFlags = rawSignalFlags;
+  if (providerFirstSeenMs !== undefined) winner.providerFirstSeenMs = providerFirstSeenMs;
   return winner;
 }
 

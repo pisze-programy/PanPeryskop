@@ -17,6 +17,14 @@ import { SeedProvider, SeedContext, SeedCandidate, ProviderId } from '../core/ty
 import { aggregateDayCandidates } from '../core/aggregate';
 import { warsawMidnightMs, addDaysWarsaw } from '../core/dates';
 import { CONFIG } from '../../config/index';
+import { roundRankScore, SIGNAL_FESTIVAL, SIGNAL_POPULAR, SIGNAL_PROMOTED } from '../core/signals';
+
+const RA_PICK_SCORE = 35;
+const RA_INTEREST_CAP = 35;
+const RA_INTEREST_LOG_FACTOR = 16;
+const RA_FESTIVAL_SCORE = 20;
+const RA_POPULAR_MIN = 25;
+const RA_RAW_SCORE_CAP = 60;
 
 const HOST = 'https://ra.co/graphql';
 /** RA city area ids. The country area (69) is not used: it has no city. */
@@ -50,6 +58,10 @@ const QUERY = `query Events($areas: [Int!], $from: DateTime!, $to: DateTime!, $p
         date
         startTime
         isTicketed
+        isFestival
+        attending
+        interestedCount
+        pick { id }
         cost
         minimumAge
         contentUrl
@@ -74,6 +86,10 @@ interface RaEvent {
   date?: string;
   startTime?: string;
   isTicketed?: boolean;
+  isFestival?: boolean;
+  attending?: number | null;
+  interestedCount?: number | null;
+  pick?: { id?: string } | null;
   cost?: string;
   minimumAge?: number;
   contentUrl?: string;
@@ -200,6 +216,30 @@ export function genresOf(genres: RaGenre[] | undefined): string[] {
   return out;
 }
 
+function positiveRaCount(value: number | null | undefined): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+export function extractRaSignals(
+  e: Pick<RaEvent, 'isFestival' | 'attending' | 'interestedCount' | 'pick'>,
+): { rawRankScore: number; rawSignalFlags: number } {
+  const hasPick = e.pick !== null && e.pick !== undefined;
+  const attending = positiveRaCount(e.attending);
+  const interested = positiveRaCount(e.interestedCount);
+  const peakCount = Math.max(attending, interested);
+  const isPopular = attending >= RA_POPULAR_MIN || interested >= RA_POPULAR_MIN;
+  const isFestival = e.isFestival === true;
+  const score =
+    (hasPick ? RA_PICK_SCORE : 0) +
+    (peakCount > 0 ? Math.min(RA_INTEREST_CAP, Math.log10(1 + peakCount) * RA_INTEREST_LOG_FACTOR) : 0) +
+    (isFestival ? RA_FESTIVAL_SCORE : 0);
+  const rawSignalFlags =
+    (hasPick ? SIGNAL_PROMOTED : 0) |
+    (isPopular ? SIGNAL_POPULAR : 0) |
+    (isFestival ? SIGNAL_FESTIVAL : 0);
+  return { rawRankScore: roundRankScore(Math.min(RA_RAW_SCORE_CAP, score)), rawSignalFlags };
+}
+
 /** Build the candidate for one night. Returns [] when the row cannot form a
  *  post: no id, no title, no start, or no position. */
 export function parseRaEvent(e: RaEvent): SeedCandidate[] {
@@ -234,6 +274,7 @@ export function parseRaEvent(e: RaEvent): SeedCandidate[] {
     isTicketed,
   };
 
+  const signals = extractRaSignals(e);
   return [{
     source: ProviderId.RESIDENTADVISOR,
     externalId: `ra-${id}`,
@@ -250,6 +291,8 @@ export function parseRaEvent(e: RaEvent): SeedCandidate[] {
     times: e.startTime ? [e.startTime.slice(11, 16)] : [],
     tags: ['muzyka'],
     meta: JSON.stringify(meta),
+    rawRankScore: signals.rawRankScore,
+    rawSignalFlags: signals.rawSignalFlags,
   }];
 }
 

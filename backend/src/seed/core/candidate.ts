@@ -28,6 +28,16 @@ function isFiniteNum(v: unknown): v is number {
 function optStr(v: unknown): string | undefined {
   return isStr(v) ? v : undefined;
 }
+function optNonNegNum(v: unknown): number | undefined {
+  return isFiniteNum(v) && v >= 0 ? v : undefined;
+}
+function optNonNegInt(v: unknown): number | undefined {
+  return isFiniteNum(v) && v >= 0 ? Math.trunc(v) : undefined;
+}
+function optFirstSeenMs(v: unknown): number | null | undefined {
+  if (v === null) return null;
+  return isFiniteNum(v) && v > 0 ? Math.trunc(v) : undefined;
+}
 function optStrArray(v: unknown): string[] | undefined | null {
   if (v === undefined || v === null) return undefined;
   if (!Array.isArray(v) || !v.every(isStr)) return null; // present but malformed
@@ -116,6 +126,9 @@ export function parseCandidate(
       venueId: isStr(c.venueId) ? c.venueId : undefined,
       meta: isStr(c.meta) ? c.meta : null,
       pendingReason,
+      rawRankScore: optNonNegNum(c.rawRankScore),
+      rawSignalFlags: optNonNegInt(c.rawSignalFlags),
+      providerFirstSeenMs: optFirstSeenMs(c.providerFirstSeenMs),
     },
   };
 }

@@ -38,6 +38,9 @@ import { resolveGeo } from '../core/geo';
 import { aggregateDayCandidates } from '../core/aggregate';
 import { warsawMidnightMs } from '../core/dates';
 import { detectBlockedBody, parseFeedJson, SourceBlockedError } from '../core/fetchOnce';
+import { SIGNAL_PROMOTED } from '../core/signals';
+
+const EBILET_PROMO_SCORE = 25;
 
 const EBILET_UNLIMITED = 'https://api.tradedoubler.com/1.0/productsUnlimited.json';
 const EBILET_LAST_UPDATED = 'https://api.tradedoubler.com/1.0/productsUnlimited/lastUpdated.json';
@@ -201,6 +204,18 @@ function slotFromSegment(seg: EbiletSegment, dayStartMs: number): EbiletSlot {
   };
 }
 
+function isEbiletPromoField(field: { name?: string; value?: string } | undefined): boolean {
+  return field?.name === 'IsPromo' && String(field.value ?? '').trim().toLowerCase() === 'true';
+}
+
+export function extractEbiletSignals(p: EbiletProduct): { rawRankScore: number; rawSignalFlags: number } {
+  // Ignore IsBestseller (95.2%) and IsNew (76.6%) because both are saturated in the live feed.
+  if ((p.fields || []).some(isEbiletPromoField)) {
+    return { rawRankScore: EBILET_PROMO_SCORE, rawSignalFlags: SIGNAL_PROMOTED };
+  }
+  return { rawRankScore: 0, rawSignalFlags: 0 };
+}
+
 function buildEbiletCandidate(
   p: EbiletProduct,
   sid: string,
@@ -224,6 +239,7 @@ function buildEbiletCandidate(
     kind: 'link' as const,
     params: { url: affiliate },
   }));
+  const signals = extractEbiletSignals(p);
   return {
     source: ProviderId.EBILET,
     externalId: `ebilet-${sid}-${day.replace(/-/g, '')}`,
@@ -243,6 +259,8 @@ function buildEbiletCandidate(
     tags: tag ? [tag] : undefined,
     times,
     showtimeBooking,
+    rawRankScore: signals.rawRankScore,
+    rawSignalFlags: signals.rawSignalFlags,
   };
 }
 

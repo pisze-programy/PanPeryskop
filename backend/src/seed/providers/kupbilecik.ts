@@ -20,7 +20,16 @@ import { CONFIG } from '../../config/index';
 import { SeedProvider, SeedContext, SeedCandidate, ProviderId } from '../core/types';
 import { aggregateDayCandidates } from '../core/aggregate';
 import { parseFeedJson, detectBlockedBody, SourceBlockedError, SourceShapeError } from '../core/fetchOnce';
-import { todayWarsaw, addDaysWarsaw } from '../core/dates';
+import { todayWarsaw, addDaysWarsaw, warsawDateOf, warsawLocalMs } from '../core/dates';
+import { flatNorm } from '../core/match';
+import { roundRankScore, SIGNAL_TOUR } from '../core/signals';
+
+const KUP_START_RE = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}):(\d{2})$/;
+const KUP_MIN_START_MS = Date.UTC(2020, 0, 1);
+const KUP_TOUR_MIN_CITIES = 5;
+const KUP_TOUR_SCORE_CAP = 35;
+const KUP_TOUR_LOG_FACTOR = 6.5;
+const KUP_MINI_TOUR_LOG_FACTOR = 4;
 
 const KUP_CACHE_PREFIX = 'seed/kupbilecik/';
 const KUP_API_URL = (token: string) => `https://www.kupbilecik.pl/api?t=json&v=1.0&p=631&token=${encodeURIComponent(token)}`;
@@ -36,6 +45,13 @@ export interface KupEvent {
   TicketsInfo?: { Price?: number | null };
   Object?: { Name?: string; Address?: string; Code?: string; Location?: { Lat?: string | number | null; Long?: string | number | null } };
   Link?: string;
+  Start?: string;
+  Artist?: { Name?: string };
+}
+
+export interface ParseKupEventOptions {
+  tourCityCounts?: Map<string, number>;
+  nowMs?: number;
 }
 
 export interface ScanKupOptions {
@@ -78,9 +94,85 @@ export function parseFloatOrNull(v: unknown): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
+export function parseKupStartMs(start: string | undefined, nowMs = Date.now()): number | null {
+  const raw = typeof start === 'string' ? start.trim() : '';
+  const match = KUP_START_RE.exec(raw);
+  if (!match) return null;
+  const isoDate = match[1];
+  const hhmm = match[2];
+  const seconds = Number(match[3]);
+  if (seconds > 59) return null;
+  const ms = warsawLocalMs(isoDate, hhmm) + seconds * 1000;
+  if (!Number.isFinite(ms) || warsawDateOf(ms) !== isoDate) return null;
+  // Drop future Start values and ancient outliers so they never trigger fake New badges.
+  if (ms < KUP_MIN_START_MS || ms > nowMs) return null;
+  return ms;
+}
+
+export function kupArtistKey(artistName: string | undefined): string {
+  if (typeof artistName !== 'string') return '';
+  return flatNorm(decodeHtmlEntities(artistName)).trim();
+}
+
+export function recordKupTourCity(
+  citiesByArtist: Map<string, Set<string>>,
+  event: Pick<KupEvent, 'Artist' | 'City'>,
+): void {
+  const artistKey = kupArtistKey(event.Artist?.Name);
+  const cityKey = flatNorm(event.City || '').trim();
+  if (!artistKey || !cityKey) return;
+  const existing = citiesByArtist.get(artistKey);
+  if (existing) {
+    existing.add(cityKey);
+    return;
+  }
+  citiesByArtist.set(artistKey, new Set([cityKey]));
+}
+
+export function finalizeKupTourCityCounts(citiesByArtist: Map<string, Set<string>>): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const [artistKey, cities] of citiesByArtist) {
+    counts.set(artistKey, cities.size);
+  }
+  return counts;
+}
+
+export function computeKupTourCityCounts(
+  events: Iterable<Pick<KupEvent, 'Artist' | 'City'>>,
+): Map<string, number> {
+  const citiesByArtist = new Map<string, Set<string>>();
+  for (const event of events) recordKupTourCity(citiesByArtist, event);
+  return finalizeKupTourCityCounts(citiesByArtist);
+}
+
+export function kupTourSignals(cityCount: number): { rawRankScore: number; rawSignalFlags: number } {
+  if (!Number.isFinite(cityCount) || cityCount < 2) return { rawRankScore: 0, rawSignalFlags: 0 };
+  if (cityCount >= KUP_TOUR_MIN_CITIES) {
+    return {
+      rawRankScore: roundRankScore(Math.min(KUP_TOUR_SCORE_CAP, Math.log2(cityCount) * KUP_TOUR_LOG_FACTOR)),
+      rawSignalFlags: SIGNAL_TOUR,
+    };
+  }
+  return {
+    rawRankScore: roundRankScore(Math.log2(cityCount) * KUP_MINI_TOUR_LOG_FACTOR),
+    rawSignalFlags: 0,
+  };
+}
+
+function tourCityCountForEvent(e: KupEvent, tourCityCounts: Map<string, number> | undefined): number {
+  if (!tourCityCounts) return 0;
+  const artistKey = kupArtistKey(e.Artist?.Name);
+  return artistKey ? (tourCityCounts.get(artistKey) ?? 0) : 0;
+}
+
 /** Build the candidate for ONE performance row (single time). Rows sharing the same
  *  event-day-venue collapse later via aggregateDayCandidates → showtimes[]. */
-export function parseKupEvent(e: KupEvent, day: string, dayStartMs: number): SeedCandidate[] {
+export function parseKupEvent(
+  e: KupEvent,
+  day: string,
+  dayStartMs: number,
+  opts?: ParseKupEventOptions,
+): SeedCandidate[] {
   const title = decodeHtmlEntities((e.Name || '').trim());
   const id = e.Id ?? '';
   const date = (e.Date || '').trim();
@@ -102,6 +194,8 @@ export function parseKupEvent(e: KupEvent, day: string, dayStartMs: number): See
   // per-showtime link (kind 'link') — mirroring how cinema carries per-session
   // booking identities. Selecting this time in the app opens THIS performance.
   const showtimeBooking = [{ time, kind: 'link' as const, params: { url: rowLink } }];
+  const signals = kupTourSignals(tourCityCountForEvent(e, opts?.tourCityCounts));
+  const providerFirstSeenMs = parseKupStartMs(e.Start, opts?.nowMs);
 
   return [{
     source: ProviderId.KUPBILECIK,
@@ -123,6 +217,9 @@ export function parseKupEvent(e: KupEvent, day: string, dayStartMs: number): See
     tags: tag ?? undefined,
     times: [time],
     showtimeBooking,
+    rawRankScore: signals.rawRankScore,
+    rawSignalFlags: signals.rawSignalFlags,
+    providerFirstSeenMs,
   }];
 }
 
@@ -156,7 +253,7 @@ function trimKupEvent(raw: Record<string, unknown>): KupEvent {
   const img = (raw.Images || {}) as Record<string, unknown>;
   const ti = (raw.TicketsInfo || {}) as Record<string, unknown>;
   const loc = (obj.Location || {}) as Record<string, unknown>;
-  return {
+  const trimmed: KupEvent = {
     Id: raw.Id as number,
     Name: raw.Name as string,
     Date: raw.Date as string,
@@ -172,6 +269,10 @@ function trimKupEvent(raw: Record<string, unknown>): KupEvent {
     },
     Link: raw.Link as string,
   };
+  if (typeof raw.Start === 'string' && raw.Start.trim() !== '') trimmed.Start = raw.Start;
+  const artist = raw.Artist as Record<string, unknown> | undefined;
+  if (typeof artist?.Name === 'string' && artist.Name.trim() !== '') trimmed.Artist = { Name: artist.Name };
+  return trimmed;
 }
 
 const ISO_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;

@@ -34,6 +34,7 @@ export interface AwinRow {
   /** Eventim internal category code ("1A".."5D") — see EVENTIM_CATEGORY_TAGS. */
   merchant_category?: string;
   custom_1?: string;
+  in_stock?: string;
 }
 
 /** City out of a venue address ("ul. Działowa 25, 61-747 POZNAŃ, PL" → "POZNAŃ"). */
@@ -138,7 +139,7 @@ export function parseEventimRow(row: AwinRow, day: string, dayStartMs: number): 
     affiliateLink: aff,
     mediaUrl: img,
     thumbUrl: img || null,
-    isSoldOut: false, // the feed does not expose availability
+    isSoldOut: (row.in_stock ?? '').trim() === '0',
     price,
     tags: tag ? [tag] : undefined,
     times: [time],

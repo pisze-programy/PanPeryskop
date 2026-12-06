@@ -7,6 +7,7 @@ import { presentUrl } from '../../../core/media';
 import { toWarsawIso } from '../../core/dates';
 import { ensureCanonicalVenue, pinVenue, upsertVenue, venueKey, VenueSession } from '../../venues/venueStore';
 import { pinnedVenue } from '../../venues/pinned';
+import { roundRankScore, sanitizeSignalFlags } from '../../core/signals';
 import { now } from './state';
 
 export interface RawWriteInput {
@@ -118,6 +119,106 @@ function countBatchChanges(res: D1Result<unknown>[]): number {
   return total;
 }
 
+function normalizeRawRankScore(value: number | undefined): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return 0;
+  return roundRankScore(value);
+}
+
+function normalizeProviderFirstSeen(value: number | null | undefined): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return null;
+  return Math.trunc(value);
+}
+
+function initialFirstSeenMs(provider: string, providerFirstSeen: number | null, nowMs: number): number | null {
+  if (providerFirstSeen !== null) return providerFirstSeen;
+  return isCinemaSource(provider as ProviderId) ? null : nowMs;
+}
+
+const UPSERT_RAW_SQL = `INSERT INTO seed_raw
+  (id, day, batch_id, unit_id, provider, external_id, title, title_tokens, raw_venue, city,
+   canonical_venue_id, lat, lng, start_min, showtimes, showtime_booking, tags, price_pln, media_url, thumb_url,
+   link_url, booking_key, affiliate_link, partner_id, partner_name, is_sold_out, content_hash,
+   pending_reason, meta, status, created_at, updated_at, raw_rank_score, raw_signal_flags, first_seen_at)
+ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ ON CONFLICT(day, provider, external_id) DO UPDATE SET
+   batch_id=excluded.batch_id, unit_id=excluded.unit_id,
+   title=excluded.title, title_tokens=excluded.title_tokens, raw_venue=excluded.raw_venue,
+   city=excluded.city, canonical_venue_id=excluded.canonical_venue_id, lat=excluded.lat, lng=excluded.lng,
+   start_min=excluded.start_min,
+   showtimes=excluded.showtimes, showtime_booking=excluded.showtime_booking, tags=excluded.tags,
+   price_pln=excluded.price_pln, media_url=excluded.media_url, thumb_url=excluded.thumb_url,
+   link_url=excluded.link_url, booking_key=excluded.booking_key, affiliate_link=excluded.affiliate_link,
+   partner_id=excluded.partner_id, partner_name=excluded.partner_name,
+   meta=excluded.meta,
+   is_sold_out=excluded.is_sold_out, content_hash=excluded.content_hash,
+   pending_reason=excluded.pending_reason,
+   raw_rank_score=CASE
+     WHEN seed_raw.content_hash <> excluded.content_hash OR seed_raw.sources_count <= 1 THEN excluded.raw_rank_score
+     ELSE MAX(seed_raw.raw_rank_score, excluded.raw_rank_score)
+   END,
+   raw_signal_flags=CASE
+     WHEN seed_raw.content_hash <> excluded.content_hash OR seed_raw.sources_count <= 1 THEN excluded.raw_signal_flags
+     ELSE (seed_raw.raw_signal_flags | excluded.raw_signal_flags)
+   END,
+   sources_count=CASE
+     WHEN seed_raw.content_hash <> excluded.content_hash THEN 1
+     ELSE seed_raw.sources_count
+   END,
+   first_seen_at=CASE
+     WHEN seed_raw.first_seen_at IS NULL THEN COALESCE(seed_raw.first_seen_at, ?)
+     WHEN ? IS NOT NULL AND ? < seed_raw.first_seen_at THEN ?
+     ELSE seed_raw.first_seen_at
+   END,
+   status=CASE WHEN seed_raw.content_hash <> excluded.content_hash THEN excluded.status ELSE seed_raw.status END,
+   winner_raw_id=CASE WHEN seed_raw.content_hash <> excluded.content_hash THEN NULL ELSE seed_raw.winner_raw_id END,
+   reason=CASE WHEN seed_raw.content_hash <> excluded.content_hash THEN NULL ELSE seed_raw.reason END,
+   updated_at=excluded.updated_at
+ WHERE excluded.content_hash <> seed_raw.content_hash
+    OR (seed_raw.sources_count <= 1 AND (excluded.raw_rank_score <> seed_raw.raw_rank_score OR excluded.raw_signal_flags <> seed_raw.raw_signal_flags))
+    OR (seed_raw.sources_count > 1 AND (excluded.raw_rank_score > seed_raw.raw_rank_score OR (seed_raw.raw_signal_flags | excluded.raw_signal_flags) <> seed_raw.raw_signal_flags))
+    OR (seed_raw.first_seen_at IS NULL AND ? IS NOT NULL)
+    OR (? IS NOT NULL AND seed_raw.first_seen_at IS NOT NULL AND ? < seed_raw.first_seen_at)`;
+
+async function buildRawUpsertStmt(
+  db: D1Database,
+  input: RawWriteInput,
+  c: SeedCandidate,
+  venueSession: VenueSession,
+  nowMs: number,
+): Promise<D1PreparedStatement> {
+  const canonicalVenue = await resolveCandidateVenue(db, input.provider, c, venueSession);
+  const hash = await contentHash(normHashInput(c));
+  const status = initialRawStatus(input.provider, c.title);
+  const rawRankScore = normalizeRawRankScore(c.rawRankScore);
+  const rawSignalFlags = sanitizeSignalFlags(c.rawSignalFlags);
+  const providerFirstSeen = normalizeProviderFirstSeen(c.providerFirstSeenMs);
+  const insertFirstSeen = initialFirstSeenMs(input.provider, providerFirstSeen, nowMs);
+  return db.prepare(UPSERT_RAW_SQL).bind(
+    nanoid(24), input.day, input.batchId, input.unitId, input.provider, c.externalId, c.title,
+    JSON.stringify([...titleTokens(c.title, c.venue)]), c.venue, c.city === '' ? null : c.city,
+    canonicalVenue,
+    typeof c.lat === 'number' ? c.lat : null,
+    typeof c.lng === 'number' ? c.lng : null,
+    startMin(c.startMs),
+    showtimesJson(c), showtimeBookingJson(c), tagsJson(c),
+    c.price === undefined ? null : c.price,
+    presentUrl(c.mediaUrl),
+    presentUrl(c.thumbUrl),
+    c.link, linkKey(c.link),
+    c.affiliateLink === undefined ? null : c.affiliateLink,
+    c.partnerId === undefined ? null : c.partnerId,
+    c.partnerName === undefined ? null : c.partnerName,
+    c.isSoldOut ? 1 : 0, hash,
+    c.pendingReason === undefined || c.pendingReason === null ? null : c.pendingReason,
+    c.meta === undefined ? null : c.meta,
+    status,
+    nowMs, nowMs,
+    rawRankScore, rawSignalFlags, insertFirstSeen,
+    providerFirstSeen, providerFirstSeen, providerFirstSeen, providerFirstSeen,
+    providerFirstSeen, providerFirstSeen, providerFirstSeen,
+  );
+}
+
 export async function writeRawRows(
   db: D1Database,
   input: RawWriteInput,
@@ -129,55 +230,7 @@ export async function writeRawRows(
   const stmts: D1PreparedStatement[] = [];
 
   for (const c of input.candidates) {
-    const canonicalVenue = await resolveCandidateVenue(db, input.provider, c, venueSession);
-    const hash = await contentHash(normHashInput(c));
-    const status = initialRawStatus(input.provider, c.title);
-    stmts.push(
-      db.prepare(
-        `INSERT INTO seed_raw
-          (id, day, batch_id, unit_id, provider, external_id, title, title_tokens, raw_venue, city,
-           canonical_venue_id, lat, lng, start_min, showtimes, showtime_booking, tags, price_pln, media_url, thumb_url,
-           link_url, booking_key, affiliate_link, partner_id, partner_name, is_sold_out, content_hash,
-           pending_reason, meta, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(day, provider, external_id) DO UPDATE SET
-           batch_id=excluded.batch_id, unit_id=excluded.unit_id,
-           title=excluded.title, title_tokens=excluded.title_tokens, raw_venue=excluded.raw_venue,
-           city=excluded.city, canonical_venue_id=excluded.canonical_venue_id, lat=excluded.lat, lng=excluded.lng,
-           start_min=excluded.start_min,
-           showtimes=excluded.showtimes, showtime_booking=excluded.showtime_booking, tags=excluded.tags,
-           price_pln=excluded.price_pln, media_url=excluded.media_url, thumb_url=excluded.thumb_url,
-           link_url=excluded.link_url, booking_key=excluded.booking_key, affiliate_link=excluded.affiliate_link,
-           partner_id=excluded.partner_id, partner_name=excluded.partner_name,
-           meta=excluded.meta,
-           is_sold_out=excluded.is_sold_out, content_hash=excluded.content_hash,
-           pending_reason=excluded.pending_reason,
-           status=CASE WHEN seed_raw.content_hash <> excluded.content_hash THEN excluded.status ELSE seed_raw.status END,
-           reason=CASE WHEN seed_raw.content_hash <> excluded.content_hash THEN NULL ELSE seed_raw.reason END,
-           updated_at=excluded.updated_at
-         WHERE excluded.content_hash <> seed_raw.content_hash`,
-      ).bind(
-        nanoid(24), input.day, input.batchId, input.unitId, input.provider, c.externalId, c.title,
-        JSON.stringify([...titleTokens(c.title, c.venue)]), c.venue, c.city === '' ? null : c.city,
-        canonicalVenue,
-        typeof c.lat === 'number' ? c.lat : null,
-        typeof c.lng === 'number' ? c.lng : null,
-        startMin(c.startMs),
-        showtimesJson(c), showtimeBookingJson(c), tagsJson(c),
-        c.price === undefined ? null : c.price,
-        presentUrl(c.mediaUrl),
-        presentUrl(c.thumbUrl),
-        c.link, linkKey(c.link),
-        c.affiliateLink === undefined ? null : c.affiliateLink,
-        c.partnerId === undefined ? null : c.partnerId,
-        c.partnerName === undefined ? null : c.partnerName,
-        c.isSoldOut ? 1 : 0, hash,
-        c.pendingReason === undefined || c.pendingReason === null ? null : c.pendingReason,
-        c.meta === undefined ? null : c.meta,
-        status,
-        t, t,
-      ),
-    );
+    stmts.push(await buildRawUpsertStmt(db, input, c, venueSession, t));
   }
 
   let written = 0;

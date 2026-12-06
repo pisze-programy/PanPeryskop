@@ -323,7 +323,7 @@ function buildMpCandidateForDay(
     link: officialLink === null ? searchLink(ev.name, ev.city, year) : officialLink,
     mediaUrl: POSTER,
     thumbUrl: POSTER_THUMB,
-    tags: ['inne'],
+    tags: ['biegi'],
   };
 }
 
@@ -400,7 +400,7 @@ export async function fetchMp(ctx: SeedContext): Promise<SeedCandidate[]> {
       link: detail.officialLink === null ? searchLink(ev.name, ev.city, year) : detail.officialLink,
       mediaUrl: POSTER,
       thumbUrl: POSTER_THUMB,
-      tags: ['inne'],
+      tags: ['biegi'],
     });
   }
   if (cookieExpired) {

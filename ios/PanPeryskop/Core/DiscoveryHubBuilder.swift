@@ -123,6 +123,7 @@ enum DiscoveryHubBuilder: Sendable {
         "wielki koncert",
         "gala operowa",
         "gala noworoczna",
+        "niezapomniany wieczor",
     ]
 
     private static let genericArtistSuffixes = [
@@ -169,6 +170,8 @@ enum DiscoveryHubBuilder: Sendable {
 
     private static let leadingQuotes: Set<Character> = ["\"", "„", "”", "«", "»", "'"]
     private static let trailingNoiseCharacters = CharacterSet(charactersIn: ".,;:!?/-–—…(")
+        .union(.whitespacesAndNewlines)
+    private static let explicitTrailingNoiseCharacters = CharacterSet(charactersIn: ",;:!?/-–—…(")
         .union(.whitespacesAndNewlines)
 
     private static let lowercaseConnectors: Set<String> = [
@@ -303,7 +306,9 @@ enum DiscoveryHubBuilder: Sendable {
         let fullTitle = PolishFuzzyMatcher.splitEventDescription(item.ds).title
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !fullTitle.isEmpty, !isTributeTitle(fullTitle) else { return nil }
-        let stripped = stripLeadingEventPrefix(fullTitle)
+        let withoutEventPrefix = stripLeadingEventPrefix(fullTitle)
+        let withoutCityShout = stripLeadingCityShoutPrefix(withoutEventPrefix, cityName: cityName)
+        let stripped = stripLeadingEventPrefix(withoutCityShout)
         guard let first = stripped.first, !leadingQuotes.contains(first) else { return nil }
         guard let segment = prefixBeforeFirstDelimiter(in: stripped) else { return nil }
         return cleanedArtistCandidate(segment, cityName: cityName, isExplicit: false)
@@ -589,7 +594,8 @@ enum DiscoveryHubBuilder: Sendable {
 
     private static func cleanedArtistCandidate(_ raw: String?, cityName: String, isExplicit: Bool) -> String? {
         guard let raw else { return nil }
-        let trimmed = trimTrailingNoise(raw)
+        let noiseSet = isExplicit ? explicitTrailingNoiseCharacters : trailingNoiseCharacters
+        let trimmed = trimTrailingNoise(raw, characters: noiseSet)
         let cleaned = isExplicit ? trimmed : trimTrailingNoise(stripTrailingArtistSuffix(trimmed))
         guard (artistMinLength...artistMaxLength).contains(cleaned.count) else { return nil }
         guard let first = cleaned.first, !leadingQuotes.contains(first) else { return nil }
@@ -626,6 +632,19 @@ enum DiscoveryHubBuilder: Sendable {
         }
         let trimmed = String(title.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? title : trimmed
+    }
+
+    private static func stripLeadingCityShoutPrefix(_ title: String, cityName: String) -> String {
+        guard let bangIndex = title.firstIndex(of: "!") else { return title }
+        let normalizedCity = PolishFuzzyMatcher.tokenize(cityName).joined(separator: " ")
+        guard !normalizedCity.isEmpty else { return title }
+        let prefix = String(title[..<bangIndex])
+        let normalizedPrefix = PolishFuzzyMatcher.tokenize(prefix).joined(separator: " ")
+        guard normalizedPrefix == normalizedCity else { return title }
+        let afterBangs = title[bangIndex...].drop { $0 == "!" }
+        guard let firstAfterBang = afterBangs.first, firstAfterBang.isWhitespace else { return title }
+        let remainder = afterBangs.drop(while: \.isWhitespace)
+        return remainder.isEmpty ? title : String(remainder)
     }
 
     private static func prefixBeforeFirstDelimiter(in text: String) -> String? {
@@ -705,9 +724,12 @@ enum DiscoveryHubBuilder: Sendable {
         item.s?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "maratonypolskie"
     }
 
-    private static func trimTrailingNoise(_ raw: String) -> String {
+    private static func trimTrailingNoise(
+        _ raw: String,
+        characters: CharacterSet = trailingNoiseCharacters
+    ) -> String {
         var result = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        while let last = result.unicodeScalars.last, trailingNoiseCharacters.contains(last) {
+        while let last = result.unicodeScalars.last, characters.contains(last) {
             result.unicodeScalars.removeLast()
         }
         return result.trimmingCharacters(in: .whitespacesAndNewlines)

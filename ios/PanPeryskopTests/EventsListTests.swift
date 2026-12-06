@@ -243,6 +243,57 @@ final class EventsListTests: XCTestCase {
             cinemaPost.externalLinkTarget(selectedShowtime: "18:00"),
             .inApp(url: URL(string: "https://www.cinema-city.pl/fallback")!, allowAnyHost: false)
         )
+        let protocolRelative = try makePost(id: "bad-rel", linkUrl: "//evil.com/path")
+        let tripleSlash = try makePost(id: "bad-slash", linkUrl: "https:////evil.com/path")
+        XCTAssertNil(protocolRelative.externalLinkTarget())
+        XCTAssertNil(tripleSlash.externalLinkTarget())
+        XCTAssertNil(Post.normalizedWebURL("//evil.com/path"))
+    }
+
+    func testAffiliateRedirectUnwrapsParenthesizedDoubleEncodedAndAwinLinks() throws {
+        let ebiletTD = try XCTUnwrap(URL(string: "https://pdt.tradedoubler.com/click?a(123)p(456)product(789)ttid(3)url(https%3A%2F%2Fwww.ebilet.pl%2Fmuzyka%2Frock%2Fshow)"))
+        let goingDoubleTD = try XCTUnwrap(URL(string: "https://pdt.tradedoubler.com/click?a(123)p(456)URL(https%253A%252F%252Fwww.goingapp.pl%252Fwydarzenie%252Fkoncert)"))
+        let nestedParenTD = try XCTUnwrap(URL(string: "https://pdt.tradedoubler.com/click?a(1)url(https://www.ebilet.pl/show(2026)/tickets)"))
+        let queryTD = try XCTUnwrap(URL(string: "https://pdt.tradedoubler.com/click?a=1&url=https%3A%2F%2Fgoingapp.pl%2Ftest"))
+        let awinEventim = try XCTUnwrap(URL(string: "https://www.awin1.com/cread.php?awinmid=11417&awinaffid=99&ued=https%3A%2F%2Fwww.eventim.pl%2Fevent%2F123"))
+        let awinDouble = try XCTUnwrap(URL(string: "https://www.awin1.com/cread.php?ued=https%253A%252F%252Fwww.eventim.pl%252Fevent%252F456"))
+        let awinOpaque = try XCTUnwrap(URL(string: "https://www.awin1.com/pclick.php?p=1&a=2&m=3"))
+        let invalidTD = try XCTUnwrap(URL(string: "https://pdt.tradedoubler.com/click?a(1)myurl(https://evil.com)url(//evil.com/path)"))
+
+        XCTAssertEqual(AffiliateRedirect.unwrappedHost(from: ebiletTD), "ebilet.pl")
+        XCTAssertEqual(AffiliateRedirect.displayLabel(current: nil, fallback: ebiletTD), "ebilet.pl")
+        XCTAssertEqual(AffiliateRedirect.unwrappedHost(from: goingDoubleTD), "goingapp.pl")
+        XCTAssertEqual(AffiliateRedirect.unwrappedHost(from: nestedParenTD), "ebilet.pl")
+        XCTAssertEqual(AffiliateRedirect.unwrappedHost(from: queryTD), "goingapp.pl")
+        XCTAssertEqual(AffiliateRedirect.unwrappedHost(from: awinEventim), "eventim.pl")
+        XCTAssertEqual(AffiliateRedirect.unwrappedHost(from: awinDouble), "eventim.pl")
+        XCTAssertNil(AffiliateRedirect.unwrappedHost(from: awinOpaque))
+        XCTAssertEqual(AffiliateRedirect.displayLabel(current: nil, fallback: awinOpaque), "Przekierowanie…")
+        XCTAssertNil(AffiliateRedirect.unwrappedHost(from: invalidTD))
+        XCTAssertTrue(AffiliateRedirect.isRedirectHost(ebiletTD))
+        XCTAssertTrue(AffiliateRedirect.isRedirectHost(awinEventim))
+        XCTAssertFalse(AffiliateRedirect.isDestination(URL(string: "about:blank")))
+        XCTAssertFalse(AffiliateRedirect.isDestination(ebiletTD))
+    }
+
+    func testBrowserNavigationResponseAllowsCloudflareChallengeAndPostPaintErrors() throws {
+        let targetURL = try XCTUnwrap(URL(string: "https://www.ebilet.pl/muzyka"))
+        let cfChallenge = try XCTUnwrap(HTTPURLResponse(
+            url: targetURL,
+            statusCode: 403,
+            httpVersion: nil,
+            headerFields: ["cf-mitigated": "challenge"]
+        ))
+        let plain404 = try XCTUnwrap(HTTPURLResponse(
+            url: targetURL,
+            statusCode: 404,
+            httpVersion: nil,
+            headerFields: nil
+        ))
+        XCTAssertFalse(BrowserModel.shouldCancelNavigationResponse(isForMainFrame: true, response: cfChallenge, hasPaintedDestination: false))
+        XCTAssertTrue(BrowserModel.shouldCancelNavigationResponse(isForMainFrame: true, response: plain404, hasPaintedDestination: false))
+        XCTAssertFalse(BrowserModel.shouldCancelNavigationResponse(isForMainFrame: true, response: plain404, hasPaintedDestination: true))
+        XCTAssertFalse(BrowserModel.shouldCancelNavigationResponse(isForMainFrame: false, response: plain404, hasPaintedDestination: false))
     }
 
     func testCityThumbStoreConcurrentLoadAndCancel() async {

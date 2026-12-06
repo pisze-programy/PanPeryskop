@@ -160,6 +160,7 @@ enum DiscoveryFeedPlanner: Sendable {
         filterTagIds: Set<String>?,
         visibleTagIds: Set<String> = [],
         maxDayOffset: Int = AppConstants.localEventsHorizonDays - 1,
+        hasMorePages: Bool = false,
         now: Date = Date()
     ) -> DiscoveryFeedPlan {
         guard shouldShowModules(
@@ -178,7 +179,7 @@ enum DiscoveryFeedPlanner: Sendable {
             maxDayOffset: maxDayOffset,
             now: now
         )
-        let insertions = placeModules(modules, sectionCounts: sectionCounts)
+        let insertions = placeModules(modules, sectionCounts: sectionCounts, hasMorePages: hasMorePages)
         return DiscoveryFeedPlan(modules: modules, insertions: insertions)
     }
 
@@ -291,7 +292,8 @@ enum DiscoveryFeedPlanner: Sendable {
 
     static func placeModules(
         _ modules: [DiscoveryFeedModule],
-        sectionCounts: [Int]
+        sectionCounts: [Int],
+        hasMorePages: Bool = false
     ) -> [DiscoveryFeedInsertion: [DiscoveryFeedModule]] {
         guard !modules.isEmpty, !sectionCounts.isEmpty else { return [:] }
         let normalizedCounts = sectionCounts.map { max(0, $0) }
@@ -306,6 +308,7 @@ enum DiscoveryFeedPlanner: Sendable {
             sectionCounts: normalizedCounts,
             sectionEnds: sectionEnds,
             totalRows: totalRows,
+            hasMorePages: hasMorePages,
             cursor: &cursor
         ) {
             index += 1
@@ -765,20 +768,50 @@ enum DiscoveryFeedPlanner: Sendable {
         sectionCounts: [Int],
         sectionEnds: [Int],
         totalRows: Int,
+        hasMorePages: Bool,
         cursor: inout PlacementCursor
     ) -> Bool {
+        let maxSafeCumulative = totalRows - minimumTrailingRows
+        if hasMorePages && cursor.target + boundarySnapTolerance > maxSafeCumulative {
+            return false
+        }
         if let snap = nearestBoundarySnap(
             target: cursor.target,
             afterCumulative: cursor.lastPlacedCumulative,
-            sectionEnds: sectionEnds,
-            totalRows: totalRows
+            sectionEnds: sectionEnds
         ) {
-            let slot = DiscoveryFeedInsertion(sectionIndex: snap.sectionIndex, afterRowIndex: nil)
-            cursor.insertions[slot, default: []].append(module)
-            cursor.lastPlacedCumulative = snap.cumulative
-            cursor.target = snap.cumulative + recurringModuleStride
-            return true
+            return commitBoundarySnap(snap, module: module, maxSafeCumulative: maxSafeCumulative, cursor: &cursor)
         }
+        return commitInlineSlot(
+            module: module,
+            sectionCounts: sectionCounts,
+            sectionEnds: sectionEnds,
+            totalRows: totalRows,
+            cursor: &cursor
+        )
+    }
+
+    private static func commitBoundarySnap(
+        _ snap: (sectionIndex: Int, cumulative: Int),
+        module: DiscoveryFeedModule,
+        maxSafeCumulative: Int,
+        cursor: inout PlacementCursor
+    ) -> Bool {
+        guard snap.cumulative <= maxSafeCumulative else { return false }
+        let slot = DiscoveryFeedInsertion(sectionIndex: snap.sectionIndex, afterRowIndex: nil)
+        cursor.insertions[slot, default: []].append(module)
+        cursor.lastPlacedCumulative = snap.cumulative
+        cursor.target = snap.cumulative + recurringModuleStride
+        return true
+    }
+
+    private static func commitInlineSlot(
+        module: DiscoveryFeedModule,
+        sectionCounts: [Int],
+        sectionEnds: [Int],
+        totalRows: Int,
+        cursor: inout PlacementCursor
+    ) -> Bool {
         guard let inline = inlineSlot(
             target: cursor.target,
             sectionCounts: sectionCounts,
@@ -796,11 +829,10 @@ enum DiscoveryFeedPlanner: Sendable {
     private static func nearestBoundarySnap(
         target: Int,
         afterCumulative: Int,
-        sectionEnds: [Int],
-        totalRows: Int
+        sectionEnds: [Int]
     ) -> (sectionIndex: Int, cumulative: Int)? {
         let lower = max(afterCumulative + 1, target - boundarySnapTolerance)
-        let upper = min(totalRows - minimumTrailingRows, target + boundarySnapTolerance)
+        let upper = target + boundarySnapTolerance
         guard lower <= upper else { return nil }
         var best: (sectionIndex: Int, cumulative: Int, distance: Int)?
         for (index, end) in sectionEnds.enumerated() {

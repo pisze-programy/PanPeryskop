@@ -102,6 +102,11 @@ final class LocalDiscoveryStore {
         case failed
     }
 
+    private struct HubFreshnessKey: Equatable {
+        let isoDay: String
+        let minuteBucket: Int
+    }
+
     private let onWillChange: () -> Void
     private let baseURL: URL
     private var currentCityId: String?
@@ -110,11 +115,14 @@ final class LocalDiscoveryStore {
     private var currentFilterTagIds: Set<String>?
     private var currentVisibleTagIds: Set<String> = []
     private var sectionCounts: [Int] = []
+    private var hasMorePages = false
     private var plannedModules: [DiscoveryFeedModule] = []
     private var plannedBannerIDs: Set<String> = []
     private var searchIndexCache: [String: SearchIndexEntry] = [:]
     private var resolvedPostsCache: [String: Post] = [:]
-    private var attemptedBannerHydrationIDs: Set<String> = []
+    private var inFlightBannerHydrationIDs: Set<String> = []
+    private var hydratedBannerIDs: Set<String> = []
+    private var discoveryHubFreshnessKey: HubFreshnessKey?
     private var searchIndexGeneration = 0
     private var bannerHydrationGeneration = 0
     private var searchIndexLoadingCityId: String?
@@ -163,10 +171,10 @@ final class LocalDiscoveryStore {
         currentVisibleTagIds = visibleTagIds
         handleCityTransitionIfNeeded(cityChanged, cityId: cityId)
         if forceRefresh {
-            attemptedBannerHydrationIDs.removeAll()
+            hydratedBannerIDs.removeAll()
         }
         resetOverrideIfUnfiltered()
-        if cityChanged || nameChanged || discoveryHub == nil {
+        if cityChanged || nameChanged || isDiscoveryHubStale() {
             rebuildDiscoveryHub()
         }
         rebuildFeedModules()
@@ -184,22 +192,27 @@ final class LocalDiscoveryStore {
         recomputeSearchImmediatelyIfActive()
     }
 
-    func updateSections(_ sections: [LocalDaySection]) {
+    func updateSections(_ sections: [LocalDaySection], hasMorePages: Bool = false) {
         let pairs = sections.map { (day: $0.isoDay, posts: $0.posts) }
         sectionCounts = sections.map(\.posts.count)
+        self.hasMorePages = hasMorePages
         let nextHighlighted = HighlightDistributor.highlightedIDs(for: pairs)
         setIfChanged(\.highlightedIDs, to: nextHighlighted)
         let upgradedBanner = cacheLoadedBannerPosts(from: sections)
         publishResolvedFeedLayout(refreshBannerResolution: upgradedBanner)
     }
 
+    func updateHasMorePages(_ hasMorePages: Bool) {
+        guard self.hasMorePages != hasMorePages else { return }
+        self.hasMorePages = hasMorePages
+        publishResolvedFeedLayout(refreshBannerResolution: false)
+    }
+
     func openSearch() {
         setIfChanged(\.isSearchPresented, to: true)
         rebuildFeedModules()
         ensureSearchIndexLoadedIfUncached()
-        if discoveryHub == nil {
-            rebuildDiscoveryHub()
-        }
+        rebuildDiscoveryHubIfStale()
         recomputeSearchImmediatelyIfActive()
     }
 
@@ -334,7 +347,9 @@ final class LocalDiscoveryStore {
         cancelSearchDebounce()
         plannedModules = []
         plannedBannerIDs = []
-        attemptedBannerHydrationIDs.removeAll()
+        inFlightBannerHydrationIDs.removeAll()
+        hydratedBannerIDs.removeAll()
+        discoveryHubFreshnessKey = nil
         setIfChanged(\.ignoreFiltersInSearch, to: false)
         setIfChanged(\.searchError, to: nil)
         setIfChanged(\.isLoadingSearchIndex, to: false)
@@ -393,22 +408,32 @@ final class LocalDiscoveryStore {
         setIfChanged(\.isLoadingSearchIndex, to: false)
         switch outcome {
         case .updated(let entry):
-            searchIndexCache[cityId] = entry
-            setIfChanged(\.searchError, to: nil)
-            guard currentCityId == cityId else { return }
-            rebuildDiscoveryHub()
-            rebuildFeedModules()
-            recomputeSearchImmediatelyIfActive()
+            applyUpdatedSearchIndex(entry, cityId: cityId)
         case .notModified(let newEtag):
-            refreshCachedEtag(newEtag, for: cityId)
-            setIfChanged(\.searchError, to: nil)
-            guard currentCityId == cityId else { return }
-            if discoveryHub == nil { rebuildDiscoveryHub() }
-            if plannedModules.isEmpty { rebuildFeedModules() }
-            recomputeSearchImmediatelyIfActive()
+            applyNotModifiedSearchIndex(newEtag, cityId: cityId)
         case .failed:
             handleSearchIndexFailure(cityId: cityId)
         }
+    }
+
+    private func applyUpdatedSearchIndex(_ entry: SearchIndexEntry, cityId: String) {
+        searchIndexCache[cityId] = entry
+        setIfChanged(\.searchError, to: nil)
+        guard currentCityId == cityId else { return }
+        rebuildDiscoveryHub()
+        rebuildFeedModules()
+        recomputeSearchImmediatelyIfActive()
+    }
+
+    private func applyNotModifiedSearchIndex(_ newEtag: String?, cityId: String) {
+        refreshCachedEtag(newEtag, for: cityId)
+        setIfChanged(\.searchError, to: nil)
+        guard currentCityId == cityId else { return }
+        rebuildDiscoveryHubIfStale()
+        if plannedModules.isEmpty {
+            rebuildFeedModules()
+        }
+        recomputeSearchImmediatelyIfActive()
     }
 
     private func refreshCachedEtag(_ newEtag: String?, for cityId: String) {
@@ -463,7 +488,11 @@ final class LocalDiscoveryStore {
             resolved = feedModules
         }
         let byID = Dictionary(uniqueKeysWithValues: resolved.map { ($0.id, $0) })
-        let rawInsertions = DiscoveryFeedPlanner.placeModules(plannedModules, sectionCounts: sectionCounts)
+        let rawInsertions = DiscoveryFeedPlanner.placeModules(
+            plannedModules,
+            sectionCounts: sectionCounts,
+            hasMorePages: hasMorePages
+        )
         let mapped = rawInsertions.mapValues { list in
             list.compactMap { byID[$0.id] }
         }
@@ -517,20 +546,49 @@ final class LocalDiscoveryStore {
     }
 
     private func hydrateBannersIfNeeded(for modules: [DiscoveryFeedModule], cityId: String) {
-        let missing = modules
-            .compactMap(\.bannerItemID)
-            .filter { resolvedPostsCache[$0] == nil && !attemptedBannerHydrationIDs.contains($0) }
-        guard !missing.isEmpty else { return }
-        attemptedBannerHydrationIDs.formUnion(missing)
+        let needed = unhydratedBannerIDs(from: modules)
+        guard !needed.isEmpty else { return }
+        let neededSet = Set(needed)
+        guard !neededSet.isSubset(of: inFlightBannerHydrationIDs) else { return }
         bannerHydrationGeneration += 1
         let token = bannerHydrationGeneration
         bannerHydrationTask?.cancel()
+        inFlightBannerHydrationIDs = neededSet
         bannerHydrationTask = Task { [weak self] in
-            let stories = (try? await APIClient.fetchStoriesByIDs(missing)) ?? []
-            guard !Task.isCancelled, let self, token == self.bannerHydrationGeneration else { return }
-            self.bannerHydrationTask = nil
-            self.applyHydratedBanners(stories, cityId: cityId)
+            let stories = await Self.fetchBannerStories(ids: needed)
+            guard let self, token == self.bannerHydrationGeneration else { return }
+            self.finishBannerHydration(
+                stories: stories,
+                requestedIDs: neededSet,
+                cityId: cityId,
+                wasCancelled: Task.isCancelled
+            )
         }
+    }
+
+    private func unhydratedBannerIDs(from modules: [DiscoveryFeedModule]) -> [String] {
+        var seen: Set<String> = []
+        return modules.compactMap(\.bannerItemID).filter { id in
+            guard resolvedPostsCache[id] == nil, !hydratedBannerIDs.contains(id) else { return false }
+            return seen.insert(id).inserted
+        }
+    }
+
+    private func finishBannerHydration(
+        stories: [Post]?,
+        requestedIDs: Set<String>,
+        cityId: String,
+        wasCancelled: Bool
+    ) {
+        inFlightBannerHydrationIDs.subtract(requestedIDs)
+        bannerHydrationTask = nil
+        guard !wasCancelled, let stories else { return }
+        hydratedBannerIDs.formUnion(requestedIDs)
+        applyHydratedBanners(stories, cityId: cityId)
+    }
+
+    nonisolated private static func fetchBannerStories(ids: [String]) async -> [Post]? {
+        try? await APIClient.fetchStoriesByIDs(ids)
     }
 
     private func applyHydratedBanners(_ stories: [Post], cityId: String) {
@@ -542,13 +600,24 @@ final class LocalDiscoveryStore {
         publishResolvedFeedLayout(refreshBannerResolution: true)
     }
 
-    private func rebuildDiscoveryHub() {
+    private func isDiscoveryHubStale(at now: Date = Date()) -> Bool {
+        guard discoveryHub != nil, let builtKey = discoveryHubFreshnessKey else { return true }
+        return builtKey != Self.hubFreshnessKey(for: now)
+    }
+
+    private func rebuildDiscoveryHubIfStale(now: Date = Date()) {
+        guard isDiscoveryHubStale(at: now) else { return }
+        rebuildDiscoveryHub(now: now)
+    }
+
+    private func rebuildDiscoveryHub(now: Date = Date()) {
         guard let cityId = currentCityId, let entry = searchIndexCache[cityId] else {
+            discoveryHubFreshnessKey = nil
             setIfChanged(\.discoveryHub, to: nil)
             return
         }
-        let now = Date()
-        let todayIso = AppConstants.isoDayFormatter.string(from: now)
+        let freshnessKey = Self.hubFreshnessKey(for: now)
+        let todayIso = freshnessKey.isoDay
         let data = DiscoveryHubBuilder.build(
             items: entry.items,
             cityName: currentCityName,
@@ -556,7 +625,15 @@ final class LocalDiscoveryStore {
             now: now
         )
         let resolved = resolveHub(data, todayIso: todayIso, now: now)
+        discoveryHubFreshnessKey = freshnessKey
         setIfChanged(\.discoveryHub, to: resolved)
+    }
+
+    nonisolated private static func hubFreshnessKey(for now: Date) -> HubFreshnessKey {
+        HubFreshnessKey(
+            isoDay: AppConstants.isoDayFormatter.string(from: now),
+            minuteBucket: Int(floor(now.timeIntervalSince1970 / 60))
+        )
     }
 
     private func resolveHub(_ data: DiscoveryHubData, todayIso: String, now: Date) -> ResolvedDiscoveryHub {

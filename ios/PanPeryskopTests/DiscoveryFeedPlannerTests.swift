@@ -370,6 +370,56 @@ final class DiscoveryFeedPlannerTests: XCTestCase {
         XCTAssertEqual(DiscoveryHubBuilder.datesCountLabel(22), "22 terminy")
     }
 
+    func testPaginationAnchorsStayImmutableWhenNextPageAppends() {
+        let sample = makeItem(id: "s", title: "Sample", day: todayIso)
+        let dummyModules: [DiscoveryFeedModule] = (0..<6).map { index in
+            .shelf(id: "m\(index)", title: "Shelf \(index)", items: [sample])
+        }
+
+        let page1Short = DiscoveryFeedPlanner.placeModules(dummyModules, sectionCounts: [8, 3, 3], hasMorePages: true)
+        let page2Short = DiscoveryFeedPlanner.placeModules(dummyModules, sectionCounts: [8, 3, 10], hasMorePages: false)
+        assertZeroShiftedModules(from: page1Short, to: page2Short)
+        XCTAssertTrue(page1Short.isEmpty)
+        XCTAssertEqual(page2Short[DiscoveryFeedInsertion(sectionIndex: 1, afterRowIndex: nil)]?.map(\.id), ["m0"])
+
+        let finalShortPage = DiscoveryFeedPlanner.placeModules(dummyModules, sectionCounts: [9, 5], hasMorePages: false)
+        let openShortPage = DiscoveryFeedPlanner.placeModules(dummyModules, sectionCounts: [9, 5], hasMorePages: true)
+        XCTAssertTrue(openShortPage.isEmpty)
+        XCTAssertEqual(finalShortPage[DiscoveryFeedInsertion(sectionIndex: 0, afterRowIndex: nil)]?.map(\.id), ["m0"])
+
+        let page1Long = DiscoveryFeedPlanner.placeModules(
+            dummyModules,
+            sectionCounts: [10, 12, 12, 12, 8, 3, 3],
+            hasMorePages: true
+        )
+        let page2Long = DiscoveryFeedPlanner.placeModules(
+            dummyModules,
+            sectionCounts: [10, 12, 12, 12, 8, 3, 10, 12],
+            hasMorePages: false
+        )
+        assertZeroShiftedModules(from: page1Long, to: page2Long)
+        XCTAssertEqual(page1Long.values.flatMap { $0 }.count, 4)
+        XCTAssertGreaterThan(page2Long.values.flatMap { $0 }.count, 4)
+
+        let hugeDayOpen = DiscoveryFeedPlanner.placeModules(dummyModules, sectionCounts: [50], hasMorePages: true)
+        let hugeDayFinal = DiscoveryFeedPlanner.placeModules(dummyModules, sectionCounts: [50], hasMorePages: false)
+        assertZeroShiftedModules(from: hugeDayOpen, to: hugeDayFinal)
+        XCTAssertEqual(hugeDayOpen.values.flatMap { $0 }.count, 3)
+        XCTAssertEqual(hugeDayFinal.values.flatMap { $0 }.count, 4)
+    }
+
+    func testArtistNormalizationPreservesExplicitDotStripsCityShoutAndExcludesGenericEvening() {
+        let cityShout = makeItem(id: "cs", title: "KOSZALIN! Kuba Wu - Stand-up", day: isoDay(offset: 3), tags: ["komedia"], venue: "CK 105")
+        let explicitDot = makeItem(id: "ed", title: "Koncert specjalny", day: isoDay(offset: 4), tags: ["muzyka"], venue: "Tama", artist: "Hubert.")
+        let explicitAcronym = makeItem(id: "ea", title: "Live in Warsaw", day: isoDay(offset: 5), tags: ["muzyka"], venue: "Stodoła", artist: "M.I.A.")
+        let genericEvening = makeItem(id: "ge", title: "Niezapomniany wieczór - Gala", day: isoDay(offset: 6), tags: ["muzyka"], venue: "Filharmonia")
+
+        XCTAssertEqual(DiscoveryHubBuilder.extractArtistName(from: cityShout, cityName: "Koszalin"), "Kuba Wu")
+        XCTAssertEqual(DiscoveryHubBuilder.extractArtistName(from: explicitDot, cityName: "Poznań"), "Hubert.")
+        XCTAssertEqual(DiscoveryHubBuilder.extractArtistName(from: explicitAcronym, cityName: "Warszawa"), "M.I.A.")
+        XCTAssertNil(DiscoveryHubBuilder.extractArtistName(from: genericEvening, cityName: "Koszalin"))
+    }
+
     func testDiscoveryHubPrefersBaseArtistImageAndSkipsMaratonyVenues() {
         let items = [
             makeItem(id: "u1", title: "Urszula - Akustycznie", day: isoDay(offset: 2), tags: ["muzyka"], venue: "Tama", source: "eventim", thumb: "https://images2.productserve.com/?w=200", rank: 90),
@@ -428,6 +478,46 @@ final class DiscoveryFeedPlannerTests: XCTestCase {
     private func assertNoBackToBackBanners(_ modules: [DiscoveryFeedModule]) {
         for index in 1..<modules.count {
             XCTAssertFalse(modules[index - 1].isBanner && modules[index].isBanner, "Back-to-back banners at \(index)")
+        }
+    }
+
+    private func assertZeroShiftedModules(
+        from earlier: [DiscoveryFeedInsertion: [DiscoveryFeedModule]],
+        to later: [DiscoveryFeedInsertion: [DiscoveryFeedModule]]
+    ) {
+        let laterSlots = moduleSlotMap(from: later)
+        for (slot, modules) in earlier {
+            assertModulesMatchSlot(modules, expectedSlot: slot, laterSlots: laterSlots)
+        }
+    }
+
+    private func assertModulesMatchSlot(
+        _ modules: [DiscoveryFeedModule],
+        expectedSlot: DiscoveryFeedInsertion,
+        laterSlots: [String: DiscoveryFeedInsertion]
+    ) {
+        for module in modules {
+            XCTAssertEqual(laterSlots[module.id], expectedSlot, "Module \(module.id) shifted on pagination")
+        }
+    }
+
+    private func moduleSlotMap(
+        from insertions: [DiscoveryFeedInsertion: [DiscoveryFeedModule]]
+    ) -> [String: DiscoveryFeedInsertion] {
+        var result: [String: DiscoveryFeedInsertion] = [:]
+        for (slot, modules) in insertions {
+            recordModuleSlots(modules, slot: slot, into: &result)
+        }
+        return result
+    }
+
+    private func recordModuleSlots(
+        _ modules: [DiscoveryFeedModule],
+        slot: DiscoveryFeedInsertion,
+        into map: inout [String: DiscoveryFeedInsertion]
+    ) {
+        for module in modules {
+            map[module.id] = slot
         }
     }
 

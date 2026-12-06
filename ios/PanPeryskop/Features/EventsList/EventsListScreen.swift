@@ -66,6 +66,9 @@ struct EventsListScreen: View {
         .onChange(of: category) { _, newCategory in
             handleCategoryChange(newCategory)
         }
+        .onChange(of: sharedCity.id) { _, _ in
+            cancelPostResolution()
+        }
         .onChange(of: popToRootToken) { _, _ in
             popToRoot()
         }
@@ -212,11 +215,13 @@ struct EventsListScreen: View {
     }
 
     private func popToRoot() {
+        cancelPostResolution()
         guard !path.isEmpty else { return }
         path.removeAll()
     }
 
     private func handleCategoryChange(_ newCategory: MapCategory) {
+        cancelPostResolution()
         popToRoot()
         isShowingSublist = false
         syncTripsCityIfNeeded(for: newCategory)
@@ -252,8 +257,9 @@ struct EventsListScreen: View {
     private func handleSelectPost(_ post: Post, showtime: String?) {
         if resolvingPostId == post.id && resolvePostTask != nil { return }
         cancelPostResolution()
-        if let target = post.externalLinkTarget(selectedShowtime: showtime) {
-            openExternalTarget(target, postId: post.id)
+        let livePost = LocalDiscoveryStore.trimmingExpiredShowtimes(post)
+        if let target = livePost.externalLinkTarget(selectedShowtime: showtime) {
+            openExternalTarget(target, postId: livePost.id)
             return
         }
         let targetId = post.id

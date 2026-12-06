@@ -22,14 +22,15 @@ enum AllowedWebDomains {
     }
 }
 
-private enum AffiliateRedirect {
+enum AffiliateRedirect {
     private static let redirectDomains: Set<String> = [
         "pdt.tradedoubler.com",
         "awin1.com",
     ]
     private static let targetQueryKeys: Set<String> = ["url", "ued"]
+    private static let maxDecodePasses = 2
 
-    static func isRedirect(_ url: URL) -> Bool {
+    static func isRedirectHost(_ url: URL) -> Bool {
         guard let host = url.host?.lowercased() else { return false }
         return redirectDomains.contains { host == $0 || host.hasSuffix("." + $0) }
     }
@@ -37,12 +38,12 @@ private enum AffiliateRedirect {
     static func isDestination(_ url: URL?) -> Bool {
         guard let url, let scheme = url.scheme?.lowercased() else { return false }
         guard scheme == "http" || scheme == "https" else { return false }
-        return !isRedirect(url)
+        return !isRedirectHost(url)
     }
 
     static func displayLabel(current: URL?, fallback: URL) -> String {
         let active = current ?? fallback
-        if isRedirect(active) {
+        if isRedirectHost(active) {
             return unwrappedHost(from: active) ?? unwrappedHost(from: fallback) ?? "Przekierowanie…"
         }
         return strippedHost(of: active) ?? "Ładowanie…"
@@ -51,32 +52,118 @@ private enum AffiliateRedirect {
     static func externalOpenURL(current: URL?, fallback: URL, hasPainted: Bool) -> URL {
         guard let current else { return fallback }
         // Keep the original GET tracking link if Safari opens during a transient POST hop.
-        if !hasPainted, isRedirect(current) {
+        if !hasPainted, isRedirectHost(current) {
             return fallback
         }
         return current
     }
 
-    private static func unwrappedHost(from url: URL) -> String? {
-        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
-        guard let raw = items.first(where: { targetQueryKeys.contains($0.name.lowercased()) })?.value else {
+    static func unwrappedHost(from url: URL) -> String? {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             return nil
         }
-        return parseWebHost(raw) ?? raw.removingPercentEncoding.flatMap(parseWebHost)
+        if let host = queryParamHost(from: components) {
+            return host
+        }
+        guard let query = components.percentEncodedQuery else { return nil }
+        return parenthesizedHost(in: query, from: query.startIndex)
+    }
+
+    private static func queryParamHost(from components: URLComponents) -> String? {
+        let items = components.queryItems ?? []
+        return items
+            .filter { targetQueryKeys.contains($0.name.lowercased()) }
+            .compactMap(\.value)
+            .compactMap { decodeWebHost($0) }
+            .first
+    }
+
+    private static func parenthesizedHost(in query: String, from start: String.Index) -> String? {
+        guard let marker = query.range(
+            of: "url(",
+            options: [.caseInsensitive],
+            range: start..<query.endIndex
+        ) else {
+            return nil
+        }
+        if isWordBoundary(before: marker.lowerBound, in: query),
+           let extracted = balancedParenContent(in: query, from: marker.upperBound),
+           let host = decodeWebHost(extracted) {
+            return host
+        }
+        return parenthesizedHost(in: query, from: marker.upperBound)
+    }
+
+    private static func isWordBoundary(before index: String.Index, in text: String) -> Bool {
+        guard index > text.startIndex else { return true }
+        let previous = text[text.index(before: index)]
+        return !previous.isLetter && !previous.isNumber && previous != "_"
+    }
+
+    private static func balancedParenContent(in text: String, from contentStart: String.Index) -> String? {
+        var index = contentStart
+        var depth = 1
+        while index < text.endIndex && depth > 0 {
+            depth = updatedParenDepth(depth, for: text[index])
+            index = advanceIfStillOpen(index, depth: depth, in: text)
+        }
+        guard depth == 0 else { return nil }
+        return String(text[contentStart..<index])
+    }
+
+    private static func updatedParenDepth(_ depth: Int, for character: Character) -> Int {
+        if character == "(" { return depth + 1 }
+        if character == ")" { return depth - 1 }
+        return depth
+    }
+
+    private static func advanceIfStillOpen(
+        _ index: String.Index,
+        depth: Int,
+        in text: String
+    ) -> String.Index {
+        depth == 0 ? index : text.index(after: index)
+    }
+
+    private static func decodeWebHost(_ raw: String, remainingPasses: Int = maxDecodePasses) -> String? {
+        let candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let host = parseWebHost(candidate) {
+            return host
+        }
+        guard remainingPasses > 0,
+              let decoded = candidate.removingPercentEncoding,
+              decoded != candidate else {
+            return nil
+        }
+        return decodeWebHost(decoded, remainingPasses: remainingPasses - 1)
     }
 
     private static func parseWebHost(_ raw: String) -> String? {
-        guard let target = URL(string: raw),
+        guard let target = parsedURL(from: raw),
               let scheme = target.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
-              !isRedirect(target) else {
+              !isRedirectHost(target) else {
             return nil
         }
         return strippedHost(of: target)
     }
 
+    private static func parsedURL(from raw: String) -> URL? {
+        if let direct = URL(string: raw) {
+            return direct
+        }
+        guard let schemeSeparator = raw.range(of: "://") else { return nil }
+        let afterScheme = raw[schemeSeparator.upperBound...]
+        let authorityEnd = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? raw.endIndex
+        return URL(string: String(raw[..<authorityEnd]))
+    }
+
     private static func strippedHost(of url: URL) -> String? {
-        guard let host = url.host?.lowercased(), !host.isEmpty else { return nil }
+        guard let host = url.host?.lowercased(),
+              !host.isEmpty,
+              !host.contains(where: \.isWhitespace) else {
+            return nil
+        }
         if host.hasPrefix("www.") {
             return String(host.dropFirst(4))
         }
@@ -345,13 +432,22 @@ private struct BrowserWebView: UIViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, WKUIDelegate, WKNavigationDelegate {
+        private static let maxProcessTerminationRetries = 2
         let model: BrowserModel
         var allowAnyHost: Bool
         var onClose: () -> Void
         private(set) var loadedURL: URL?
         private var didAutoClose = false
+        private var loadGeneration = 0
+        private var activeNavigationGeneration = 0
+        private var processTerminationRetryCount = 0
+        private var pendingLoadTask: Task<Void, Never>?
         // Invalidation is thread-safe and runs exclusively during deallocation.
         nonisolated(unsafe) private var observations: [NSKeyValueObservation] = []
+
+        private var isCurrentLoadActive: Bool {
+            loadGeneration > 0 && activeNavigationGeneration == loadGeneration
+        }
 
         init(model: BrowserModel, allowAnyHost: Bool, onClose: @escaping () -> Void) {
             self.model = model
@@ -365,16 +461,32 @@ private struct BrowserWebView: UIViewRepresentable {
 
         func loadInitial(_ url: URL, in webView: WKWebView) {
             loadedURL = url
+            didAutoClose = false
+            processTerminationRetryCount = 0
+            pendingLoadTask?.cancel()
+            pendingLoadTask = nil
+            loadGeneration += 1
+            activeNavigationGeneration = loadGeneration
             webView.load(URLRequest(url: url))
         }
 
         func loadUpdated(_ url: URL, in webView: WKWebView) {
             loadedURL = url
             didAutoClose = false
-            Task { @MainActor [model] in
-                model.resetForNewURL()
+            processTerminationRetryCount = 0
+            loadGeneration += 1
+            let generation = loadGeneration
+            pendingLoadTask?.cancel()
+            webView.stopLoading()
+            pendingLoadTask = Task { @MainActor [weak self, weak webView] in
+                guard !Task.isCancelled, let self, let webView, generation == self.loadGeneration else {
+                    return
+                }
+                self.pendingLoadTask = nil
+                self.model.resetForNewURL()
+                self.activeNavigationGeneration = generation
+                webView.load(URLRequest(url: url))
             }
-            webView.load(URLRequest(url: url))
         }
 
         func webView(
@@ -382,7 +494,7 @@ private struct BrowserWebView: UIViewRepresentable {
             decidePolicyFor navigationAction: WKNavigationAction,
             decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
         ) {
-            guard let url = navigationAction.request.url else {
+            guard isCurrentLoadActive, let url = navigationAction.request.url else {
                 decisionHandler(.cancel)
                 return
             }
@@ -401,20 +513,20 @@ private struct BrowserWebView: UIViewRepresentable {
             decidePolicyFor navigationResponse: WKNavigationResponse,
             decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void
         ) {
-            if isMainFrameHTTPError(navigationResponse) {
+            guard isCurrentLoadActive else {
+                decisionHandler(.cancel)
+                return
+            }
+            if BrowserModel.shouldCancelNavigationResponse(
+                isForMainFrame: navigationResponse.isForMainFrame,
+                response: navigationResponse.response,
+                hasPaintedDestination: model.hasPaintedDestination
+            ) {
                 model.markFailed()
                 decisionHandler(.cancel)
                 return
             }
             decisionHandler(.allow)
-        }
-
-        private func isMainFrameHTTPError(_ response: WKNavigationResponse) -> Bool {
-            guard response.isForMainFrame,
-                  let http = response.response as? HTTPURLResponse else {
-                return false
-            }
-            return http.statusCode >= 400
         }
 
         private func isAllowedWebNavigation(to url: URL) -> Bool {
@@ -472,6 +584,9 @@ private struct BrowserWebView: UIViewRepresentable {
         }
 
         func detach(from webView: WKWebView) {
+            pendingLoadTask?.cancel()
+            pendingLoadTask = nil
+            loadGeneration += 1
             observations.forEach { $0.invalidate() }
             observations.removeAll()
             webView.navigationDelegate = nil
@@ -480,21 +595,22 @@ private struct BrowserWebView: UIViewRepresentable {
         }
 
         private func publishBack(from webView: WKWebView) {
-            guard model.canGoBack != webView.canGoBack else { return }
+            guard isCurrentLoadActive, model.canGoBack != webView.canGoBack else { return }
             model.canGoBack = webView.canGoBack
         }
 
         private func publishForward(from webView: WKWebView) {
-            guard model.canGoForward != webView.canGoForward else { return }
+            guard isCurrentLoadActive, model.canGoForward != webView.canGoForward else { return }
             model.canGoForward = webView.canGoForward
         }
 
         private func publishURL(from webView: WKWebView) {
-            guard model.currentURL != webView.url else { return }
+            guard isCurrentLoadActive, model.currentURL != webView.url else { return }
             model.currentURL = webView.url
         }
 
         private func publishLoading(from webView: WKWebView) {
+            guard isCurrentLoadActive else { return }
             if model.isLoading != webView.isLoading {
                 model.isLoading = webView.isLoading
             }
@@ -509,7 +625,7 @@ private struct BrowserWebView: UIViewRepresentable {
         }
 
         private func publishProgress(from webView: WKWebView) {
-            guard model.estimatedProgress != webView.estimatedProgress else { return }
+            guard isCurrentLoadActive, model.estimatedProgress != webView.estimatedProgress else { return }
             model.estimatedProgress = webView.estimatedProgress
         }
 
@@ -539,36 +655,61 @@ private struct BrowserWebView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            guard isCurrentLoadActive else { return }
             model.loadFailed = false
             model.syncStallTimer()
         }
 
         func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-            // Skip blank affiliate redirect hops so off-allowlist bounces still auto-close.
+            guard isCurrentLoadActive else { return }
+            // Skip blank affiliate redirect hops so off-allowlist bounces auto-close without a white flash.
             guard AffiliateRedirect.isDestination(webView.url) else { return }
-            model.hasCommittedPage = true
+            publishURL(from: webView)
+            model.markDestinationPainted()
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            guard isCurrentLoadActive else { return }
             guard AffiliateRedirect.isDestination(webView.url) else { return }
+            processTerminationRetryCount = 0
+            publishURL(from: webView)
             model.finishDestinationLoad(stillLoading: webView.isLoading)
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            guard isCurrentLoadActive else { return }
             reportFailure(error)
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            guard isCurrentLoadActive else { return }
             reportFailure(error)
         }
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            guard isCurrentLoadActive else { return }
+            guard processTerminationRetryCount < Self.maxProcessTerminationRetries else {
+                model.markFailed()
+                return
+            }
+            processTerminationRetryCount += 1
             model.resetForReload()
-            guard webView.url == nil, let loadedURL else {
+            reloadAfterTermination(in: webView)
+        }
+
+        private func reloadAfterTermination(in webView: WKWebView) {
+            guard Self.shouldReloadInitialURL(for: webView.url), let loadedURL else {
                 webView.reload()
                 return
             }
             webView.load(URLRequest(url: loadedURL))
+        }
+
+        private static func shouldReloadInitialURL(for currentURL: URL?) -> Bool {
+            guard let currentURL else { return true }
+            if currentURL.absoluteString.lowercased() == "about:blank" { return true }
+            if AffiliateRedirect.isRedirectHost(currentURL) { return true }
+            return !AffiliateRedirect.isDestination(currentURL)
         }
 
         private func reportFailure(_ error: Error) {
@@ -678,5 +819,37 @@ final class BrowserModel: ObservableObject {
             hasPainted: hasPaintedDestination
         )
         UIApplication.shared.open(target)
+    }
+
+    nonisolated static func shouldCancelNavigationResponse(
+        isForMainFrame: Bool,
+        response: URLResponse,
+        hasPaintedDestination: Bool
+    ) -> Bool {
+        guard isForMainFrame,
+              !hasPaintedDestination,
+              let http = response as? HTTPURLResponse else {
+            return false
+        }
+        guard http.statusCode >= 400 else { return false }
+        return !isCloudflareChallenge(http)
+    }
+
+    nonisolated static func isCloudflareChallenge(_ response: HTTPURLResponse) -> Bool {
+        if let mitigated = normalizedHeader("cf-mitigated", in: response),
+           mitigated.contains("challenge") {
+            return true
+        }
+        return normalizedHeader("cf-chl-out", in: response) != nil
+    }
+
+    nonisolated private static func normalizedHeader(_ name: String, in response: HTTPURLResponse) -> String? {
+        guard let raw = response.value(forHTTPHeaderField: name)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+              !raw.isEmpty else {
+            return nil
+        }
+        return raw
     }
 }

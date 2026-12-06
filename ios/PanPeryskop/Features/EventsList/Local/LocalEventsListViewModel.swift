@@ -422,7 +422,7 @@ final class LocalEventsListViewModel: ObservableObject {
         loadedPostsById = [:]
         seenPostIds = []
         sections = []
-        discovery.updateSections([])
+        discovery.updateSections([], hasMorePages: false)
     }
 
     private func applyInitialBatch(_ result: BatchFetchResult, preserveSections: Bool) {
@@ -445,6 +445,7 @@ final class LocalEventsListViewModel: ObservableObject {
 
     private func handleInitialFailure(preserveSections: Bool) {
         hasMore = false
+        discovery.updateHasMorePages(false)
         if !preserveSections || sections.isEmpty {
             errorMessage = Self.loadErrorText
         }
@@ -575,9 +576,12 @@ final class LocalEventsListViewModel: ObservableObject {
     }
 
     private func publishSections(_ nextSections: [LocalDaySection]) {
-        guard sections != nextSections else { return }
+        guard sections != nextSections else {
+            discovery.updateHasMorePages(hasMore)
+            return
+        }
         sections = nextSections
-        discovery.updateSections(nextSections)
+        discovery.updateSections(nextSections, hasMorePages: hasMore)
     }
 
     private func syncDiscoveryContext(

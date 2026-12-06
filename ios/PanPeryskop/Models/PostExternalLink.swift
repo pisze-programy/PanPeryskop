@@ -47,8 +47,9 @@ extension Post {
     static func normalizedWebURL(_ raw: String?) -> URL? {
         guard let raw else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard hasAllowedSchemePrefix(trimmed) else { return nil }
-        return URL.normalized(trimmed)
+        guard !trimmed.hasPrefix("//"), hasAllowedSchemePrefix(trimmed) else { return nil }
+        guard let url = URL.normalized(trimmed), isWebURL(url) else { return nil }
+        return url
     }
 
     private static func hasAllowedSchemePrefix(_ raw: String) -> Bool {
@@ -61,7 +62,8 @@ extension Post {
 
     private static func isWebURL(_ url: URL) -> Bool {
         let scheme = url.scheme?.lowercased()
-        return scheme == "http" || scheme == "https"
+        guard scheme == "http" || scheme == "https" else { return false }
+        return url.host?.isEmpty == false
     }
 
     private static func runLinkTarget(for url: URL) -> ExternalLinkTarget {

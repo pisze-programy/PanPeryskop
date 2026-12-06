@@ -45,6 +45,7 @@
 		1BE065A7EEF27FD5D834156F /* MapFilterBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0313275F54CAE52C1764934 /* MapFilterBar.swift */; };
 		1C8F9BAB20911B8A0B7DA89D /* EventSignalBadgeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 166DA6FEEFDB78D75E757745 /* EventSignalBadgeView.swift */; };
 		1D2F2834430E9724C2415AEB /* BusSkeleton.swift in Sources */ = {isa = PBXBuildFile; fileRef = 36ABC560FFD3EB5403C95231 /* BusSkeleton.swift */; };
+		1D62F4F982DF62DAC1CF4144 /* EventSignalBadge.swift in Sources */ = {isa = PBXBuildFile; fileRef = B73D79FDB7C38F2096C9303A /* EventSignalBadge.swift */; };
 		1D7A554D4AA09397FD9449FA /* PlaceRowsSkeleton.swift in Sources */ = {isa = PBXBuildFile; fileRef = 75D70118EE5CB936EC39CFFD /* PlaceRowsSkeleton.swift */; };
 		1ECB2877A783FE6052F708F2 /* PlacePreviewLoader.swift in Sources */ = {isa = PBXBuildFile; fileRef = C8CD6BD0A4BED70D4ED47F42 /* PlacePreviewLoader.swift */; };
 		20689B4BF120449E13986136 /* CatalogueStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B3C63A3820150B18EE2110C /* CatalogueStore.swift */; };
@@ -481,6 +482,7 @@
 		B57F8797E9C40E8221EE1AC3 /* TravelCity+Event.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "TravelCity+Event.swift"; sourceTree = "<group>"; };
 		B61B5E0969DFEF66DA9FF43D /* APIClient+Posts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "APIClient+Posts.swift"; sourceTree = "<group>"; };
 		B70A144AB9F7016638B58AAA /* StaysAnchor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StaysAnchor.swift; sourceTree = "<group>"; };
+		B73D79FDB7C38F2096C9303A /* EventSignalBadge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EventSignalBadge.swift; sourceTree = "<group>"; };
 		B7810FB5E890A5E181388777 /* CityEventsSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CityEventsSection.swift; sourceTree = "<group>"; };
 		BB22FB100B78A75B51A1E2DA /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		BBDD0174E1B535411DF495B2 /* StoryViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StoryViewModel.swift; sourceTree = "<group>"; };
@@ -679,6 +681,7 @@
 				4CAC8E5C2632EA80740D6BFD /* DayLabels.swift */,
 				441A55A46FFAE9EE07DBC9F7 /* DayRange.swift */,
 				8CAD3F5094F4FF7E739D7E9B /* DeepLink.swift */,
+				B73D79FDB7C38F2096C9303A /* EventSignalBadge.swift */,
 				F905CD59F62583D98BB8F1B3 /* Haptics.swift */,
 				9BF13704D45C475932CC6CC7 /* HighlightDistributor.swift */,
 				5BF8CF453BA1E88F7779124A /* InstallID.swift */,
@@ -1272,6 +1275,7 @@
 				57B7EFD344821D4145026D9E /* EventFlightSection.swift in Sources */,
 				4AFF7326979C9CE023B4FE20 /* EventRowCard.swift in Sources */,
 				BEA4089437B53EAD798339BD /* EventRowThumbnail.swift in Sources */,
+				1D62F4F982DF62DAC1CF4144 /* EventSignalBadge.swift in Sources */,
 				1C8F9BAB20911B8A0B7DA89D /* EventSignalBadgeView.swift in Sources */,
 				298C08E2675C4632DE42A4B3 /* EventsDateHeaderFormatter.swift in Sources */,
 				958727B32C8FFC3F3E183D5A /* EventsListScreen.swift in Sources */,

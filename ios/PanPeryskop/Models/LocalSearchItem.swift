@@ -81,7 +81,8 @@ struct LocalSearchItem: Codable, Sendable, Identifiable, Hashable {
         return fs * 1000
     }
 
-    func toPreviewPost(baseURL: URL) -> Post {
+    func toPreviewPost(baseURL: URL, todayIso: String? = nil, now: Date = Date()) -> Post {
+        let activeTimes = todayIso.map { liveShowtimes(todayIso: $0, now: now) } ?? tm
         let firstSeenMs = firstSeenAtMs
         let badge = EventSignalBadge.resolve(
             badges: nil,
@@ -90,7 +91,8 @@ struct LocalSearchItem: Codable, Sendable, Identifiable, Hashable {
             sourcesCount: sc,
             firstSeenAtMs: firstSeenMs,
             isSoldOut: isSoldOut,
-            source: s
+            source: s,
+            now: now
         )
         return Post(
             id: id,
@@ -118,7 +120,7 @@ struct LocalSearchItem: Codable, Sendable, Identifiable, Hashable {
             category: AppConstants.categoryEvents,
             link_url: nil,
             is_sold_out: isSoldOut,
-            showtimes: tm.isEmpty ? nil : tm,
+            showtimes: activeTimes.isEmpty ? nil : activeTimes,
             showtime_booking: nil,
             travelPin: nil,
             tags: tg.isEmpty ? nil : tg,
@@ -133,13 +135,25 @@ struct LocalSearchItem: Codable, Sendable, Identifiable, Hashable {
         )
     }
 
+    func liveShowtimes(todayIso: String, now: Date = Date()) -> [String] {
+        Self.liveShowtimes(tm, on: d, todayIso: todayIso, now: now)
+    }
+
     func isLive(todayIso: String, now: Date) -> Bool {
         if d > todayIso { return true }
         if d < todayIso { return false }
         guard !tm.isEmpty else { return true }
-        let known = tm.filter { $0 != AppConstants.unknownTime }
-        guard !known.isEmpty else { return true }
         return tm.contains { Self.isShowtimeLive($0, on: d, now: now) }
+    }
+
+    static func liveShowtimes(
+        _ showtimes: [String],
+        on eventDayIso: String,
+        todayIso: String,
+        now: Date = Date()
+    ) -> [String] {
+        guard eventDayIso == todayIso, !showtimes.isEmpty else { return showtimes }
+        return showtimes.filter { isShowtimeLive($0, on: eventDayIso, now: now) }
     }
 
     private static func decodeSoldOutFlag(from container: KeyedDecodingContainer<CodingKeys>) -> Int {

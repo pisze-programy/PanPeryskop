@@ -132,8 +132,12 @@ struct DiscoveryShelfCardView: View {
 
     private var tagFallbackIcon: String? {
         let tags = post.tags ?? []
+        if tags.contains("filmy") { return "film" }
         if tags.contains("teatr") { return "theatermasks" }
-        if tags.contains("koncerty") || tags.contains("muzyka") { return "music.mic" }
+        if tags.contains("komedia") { return "face.smiling" }
+        if tags.contains("muzyka") || tags.contains("koncerty") { return "music.mic" }
+        if tags.contains("meetup") { return "person.3" }
+        if tags.contains("biegi") { return "figure.run" }
         if tags.contains("sport") { return "sportscourt" }
         if tags.contains("wystawy") { return "photo.artframe" }
         if tags.contains("rodzina") { return "figure.2.and.child.holdinghands" }

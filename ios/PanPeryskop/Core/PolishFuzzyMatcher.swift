@@ -74,6 +74,7 @@ struct PreparedSearchDocument: Sendable, Identifiable {
 
 enum PolishFuzzyMatcher: Sendable {
     static let minimumQueryLength = 2
+    static let maxQueryTokens = 16
 
     private static let shortTokenLimit = 4
     private static let mediumTokenLimit = 5
@@ -503,7 +504,7 @@ enum PolishFuzzyMatcher: Sendable {
         guard trimmed.count >= minimumQueryLength else { return nil }
         let normalized = normalize(trimmed)
         let rawSegments = normalized.split(whereSeparator: \.isWhitespace)
-        let groups = rawSegments.compactMap(makeQueryGroup)
+        let groups = Array(rawSegments.lazy.compactMap(makeQueryGroup).prefix(maxQueryTokens))
         guard !groups.isEmpty else { return nil }
         let allParts = groups.flatMap(\.parts).map(\.token.text)
         let phrase = allParts.joined(separator: " ")
@@ -522,8 +523,9 @@ enum PolishFuzzyMatcher: Sendable {
         var unused: Set<String> = []
         collectSegmentTokens(segment, tokens: &words, compounds: &unused)
         guard !words.isEmpty else { return nil }
-        let parts = words.map(makeQueryTerm)
-        let joined = words.count >= 2 ? makeQueryTerm(words.joined()) : nil
+        let capped = Array(words.prefix(maxQueryTokens))
+        let parts = capped.map(makeQueryTerm)
+        let joined = capped.count >= 2 ? makeQueryTerm(capped.joined()) : nil
         return PreparedQueryGroup(parts: parts, joined: joined)
     }
 

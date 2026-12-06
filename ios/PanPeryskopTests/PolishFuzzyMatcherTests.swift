@@ -358,6 +358,161 @@ final class PolishFuzzyMatcherTests: XCTestCase {
         XCTAssertTrue(allDay.isLive(todayIso: "2026-12-06", now: expiredNow))
     }
 
+    func testLiveShowtimesAndPreviewTrimming() throws {
+        let isoFormatter = ISO8601DateFormatter()
+        let eveningNow = try XCTUnwrap(isoFormatter.date(from: "2026-12-06T20:35:00+01:00"))
+        let multi = LocalSearchItem(
+            id: "dzika-noc",
+            ds: "Dzika noc 2: 15:50, Helios Posnania",
+            d: "2026-12-06",
+            tm: ["15:50", "18:50", "21:20"],
+            tg: ["filmy"],
+            s: "helios"
+        )
+        XCTAssertEqual(multi.liveShowtimes(todayIso: "2026-12-06", now: eveningNow), ["21:20"])
+        XCTAssertTrue(multi.isLive(todayIso: "2026-12-06", now: eveningNow))
+
+        let trimmedPreview = multi.toPreviewPost(baseURL: Self.baseURL, todayIso: "2026-12-06", now: eveningNow)
+        XCTAssertEqual(trimmedPreview.showtimes, ["21:20"])
+        XCTAssertEqual(DiscoveryDateLabel.format(post: trimmedPreview, now: eveningNow), "Dziś · 21:20")
+
+        let untrimmedPreview = multi.toPreviewPost(baseURL: Self.baseURL)
+        XCTAssertEqual(untrimmedPreview.showtimes, ["15:50", "18:50", "21:20"])
+
+        let lateNow = try XCTUnwrap(isoFormatter.date(from: "2026-12-06T22:25:00+01:00"))
+        XCTAssertEqual(multi.liveShowtimes(todayIso: "2026-12-06", now: lateNow), [])
+        XCTAssertFalse(multi.isLive(todayIso: "2026-12-06", now: lateNow))
+        XCTAssertNil(multi.toPreviewPost(baseURL: Self.baseURL, todayIso: "2026-12-06", now: lateNow).showtimes)
+
+        let graceBoundary = LocalSearchItem(
+            id: "grace",
+            ds: "Film: 19:34, Helios",
+            d: "2026-12-06",
+            tm: ["19:34", "19:35", "19:36"],
+            tg: ["filmy"],
+            s: "helios"
+        )
+        XCTAssertEqual(graceBoundary.liveShowtimes(todayIso: "2026-12-06", now: eveningNow), ["19:36"])
+
+        let future = LocalSearchItem(
+            id: "future-film",
+            ds: "Dzika noc 2: 15:50, Helios Posnania",
+            d: "2026-12-07",
+            tm: ["15:50", "18:50", "21:20"],
+            tg: ["filmy"],
+            s: "helios"
+        )
+        XCTAssertEqual(future.liveShowtimes(todayIso: "2026-12-06", now: eveningNow), ["15:50", "18:50", "21:20"])
+        XCTAssertEqual(
+            future.toPreviewPost(baseURL: Self.baseURL, todayIso: "2026-12-06", now: eveningNow).showtimes,
+            ["15:50", "18:50", "21:20"]
+        )
+
+        let allDay = LocalSearchItem(id: "all-day", ds: "Festiwal: 00:00, Park", d: "2026-12-06", tm: ["00:00"])
+        XCTAssertEqual(allDay.liveShowtimes(todayIso: "2026-12-06", now: eveningNow), ["00:00"])
+        XCTAssertEqual(
+            allDay.toPreviewPost(baseURL: Self.baseURL, todayIso: "2026-12-06", now: eveningNow).showtimes,
+            ["00:00"]
+        )
+
+        let mixed = LocalSearchItem(
+            id: "mixed",
+            ds: "Wydarzenie: 00:00, Park",
+            d: "2026-12-06",
+            tm: ["00:00", "15:50", "21:20"]
+        )
+        XCTAssertEqual(mixed.liveShowtimes(todayIso: "2026-12-06", now: eveningNow), ["00:00", "21:20"])
+    }
+
+    func testHydratedPostTrimsExpiredSameDayShowtimesAndBookings() throws {
+        let isoFormatter = ISO8601DateFormatter()
+        let eveningNow = try XCTUnwrap(isoFormatter.date(from: "2026-12-06T20:35:00+01:00"))
+        let lateNow = try XCTUnwrap(isoFormatter.date(from: "2026-12-06T22:25:00+01:00"))
+        let dayStart = try XCTUnwrap(isoFormatter.date(from: "2026-12-06T06:00:00+01:00"))
+        let bookings = [
+            ShowtimeBooking(time: "15:50", kind: "link", params: ["url": "https://bilety.example.com/1550"]),
+            ShowtimeBooking(time: "18:50", kind: "link", params: ["url": "https://bilety.example.com/1850"]),
+            ShowtimeBooking(time: "21:20", kind: "link", params: ["url": "https://bilety.example.com/2120"]),
+        ]
+        let hydrated = Post(
+            id: "hydrated-film",
+            user_id: "u-seed",
+            type: .photo,
+            lat: 52.4,
+            lng: 16.9,
+            description: "Dzika noc 2: 15:50, Helios Posnania",
+            media_key: nil,
+            thumb_key: nil,
+            created_at: Int64(dayStart.timeIntervalSince1970 * 1000),
+            likes_count: 0,
+            views_count: 0,
+            shares_count: 0,
+            dislikes_count: 0,
+            grid_cell_id: nil,
+            liked: false,
+            disliked: false,
+            watched: false,
+            author_name: "helios",
+            media_url: nil,
+            thumb_url: nil,
+            author_avatar_url: nil,
+            is_sponsored: false,
+            category: AppConstants.categoryEvents,
+            link_url: "https://helios.example.com/film",
+            is_sold_out: false,
+            showtimes: ["15:50", "18:50", "21:20"],
+            showtime_booking: bookings,
+            tags: ["filmy"],
+            distinction: nil,
+            source: "helios",
+            meta: nil
+        )
+
+        let trimmed = LocalDiscoveryStore.trimmingExpiredShowtimes(
+            hydrated,
+            todayIso: "2026-12-06",
+            now: eveningNow
+        )
+        XCTAssertEqual(trimmed.showtimes, ["21:20"])
+        XCTAssertEqual(trimmed.showtime_booking?.map(\.time), ["21:20"])
+        XCTAssertEqual(
+            trimmed.preferredURL(selectedShowtime: "15:50")?.absoluteString,
+            "https://bilety.example.com/2120"
+        )
+        XCTAssertEqual(
+            trimmed.preferredURL(selectedShowtime: nil)?.absoluteString,
+            "https://bilety.example.com/2120"
+        )
+
+        let fullyExpired = LocalDiscoveryStore.trimmingExpiredShowtimes(
+            hydrated,
+            todayIso: "2026-12-06",
+            now: lateNow
+        )
+        XCTAssertNil(fullyExpired.showtimes)
+        XCTAssertNil(fullyExpired.showtime_booking)
+        XCTAssertEqual(
+            fullyExpired.preferredURL(selectedShowtime: "21:20")?.absoluteString,
+            "https://helios.example.com/film"
+        )
+    }
+
+    func testHugePastedQueryCapsTokensSafely() {
+        let docs = makeFixtureDocs()
+        let repeatedWords = Array(repeating: "chopin", count: 5_000).joined(separator: " ")
+        XCTAssertTrue(ids(repeatedWords, in: docs).contains("chopin"))
+
+        let trailingNoise = (["chopin"] + Array(repeating: "chopin", count: 15) + Array(repeating: "zzzzzz", count: 5_000))
+            .joined(separator: " ")
+        XCTAssertTrue(ids(trailingNoise, in: docs).contains("chopin"))
+
+        let repeatedHyphens = Array(repeating: "stand", count: 5_000).joined(separator: "-")
+        XCTAssertTrue(ids(repeatedHyphens, in: docs).contains("bendler"))
+
+        let leadingPunctuation = (Array(repeating: "-", count: 1_000) + ["chopin"]).joined(separator: " ")
+        XCTAssertTrue(ids(leadingPunctuation, in: docs).contains("chopin"))
+    }
+
     func testPostSignalDecodingBackwardCompatibilityAndBadgeSuppression() throws {
         let legacyJson = """
         {

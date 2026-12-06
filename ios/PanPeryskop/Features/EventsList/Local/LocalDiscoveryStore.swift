@@ -177,13 +177,32 @@ final class LocalDiscoveryStore {
 
     func resolveFullPost(for post: Post, loadedLookup: (String) -> Post?) async -> Post? {
         if let cached = cachedHydratedPost(id: post.id, loadedLookup: loadedLookup) {
-            return cached
+            return Self.trimmingExpiredShowtimes(cached)
         }
         guard let fetched = await Self.fetchHydratedPost(id: post.id) else {
             return nil
         }
-        resolvedPostsCache[post.id] = fetched
-        return fetched
+        let trimmed = Self.trimmingExpiredShowtimes(fetched)
+        resolvedPostsCache[post.id] = trimmed
+        return trimmed
+    }
+
+    nonisolated static func trimmingExpiredShowtimes(
+        _ post: Post,
+        todayIso: String? = nil,
+        now: Date = Date()
+    ) -> Post {
+        guard post.isLocalListEvent, let showtimes = post.showtimes, !showtimes.isEmpty else {
+            return post
+        }
+        let targetTodayIso = todayIso ?? AppConstants.isoDayFormatter.string(from: now)
+        let eventDate = Date(timeIntervalSince1970: TimeInterval(post.created_at) / 1000)
+        let eventDayIso = AppConstants.isoDayFormatter.string(from: eventDate)
+        let live = LocalSearchItem.liveShowtimes(showtimes, on: eventDayIso, todayIso: targetTodayIso, now: now)
+        guard live != showtimes else { return post }
+        let keptShowtimes = live.isEmpty ? nil : live
+        let keptBooking = filterBookings(post.showtime_booking, keeping: live)
+        return rebuildPost(post, showtimes: keptShowtimes, booking: keptBooking)
     }
 
     nonisolated static func collapsedQuery(_ raw: String) -> String {
@@ -249,9 +268,11 @@ final class LocalDiscoveryStore {
 
     private func handleCityTransitionIfNeeded(_ cityChanged: Bool, cityId: String) {
         guard cityChanged else { return }
+        highlightsGeneration += 1
         highlightsTask?.cancel()
         highlightsTask = nil
         highlightsLoadingCityId = nil
+        searchIndexGeneration += 1
         searchIndexTask?.cancel()
         searchIndexTask = nil
         searchIndexLoadingCityId = nil
@@ -467,7 +488,7 @@ final class LocalDiscoveryStore {
         let window = makeFilterWindow(from: now)
         let partitioned = Self.partitionMatches(allMatches, window: window)
         let displayed = ignoreFiltersInSearch ? allMatches : partitioned.inFilter
-        let posts = displayed.map { $0.item.toPreviewPost(baseURL: baseURL) }
+        let posts = displayed.map { $0.item.toPreviewPost(baseURL: baseURL, todayIso: todayIso, now: now) }
         setIfChanged(\.inFilterCount, to: partitioned.inFilter.count)
         setIfChanged(\.outsideFilterCount, to: partitioned.outsideCount)
         setIfChanged(\.searchResultPosts, to: posts)
@@ -541,6 +562,62 @@ final class LocalDiscoveryStore {
             return story
         }
         return try? await APIClient.getPost(id: id)
+    }
+
+    nonisolated private static func filterBookings(
+        _ bookings: [ShowtimeBooking]?,
+        keeping liveTimes: [String]
+    ) -> [ShowtimeBooking]? {
+        guard let bookings else { return nil }
+        let keptSet = Set(liveTimes)
+        let filtered = bookings.filter { keptSet.contains($0.time) }
+        return filtered.isEmpty ? nil : filtered
+    }
+
+    nonisolated private static func rebuildPost(
+        _ post: Post,
+        showtimes: [String]?,
+        booking: [ShowtimeBooking]?
+    ) -> Post {
+        Post(
+            id: post.id,
+            user_id: post.user_id,
+            type: post.type,
+            lat: post.lat,
+            lng: post.lng,
+            description: post.description,
+            media_key: post.media_key,
+            thumb_key: post.thumb_key,
+            created_at: post.created_at,
+            likes_count: post.likes_count,
+            views_count: post.views_count,
+            shares_count: post.shares_count,
+            dislikes_count: post.dislikes_count,
+            grid_cell_id: post.grid_cell_id,
+            liked: post.liked,
+            disliked: post.disliked,
+            watched: post.watched,
+            author_name: post.author_name,
+            media_url: post.media_url,
+            thumb_url: post.thumb_url,
+            author_avatar_url: post.author_avatar_url,
+            is_sponsored: post.is_sponsored,
+            category: post.category,
+            link_url: post.link_url,
+            is_sold_out: post.is_sold_out,
+            showtimes: showtimes,
+            showtime_booking: booking,
+            travelPin: post.travelPin,
+            tags: post.tags,
+            distinction: post.distinction,
+            source: post.source,
+            meta: post.meta,
+            rankScore: post.rankScore,
+            signalFlags: post.signalFlags,
+            badges: post.badges,
+            sourcesCount: post.sourcesCount,
+            firstSeenAt: post.firstSeenAt
+        )
     }
 
     nonisolated private static func partitionMatches(

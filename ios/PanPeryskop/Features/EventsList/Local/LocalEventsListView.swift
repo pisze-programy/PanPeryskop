@@ -35,7 +35,8 @@ struct LocalEventsListView: View {
     }
 
     private var tagSelectionKey: String {
-        "\(mapViewModel.selectedTagsParam ?? "all")|\(rawVisibleTags.count)"
+        let visibleIds = rawVisibleTags.map(\.id).sorted().joined(separator: ",")
+        return "\(mapViewModel.selectedTagsParam ?? "all")|\(visibleIds)"
     }
 
     private var lastSectionId: String? {

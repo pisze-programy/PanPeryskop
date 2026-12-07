@@ -4,6 +4,31 @@ All notable changes to PanPeryskop. Format based on
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/); versions follow
 [SemVer](https://semver.org/).
 
+## [1.5.0] — build 125, 2026-12-07
+
+### Changed
+
+- Downsampled remote event thumbnails and avatars with ImageIO into `256`,
+  `450`, and `1200 px` cache buckets. Full-screen stories keep full resolution.
+  Added an 8-slot concurrent decode limiter and off-main pre-blurred banner
+  backdrops (`~80 px`) (`6dcda7c`).
+- Added ASCII and Polish UTF-8 fast paths in `PolishFuzzyMatcher`, lazy
+  deduplication and byte-level image checks in `DiscoveryFeedPlanner`, and
+  hoisted city stems in `DiscoveryHubBuilder`. Performance increased 14–27× on
+  live city indexes. Raised `eventInfoCache` to `4,096` (`0d55978`).
+- Moved discovery shelf planning, lazy Search Discovery Hub generation, and
+  fuzzy search matching off `@MainActor`. Added an `isoDay` header cache,
+  precomputed `O(1)` prefetch IDs, frozen highlight states across pagination
+  appends, isolated load-more footer state, and flat section items (`c79eb3b`).
+- Reduced scroll GPU passes with single-pass `StoryBadgesView`, `LazyHStack` in
+  `CompactShowtimesPager`, opaque list filter controls without `.mask`, explicit
+  shape shadows, lightweight gradient bottom fade on non-map tabs, and
+  `Equatable` row, shelf, and banner cards (`2b36265`, `c79eb3b`).
+
+### Removed
+
+- Removed `FPSOverlay` and `AppConstants.showsFPS` debug HUD (`2b36265`).
+
 ## [1.5.0] — build 124, 2026-12-07
 
 ### Changed

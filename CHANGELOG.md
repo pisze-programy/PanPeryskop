@@ -4,6 +4,34 @@ All notable changes to PanPeryskop. Format based on
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/); versions follow
 [SemVer](https://semver.org/).
 
+## [1.5.0] — build 124, 2026-12-07
+
+### Changed
+
+- Locked `/stories/highlights` cache parameters to fixed defaults. Increased
+  `/stories/search-index` edge TTL to 2 hours. Cached `/stories/by-ids` for IDs
+  up to 64 characters (`b2d4e19`).
+- Enforced a unified 60,000-unit daily weighted D1 write budget. Added
+  per-chunk reject cleanup to VPS reconcile (`7e3b2a1`).
+
+### Fixed
+
+- Restored the missing `generatedAt` field in bundled `catalogue.json`. Its
+  absence caused an instant launch crash on fresh installs in builds 121–123.
+  Made `TravelCatalogue.generatedAt` optional and logged explicit decode errors
+  (`64a1fdb`).
+
+### Security
+
+- Restricted external URL opening in `InAppBrowserView`. Allowed `http` and
+  `https` URLs with a host. Allowed `mailto` and `tel` only on user link taps
+  (`64a1fdb`).
+- Blocked `panperyskop-seed` and system or OAuth account takeover across
+  `/auth/device`, `/auth/apple`, `/auth/google`, and `/users/me*`. Removed the
+  `device_id` fallback from public `author_name`. Added rate limiting to
+  `POST /auth/device`. Hardened the `/media/*` prefix allowlist and enforced a
+  5 MB avatar cap (`b2d4e19`).
+
 ## [1.5.0] — build 123, 2026-12-06
 
 ### Added

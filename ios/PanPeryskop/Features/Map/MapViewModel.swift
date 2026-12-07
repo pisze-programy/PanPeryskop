@@ -137,6 +137,17 @@ class MapViewModel: ObservableObject, MapContentProvider, StoryActions {
         scheduleVisibleFetch(debounced: true)
     }
 
+    func setSelectedTags(_ ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        let previous = tagSelection.selected
+        tagSelection.setSelected(ids)
+        guard tagSelection.selected != previous else { return }
+        loadAvailableDays()
+        clearFeed()
+        guard viewport != nil else { return }
+        scheduleVisibleFetch(debounced: true)
+    }
+
     func isTagSelected(_ id: String) -> Bool { tagSelection.isSelected(id) }
 
     @MainActor

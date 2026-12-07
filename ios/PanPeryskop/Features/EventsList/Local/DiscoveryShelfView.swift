@@ -1,6 +1,6 @@
 import SwiftUI
 
-struct DiscoveryShelfView: View {
+struct DiscoveryShelfView: View, Equatable {
     let title: String
     let posts: [Post]
     let onSelect: (Post) -> Void
@@ -8,6 +8,10 @@ struct DiscoveryShelfView: View {
     static let minimumCards = 3
     static let maximumCards = 12
     private static let cardSpacing: CGFloat = 10
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.title == rhs.title && lhs.posts == rhs.posts
+    }
 
     private var visiblePosts: [Post] {
         Array(posts.prefix(Self.maximumCards))
@@ -42,11 +46,13 @@ struct DiscoveryShelfView: View {
                     DiscoveryShelfCardView(post: post) {
                         onSelect(post)
                     }
+                    .equatable()
                 }
             }
             .scrollTargetLayout()
             .frame(height: DiscoveryShelfCardView.cardHeight)
         }
+        .frame(height: DiscoveryShelfCardView.cardHeight)
         .scrollTargetBehavior(.viewAligned)
         .contentMargins(.horizontal, Theme.Spacing.l, for: .scrollContent)
     }

@@ -6,6 +6,9 @@ struct LocalSearchResultsView: View {
     let discoveryHub: ResolvedDiscoveryHub?
     let allTags: [TagPill]
     let visibleTags: [TagPill]
+    var tagLabelById: [String: String]? = nil
+    var visibleTagIdSet: Set<String>? = nil
+    var compactDateByPostId: [String: String] = [:]
     let filterTagIds: Set<String>?
     let dayRange: DayRange
     let inFilterCount: Int
@@ -71,7 +74,7 @@ struct LocalSearchResultsView: View {
 
     private var resultsScrollView: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: Theme.Spacing.m) {
+            LazyVStack(alignment: .leading, spacing: Theme.Spacing.m) {
                 contentBody
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -148,9 +151,14 @@ struct LocalSearchResultsView: View {
         inFilterCount == 0 && outsideFilterCount == 0 && !isLoadingSearchIndex && !isSearchDebouncing
     }
 
+    private var totalMatchingCount: Int {
+        let counted = ignoreFiltersInSearch ? (inFilterCount + outsideFilterCount) : inFilterCount
+        return max(results.count, counted)
+    }
+
     private var countHeaderRow: some View {
         HStack {
-            Text(PolishFuzzyMatcher.resultsCountLabel(results.count))
+            Text(PolishFuzzyMatcher.resultsCountLabel(totalMatchingCount))
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
@@ -170,9 +178,12 @@ struct LocalSearchResultsView: View {
                     post: post,
                     tags: allTags,
                     isHighlighted: false,
-                    compactDateText: DiscoveryDateLabel.format(post: post, now: now),
+                    compactDateText: compactDateByPostId[post.id] ?? DiscoveryDateLabel.format(post: post, now: now),
+                    tagLabelById: tagLabelById,
+                    visibleTagIdSet: visibleTagIdSet,
                     onSelect: onSelectPost
                 )
+                .equatable()
                 .padding(.horizontal, Theme.Spacing.l)
             }
         }

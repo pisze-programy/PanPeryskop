@@ -11,20 +11,11 @@ struct LocalEventsListView: View {
     @FocusState private var isSearchFocused: Bool
 
     private static let bottomContentInset: CGFloat = 170
-    private static let prefetchThreshold = 3
-
-    private var rawVisibleTags: [TagPill] {
-        mapViewModel.tags.filter { $0.id != LocalEventsListViewModel.restaurantTagId }
-    }
-
-    private var visibleTags: [TagPill] {
-        TagSorting.sorted(rawVisibleTags, counts: listViewModel.tagCounts)
-    }
 
     private var effectiveFilterTagIds: Set<String>? {
         LocalEventsListViewModel.effectiveFilterTagIds(
             mapViewModel.selectedTagsParam,
-            visibleTags: rawVisibleTags
+            visibleTagIds: listViewModel.visibleTagIdSet
         )
     }
 
@@ -33,18 +24,8 @@ struct LocalEventsListView: View {
         return "\(mapViewModel.selectedCity.id)|\(dayRange.startOffset)|\(endKey)"
     }
 
-    private var tagSelectionKey: String {
-        let visibleIds = rawVisibleTags.map(\.id).sorted().joined(separator: ",")
-        return "\(mapViewModel.selectedTagsParam ?? "all")|\(visibleIds)"
-    }
-
     private var lastSectionId: String? {
         listViewModel.sections.last?.id
-    }
-
-    private var prefetchPostIds: Set<String> {
-        let allIds = listViewModel.sections.flatMap { $0.posts.map(\.id) }
-        return Set(allIds.suffix(Self.prefetchThreshold))
     }
 
     var body: some View {
@@ -54,11 +35,12 @@ struct LocalEventsListView: View {
         }
         .background(Color(.systemGroupedBackground).ignoresSafeArea())
         .onAppear {
+            listViewModel.syncTagCatalog(mapViewModel.tags)
             listViewModel.loadIfNeeded(
                 city: mapViewModel.selectedCity,
                 tags: mapViewModel.selectedTagsParam,
                 dayRange: dayRange,
-                visibleTags: rawVisibleTags
+                visibleTags: listViewModel.rawVisibleTags
             )
         }
         .onChange(of: scopeKey) { _, _ in
@@ -66,11 +48,15 @@ struct LocalEventsListView: View {
                 city: mapViewModel.selectedCity,
                 tags: mapViewModel.selectedTagsParam,
                 dayRange: dayRange,
-                visibleTags: rawVisibleTags
+                visibleTags: listViewModel.rawVisibleTags
             )
         }
-        .onChange(of: tagSelectionKey) { _, _ in
-            listViewModel.syncTags(effectiveFilterTagIds, visibleTags: rawVisibleTags)
+        .onChange(of: mapViewModel.tags) { _, newTags in
+            listViewModel.syncTagCatalog(newTags)
+            listViewModel.syncTags(effectiveFilterTagIds, visibleTags: listViewModel.rawVisibleTags)
+        }
+        .onChange(of: mapViewModel.selectedTagsParam) { _, _ in
+            listViewModel.syncTags(effectiveFilterTagIds, visibleTags: listViewModel.rawVisibleTags)
         }
     }
 
@@ -78,7 +64,7 @@ struct LocalEventsListView: View {
         LocalFilterSearchBar(
             dayRange: dayRange,
             cityName: mapViewModel.selectedCity.name,
-            visibleTags: visibleTags,
+            visibleTags: listViewModel.visibleTags,
             tagCounts: listViewModel.tagCounts,
             isTagSelected: isVisibleTagSelected,
             isSearchPresented: listViewModel.isSearchPresented,
@@ -107,7 +93,10 @@ struct LocalEventsListView: View {
             results: listViewModel.searchResultPosts,
             discoveryHub: listViewModel.discoveryHub,
             allTags: mapViewModel.tags,
-            visibleTags: rawVisibleTags,
+            visibleTags: listViewModel.rawVisibleTags,
+            tagLabelById: listViewModel.tagLabelById,
+            visibleTagIdSet: listViewModel.visibleTagIdSet,
+            compactDateByPostId: listViewModel.searchResultDateLabels,
             filterTagIds: effectiveFilterTagIds,
             dayRange: dayRange,
             inFilterCount: listViewModel.inFilterSearchCount,
@@ -139,7 +128,7 @@ struct LocalEventsListView: View {
                 city: mapViewModel.selectedCity,
                 tags: mapViewModel.selectedTagsParam,
                 dayRange: dayRange,
-                visibleTags: rawVisibleTags
+                visibleTags: listViewModel.rawVisibleTags
             )
         }
     }
@@ -156,7 +145,7 @@ struct LocalEventsListView: View {
                     city: mapViewModel.selectedCity,
                     tags: mapViewModel.selectedTagsParam,
                     dayRange: dayRange,
-                    visibleTags: rawVisibleTags
+                    visibleTags: listViewModel.rawVisibleTags
                 )
             }
             .padding(.horizontal, Theme.Spacing.l)
@@ -176,38 +165,42 @@ struct LocalEventsListView: View {
 
     @ViewBuilder
     private var sectionsList: some View {
-        ForEach(Array(listViewModel.sections.enumerated()), id: \.element.id) { sectionIndex, section in
-            let trailing = listViewModel.trailingDiscoveryModules(afterSectionIndex: sectionIndex)
+        let finalSectionId = lastSectionId
+        let highlightedIDs = listViewModel.highlightedIDs
+        let tagLabelById = listViewModel.tagLabelById
+        let visibleTagIdSet = listViewModel.visibleTagIdSet
+        ForEach(listViewModel.sections) { section in
             daySectionView(
                 section,
-                sectionIndex: sectionIndex,
-                hasTrailingModules: !trailing.isEmpty,
-                highlightedIDs: listViewModel.highlightedIDs
+                isLastSection: section.id == finalSectionId,
+                highlightedIDs: highlightedIDs,
+                tagLabelById: tagLabelById,
+                visibleTagIdSet: visibleTagIdSet
             )
-            discoveryModulesBlock(trailing, isInline: false)
+            trailingModulesBlock(section.trailingModules)
         }
         loadMoreFooter
     }
 
     private func daySectionView(
         _ section: LocalDaySection,
-        sectionIndex: Int,
-        hasTrailingModules: Bool,
-        highlightedIDs: Set<String>
+        isLastSection: Bool,
+        highlightedIDs: Set<String>,
+        tagLabelById: [String: String],
+        visibleTagIdSet: Set<String>
     ) -> some View {
-        let lastRowIndex = section.posts.count - 1
+        let lastPostId = section.posts.last?.id
+        let hasTrailingModules = !section.trailingModules.isEmpty
         return Section {
-            ForEach(Array(section.posts.enumerated()), id: \.element.id) { rowIndex, post in
-                eventRow(for: post, isHighlighted: highlightedIDs.contains(post.id))
-                    .padding(.bottom, interSectionBottomPadding(
-                        rowIndex: rowIndex,
-                        lastRowIndex: lastRowIndex,
-                        sectionId: section.id,
-                        hasTrailingModules: hasTrailingModules
-                    ))
-                discoveryModulesBlock(
-                    listViewModel.inlineDiscoveryModules(sectionIndex: sectionIndex, rowIndex: rowIndex),
-                    isInline: true
+            ForEach(section.items) { item in
+                sectionItemView(
+                    item,
+                    lastPostId: lastPostId,
+                    isLastSection: isLastSection,
+                    hasTrailingModules: hasTrailingModules,
+                    highlightedIDs: highlightedIDs,
+                    tagLabelById: tagLabelById,
+                    visibleTagIdSet: visibleTagIdSet
                 )
             }
         } header: {
@@ -216,9 +209,40 @@ struct LocalEventsListView: View {
     }
 
     @ViewBuilder
-    private func discoveryModulesBlock(_ modules: [ResolvedDiscoveryModule], isInline: Bool) -> some View {
-        ForEach(modules) { module in
-            discoveryModuleView(module, isInline: isInline)
+    private func sectionItemView(
+        _ item: LocalSectionItem,
+        lastPostId: String?,
+        isLastSection: Bool,
+        hasTrailingModules: Bool,
+        highlightedIDs: Set<String>,
+        tagLabelById: [String: String],
+        visibleTagIdSet: Set<String>
+    ) -> some View {
+        switch item {
+        case .event(let post):
+            eventRow(
+                for: post,
+                isHighlighted: highlightedIDs.contains(post.id),
+                tagLabelById: tagLabelById,
+                visibleTagIdSet: visibleTagIdSet
+            )
+            .padding(.bottom, interSectionBottomPadding(
+                postId: post.id,
+                lastPostId: lastPostId,
+                isLastSection: isLastSection,
+                hasTrailingModules: hasTrailingModules
+            ))
+        case .module(let module):
+            discoveryModuleView(module, isInline: true)
+        }
+    }
+
+    @ViewBuilder
+    private func trailingModulesBlock(_ modules: [ResolvedDiscoveryModule]) -> some View {
+        if !modules.isEmpty {
+            ForEach(modules) { module in
+                discoveryModuleView(module, isInline: false)
+            }
         }
     }
 
@@ -229,6 +253,7 @@ struct LocalEventsListView: View {
             DiscoveryShelfView(title: title, posts: posts) { post in
                 onSelectPost(post, nil)
             }
+            .equatable()
             .padding(.top, isInline ? Theme.Spacing.m : Theme.Spacing.xs)
         case .banner(_, let post, let badgeLabel, let badgeSymbol, let badgeKind):
             DiscoveryBannerView(
@@ -239,27 +264,36 @@ struct LocalEventsListView: View {
             ) {
                 onSelectPost(post, nil)
             }
+            .equatable()
             .padding(.bottom, isInline ? 0 : Theme.Spacing.s)
         }
     }
 
     private func interSectionBottomPadding(
-        rowIndex: Int,
-        lastRowIndex: Int,
-        sectionId: String,
+        postId: String,
+        lastPostId: String?,
+        isLastSection: Bool,
         hasTrailingModules: Bool
     ) -> CGFloat {
-        guard rowIndex == lastRowIndex, sectionId != lastSectionId else { return 0 }
+        guard !isLastSection, postId == lastPostId else { return 0 }
         return hasTrailingModules ? Theme.Spacing.s : Theme.Spacing.l
     }
 
-    private func eventRow(for post: Post, isHighlighted: Bool) -> some View {
+    private func eventRow(
+        for post: Post,
+        isHighlighted: Bool,
+        tagLabelById: [String: String],
+        visibleTagIdSet: Set<String>
+    ) -> some View {
         EventRowCard(
             post: post,
             tags: mapViewModel.tags,
             isHighlighted: isHighlighted,
+            tagLabelById: tagLabelById,
+            visibleTagIdSet: visibleTagIdSet,
             onSelect: onSelectPost
         )
+        .equatable()
         .padding(.horizontal, Theme.Spacing.l)
         .onAppear {
             prefetchIfNeeded(postId: post.id)
@@ -277,7 +311,11 @@ struct LocalEventsListView: View {
     }
 
     private func prefetchIfNeeded(postId: String) {
-        guard prefetchPostIds.contains(postId) else { return }
+        guard listViewModel.prefetchPostIds.contains(postId) else { return }
+        requestLoadMore()
+    }
+
+    private func requestLoadMore() {
         listViewModel.loadMore(
             city: mapViewModel.selectedCity,
             tags: mapViewModel.selectedTagsParam,
@@ -285,32 +323,18 @@ struct LocalEventsListView: View {
         )
     }
 
-    @ViewBuilder
     private var loadMoreFooter: some View {
-        if listViewModel.isLoadingMore {
-            ProgressView()
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, Theme.Spacing.l)
-        } else if listViewModel.hasLoadMoreFailed {
-            ErrorState(message: "Nie udało się pobrać kolejnych wydarzeń") {
+        LocalLoadMoreFooterView(
+            state: listViewModel.loadMoreState,
+            onLoadMore: requestLoadMore,
+            onRetry: {
                 listViewModel.retryLoadMore(
                     city: mapViewModel.selectedCity,
                     tags: mapViewModel.selectedTagsParam,
                     dayRange: dayRange
                 )
             }
-            .padding(.horizontal, Theme.Spacing.l)
-        } else if listViewModel.hasMore {
-            Color.clear
-                .frame(height: 1)
-                .onAppear {
-                    listViewModel.loadMore(
-                        city: mapViewModel.selectedCity,
-                        tags: mapViewModel.selectedTagsParam,
-                        dayRange: dayRange
-                    )
-                }
-        }
+        )
     }
 
     private func isVisibleTagSelected(_ id: String) -> Bool {
@@ -319,7 +343,7 @@ struct LocalEventsListView: View {
     }
 
     private func toggleVisibleTag(_ id: String) {
-        let explicitSelected = rawVisibleTags.map(\.id).filter { mapViewModel.isTagSelected($0) }
+        let explicitSelected = listViewModel.rawVisibleTags.map(\.id).filter { mapViewModel.isTagSelected($0) }
         if explicitSelected.isEmpty {
             selectComplementVisibleTags(excluding: id)
             return
@@ -329,9 +353,10 @@ struct LocalEventsListView: View {
     }
 
     private func selectComplementVisibleTags(excluding excludedId: String) {
-        let remaining = rawVisibleTags.map(\.id).filter { $0 != excludedId }
-        for tagId in remaining {
-            mapViewModel.toggleTag(tagId)
+        var next = Set(listViewModel.rawVisibleTags.map(\.id).filter { $0 != excludedId })
+        if mapViewModel.isTagSelected(LocalEventsListViewModel.restaurantTagId) {
+            next.insert(LocalEventsListViewModel.restaurantTagId)
         }
+        mapViewModel.setSelectedTags(next)
     }
 }

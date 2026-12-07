@@ -30,14 +30,18 @@ enum HighlightDistributor: Sendable {
         var viewportCount = 0
     }
 
-    static func highlightedIDs(for sections: [(day: String, posts: [Post])]) -> Set<String> {
+    static func highlightedIDs(
+        for sections: [(day: String, posts: [Post])],
+        preserving existingIDs: Set<String> = [],
+        frozenPostIDs: Set<String> = []
+    ) -> Set<String> {
         let sectionSizes = sections.map(\.posts.count)
         let totalRows = sectionSizes.reduce(0, +)
         let maxTotal = totalHighlightCap(for: totalRows)
-        guard maxTotal > 0 else { return [] }
+        var state = seededState(from: sections, preserving: existingIDs, frozenPostIDs: frozenPostIDs)
+        guard maxTotal > state.selectedIDs.count else { return state.selectedIDs }
 
-        let candidates = collectCandidates(from: sections).sorted(by: compareCandidates)
-        var state = SelectionState()
+        let candidates = collectCandidates(from: sections, skipping: frozenPostIDs).sorted(by: compareCandidates)
         for candidate in candidates {
             tryAccept(candidate, sectionSizes: sectionSizes, maxTotal: maxTotal, state: &state)
         }
@@ -67,11 +71,79 @@ enum HighlightDistributor: Sendable {
         size >= largeSectionThreshold ? largeSectionCap : smallSectionCap
     }
 
-    private static func collectCandidates(from sections: [(day: String, posts: [Post])]) -> [Candidate] {
+    private static func seededState(
+        from sections: [(day: String, posts: [Post])],
+        preserving existingIDs: Set<String>,
+        frozenPostIDs: Set<String>
+    ) -> SelectionState {
+        guard !existingIDs.isEmpty, !frozenPostIDs.isEmpty else { return SelectionState() }
+        var state = SelectionState()
+        var globalOffset = 0
+        for (sectionIndex, section) in sections.enumerated() {
+            seedSection(
+                posts: section.posts,
+                sectionIndex: sectionIndex,
+                globalOffset: globalOffset,
+                existingIDs: existingIDs,
+                frozenPostIDs: frozenPostIDs,
+                state: &state
+            )
+            globalOffset += section.posts.count
+        }
+        return state
+    }
+
+    private static func seedSection(
+        posts: [Post],
+        sectionIndex: Int,
+        globalOffset: Int,
+        existingIDs: Set<String>,
+        frozenPostIDs: Set<String>,
+        state: inout SelectionState
+    ) {
+        for (localIndex, post) in posts.enumerated() {
+            recordPreservedHighlight(
+                postId: post.id,
+                sectionIndex: sectionIndex,
+                globalIndex: globalOffset + localIndex,
+                existingIDs: existingIDs,
+                frozenPostIDs: frozenPostIDs,
+                state: &state
+            )
+        }
+    }
+
+    private static func recordPreservedHighlight(
+        postId: String,
+        sectionIndex: Int,
+        globalIndex: Int,
+        existingIDs: Set<String>,
+        frozenPostIDs: Set<String>,
+        state: inout SelectionState
+    ) {
+        guard frozenPostIDs.contains(postId), existingIDs.contains(postId) else { return }
+        guard state.selectedIDs.insert(postId).inserted else { return }
+        state.selectedGlobalIndices.append(globalIndex)
+        state.sectionCounts[sectionIndex, default: 0] += 1
+        if globalIndex < viewportRowCount {
+            state.viewportCount += 1
+        }
+    }
+
+    private static func collectCandidates(
+        from sections: [(day: String, posts: [Post])],
+        skipping frozenPostIDs: Set<String>
+    ) -> [Candidate] {
         var candidates: [Candidate] = []
         var globalOffset = 0
         for (sectionIndex, section) in sections.enumerated() {
-            appendCandidates(from: section.posts, sectionIndex: sectionIndex, globalOffset: globalOffset, into: &candidates)
+            appendCandidates(
+                from: section.posts,
+                sectionIndex: sectionIndex,
+                globalOffset: globalOffset,
+                skipping: frozenPostIDs,
+                into: &candidates
+            )
             globalOffset += section.posts.count
         }
         return candidates
@@ -81,10 +153,17 @@ enum HighlightDistributor: Sendable {
         from posts: [Post],
         sectionIndex: Int,
         globalOffset: Int,
+        skipping frozenPostIDs: Set<String>,
         into candidates: inout [Candidate]
     ) {
         for (localIndex, post) in posts.enumerated() {
-            appendIfEligible(post, sectionIndex: sectionIndex, globalIndex: globalOffset + localIndex, into: &candidates)
+            appendIfEligible(
+                post,
+                sectionIndex: sectionIndex,
+                globalIndex: globalOffset + localIndex,
+                skipping: frozenPostIDs,
+                into: &candidates
+            )
         }
     }
 
@@ -92,8 +171,10 @@ enum HighlightDistributor: Sendable {
         _ post: Post,
         sectionIndex: Int,
         globalIndex: Int,
+        skipping frozenPostIDs: Set<String>,
         into candidates: inout [Candidate]
     ) {
+        guard !frozenPostIDs.contains(post.id) else { return }
         guard let candidate = makeCandidate(post, sectionIndex: sectionIndex, globalIndex: globalIndex) else { return }
         candidates.append(candidate)
     }

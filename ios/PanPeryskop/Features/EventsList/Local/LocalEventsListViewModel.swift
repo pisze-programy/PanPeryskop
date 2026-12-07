@@ -8,18 +8,45 @@ final class LocalEventsListViewModel: ObservableObject {
     @Published private(set) var hasLoadedCalendarScope = false
     @Published private(set) var loadedCalendarScope: String?
     @Published private(set) var isInitialLoading = false
-    @Published private(set) var isLoadingMore = false
-    @Published private(set) var hasMore = false
-    @Published private(set) var hasLoadMoreFailed = false
     @Published private(set) var errorMessage: String?
+
+    let loadMoreState = LocalLoadMoreState()
+
+    private(set) var prefetchPostIds: Set<String> = []
+    private(set) var rawVisibleTags: [TagPill] = []
+    private(set) var visibleTags: [TagPill] = []
+    private(set) var tagLabelById: [String: String] = [:]
+    private(set) var visibleTagIdSet: Set<String> = []
+
+    var isLoadingMore: Bool { loadMoreState.isLoadingMore }
+    var hasMore: Bool { loadMoreState.hasMore }
+    var hasLoadMoreFailed: Bool { loadMoreState.hasLoadMoreFailed }
 
     nonisolated static let restaurantTagId = "restauracje"
     nonisolated static let maxDayOffset = AppConstants.localEventsHorizonDays - 1
 
     nonisolated private static let pageLimit = 60
+    nonisolated private static let prefetchThreshold = 8
     nonisolated private static let maxEmptyPagesPerBatch = 5
     nonisolated private static let retryDelaysMs = [0, 180, 400]
     private static let loadErrorText = "Coś poszło nie tak, spróbuj ponownie"
+
+    private struct CachedDayHeader {
+        let dayOffset: Int
+        let title: String
+    }
+
+    private struct RawSection {
+        let dayOffset: Int
+        let isoDay: String
+        let title: String
+        let posts: [Post]
+    }
+
+    private struct GroupedInsertions {
+        var inlineBySection: [Int: [Int: [ResolvedDiscoveryModule]]] = [:]
+        var trailingBySection: [Int: [ResolvedDiscoveryModule]] = [:]
+    }
 
     private struct BatchFetchResult: Sendable {
         let posts: [Post]
@@ -39,11 +66,14 @@ final class LocalEventsListViewModel: ObservableObject {
     }
 
     nonisolated static func effectiveFilterTagIds(_ selectedTagsParam: String?, visibleTags: [TagPill]) -> Set<String>? {
+        effectiveFilterTagIds(selectedTagsParam, visibleTagIds: Set(visibleTags.map(\.id)))
+    }
+
+    nonisolated static func effectiveFilterTagIds(_ selectedTagsParam: String?, visibleTagIds: Set<String>) -> Set<String>? {
         guard let selectedTagsParam, !selectedTagsParam.isEmpty else { return nil }
         let remaining = Set(nonRestaurantTagIDs(from: selectedTagsParam))
         guard !remaining.isEmpty else { return nil }
-        let visibleIds = Set(visibleTags.map(\.id))
-        if !visibleIds.isEmpty, remaining == visibleIds {
+        if !visibleTagIds.isEmpty, remaining == visibleTagIds {
             return nil
         }
         return remaining
@@ -52,9 +82,18 @@ final class LocalEventsListViewModel: ObservableObject {
     private var loadedPostsByDay: [String: [Post]] = [:]
     private var loadedPostsById: [String: Post] = [:]
     private var seenPostIds: Set<String> = []
-    private lazy var discovery = LocalDiscoveryStore { [weak self] in
-        self?.objectWillChange.send()
-    }
+    private var dayHeaderCache: [String: CachedDayHeader] = [:]
+    private var dayHeaderCacheReferenceDay = ""
+    private var cachedAllTags: [TagPill] = []
+    private var isUpdatingSections = false
+    private lazy var discovery = LocalDiscoveryStore(
+        onWillChange: { [weak self] in
+            self?.objectWillChange.send()
+        },
+        onFeedLayoutChanged: { [weak self] in
+            self?.applyDiscoveryLayoutChange()
+        }
+    )
     private var serverTagCounts: [String: Int] = [:]
     private var nextCursor: String?
     private var currentCity: City?
@@ -64,6 +103,7 @@ final class LocalEventsListViewModel: ObservableObject {
     private var currentFromDay = ""
     private var currentToDay = ""
     private var currentReferenceDate = Date()
+    private var currentReferenceDayIso = ""
     private var filterTagIds: Set<String>?
     private var loadedCalendarCityId: String?
     private var loadedCalendarTagsParam: String?
@@ -84,6 +124,7 @@ final class LocalEventsListViewModel: ObservableObject {
     var collapsedSearchQuery: String { discovery.collapsedSearchQuery }
     var ignoreFiltersInSearch: Bool { discovery.ignoreFiltersInSearch }
     var searchResultPosts: [Post] { discovery.searchResultPosts }
+    var searchResultDateLabels: [String: String] { discovery.searchResultDateLabels }
     var inFilterSearchCount: Int { discovery.inFilterCount }
     var outsideFilterSearchCount: Int { discovery.outsideFilterCount }
     var isLoadingSearchIndex: Bool { discovery.isLoadingSearchIndex }
@@ -129,26 +170,38 @@ final class LocalEventsListViewModel: ObservableObject {
         }
     }
 
+    func syncTagCatalog(_ allTags: [TagPill]) {
+        guard cachedAllTags != allTags else { return }
+        objectWillChange.send()
+        cachedAllTags = allTags
+        rawVisibleTags = allTags.filter { $0.id != Self.restaurantTagId }
+        visibleTagIdSet = Set(rawVisibleTags.map(\.id))
+        tagLabelById = Dictionary(allTags.map { ($0.id, $0.label) }, uniquingKeysWith: { first, _ in first })
+        visibleTags = TagSorting.sorted(rawVisibleTags, counts: tagCounts)
+    }
+
     func loadIfNeeded(
         city: City,
         tags: String?,
         dayRange: DayRange = .defaultOpen,
         visibleTags: [TagPill] = []
     ) {
+        syncVisibleTagsFallback(visibleTags)
         let clampedRange = dayRange.clamped(maxOffset: Self.maxDayOffset)
-        let nextFilter = Self.effectiveFilterTagIds(tags, visibleTags: visibleTags)
+        let nextVisibleIds = resolvedVisibleTagIds(for: visibleTags)
+        let nextFilter = Self.effectiveFilterTagIds(tags, visibleTagIds: nextVisibleIds)
         let nextTagsParam = Self.serverTagsParam(from: nextFilter)
+        if isSameScopeActiveOrLoaded(cityId: city.id, dayRange: clampedRange, tagsParam: nextTagsParam) {
+            return
+        }
         filterTagIds = nextFilter
         syncDiscoveryContext(
             city: city,
             dayRange: clampedRange,
             filterTagIds: nextFilter,
-            visibleTags: visibleTags,
+            visibleTagIds: nextVisibleIds,
             forceRefresh: false
         )
-        if isSameScopeActiveOrLoaded(cityId: city.id, dayRange: clampedRange, tagsParam: nextTagsParam) {
-            return
-        }
         startInitialLoad(city: city, dayRange: clampedRange, tagsParam: nextTagsParam, preserveSections: false)
     }
 
@@ -158,22 +211,24 @@ final class LocalEventsListViewModel: ObservableObject {
         dayRange: DayRange = .defaultOpen,
         visibleTags: [TagPill] = []
     ) {
+        syncVisibleTagsFallback(visibleTags)
         let clampedRange = dayRange.clamped(maxOffset: Self.maxDayOffset)
-        let nextFilter = Self.effectiveFilterTagIds(tags, visibleTags: visibleTags)
+        let nextVisibleIds = resolvedVisibleTagIds(for: visibleTags)
+        let nextFilter = Self.effectiveFilterTagIds(tags, visibleTagIds: nextVisibleIds)
         let nextTagsParam = Self.serverTagsParam(from: nextFilter)
         filterTagIds = nextFilter
         syncDiscoveryContext(
             city: city,
             dayRange: clampedRange,
             filterTagIds: nextFilter,
-            visibleTags: visibleTags,
+            visibleTagIds: nextVisibleIds,
             forceRefresh: false
         )
         startInitialLoad(city: city, dayRange: clampedRange, tagsParam: nextTagsParam, preserveSections: false)
     }
 
     func syncTags(_ nextFilterTagIds: Set<String>?, visibleTags: [TagPill]? = nil) {
-        let visibleIds = visibleTags.map { Set($0.map(\.id)) }
+        let visibleIds = visibleTags.map { resolvedVisibleTagIdsAndSyncFallback($0) }
         discovery.syncTags(nextFilterTagIds, visibleTagIds: visibleIds)
         guard filterTagIds != nextFilterTagIds else { return }
         filterTagIds = nextFilterTagIds
@@ -189,15 +244,17 @@ final class LocalEventsListViewModel: ObservableObject {
         dayRange: DayRange = .defaultOpen,
         visibleTags: [TagPill] = []
     ) async {
+        syncVisibleTagsFallback(visibleTags)
         let clampedRange = dayRange.clamped(maxOffset: Self.maxDayOffset)
-        let nextFilter = Self.effectiveFilterTagIds(tags, visibleTags: visibleTags)
+        let nextVisibleIds = resolvedVisibleTagIds(for: visibleTags)
+        let nextFilter = Self.effectiveFilterTagIds(tags, visibleTagIds: nextVisibleIds)
         let nextTagsParam = Self.serverTagsParam(from: nextFilter)
         filterTagIds = nextFilter
         syncDiscoveryContext(
             city: city,
             dayRange: clampedRange,
             filterTagIds: nextFilter,
-            visibleTags: visibleTags,
+            visibleTagIds: nextVisibleIds,
             forceRefresh: true
         )
         let task = beginInitialLoad(
@@ -235,7 +292,7 @@ final class LocalEventsListViewModel: ObservableObject {
         let toDay = currentToDay
         let tagsParam = currentTagsParam
         activeTask?.cancel()
-        isLoadingMore = true
+        setLoadingMore(true)
         activeTask = Task { [weak self] in
             await self?.performLoadMore(
                 cityId: city.id,
@@ -249,7 +306,7 @@ final class LocalEventsListViewModel: ObservableObject {
     }
 
     func retryLoadMore(city: City, tags: String?, dayRange: DayRange = .defaultOpen) {
-        hasLoadMoreFailed = false
+        setLoadMoreFailed(false)
         loadMore(city: city, tags: tags, dayRange: dayRange)
     }
 
@@ -377,11 +434,11 @@ final class LocalEventsListViewModel: ObservableObject {
         currentTagsParam = tagsParam
         currentFromDay = fromDay
         currentToDay = toDay
-        currentReferenceDate = referenceDate
+        updateReferenceDate(referenceDate, isoDay: calendarFromDay)
         nextCursor = nil
         hasLoadedScope = false
-        hasMore = false
-        hasLoadMoreFailed = false
+        setHasMore(false)
+        setLoadMoreFailed(false)
         errorMessage = nil
         resetTagCountsIfNeeded(tagScopeChanged)
         resetCalendarIfNeeded(
@@ -392,13 +449,14 @@ final class LocalEventsListViewModel: ObservableObject {
         )
         resetSectionsIfNeeded(preserveSections: preserveSections)
         isInitialLoading = sections.isEmpty
-        isLoadingMore = !sections.isEmpty
+        setLoadingMore(!sections.isEmpty)
     }
 
     private func resetTagCountsIfNeeded(_ changed: Bool) {
         guard changed else { return }
         serverTagCounts = [:]
         tagCounts = [:]
+        visibleTags = TagSorting.sorted(rawVisibleTags, counts: [:])
     }
 
     private func resetCalendarIfNeeded(
@@ -421,13 +479,16 @@ final class LocalEventsListViewModel: ObservableObject {
         loadedPostsByDay = [:]
         loadedPostsById = [:]
         seenPostIds = []
+        prefetchPostIds = []
         sections = []
-        discovery.updateSections([], hasMorePages: false)
+        isUpdatingSections = true
+        discovery.updateSections([], hasMorePages: false, appendedPosts: nil, isAppend: false)
+        isUpdatingSections = false
     }
 
     private func applyInitialBatch(_ result: BatchFetchResult, preserveSections: Bool) {
         isInitialLoading = false
-        isLoadingMore = false
+        setLoadingMore(false)
         if result.failed && result.posts.isEmpty {
             handleInitialFailure(preserveSections: preserveSections)
             return
@@ -435,16 +496,17 @@ final class LocalEventsListViewModel: ObservableObject {
         loadedPostsByDay = [:]
         loadedPostsById = [:]
         seenPostIds = []
-        appendPosts(result.posts)
+        _ = appendPosts(result.posts)
         nextCursor = result.nextCursor
-        hasMore = result.hasMore && result.nextCursor != nil
+        setHasMore(result.hasMore && result.nextCursor != nil)
         hasLoadedScope = true
-        rebuildSections()
+        rebuildSections(appendedPosts: nil, isAppend: false)
         rebuildTagCounts()
     }
 
     private func handleInitialFailure(preserveSections: Bool) {
-        hasMore = false
+        setHasMore(false)
+        prefetchPostIds = []
         discovery.updateHasMorePages(false)
         if !preserveSections || sections.isEmpty {
             errorMessage = Self.loadErrorText
@@ -467,17 +529,17 @@ final class LocalEventsListViewModel: ObservableObject {
             startCursor: cursor
         )
         guard !Task.isCancelled, token == generation else { return }
-        isLoadingMore = false
+        setLoadingMore(false)
         if result.failed {
             nextCursor = result.nextCursor ?? nextCursor
-            hasLoadMoreFailed = true
+            setLoadMoreFailed(true)
             return
         }
-        hasLoadMoreFailed = false
-        appendPosts(result.posts)
+        setLoadMoreFailed(false)
+        let insertedPosts = appendPosts(result.posts)
         nextCursor = result.nextCursor
-        hasMore = result.hasMore && result.nextCursor != nil
-        rebuildSections()
+        setHasMore(result.hasMore && result.nextCursor != nil)
+        rebuildSections(appendedPosts: insertedPosts, isAppend: true)
         rebuildTagCounts()
     }
 
@@ -544,51 +606,271 @@ final class LocalEventsListViewModel: ObservableObject {
         }
     }
 
-    private func appendPosts(_ posts: [Post]) {
+    private func appendPosts(_ posts: [Post]) -> [Post] {
         var touchedDays = Set<String>()
+        var inserted: [Post] = []
+        inserted.reserveCapacity(posts.count)
         for post in posts {
-            appendSinglePost(post, touchedDays: &touchedDays)
+            appendSinglePost(post, touchedDays: &touchedDays, inserted: &inserted)
         }
         for isoDay in touchedDays {
             loadedPostsByDay[isoDay] = ProviderSortRank.sort(loadedPostsByDay[isoDay] ?? [])
         }
+        return inserted
     }
 
-    private func appendSinglePost(_ post: Post, touchedDays: inout Set<String>) {
+    private func appendSinglePost(
+        _ post: Post,
+        touchedDays: inout Set<String>,
+        inserted: inout [Post]
+    ) {
         guard post.isLocalListEvent, seenPostIds.insert(post.id).inserted else { return }
         let isoDay = Self.isoDay(for: post)
         loadedPostsByDay[isoDay, default: []].append(post)
         loadedPostsById[post.id] = post
         touchedDays.insert(isoDay)
+        inserted.append(post)
     }
 
-    private func rebuildSections() {
+    private func rebuildSections(appendedPosts: [Post]?, isAppend: Bool) {
         let sortedDays = loadedPostsByDay.keys.sorted()
-        let nextSections = sortedDays.compactMap(buildSection(for:))
-        publishSections(nextSections)
+        let rawSections = sortedDays.compactMap(buildRawSection(for:))
+        publishSections(rawSections, appendedPosts: appendedPosts, isAppend: isAppend)
     }
 
-    private func buildSection(for isoDay: String) -> LocalDaySection? {
+    private func buildRawSection(for isoDay: String) -> RawSection? {
         guard let posts = loadedPostsByDay[isoDay], !posts.isEmpty else { return nil }
-        let offset = Self.dayOffset(for: isoDay, from: currentReferenceDate)
-        let title = EventsDateHeaderFormatter.title(isoDay: isoDay, now: currentReferenceDate)
-        return LocalDaySection(dayOffset: offset, isoDay: isoDay, title: title, posts: posts)
+        let header = cachedDayHeader(for: isoDay)
+        return RawSection(dayOffset: header.dayOffset, isoDay: isoDay, title: header.title, posts: posts)
     }
 
-    private func publishSections(_ nextSections: [LocalDaySection]) {
-        guard sections != nextSections else {
-            discovery.updateHasMorePages(hasMore)
+    private func cachedDayHeader(for isoDay: String) -> CachedDayHeader {
+        ensureDayHeaderCacheFresh()
+        if let cached = dayHeaderCache[isoDay] {
+            return cached
+        }
+        let header = CachedDayHeader(
+            dayOffset: Self.dayOffset(for: isoDay, from: currentReferenceDate),
+            title: EventsDateHeaderFormatter.title(isoDay: isoDay, now: currentReferenceDate)
+        )
+        dayHeaderCache[isoDay] = header
+        return header
+    }
+
+    private func ensureDayHeaderCacheFresh() {
+        let targetDay = currentReferenceDayIso.isEmpty
+            ? AppConstants.isoDayFormatter.string(from: currentReferenceDate)
+            : currentReferenceDayIso
+        guard dayHeaderCacheReferenceDay != targetDay else { return }
+        dayHeaderCache.removeAll(keepingCapacity: true)
+        dayHeaderCacheReferenceDay = targetDay
+        currentReferenceDayIso = targetDay
+    }
+
+    private func updateReferenceDate(_ date: Date, isoDay: String) {
+        currentReferenceDate = date
+        currentReferenceDayIso = isoDay
+        guard dayHeaderCacheReferenceDay != isoDay else { return }
+        dayHeaderCache.removeAll(keepingCapacity: true)
+        dayHeaderCacheReferenceDay = isoDay
+    }
+
+    private func publishSections(
+        _ rawSections: [RawSection],
+        appendedPosts: [Post]?,
+        isAppend: Bool
+    ) {
+        let lightweight = rawSections.map {
+            LocalDaySection(
+                dayOffset: $0.dayOffset,
+                isoDay: $0.isoDay,
+                title: $0.title,
+                posts: $0.posts,
+                items: []
+            )
+        }
+        isUpdatingSections = true
+        discovery.updateSections(
+            lightweight,
+            hasMorePages: hasMore,
+            appendedPosts: appendedPosts,
+            isAppend: isAppend
+        )
+        isUpdatingSections = false
+        let flattened = buildFlattenedSections(from: rawSections, insertions: discovery.feedInsertionMap)
+        prefetchPostIds = hasMore ? Self.computePrefetchPostIds(from: flattened) : []
+        guard sections != flattened else { return }
+        sections = flattened
+    }
+
+    private func applyDiscoveryLayoutChange() {
+        guard !isUpdatingSections, !sections.isEmpty else { return }
+        let raw = sections.map {
+            RawSection(dayOffset: $0.dayOffset, isoDay: $0.isoDay, title: $0.title, posts: $0.posts)
+        }
+        let flattened = buildFlattenedSections(from: raw, insertions: discovery.feedInsertionMap)
+        guard sections != flattened else { return }
+        sections = flattened
+    }
+
+    private func buildFlattenedSections(
+        from rawSections: [RawSection],
+        insertions: [DiscoveryFeedInsertion: [ResolvedDiscoveryModule]]
+    ) -> [LocalDaySection] {
+        let grouped = Self.groupInsertions(insertions)
+        return rawSections.enumerated().map { index, raw in
+            resolveFlattenedSection(
+                raw: raw,
+                existing: index < sections.count ? sections[index] : nil,
+                inlineByRow: grouped.inlineBySection[index],
+                trailing: grouped.trailingBySection[index] ?? []
+            )
+        }
+    }
+
+    private func resolveFlattenedSection(
+        raw: RawSection,
+        existing: LocalDaySection?,
+        inlineByRow: [Int: [ResolvedDiscoveryModule]]?,
+        trailing: [ResolvedDiscoveryModule]
+    ) -> LocalDaySection {
+        if let existing, canReuseSection(existing, for: raw, inlineByRow: inlineByRow, trailing: trailing) {
+            return existing
+        }
+        let items = Self.buildSectionItems(posts: raw.posts, inlineByRow: inlineByRow)
+        return LocalDaySection(
+            dayOffset: raw.dayOffset,
+            isoDay: raw.isoDay,
+            title: raw.title,
+            posts: raw.posts,
+            items: items,
+            trailingModules: trailing
+        )
+    }
+
+    private func canReuseSection(
+        _ existing: LocalDaySection,
+        for raw: RawSection,
+        inlineByRow: [Int: [ResolvedDiscoveryModule]]?,
+        trailing: [ResolvedDiscoveryModule]
+    ) -> Bool {
+        guard inlineByRow == nil,
+              existing.items.count == raw.posts.count,
+              existing.isoDay == raw.isoDay,
+              existing.dayOffset == raw.dayOffset,
+              existing.title == raw.title,
+              existing.trailingModules == trailing else { return false }
+        return existing.posts == raw.posts
+    }
+
+    private static func groupInsertions(
+        _ insertions: [DiscoveryFeedInsertion: [ResolvedDiscoveryModule]]
+    ) -> GroupedInsertions {
+        var grouped = GroupedInsertions()
+        for (insertion, modules) in insertions where !modules.isEmpty {
+            recordGroupedInsertion(insertion, modules: modules, into: &grouped)
+        }
+        return grouped
+    }
+
+    private static func recordGroupedInsertion(
+        _ insertion: DiscoveryFeedInsertion,
+        modules: [ResolvedDiscoveryModule],
+        into grouped: inout GroupedInsertions
+    ) {
+        if let rowIndex = insertion.afterRowIndex {
+            grouped.inlineBySection[insertion.sectionIndex, default: [:]][rowIndex] = modules
             return
         }
-        sections = nextSections
-        discovery.updateSections(nextSections, hasMorePages: hasMore)
+        grouped.trailingBySection[insertion.sectionIndex] = modules
+    }
+
+    private static func buildSectionItems(
+        posts: [Post],
+        inlineByRow: [Int: [ResolvedDiscoveryModule]]?
+    ) -> [LocalSectionItem] {
+        guard let inlineByRow, !inlineByRow.isEmpty else {
+            return posts.map(LocalSectionItem.event)
+        }
+        var items: [LocalSectionItem] = []
+        items.reserveCapacity(posts.count + inlineByRow.count)
+        for (rowIndex, post) in posts.enumerated() {
+            items.append(.event(post))
+            appendInlineModules(inlineByRow[rowIndex], into: &items)
+        }
+        return items
+    }
+
+    private static func appendInlineModules(
+        _ modules: [ResolvedDiscoveryModule]?,
+        into items: inout [LocalSectionItem]
+    ) {
+        guard let modules else { return }
+        for module in modules {
+            items.append(.module(module))
+        }
+    }
+
+    private static func computePrefetchPostIds(from sections: [LocalDaySection]) -> Set<String> {
+        var ids: Set<String> = []
+        ids.reserveCapacity(prefetchThreshold)
+        for section in sections.reversed() {
+            collectTrailingPostIds(from: section.posts, into: &ids)
+            guard ids.count < prefetchThreshold else { return ids }
+        }
+        return ids
+    }
+
+    private static func collectTrailingPostIds(from posts: [Post], into ids: inout Set<String>) {
+        for post in posts.reversed() {
+            guard ids.count < prefetchThreshold else { return }
+            ids.insert(post.id)
+        }
+    }
+
+    private func setLoadingMore(_ value: Bool) {
+        guard loadMoreState.isLoadingMore != value else { return }
+        loadMoreState.isLoadingMore = value
+    }
+
+    private func setHasMore(_ value: Bool) {
+        guard loadMoreState.hasMore != value else { return }
+        loadMoreState.hasMore = value
+        if sections.isEmpty {
+            objectWillChange.send()
+        }
+    }
+
+    private func setLoadMoreFailed(_ value: Bool) {
+        guard loadMoreState.hasLoadMoreFailed != value else { return }
+        loadMoreState.hasLoadMoreFailed = value
+    }
+
+    private func syncVisibleTagsFallback(_ tags: [TagPill]) {
+        guard cachedAllTags.isEmpty, !tags.isEmpty, rawVisibleTags != tags else { return }
+        rawVisibleTags = tags
+        visibleTagIdSet = Set(tags.map(\.id))
+        tagLabelById = Dictionary(tags.map { ($0.id, $0.label) }, uniquingKeysWith: { first, _ in first })
+        visibleTags = TagSorting.sorted(tags, counts: tagCounts)
+    }
+
+    private func resolvedVisibleTagIds(for tags: [TagPill]) -> Set<String> {
+        if tags == rawVisibleTags {
+            return visibleTagIdSet
+        }
+        return Set(tags.map(\.id))
+    }
+
+    private func resolvedVisibleTagIdsAndSyncFallback(_ tags: [TagPill]) -> Set<String> {
+        syncVisibleTagsFallback(tags)
+        return resolvedVisibleTagIds(for: tags)
     }
 
     private func syncDiscoveryContext(
         city: City,
         dayRange: DayRange,
         filterTagIds: Set<String>?,
-        visibleTags: [TagPill],
+        visibleTagIds: Set<String>,
         forceRefresh: Bool
     ) {
         discovery.syncContext(
@@ -596,7 +878,7 @@ final class LocalEventsListViewModel: ObservableObject {
             cityName: city.name,
             dayRange: dayRange,
             filterTagIds: filterTagIds,
-            visibleTagIds: Set(visibleTags.map(\.id)),
+            visibleTagIds: visibleTagIds,
             forceRefresh: forceRefresh
         )
     }
@@ -633,6 +915,7 @@ final class LocalEventsListViewModel: ObservableObject {
     private func publishTagCounts(_ counts: [String: Int]) {
         guard tagCounts != counts else { return }
         tagCounts = counts
+        visibleTags = TagSorting.sorted(rawVisibleTags, counts: counts)
     }
 
     nonisolated static func serverTagsParam(from filterTagIds: Set<String>?) -> String? {

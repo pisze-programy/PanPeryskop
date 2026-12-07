@@ -55,6 +55,13 @@ struct MultiTagSelection {
         persist()
     }
 
+    mutating func setSelected(_ ids: Set<String>) {
+        guard !ids.isEmpty, selected != ids else { return }
+        selected = ids
+        userChose = true
+        persist()
+    }
+
     func isSelected(_ id: String) -> Bool { selected.contains(id) }
 
     /// Comma list for the API, or nil when every tag is selected (no filter).

@@ -9,6 +9,19 @@ struct SearchDiscoveryHubView: View {
     private static let categorySpacing: CGFloat = 8
     private static let artistSpacing: CGFloat = 12
     private static let venueSpacing: CGFloat = 10
+    private static let categoryVerticalChrome: CGFloat = 20
+    private static let artistAvatarLabelGap: CGFloat = 6
+
+    @ScaledMetric(relativeTo: .subheadline) private var categoryLabelHeight: CGFloat = 22
+    @ScaledMetric(relativeTo: .caption) private var artistLabelHeight: CGFloat = 54
+
+    private var categoryScrollerHeight: CGFloat {
+        categoryLabelHeight + Self.categoryVerticalChrome
+    }
+
+    private var artistScrollerHeight: CGFloat {
+        DiscoveryArtistTileView.avatarSize + Self.artistAvatarLabelGap + artistLabelHeight
+    }
 
     var body: some View {
         ScrollView {
@@ -41,6 +54,7 @@ struct SearchDiscoveryHubView: View {
                         }
                     }
                 }
+                .frame(height: categoryScrollerHeight)
                 .contentMargins(.horizontal, Theme.Spacing.l, for: .scrollContent)
             }
             .padding(.bottom, Theme.Spacing.l)
@@ -51,6 +65,7 @@ struct SearchDiscoveryHubView: View {
     private var mixSection: some View {
         if let mixShelf = hub.mixShelf {
             DiscoveryShelfView(title: mixShelf.title, posts: mixShelf.posts, onSelect: onSelectPost)
+                .equatable()
         }
     }
 
@@ -65,9 +80,11 @@ struct SearchDiscoveryHubView: View {
                             DiscoveryArtistTileView(artist: entry.artist, imageURL: entry.imageURL) {
                                 onSelectQuery(entry.artist.name)
                             }
+                            .equatable()
                         }
                     }
                 }
+                .frame(height: artistScrollerHeight)
                 .contentMargins(.horizontal, Theme.Spacing.l, for: .scrollContent)
             }
             .padding(.bottom, Theme.Spacing.l)
@@ -85,11 +102,13 @@ struct SearchDiscoveryHubView: View {
                             DiscoveryVenueCardView(venue: entry.venue, imageURL: entry.imageURL) {
                                 onSelectQuery(entry.venue.name)
                             }
+                            .equatable()
                         }
                     }
                     .scrollTargetLayout()
                     .frame(height: DiscoveryVenueCardView.cardHeight)
                 }
+                .frame(height: DiscoveryVenueCardView.cardHeight)
                 .scrollTargetBehavior(.viewAligned)
                 .contentMargins(.horizontal, Theme.Spacing.l, for: .scrollContent)
             }
@@ -101,12 +120,14 @@ struct SearchDiscoveryHubView: View {
     private var newestSection: some View {
         if let newestShelf = hub.newestShelf {
             DiscoveryShelfView(title: newestShelf.title, posts: newestShelf.posts, onSelect: onSelectPost)
+                .equatable()
         }
     }
 
     private var categoryShelvesSection: some View {
         ForEach(hub.categoryShelves) { shelf in
             DiscoveryShelfView(title: shelf.title, posts: shelf.posts, onSelect: onSelectPost)
+                .equatable()
         }
     }
 

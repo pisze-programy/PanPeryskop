@@ -1,16 +1,21 @@
 import SwiftUI
 
-struct DiscoveryVenueCardView: View {
+struct DiscoveryVenueCardView: View, Equatable {
     let venue: DiscoveryHubVenue
     let imageURL: URL?
     let onTap: () -> Void
 
     static let cardWidth: CGFloat = 144
     static let cardHeight: CGFloat = 112
+    private static let artworkMaxPixelSize = 450
     private static let innerPadding: CGFloat = 10
     private static let badgePadding: CGFloat = 8
     private static let borderOpacity: Double = 0.08
     private static let borderWidth: CGFloat = 0.5
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.venue == rhs.venue && lhs.imageURL == rhs.imageURL
+    }
 
     var body: some View {
         Button {
@@ -43,9 +48,13 @@ struct DiscoveryVenueCardView: View {
     }
 
     private var backgroundArtwork: some View {
-        ZStack {
+        RemoteImage(
+            url: imageURL,
+            alignment: .top,
+            maxPixelSize: Self.artworkMaxPixelSize,
+            clipsToBounds: false
+        ) {
             Color(.tertiarySystemFill)
-            RemoteImage(url: imageURL, alignment: .top)
         }
         .accessibilityHidden(true)
     }

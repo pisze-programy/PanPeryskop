@@ -1,16 +1,21 @@
 import SwiftUI
 
-struct DiscoveryArtistTileView: View {
+struct DiscoveryArtistTileView: View, Equatable {
     let artist: DiscoveryHubArtist
     let imageURL: URL?
     let onTap: () -> Void
 
     static let tileWidth: CGFloat = 84
     static let avatarSize: CGFloat = 74
+    private static let avatarMaxPixelSize = 256
     private static let verticalSpacing: CGFloat = 6
     private static let textSpacing: CGFloat = 2
     private static let borderOpacity: Double = 0.10
     private static let borderWidth: CGFloat = 0.75
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.artist == rhs.artist && lhs.imageURL == rhs.imageURL
+    }
 
     var body: some View {
         Button {
@@ -35,9 +40,13 @@ struct DiscoveryArtistTileView: View {
     }
 
     private var avatarView: some View {
-        ZStack {
+        RemoteImage(
+            url: imageURL,
+            alignment: .top,
+            maxPixelSize: Self.avatarMaxPixelSize,
+            clipsToBounds: false
+        ) {
             monogramPlaceholder
-            RemoteImage(url: imageURL, alignment: .top)
         }
         .frame(width: Self.avatarSize, height: Self.avatarSize)
         .clipShape(Circle())

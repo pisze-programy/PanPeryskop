@@ -5,12 +5,14 @@ struct EventRowThumbnail: View {
     let showtimes: [String]
     @Binding var selectedTime: String?
     let fallbackTime: String
+    var onInvertedSurface: Bool = false
     let onTap: () -> Void
 
     static let posterWidth: CGFloat = 108
     static let posterHeight: CGFloat = 144
     private static let cornerRadius: CGFloat = 10
     private static let scrimHeight: CGFloat = 68
+    private static let thumbnailMaxPixelSize = 450
     private static let cinemaSources: Set<String> = ["helios", "multikino", "cinemacity"]
 
     var body: some View {
@@ -22,7 +24,7 @@ struct EventRowThumbnail: View {
         }
         .frame(width: Self.posterWidth, height: Self.posterHeight)
         .clipShape(shape)
-        .overlay(shape.stroke(Color.primary.opacity(0.08), lineWidth: 0.5))
+        .overlay(shape.stroke(borderColor, lineWidth: 0.5))
     }
 
     @ViewBuilder
@@ -41,19 +43,16 @@ struct EventRowThumbnail: View {
     }
 
     private var artworkVisual: some View {
-        ZStack {
+        RemoteImage(
+            url: post.resolvedThumbURL,
+            fadesIn: true,
+            maxPixelSize: Self.thumbnailMaxPixelSize,
+            clipsToBounds: false
+        ) {
             fallbackBackground
-            remotePhoto
         }
         .frame(width: Self.posterWidth, height: Self.posterHeight)
         .accessibilityHidden(true)
-    }
-
-    @ViewBuilder
-    private var remotePhoto: some View {
-        if let url = post.resolvedThumbURL {
-            RemoteImage(url: url, fadesIn: true)
-        }
     }
 
     private var bottomScrim: some View {
@@ -91,12 +90,24 @@ struct EventRowThumbnail: View {
         showtimes.count > 1
     }
 
+    private var borderColor: Color {
+        onInvertedSurface ? Color.white.opacity(0.10) : Color.primary.opacity(0.08)
+    }
+
+    private var fallbackFill: Color {
+        onInvertedSurface ? Color.white.opacity(0.12) : Color(.tertiarySystemFill)
+    }
+
+    private var fallbackIconStyle: AnyShapeStyle {
+        onInvertedSurface ? AnyShapeStyle(Theme.Palette.Highlight.secondary) : AnyShapeStyle(.secondary)
+    }
+
     private var fallbackBackground: some View {
         ZStack {
-            Color(.tertiarySystemFill)
+            fallbackFill
             Image(systemName: fallbackIcon)
                 .font(.title3.weight(.medium))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(fallbackIconStyle)
                 .offset(y: -14)
         }
     }

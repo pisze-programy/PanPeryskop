@@ -1,6 +1,6 @@
 import SwiftUI
 
-struct DiscoveryShelfCardView: View {
+struct DiscoveryShelfCardView: View, Equatable {
     let post: Post
     let onTap: () -> Void
 
@@ -9,12 +9,17 @@ struct DiscoveryShelfCardView: View {
     static let artworkHeight: CGFloat = 104
     static let textStackHeight: CGFloat = 84
 
+    private static let artworkMaxPixelSize = 450
     private static let textVerticalPadding: CGFloat = 8
     private static let textHorizontalPadding: CGFloat = 10
     private static let textSpacing: CGFloat = 2
     private static let metadataLineHeight: CGFloat = 14
     private static let borderOpacity: Double = 0.06
     private static let borderWidth: CGFloat = 0.5
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.post == rhs.post
+    }
 
     var body: some View {
         let referenceDate = Date()
@@ -46,20 +51,15 @@ struct DiscoveryShelfCardView: View {
     }
 
     private var artworkView: some View {
-        ZStack {
+        RemoteImage(
+            url: post.resolvedThumbURL,
+            alignment: .top,
+            maxPixelSize: Self.artworkMaxPixelSize
+        ) {
             fallbackBackground
-            remotePhoto
         }
         .frame(width: Self.cardWidth, height: Self.artworkHeight)
-        .clipped()
         .accessibilityHidden(true)
-    }
-
-    @ViewBuilder
-    private var remotePhoto: some View {
-        if let url = post.resolvedThumbURL {
-            TopAlignedShelfImage(url: url)
-        }
     }
 
     private var fallbackBackground: some View {
@@ -148,67 +148,5 @@ struct DiscoveryShelfCardView: View {
         [post.eventInfo.title, dateText, resolvedVenue]
             .compactMap { $0 }
             .joined(separator: ", ")
-    }
-}
-
-private struct TopAlignedShelfImage: View {
-    let url: URL
-
-    @State private var image: UIImage?
-    @State private var loadedURL: URL?
-
-    var body: some View {
-        Rectangle()
-            .fill(.clear)
-            .overlay(alignment: .top) { content }
-            .clipped()
-            .task(id: url) { await loadImage() }
-    }
-
-    @ViewBuilder
-    private var content: some View {
-        if let displayedImage {
-            Image(uiImage: displayedImage)
-                .resizable()
-                .scaledToFill()
-                .transition(.asymmetric(insertion: .opacity, removal: .identity))
-        }
-    }
-
-    private var displayedImage: UIImage? {
-        if loadedURL == url { return image }
-        return RemoteImageStore.shared.cached(url)
-    }
-
-    private func loadImage() async {
-        if let hit = RemoteImageStore.shared.cached(url) {
-            applyImmediate(hit)
-            return
-        }
-        resetState()
-        let loaded = await RemoteImageStore.shared.load(url)
-        guard !Task.isCancelled else { return }
-        applyLoaded(loaded)
-    }
-
-    private func resetState() {
-        loadedURL = nil
-        image = nil
-    }
-
-    private func applyImmediate(_ hit: UIImage?) {
-        loadedURL = url
-        image = hit
-    }
-
-    private func applyLoaded(_ loaded: UIImage?) {
-        guard loaded != nil else {
-            applyImmediate(nil)
-            return
-        }
-        withAnimation(.easeInOut(duration: 0.3)) {
-            loadedURL = url
-            image = loaded
-        }
     }
 }

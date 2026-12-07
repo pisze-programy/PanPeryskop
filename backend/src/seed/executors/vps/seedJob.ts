@@ -71,6 +71,18 @@ import { meetupSource } from './runners/meetup';
 import { multikinoSource } from './runners/multikino';
 import { assertDirectNoProxy, PROXY_ENV_KEY_SET } from './proxyGuard';
 import { fetchWithRetry, findRepoDir, gcNow, logLoad, resourcesOk, SEED_DIR, type ScopeCtx, type ScopeSource } from './runtime';
+import {
+  createWriteBudget,
+  D1_WRITE_WEIGHT,
+  getReconcileWriteUnitsOnUtcDay,
+  recordReconcileWriteUnits,
+  rejectChunkWriteUnits,
+  signalChunkWriteUnits,
+  upsertChunkWriteUnits,
+  upsertWriteWeight,
+  type UpsertWriteWeight,
+  type WriteBudget,
+} from './writeBudget';
 
 export const VPS_UPSERT_BATCH = 35;
 export const VPS_SIGNALS_BATCH = 80;
@@ -144,7 +156,9 @@ export interface LocalRawWinnerRow {
   partner_name: string | null;
   pending_reason: string | null;
   meta: string | null;
+  post_id?: string | null;
   pushed_hash: string | null;
+  pushed_at?: number | null;
   raw_rank_score?: number | null;
   raw_signal_flags?: number | null;
   sources_count?: number | null;
@@ -168,6 +182,7 @@ export interface PreparedPostPush {
   rawId: string;
   hash: string;
   signalsHash: string;
+  writeWeight: UpsertWriteWeight;
   post: VpsPostPayload;
 }
 
@@ -1160,6 +1175,7 @@ export type ReconcileProviderFilter = 'all' | 'non-cinema' | 'cinema';
 
 export interface ReconcileDayOptions {
   maxPushes?: number;
+  writeBudget?: WriteBudget;
   goingTdMap?: Record<string, string>;
   providerFilter?: ReconcileProviderFilter;
   skipReconcile?: boolean;
@@ -1238,6 +1254,20 @@ function collectRemainingDoneSignalUpdates(
   }
 }
 
+function isPushCountCapped(pushes: PreparedPostPush[], maxPushes: number | undefined): boolean {
+  return maxPushes !== undefined && pushes.length >= maxPushes;
+}
+
+function hasAnyUpsertBudget(budget: WriteBudget | undefined): boolean {
+  if (!budget) return true;
+  return budget.canConsume(D1_WRITE_WEIGHT.insert);
+}
+
+function reserveUpsertBudget(budget: WriteBudget | undefined, weight: UpsertWriteWeight): boolean {
+  if (!budget) return true;
+  return budget.consume(weight, 1);
+}
+
 async function processWinnerRow(
   handle: LocalDbHandle,
   env: Record<string, string>,
@@ -1249,6 +1279,7 @@ async function processWinnerRow(
   unchangedIds: LocalRawPushMark[],
   signalUpdates: PreparedSignalUpdate[],
   opts: ReconcileDayOptions,
+  alreadyCapped: boolean,
 ): Promise<boolean> {
   const bl = findBlacklist(blacklistRules, {
     title: row.title,
@@ -1262,7 +1293,9 @@ async function processWinnerRow(
       .run(blacklistReason(bl), Date.now(), row.id);
     return false;
   }
-  if (opts.maxPushes !== undefined && pushes.length >= opts.maxPushes) return true;
+  if (alreadyCapped || isPushCountCapped(pushes, opts.maxPushes) || !hasAnyUpsertBudget(opts.writeBudget)) {
+    return true;
+  }
   const post = await buildPostFromWinner(handle, env, row, providerMap, venueSession, opts.goingTdMap);
   const hash = postPayloadHash(post);
   const signals = computeRowSignals(row);
@@ -1271,7 +1304,9 @@ async function processWinnerRow(
     recordUnchangedWinner(row, hash, signals, nextSignalsHash, unchangedIds, signalUpdates);
     return false;
   }
-  pushes.push({ rawId: row.id, hash, signalsHash: nextSignalsHash, post });
+  const writeWeight = upsertWriteWeight(row);
+  if (!reserveUpsertBudget(opts.writeBudget, writeWeight)) return true;
+  pushes.push({ rawId: row.id, hash, signalsHash: nextSignalsHash, writeWeight, post });
   return false;
 }
 
@@ -1305,7 +1340,7 @@ export async function reconcileDayAndPreparePushes(
   let capped = false;
   for (const row of filteredWinners) {
     const hitCap = await processWinnerRow(
-      handle, env, row, blacklistRules, providerMap, venueSession, pushes, unchangedIds, signalUpdates, opts,
+      handle, env, row, blacklistRules, providerMap, venueSession, pushes, unchangedIds, signalUpdates, opts, capped,
     );
     capped = capped || hitCap;
   }
@@ -1441,6 +1476,7 @@ export async function pushSignalsInBatches(
   base: string,
   token: string,
   updates: PreparedSignalUpdate[],
+  onChunk?: (units: number) => void,
 ): Promise<{ updated: number; unchanged: number; rowsWritten: number }> {
   let updated = 0;
   let unchanged = 0;
@@ -1448,11 +1484,47 @@ export async function pushSignalsInBatches(
   for (const chunk of chunkArray(updates, VPS_SIGNALS_BATCH)) {
     const res = await postSignalsBatch(base, token, chunk.map((u) => u.item));
     markLocalRawSignalsSynced(handle.sqlite, chunk.map((u) => ({ id: u.rawId, signalsHash: u.signalsHash })));
+    onChunk?.(signalChunkWriteUnits(chunk.length, res));
     updated += res.updated;
     unchanged += res.unchanged;
     rowsWritten += res.rowsWritten ?? 0;
   }
   return { updated, unchanged, rowsWritten };
+}
+
+function nextUpsertFits(
+  item: PreparedPostPush | undefined,
+  cost: number,
+  remainingUnits: number,
+  conservative: boolean,
+): number | null {
+  if (!item) return null;
+  const weight = conservative ? D1_WRITE_WEIGHT.update : item.writeWeight;
+  return cost + weight <= remainingUnits ? weight : null;
+}
+
+function takeFittingUpsertChunk(
+  pushes: PreparedPostPush[],
+  startIdx: number,
+  maxBatch: number,
+  remainingUnits: number,
+  conservative: boolean,
+): PreparedPostPush[] {
+  const chunk: PreparedPostPush[] = [];
+  let cost = 0;
+  let weight = nextUpsertFits(pushes[startIdx], cost, remainingUnits, conservative);
+  while (chunk.length < maxBatch && weight !== null) {
+    chunk.push(pushes[startIdx + chunk.length]);
+    cost += weight;
+    weight = nextUpsertFits(pushes[startIdx + chunk.length], cost, remainingUnits, conservative);
+  }
+  return chunk;
+}
+
+function hasUnexpectedServerUpdates(chunk: PreparedPostPush[], updated: number | undefined): boolean {
+  if (typeof updated !== 'number') return false;
+  const plannedUpdates = chunk.filter((item) => item.writeWeight === D1_WRITE_WEIGHT.update).length;
+  return updated > plannedUpdates;
 }
 
 async function pushPushesInBatches(
@@ -1462,32 +1534,50 @@ async function pushPushesInBatches(
   pushes: PreparedPostPush[],
   utcDay: string,
   dailyCap: number,
+  commitBudget: WriteBudget,
 ): Promise<{ inserted: number; updated: number }> {
   let inserted = 0;
   let updated = 0;
-  for (const chunk of chunkArray(pushes, VPS_UPSERT_BATCH)) {
+  let startIdx = 0;
+  let conservative = false;
+  let chunk = takeFittingUpsertChunk(pushes, startIdx, VPS_UPSERT_BATCH, commitBudget.remainingUnits, conservative);
+  while (chunk.length > 0) {
     const res = await postUpsertBatch(base, token, chunk.map((c) => c.post), []);
     markLocalRawPushed(handle.sqlite, chunk.map((c) => ({ id: c.rawId, pushedHash: c.hash, signalsHash: c.signalsHash })));
+    const units = upsertChunkWriteUnits(chunk.map((c) => c.writeWeight), res);
+    // Record weighted units before push count so a fresh UTC day does not apply the legacy fallback.
+    recordReconcileWriteUnits(handle.sqlite, utcDay, units);
     recordReconcilePushCount(handle.sqlite, utcDay, chunk.length, dailyCap);
+    commitBudget.recordActual(units);
+    conservative = conservative || hasUnexpectedServerUpdates(chunk, res.updated);
     inserted += res.inserted;
     updated += res.updated;
+    startIdx += chunk.length;
+    chunk = takeFittingUpsertChunk(pushes, startIdx, VPS_UPSERT_BATCH, commitBudget.remainingUnits, conservative);
   }
   return { inserted, updated };
 }
 
-async function pushRejectsInBatches(
+export async function pushRejectsInBatches(
   handle: LocalDbHandle,
   base: string,
   token: string,
   rejects: VpsRejectInput[],
   displacedIds: string[],
+  onChunk?: (units: number) => void,
 ): Promise<number> {
+  if (rejects.length !== displacedIds.length) {
+    throw new Error('rejects and displacedIds length mismatch');
+  }
   let rejected = 0;
-  for (const chunk of chunkArray(rejects, VPS_UPSERT_BATCH)) {
+  for (let i = 0; i < rejects.length; i += VPS_UPSERT_BATCH) {
+    const chunk = rejects.slice(i, i + VPS_UPSERT_BATCH);
+    const chunkIds = displacedIds.slice(i, i + VPS_UPSERT_BATCH);
     const res = await postUpsertBatch(base, token, [], chunk);
+    clearLocalRawPushed(handle.sqlite, chunkIds);
+    onChunk?.(rejectChunkWriteUnits(chunk.length, res));
     rejected += res.rejected;
   }
-  clearLocalRawPushed(handle.sqlite, displacedIds);
   return rejected;
 }
 
@@ -1543,14 +1633,22 @@ function countDeferredWinners(handle: LocalDbHandle, today: string): number {
   return Number(row?.n ?? 0);
 }
 
-export function parseMaxPushArg(argv: string[]): number {
-  const raw = argValue(argv, 'max-push');
-  if (raw === null) return CONFIG.seed.defaultMaxPush;
+function parsePositiveIntArg(argv: string[], name: string, fallback: number): number {
+  const raw = argValue(argv, name);
+  if (raw === null) return fallback;
   const parsed = Number(raw);
   if (!Number.isInteger(parsed) || parsed <= 0) {
-    throw new Error(`--max-push must be a positive integer, got "${raw}"`);
+    throw new Error(`--${name} must be a positive integer, got "${raw}"`);
   }
   return parsed;
+}
+
+export function parseMaxPushArg(argv: string[]): number {
+  return parsePositiveIntArg(argv, 'max-push', CONFIG.seed.defaultMaxPush);
+}
+
+export function parseMaxWriteUnitsArg(argv: string[]): number {
+  return parsePositiveIntArg(argv, 'max-write-units', CONFIG.seed.defaultMaxWriteUnits);
 }
 
 export function shouldAdvanceCadenceDay(
@@ -1568,11 +1666,15 @@ async function recordCappedReconcileSkip(
   today: string,
   utcDay: string,
   effectiveCap: number,
+  effectiveWriteLimit: number,
   state: SeedRunState,
   markCadenceDay?: string,
 ): Promise<void> {
   const pushedToday = getReconcilePushedOnUtcDay(handle, utcDay);
-  log(`daily reconcile push cap reached (${pushedToday}/${effectiveCap} on ${utcDay} UTC) — skip reconcile push`);
+  const writeUnitsToday = getReconcileWriteUnitsOnUtcDay(handle, utcDay);
+  log(
+    `daily reconcile cap reached (pushedToday=${pushedToday}/${effectiveCap} writeUnits=${writeUnitsToday}/${effectiveWriteLimit} on ${utcDay} UTC) — skip reconcile push`,
+  );
   if (!shouldAdvanceCadenceDay(markCadenceDay, state, today)) return;
   await postSeedReport(base, token, state, [], markCadenceDay);
   setLocalMeta(handle.sqlite, 'last_seed_day', markCadenceDay);
@@ -1586,6 +1688,8 @@ interface DrainPassContext {
   venueSession: VenueSession;
   goingTdMap: Record<string, string> | undefined;
   pushBudget: number;
+  writeBudget: WriteBudget;
+  capped: boolean;
   reconciledDays: Set<string>;
   allPushes: PreparedPostPush[];
   allSignalUpdates: PreparedSignalUpdate[];
@@ -1611,19 +1715,24 @@ function appendUniqueSignalUpdates(
   for (const entry of incoming) appendSingleSignalUpdate(entry, seenIds, target);
 }
 
+function hasDrainCapacity(ctx: DrainPassContext): boolean {
+  return ctx.allPushes.length < ctx.pushBudget && !ctx.capped && ctx.writeBudget.canConsume(D1_WRITE_WEIGHT.insert);
+}
+
 async function drainReconcilePass(
   ctx: DrainPassContext,
   filter: ReconcileProviderFilter,
   fromDay: string,
   maxDay?: string,
 ): Promise<void> {
-  if (ctx.allPushes.length >= ctx.pushBudget) return;
+  if (!hasDrainCapacity(ctx)) return;
   const days = listPendingDaysForFilter(ctx.handle, fromDay, filter, maxDay);
   let idx = 0;
-  while (idx < days.length && ctx.allPushes.length < ctx.pushBudget) {
+  while (idx < days.length && hasDrainCapacity(ctx)) {
     const day = days[idx];
     const dayRes = await reconcileDayAndPreparePushes(ctx.handle, ctx.env, day, ctx.batchId, ctx.blacklistRules, ctx.venueSession, {
       maxPushes: ctx.pushBudget - ctx.allPushes.length,
+      writeBudget: ctx.writeBudget,
       goingTdMap: ctx.goingTdMap,
       providerFilter: filter,
       skipReconcile: ctx.reconciledDays.has(day),
@@ -1632,8 +1741,65 @@ async function drainReconcilePass(
     ctx.allPushes.push(...dayRes.pushes);
     appendUniqueSignalUpdates(dayRes.signalUpdates, ctx.seenSignalIds, ctx.allSignalUpdates);
     ctx.unchanged += dayRes.unchanged;
+    ctx.capped = ctx.capped || dayRes.capped;
     idx += 1;
   }
+}
+
+function recordCommittedWriteUnits(
+  handle: LocalDbHandle,
+  utcDay: string,
+  budget: WriteBudget,
+  units: number,
+): void {
+  budget.recordActual(units);
+  recordReconcileWriteUnits(handle.sqlite, utcDay, units);
+}
+
+function sliceRejectsForBudget(
+  pending: { rejects: VpsRejectInput[]; displacedIds: string[] },
+  budget: WriteBudget,
+): { rejects: VpsRejectInput[]; displacedIds: string[]; deferredCount: number } {
+  const maxCount = budget.remainingFor(D1_WRITE_WEIGHT.reject);
+  return {
+    rejects: pending.rejects.slice(0, maxCount),
+    displacedIds: pending.displacedIds.slice(0, maxCount),
+    deferredCount: Math.max(0, pending.rejects.length - maxCount),
+  };
+}
+
+async function pushBudgetedRejects(
+  handle: LocalDbHandle,
+  base: string,
+  token: string,
+  today: string,
+  utcDay: string,
+  budget: WriteBudget,
+): Promise<{ rejected: number; deferredRejects: number }> {
+  const pending = listPendingRejects(handle, today);
+  const sliced = sliceRejectsForBudget(pending, budget);
+  const rejected = await pushRejectsInBatches(handle, base, token, sliced.rejects, sliced.displacedIds, (units) =>
+    recordCommittedWriteUnits(handle, utcDay, budget, units),
+  );
+  return { rejected, deferredRejects: sliced.deferredCount };
+}
+
+async function pushBudgetedSignals(
+  handle: LocalDbHandle,
+  base: string,
+  token: string,
+  today: string,
+  utcDay: string,
+  seenSignalIds: Set<string>,
+  allSignalUpdates: PreparedSignalUpdate[],
+  budget: WriteBudget,
+): Promise<{ updated: number; total: number; deferredSignals: number }> {
+  collectRemainingDoneSignalUpdates(handle, today, seenSignalIds, allSignalUpdates);
+  const sliced = budget.sliceFor(allSignalUpdates, D1_WRITE_WEIGHT.signal);
+  const totals = await pushSignalsInBatches(handle, base, token, sliced.allowed, (units) =>
+    recordCommittedWriteUnits(handle, utcDay, budget, units),
+  );
+  return { updated: totals.updated, total: allSignalUpdates.length, deferredSignals: sliced.deferred.length };
 }
 
 async function runReconcileMode(
@@ -1644,6 +1810,7 @@ async function runReconcileMode(
   token: string,
   today: string,
   maxPush: number,
+  maxWriteUnits: number,
   utcDay: string,
   ignoreDailyCap: boolean,
   state: SeedRunState,
@@ -1655,8 +1822,22 @@ async function runReconcileMode(
   }
   const effectiveCap = ignoreDailyCap ? maxPush : effectiveDailyReconcileCap(handle, maxPush, utcDay);
   const pushBudget = ignoreDailyCap ? maxPush : remainingDailyReconcileBudget(handle, maxPush, utcDay);
-  if (!ignoreDailyCap && pushBudget <= 0) {
-    await recordCappedReconcileSkip(handle, base, token, today, utcDay, effectiveCap, state, cadenceDayToMark);
+  const startWriteUnits = ignoreDailyCap ? 0 : getReconcileWriteUnitsOnUtcDay(handle, utcDay);
+  const planningBudget = createWriteBudget(maxWriteUnits, startWriteUnits);
+  const commitBudget = createWriteBudget(maxWriteUnits, startWriteUnits);
+  const effectiveWriteLimit = commitBudget.limitUnits;
+  if (!ignoreDailyCap && (pushBudget <= 0 || commitBudget.remainingUnits <= 0)) {
+    await recordCappedReconcileSkip(
+      handle,
+      base,
+      token,
+      today,
+      utcDay,
+      effectiveCap,
+      effectiveWriteLimit,
+      state,
+      cadenceDayToMark,
+    );
     return;
   }
 
@@ -1672,6 +1853,8 @@ async function runReconcileMode(
     venueSession,
     goingTdMap,
     pushBudget,
+    writeBudget: planningBudget,
+    capped: false,
     reconciledDays: new Set<string>(),
     allPushes: [],
     allSignalUpdates: [],
@@ -1684,28 +1867,39 @@ async function runReconcileMode(
   await drainReconcilePass(ctx, 'non-cinema', afterNearDay);
   await drainReconcilePass(ctx, 'cinema', afterNearDay);
 
-  const pushTotals = await pushPushesInBatches(handle, base, token, ctx.allPushes, utcDay, effectiveCap);
+  const pushTotals = await pushPushesInBatches(handle, base, token, ctx.allPushes, utcDay, effectiveCap, commitBudget);
   if (ctx.allPushes.length === 0 && !ignoreDailyCap) {
+    recordReconcileWriteUnits(handle.sqlite, utcDay, 0);
     recordReconcilePushCount(handle.sqlite, utcDay, 0, effectiveCap);
   }
-  collectRemainingDoneSignalUpdates(handle, today, ctx.seenSignalIds, ctx.allSignalUpdates);
-  const signalTotals = await pushSignalsInBatches(handle, base, token, ctx.allSignalUpdates);
-  const { rejects: allRejects, displacedIds: allDisplacedIds } = listPendingRejects(handle, today);
-  const rejected = await pushRejectsInBatches(handle, base, token, allRejects, allDisplacedIds);
+  const rejectRes = await pushBudgetedRejects(handle, base, token, today, utcDay, commitBudget);
+  const signalRes = await pushBudgetedSignals(
+    handle,
+    base,
+    token,
+    today,
+    utcDay,
+    ctx.seenSignalIds,
+    ctx.allSignalUpdates,
+    commitBudget,
+  );
   const deferred = countDeferredWinners(handle, today);
   const failures = await loadBatchFailures(handle, state.batchId);
   await postSeedReport(base, token, state, failures, cadenceDayToMark);
   if (cadenceDayToMark) setLocalMeta(handle.sqlite, 'last_seed_day', cadenceDayToMark);
   const pushedToday = getReconcilePushedOnUtcDay(handle, utcDay);
+  const writeUnitsToday = getReconcileWriteUnitsOnUtcDay(handle, utcDay);
   log(
-    `reconcile done: inserted=${pushTotals.inserted} updated=${pushTotals.updated} unchanged=${ctx.unchanged} signals=${signalTotals.updated}/${ctx.allSignalUpdates.length} rejected=${rejected} deferred=${deferred} pushedToday=${pushedToday}/${effectiveCap} failures=${failures.length}`,
+    `reconcile done: inserted=${pushTotals.inserted} updated=${pushTotals.updated} unchanged=${ctx.unchanged} signals=${signalRes.updated}/${signalRes.total} rejected=${rejectRes.rejected} deferred=${deferred} deferredRejects=${rejectRes.deferredRejects} deferredSignals=${signalRes.deferredSignals} pushedToday=${pushedToday}/${effectiveCap} writeUnits=${writeUnitsToday}/${effectiveWriteLimit} failures=${failures.length}`,
   );
 }
 
 function parseMode(argv: string[]): SeedMode {
   const raw = argValue(argv, 'mode');
   if (raw === 'proxy' || raw === 'direct' || raw === 'reconcile') return raw;
-  throw new Error('usage: seed-job.mjs --mode=proxy|direct|reconcile [--force] [--day=YYYY-MM-DD] [--max-push=8000] [--ignore-daily-cap]');
+  throw new Error(
+    'usage: seed-job.mjs --mode=proxy|direct|reconcile [--force] [--day=YYYY-MM-DD] [--max-push=8000] [--max-write-units=60000] [--ignore-daily-cap]',
+  );
 }
 
 function safeRealpath(target: string): string {
@@ -1732,6 +1926,7 @@ export interface RunModeOptions {
   today: string;
   providerFilter: string | null;
   maxPush: number;
+  maxWriteUnits?: number;
   utcDay?: string;
   ignoreDailyCap?: boolean;
 }
@@ -1773,6 +1968,7 @@ export async function runModeWithHandle(handle: LocalDbHandle, opts: RunModeOpti
       opts.token,
       opts.today,
       opts.maxPush,
+      opts.maxWriteUnits ?? CONFIG.seed.defaultMaxWriteUnits,
       opts.utcDay ?? utcDayOf(),
       opts.ignoreDailyCap === true,
       state,
@@ -1800,6 +1996,7 @@ async function main(): Promise<void> {
   const today = argValue(argv, 'day') || todayWarsaw();
   const providerFilter = argValue(argv, 'provider');
   const maxPush = parseMaxPushArg(argv);
+  const maxWriteUnits = parseMaxWriteUnitsArg(argv);
 
   if (mode === 'reconcile' && !token) {
     throw new Error('SEED_VPS_TOKEN or ADMIN_SECRET missing');
@@ -1818,6 +2015,7 @@ async function main(): Promise<void> {
       today,
       providerFilter,
       maxPush,
+      maxWriteUnits,
       utcDay: utcDayOf(),
       ignoreDailyCap,
     });

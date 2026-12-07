@@ -17,7 +17,7 @@ struct TravelCatalogue: Codable {
     let version: String
     let schemaVersion: Int
     let minAppBuild: Int
-    let generatedAt: String
+    let generatedAt: String?
     let cities: [CatalogueCity]
     let airports: [Airport]
     let destinations: [String: [Destination]]
@@ -34,12 +34,29 @@ struct TravelCatalogue: Codable {
 
 extension TravelCatalogue {
     /// Shipped with the app. Always available, also offline.
-    static let bundled: TravelCatalogue = {
-        guard let url = Bundle.main.url(forResource: "catalogue", withExtension: "json"),
-              let data = try? Data(contentsOf: url),
-              let catalogue = try? JSONDecoder().decode(TravelCatalogue.self, from: data) else {
+    static let bundled: TravelCatalogue = loadBundled()
+
+    private static func loadBundled() -> TravelCatalogue {
+        guard let url = Bundle.main.url(forResource: "catalogue", withExtension: "json") else {
             fatalError("catalogue.json missing from the app bundle")
         }
-        return catalogue
-    }()
+        let data = readBundledData(at: url)
+        return decodeBundledCatalogue(from: data)
+    }
+
+    private static func readBundledData(at url: URL) -> Data {
+        do {
+            return try Data(contentsOf: url)
+        } catch {
+            fatalError("Failed to read bundled catalogue.json: \(error)")
+        }
+    }
+
+    private static func decodeBundledCatalogue(from data: Data) -> TravelCatalogue {
+        do {
+            return try JSONDecoder().decode(TravelCatalogue.self, from: data)
+        } catch {
+            fatalError("Failed to decode bundled catalogue.json: \(error)")
+        }
+    }
 }

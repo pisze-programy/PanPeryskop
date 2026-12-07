@@ -22,6 +22,27 @@ enum AllowedWebDomains {
     }
 }
 
+enum ExternalSchemePolicy {
+    private static let webSchemes: Set<String> = ["http", "https"]
+    private static let userTapSchemes: Set<String> = ["mailto", "tel"]
+
+    static func canOpen(_ url: URL, isUserLinkTap: Bool) -> Bool {
+        guard let scheme = url.scheme?.lowercased() else { return false }
+        if webSchemes.contains(scheme) {
+            return hasNonEmptyHost(url)
+        }
+        if userTapSchemes.contains(scheme) {
+            return isUserLinkTap
+        }
+        return false
+    }
+
+    private static func hasNonEmptyHost(_ url: URL) -> Bool {
+        guard let host = url.host else { return false }
+        return !host.isEmpty && !host.contains(where: \.isWhitespace)
+    }
+}
+
 enum AffiliateRedirect {
     private static let redirectDomains: Set<String> = [
         "pdt.tradedoubler.com",
@@ -501,7 +522,7 @@ private struct BrowserWebView: UIViewRepresentable {
             if navigationAction.targetFrame?.isMainFrame == true,
                !isAllowedWebNavigation(to: url) {
                 decisionHandler(.cancel)
-                openExternally(url)
+                openExternally(url, isUserLinkTap: navigationAction.navigationType == .linkActivated)
                 closeIfUncommitted()
                 return
             }
@@ -536,8 +557,8 @@ private struct BrowserWebView: UIViewRepresentable {
             return url.host.map(AllowedWebDomains.isAllowed) == true
         }
 
-        private func openExternally(_ url: URL) {
-            guard url.scheme?.lowercased() != "about" else { return }
+        private func openExternally(_ url: URL, isUserLinkTap: Bool) {
+            guard ExternalSchemePolicy.canOpen(url, isUserLinkTap: isUserLinkTap) else { return }
             UIApplication.shared.open(url)
         }
 
@@ -639,7 +660,7 @@ private struct BrowserWebView: UIViewRepresentable {
             if isAllowedWebNavigation(to: url) {
                 webView.load(URLRequest(url: url))
             } else {
-                openExternally(url)
+                openExternally(url, isUserLinkTap: navigationAction.navigationType == .linkActivated)
             }
             return nil
         }
@@ -818,6 +839,7 @@ final class BrowserModel: ObservableObject {
             fallback: fallback,
             hasPainted: hasPaintedDestination
         )
+        guard ExternalSchemePolicy.canOpen(target, isUserLinkTap: true) else { return }
         UIApplication.shared.open(target)
     }
 

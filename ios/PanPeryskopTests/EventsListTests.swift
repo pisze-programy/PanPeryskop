@@ -296,6 +296,89 @@ final class EventsListTests: XCTestCase {
         XCTAssertFalse(BrowserModel.shouldCancelNavigationResponse(isForMainFrame: false, response: plain404, hasPaintedDestination: false))
     }
 
+    func testExternalSchemePolicyRestrictsSchemesByUserTap() throws {
+        let webLinks = [
+            "https://example.com",
+            "HTTPS://EXAMPLE.COM/tickets",
+            "http://example.com/info",
+        ]
+        for raw in webLinks {
+            let url = try XCTUnwrap(URL(string: raw))
+            XCTAssertTrue(ExternalSchemePolicy.canOpen(url, isUserLinkTap: true), raw)
+            XCTAssertTrue(ExternalSchemePolicy.canOpen(url, isUserLinkTap: false), raw)
+        }
+
+        let userTapOnly = [
+            "mailto:kontakt@example.com",
+            "MAILTO:kontakt@example.com",
+            "tel:+48123456789",
+            "TEL:123456789",
+        ]
+        for raw in userTapOnly {
+            let url = try XCTUnwrap(URL(string: raw))
+            XCTAssertTrue(ExternalSchemePolicy.canOpen(url, isUserLinkTap: true), raw)
+            XCTAssertFalse(ExternalSchemePolicy.canOpen(url, isUserLinkTap: false), raw)
+        }
+
+        let rejected = [
+            "about:blank",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "file:///etc/passwd",
+            "sms:+48123456789",
+            "itms-services://?action=download-manifest&url=https://example.com/app.plist",
+            "facetime:user@example.com",
+            "myapp://steal",
+            "https:///no-host",
+            "https:////evil.com/path",
+        ]
+        for raw in rejected {
+            let url = try XCTUnwrap(URL(string: raw))
+            XCTAssertFalse(ExternalSchemePolicy.canOpen(url, isUserLinkTap: true), raw)
+            XCTAssertFalse(ExternalSchemePolicy.canOpen(url, isUserLinkTap: false), raw)
+        }
+    }
+
+    func testTravelCatalogueDecodesWithAndWithoutGeneratedAt() throws {
+        let withTimestamp = try JSONDecoder().decode(
+            TravelCatalogue.self,
+            from: makeCatalogueJSON(generatedAt: "2026-12-07T09:20:33.100Z")
+        )
+        XCTAssertEqual(withTimestamp.generatedAt, "2026-12-07T09:20:33.100Z")
+        XCTAssertEqual(withTimestamp.city(id: "kolobrzeg")?.airports, ["SZZ", "GDN"])
+
+        let withoutTimestamp = try JSONDecoder().decode(
+            TravelCatalogue.self,
+            from: makeCatalogueJSON(generatedAt: nil)
+        )
+        XCTAssertNil(withoutTimestamp.generatedAt)
+        XCTAssertEqual(withoutTimestamp.city(id: "kolobrzeg")?.airports, ["SZZ", "GDN"])
+    }
+
+    private func makeCatalogueJSON(generatedAt: String?) -> Data {
+        let timestampField = generatedAt.map { "\"generatedAt\": \"\($0)\"," } ?? ""
+        let raw = """
+        {
+          "version": "abc123",
+          \(timestampField)
+          "schemaVersion": 1,
+          "minAppBuild": 36,
+          "cities": [
+            { "id": "kolobrzeg", "name": "Kołobrzeg", "lat": 54.1759, "lng": 15.5833, "airports": ["SZZ", "GDN"] }
+          ],
+          "airports": [
+            { "iata": "SZZ", "name": "Szczecin", "city": "Szczecin", "country": "PL", "lat": 53.5847, "lng": 14.9022 }
+          ],
+          "destinations": {
+            "SZZ": [
+              { "iata": "STN", "name": "Stansted", "city": "London", "country": "GB", "lat": 51.885, "lng": 0.235, "providers": ["ryanair"] }
+            ]
+          }
+        }
+        """
+        return Data(raw.utf8)
+    }
+
     func testCityThumbStoreConcurrentLoadAndCancel() async {
         let urls = Bundle.main.urls(forResourcesWithExtension: "webp", subdirectory: "CityThumbs") ?? []
         XCTAssertGreaterThanOrEqual(urls.count, 40)

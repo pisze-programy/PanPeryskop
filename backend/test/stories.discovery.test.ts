@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { postsRoutes } from '../src/api/posts';
 import { clearStoriesCache, storiesRoutes, storyJson } from '../src/api/stories';
-import { BY_IDS_MAX } from '../src/api/storiesDiscovery';
+import { BY_IDS_MAX, BY_IDS_MAX_ID_LEN, SEARCH_INDEX_ISOLATE_TTL_MS } from '../src/api/storiesDiscovery';
 import { vpsAdminRoutes, VPS_POSTS_SIGNALS_MAX } from '../src/api/vpsAdmin';
 import { geoTileId } from '../src/core/models';
 import { addDaysWarsaw, warsawMidnightMs } from '../src/seed/core/dates';
@@ -682,16 +682,19 @@ test('GET /stories/highlights avoids Warszawa 21.0 meridian clipping, filters so
     assert.equal(body.newest.every((s) => s.first_seen_at !== null), true);
     assert.equal(body.newest.some((s) => s.id === 'east-narodowy'), false);
 
+    fx.resetCalls();
     const includeCinemaRes = await storiesRoutes.request('/highlights?city=warszawa&includeCinema=1', {}, fx.env);
     assert.equal(includeCinemaRes.status, 200);
+    assert.equal(fx.calls.length, 0);
     const incBody = (await includeCinemaRes.json()) as { featured: Array<{ id: string }> };
-    assert.ok(incBody.featured.some((s) => s.id === 'cinema-source'));
-    assert.ok(incBody.featured.some((s) => s.id === 'cinema-tag'));
+    assert.equal(incBody.featured.some((s) => s.id === 'cinema-source'), false);
+    assert.equal(incBody.featured.some((s) => s.id === 'cinema-tag'), false);
 
     const clampedRes = await storiesRoutes.request('/highlights?city=warszawa&limit=99&days=10', {}, fx.env);
     assert.equal(clampedRes.status, 200);
+    assert.equal(fx.calls.length, 0);
     const clampedBody = (await clampedRes.json()) as { featured: Array<{ id: string }> };
-    assert.equal(clampedBody.featured.some((s) => s.id === 'east-narodowy'), false);
+    assert.equal(clampedBody.featured.some((s) => s.id === 'east-narodowy'), true);
   });
 
   const edge = installMockEdgeCache();
@@ -707,13 +710,13 @@ test('GET /stories/highlights avoids Warszawa 21.0 meridian clipping, filters so
       assert.equal(first.status, 200);
       const etag = first.headers.get('ETag')!;
       assert.equal(edge.putRequests.length, 1);
-      assert.equal(edge.putRequests[0].url, 'https://api.panperyskop.app/stories/highlights?city=warszawa&limit=10&days=366&includeCinema=0');
+      assert.equal(edge.putRequests[0].url, `https://api.panperyskop.app/stories/highlights?city=warszawa&day=${BASE_DAY}`);
       assert.equal(edge.putRequests[0].headers.get('Authorization'), null);
 
       fx.resetCalls();
       clearStoriesCache();
       const edge304 = await storiesRoutes.request(
-        'https://api.panperyskop.app/highlights?city=warszawa&limit=10&days=366&includeCinema=0',
+        'https://api.panperyskop.app/highlights?city=warszawa&limit=3&days=7&includeCinema=1',
         { headers: { Authorization: 'Bearer tok-b', 'If-None-Match': etag } },
         fx.env,
       );
@@ -805,7 +808,7 @@ test('GET /stories/search-index returns compact JSON, survives malformed JSON fi
         fx.env,
       );
       assert.equal(res1.status, 200);
-      assert.equal(res1.headers.get('Cache-Control'), 'public, max-age=1800, stale-while-revalidate=3600');
+      assert.equal(res1.headers.get('Cache-Control'), 'public, max-age=7200, stale-while-revalidate=14400');
       assert.equal(res1.headers.get('Vary'), null);
       const etag = res1.headers.get('ETag');
       assert.ok(etag && etag.startsWith('W/"warszawa-2026-12-06-3-'));
@@ -880,6 +883,7 @@ test('GET /stories/search-index returns compact JSON, survives malformed JSON fi
         fx.env,
       );
       assert.equal(notModified.status, 304);
+      assert.equal(notModified.headers.get('Cache-Control'), 'public, max-age=7200, stale-while-revalidate=14400');
       assert.equal(fx.calls.length, 0);
 
       clearStoriesCache();
@@ -889,8 +893,20 @@ test('GET /stories/search-index returns compact JSON, survives malformed JSON fi
         fx.env,
       );
       assert.equal(edgeHitRes.status, 200);
+      assert.equal(edgeHitRes.headers.get('Cache-Control'), 'public, max-age=7200, stale-while-revalidate=14400');
       assert.equal(fx.calls.length, 0, 'edge cache must serve cold isolate without hitting D1');
       assert.equal(edge.matchedRequests.every((r) => r.headers.get('Authorization') === null), true);
+    });
+
+    await withMockedNow(BASE_NOW_MS + SEARCH_INDEX_ISOLATE_TTL_MS - 60_000, async () => {
+      fx.resetCalls();
+      const warmRes = await storiesRoutes.request(
+        'https://api.panperyskop.app/search-index?city=warszawa',
+        {},
+        fx.env,
+      );
+      assert.equal(warmRes.status, 200);
+      assert.equal(fx.calls.length, 0);
     });
   } finally {
     edge.restore();
@@ -898,33 +914,70 @@ test('GET /stories/search-index returns compact JSON, survives malformed JSON fi
   }
 });
 
-test('GET /stories/by-ids hydrates unique approved rows, returns empty on blank ids, and rejects >30', async () => {
+test('GET /stories/by-ids hydrates unique approved rows, filters >64-char ids, rejects >30, and uses canonical edge cache', async () => {
   const fx = createSqliteFixture();
-  await withMockedNow(BASE_NOW_MS, async () => {
-    insertPost(fx.sqlite, { id: 'a1', rankScore: 40, signalFlags: SIGNAL_FESTIVAL, sourcesCount: 1 });
-    insertPost(fx.sqlite, { id: 'a2', rankScore: 0, firstSeenAt: BASE_NOW_MS - HOUR_MS });
-    insertPost(fx.sqlite, { id: 'rej', status: 'rejected' });
-    insertPost(fx.sqlite, { id: 'old-live', category: 'live', eventDate: null, createdAt: BASE_NOW_MS - 2 * DAY_MS });
+  const edge = installMockEdgeCache();
+  try {
+    await withMockedNow(BASE_NOW_MS, async () => {
+      const exactLenId = 'b'.repeat(BY_IDS_MAX_ID_LEN);
+      const overLenId = 'x'.repeat(BY_IDS_MAX_ID_LEN + 1);
+      insertPost(fx.sqlite, { id: 'a1', rankScore: 40, signalFlags: SIGNAL_FESTIVAL, sourcesCount: 1 });
+      insertPost(fx.sqlite, { id: 'a2', rankScore: 0, firstSeenAt: BASE_NOW_MS - HOUR_MS });
+      insertPost(fx.sqlite, { id: exactLenId, rankScore: 0 });
+      insertPost(fx.sqlite, { id: 'rej', status: 'rejected' });
+      insertPost(fx.sqlite, { id: 'old-live', category: 'live', eventDate: null, createdAt: BASE_NOW_MS - 2 * DAY_MS });
 
-    fx.resetCalls();
-    const emptyRes = await storiesRoutes.request('/by-ids?ids= , ', {}, fx.env);
-    assert.equal(emptyRes.status, 200);
-    assert.equal(emptyRes.headers.get('Cache-Control'), 'public, max-age=300');
-    assert.deepEqual(await emptyRes.json(), { stories: [] });
-    assert.equal(fx.calls.length, 0);
+      fx.resetCalls();
+      const emptyRes = await storiesRoutes.request('/by-ids?ids= , ', {}, fx.env);
+      assert.equal(emptyRes.status, 200);
+      assert.equal(emptyRes.headers.get('Cache-Control'), 'public, max-age=300');
+      assert.deepEqual(await emptyRes.json(), { stories: [] });
+      assert.equal(fx.calls.length, 0);
 
-    const tooMany = Array.from({ length: BY_IDS_MAX + 1 }, (_, i) => `id-${i}`).join(',');
-    const overRes = await storiesRoutes.request(`/by-ids?ids=${tooMany}`, {}, fx.env);
-    assert.equal(overRes.status, 400);
+      const onlyLongRes = await storiesRoutes.request(`/by-ids?ids=${overLenId}`, {}, fx.env);
+      assert.equal(onlyLongRes.status, 200);
+      assert.deepEqual(await onlyLongRes.json(), { stories: [] });
+      assert.equal(fx.calls.length, 0);
 
-    const okRes = await storiesRoutes.request('/by-ids?ids=a2, a1, a2, rej, old-live, missing', {}, fx.env);
-    assert.equal(okRes.status, 200);
-    assert.equal(okRes.headers.get('Cache-Control'), 'public, max-age=300');
-    const body = (await okRes.json()) as { stories: Array<{ id: string; badges: string[] }> };
-    assert.deepEqual(body.stories.map((s) => s.id), ['a2', 'a1']);
-    assert.deepEqual(body.stories[0].badges, ['new']);
-    assert.deepEqual(body.stories[1].badges, ['featured']);
-  });
+      const tooMany = Array.from({ length: BY_IDS_MAX + 1 }, (_, i) => `id-${i}`).join(',');
+      const overRes = await storiesRoutes.request(`/by-ids?ids=${tooMany}`, {}, fx.env);
+      assert.equal(overRes.status, 400);
+
+      const okRes = await storiesRoutes.request(
+        `https://api.panperyskop.app/by-ids?ids=a2, a1, a2, ${overLenId}, ${exactLenId}, rej, old-live, missing`,
+        { headers: { Authorization: 'Bearer secret-token' } },
+        fx.env,
+      );
+      assert.equal(okRes.status, 200);
+      assert.equal(okRes.headers.get('Cache-Control'), 'public, max-age=300');
+      const body = (await okRes.json()) as { stories: Array<{ id: string; badges: string[] }> };
+      assert.deepEqual(body.stories.map((s) => s.id), ['a2', 'a1', exactLenId]);
+      assert.deepEqual(body.stories[0].badges, ['new']);
+      assert.deepEqual(body.stories[1].badges, ['featured']);
+
+      assert.equal(edge.putRequests.length, 1);
+      assert.equal(
+        edge.putRequests[0].url,
+        `https://api.panperyskop.app/stories/by-ids?ids=a1,a2,${exactLenId},missing,old-live,rej`,
+      );
+      assert.equal(edge.putRequests[0].headers.get('Authorization'), null);
+
+      fx.resetCalls();
+      const reorderedRes = await storiesRoutes.request(
+        `https://api.panperyskop.app/by-ids?ids=${exactLenId},a1,a2,missing,old-live,rej`,
+        { headers: { Authorization: 'Bearer another-token' } },
+        fx.env,
+      );
+      assert.equal(reorderedRes.status, 200);
+      assert.equal(reorderedRes.headers.get('Cache-Control'), 'public, max-age=300');
+      assert.equal(fx.calls.length, 0);
+      const reorderedBody = (await reorderedRes.json()) as { stories: Array<{ id: string }> };
+      assert.deepEqual(reorderedBody.stories.map((s) => s.id), [exactLenId, 'a1', 'a2']);
+      assert.equal(edge.matchedRequests.every((r) => r.headers.get('Authorization') === null), true);
+    });
+  } finally {
+    edge.restore();
+  }
 });
 
 test('GET /posts/:id sets Cache-Control: public, max-age=300 for public event and food posts', async () => {
@@ -1046,6 +1099,15 @@ test('GET /stories/highlights selects top ranked cards first then sorts featured
     description: 'Całodniowe Targi: 00:00, Expo, Warszawa',
     rankScore: 55,
   });
+  for (let i = 1; i <= 5; i++) {
+    insertPost(fx.sqlite, {
+      id: `feat-fill-${i}`,
+      eventDate: addDaysWarsaw(BASE_DAY, 20 + i),
+      showtimes: '["20:00"]',
+      description: `Koncert Fill ${i}: 20:00, Sala ${i}, Warszawa`,
+      rankScore: 50 - i,
+    });
+  }
   insertPost(fx.sqlite, {
     id: 'feat-near-low-excluded',
     eventDate: addDaysWarsaw(BASE_DAY, 1),
@@ -1084,7 +1146,7 @@ test('GET /stories/highlights selects top ranked cards first then sorts featured
   });
 
   await withMockedNow(BASE_NOW_MS, async () => {
-    const res = await storiesRoutes.request('/highlights?city=warszawa&limit=5&days=366', {}, fx.env);
+    const res = await storiesRoutes.request('/highlights?city=warszawa', {}, fx.env);
     assert.equal(res.status, 200);
     const body = (await res.json()) as {
       featured: Array<{ id: string }>;
@@ -1092,7 +1154,18 @@ test('GET /stories/highlights selects top ranked cards first then sorts featured
     };
     assert.deepEqual(
       body.featured.map((s) => s.id),
-      ['feat-today-early', 'feat-today-late', 'feat-today-unknown', 'feat-mid', 'feat-far-top'],
+      [
+        'feat-today-early',
+        'feat-today-late',
+        'feat-today-unknown',
+        'feat-fill-1',
+        'feat-fill-2',
+        'feat-fill-3',
+        'feat-fill-4',
+        'feat-fill-5',
+        'feat-mid',
+        'feat-far-top',
+      ],
     );
     assert.deepEqual(
       body.newest.map((s) => s.id),

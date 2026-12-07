@@ -9,6 +9,7 @@
 import { Hono } from 'hono';
 import { nanoid } from 'nanoid';
 import { verifyAppleEventToken, AppleEventPayload } from './oauth';
+import { isProtectedSystemUser } from './auth';
 import { deleteUserAccount } from './users';
 import { User } from '../core/models';
 
@@ -63,21 +64,32 @@ async function handleAppleEvent(env: Env, payload: AppleEventPayload): Promise<v
   }
 
   if (payload.event === 'accountDelete') {
-    // User deleted their Apple Account — hard-delete every account linked to it.
     const { results: users } = await db
       .prepare('SELECT * FROM users WHERE apple_id = ?')
       .bind(payload.sub)
       .all<User>();
-    for (const user of users) {
-      try {
-        await deleteUserAccount(env, user);
-        console.log(`apple accountDelete: removed account ${user.id}`);
-      } catch (e) {
-        console.error(`apple accountDelete failed for ${user.id}: ${(e as Error).message}`);
-      }
-    }
+    await deleteAppleAccounts(env, users);
     return;
   }
 
   console.log(`apple event: unhandled type ${payload.event}`);
+}
+
+async function deleteAppleAccounts(env: Env, users: User[]): Promise<void> {
+  for (const user of users) {
+    await deleteAppleAccountIfAllowed(env, user);
+  }
+}
+
+async function deleteAppleAccountIfAllowed(env: Env, user: User): Promise<void> {
+  if (isProtectedSystemUser(user)) {
+    console.warn(`apple accountDelete: skipped protected system account ${user.id}`);
+    return;
+  }
+  try {
+    await deleteUserAccount(env, user);
+    console.log(`apple accountDelete: removed account ${user.id}`);
+  } catch (e) {
+    console.error(`apple accountDelete failed for ${user.id}: ${(e as Error).message}`);
+  }
 }

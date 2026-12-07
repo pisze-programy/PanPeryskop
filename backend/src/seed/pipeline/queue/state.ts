@@ -9,6 +9,6 @@ export async function getOrCreateSeedUser(db: D1Database): Promise<{ id: string 
   if (existing) return existing;
   const id = nanoid(16);
   await db.prepare('INSERT INTO users (id, device_id, session_token, role, username, auth_provider, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-    .bind(id, CONFIG.seed.deviceId, nanoid(48), 'user', 'PanPeryskop Seed', 'device', now()).run();
+    .bind(id, CONFIG.seed.deviceId, nanoid(48), 'user', 'PanPeryskop Seed', 'system', now()).run();
   return { id };
 }

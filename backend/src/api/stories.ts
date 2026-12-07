@@ -631,7 +631,7 @@ async function resolveTagFilter(db: D1Database, q: Query): Promise<TagFilter> {
   return { empty: false, cond: built.cond, binds: built.binds, tags };
 }
 
-const STORY_SELECT_PUBLIC = `SELECT p.*, COALESCE(NULLIF(u.username, ''), u.device_id) as author_name,
+const STORY_SELECT_PUBLIC = `SELECT p.*, COALESCE(NULLIF(u.username, ''), 'unknown') as author_name,
                  u.avatar_key as author_avatar_key,
                  0 as watched, 0 as disliked
           FROM posts p

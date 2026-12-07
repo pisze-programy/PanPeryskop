@@ -198,7 +198,7 @@ postsRoutes.get('/:id', async (c) => {
   const now = Date.now();
   const post = await db
     .prepare(
-      `SELECT p.*, COALESCE(NULLIF(u.username, ''), u.device_id) as author_name,
+      `SELECT p.*, COALESCE(NULLIF(u.username, ''), 'unknown') as author_name,
               u.avatar_key as author_avatar_key
        FROM posts p
        JOIN users u ON p.user_id = u.id

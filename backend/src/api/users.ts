@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { authenticate } from './auth';
+import { authenticate, isProtectedSystemUser } from './auth';
 import { fileField, ParsedForm } from '../core/form';
 import { normalizeUsername, User } from '../core/models';
 import { mediaUrl, originFromRequest } from '../core/media';
@@ -7,6 +7,8 @@ import { mediaUrl, originFromRequest } from '../core/media';
 export const usersRoutes = new Hono<{ Bindings: Env }>();
 
 const R2_DELETE_CHUNK = 1000;
+export const MAX_AVATAR_BYTES = 5 * 1024 * 1024;
+const MAX_AVATAR_MULTIPART_BYTES = MAX_AVATAR_BYTES + 64 * 1024;
 
 interface PostMediaRow {
   id: string;
@@ -33,9 +35,10 @@ usersRoutes.get('/me', async (c) => {
 usersRoutes.patch('/me', async (c) => {
   const user = await authenticate(c);
   if (!user) return c.json({ error: 'Unauthorized' }, 401);
+  if (isProtectedSystemUser(user)) return c.json({ error: 'Forbidden' }, 403);
 
-  const body = await c.req.json<{ username?: unknown }>();
-  if (typeof body.username !== 'string') {
+  const body = await c.req.json<{ username?: unknown }>().catch(() => null);
+  if (typeof body?.username !== 'string') {
     return c.json({ error: 'username is required' }, 400);
   }
 
@@ -52,6 +55,7 @@ usersRoutes.patch('/me', async (c) => {
 usersRoutes.post('/me/delete', async (c) => {
   const user = await authenticate(c);
   if (!user) return c.json({ error: 'Unauthorized' }, 401);
+  if (isProtectedSystemUser(user)) return c.json({ error: 'Forbidden' }, 403);
   await deleteUserAccount(c.env, user);
   return c.json({ ok: true });
 });
@@ -121,6 +125,9 @@ export async function deleteUserAccount(
   env: { DB: D1Database; MEDIA?: R2Bucket },
   user: User,
 ): Promise<void> {
+  if (isProtectedSystemUser(user)) {
+    throw new Error('Cannot delete protected system user');
+  }
   const { results: posts } = await env.DB
     .prepare('SELECT id, media_key, thumb_key FROM posts WHERE user_id = ?')
     .bind(user.id)
@@ -141,9 +148,20 @@ async function storeAvatarMedia(media: R2Bucket | undefined, key: string, data: 
   }
 }
 
+function exceedsMultipartLimit(contentLengthHeader: string | undefined): boolean {
+  if (!contentLengthHeader) return false;
+  const declared = Number.parseInt(contentLengthHeader, 10);
+  return Number.isFinite(declared) && declared > MAX_AVATAR_MULTIPART_BYTES;
+}
+
 usersRoutes.post('/avatar', async (c) => {
   const user = await authenticate(c);
   if (!user) return c.json({ error: 'Unauthorized' }, 401);
+  if (isProtectedSystemUser(user)) return c.json({ error: 'Forbidden' }, 403);
+
+  if (exceedsMultipartLimit(c.req.header('Content-Length'))) {
+    return c.json({ error: 'Avatar exceeds 5 MB limit' }, 413);
+  }
 
   const contentType = c.req.header('Content-Type') || '';
   if (!contentType.includes('multipart/form-data')) {
@@ -153,8 +171,14 @@ usersRoutes.post('/avatar', async (c) => {
   const form = await c.req.parseBody() as ParsedForm;
   const file = fileField(form, 'file');
   if (!file) return c.json({ error: 'Missing file' }, 400);
+  if (file.size > MAX_AVATAR_BYTES) {
+    return c.json({ error: 'Avatar exceeds 5 MB limit' }, 413);
+  }
 
   const data = new Uint8Array(await file.arrayBuffer());
+  if (data.length > MAX_AVATAR_BYTES) {
+    return c.json({ error: 'Avatar exceeds 5 MB limit' }, 413);
+  }
   if (data.length < 4 || data[0] !== 0xff || data[1] !== 0xd8 || data[2] !== 0xff) {
     return c.json({ error: 'Only JPEG avatars are supported' }, 400);
   }

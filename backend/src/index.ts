@@ -170,9 +170,28 @@ async function serveMediaRange(
   return new Response(partial.body, { status: 206, headers });
 }
 
+const PUBLIC_MEDIA_PREFIXES = ['posts/', 'users/', 'partners/', 'avatars/', 'thumbs/', 'defaults/'] as const;
+
+function decodeMediaKey(key: string): string | null {
+  try {
+    return decodeURIComponent(key);
+  } catch {
+    return null;
+  }
+}
+
+function isAllowedPublicMediaKey(key: string): boolean {
+  if (!key || key.includes('\\') || key.includes('\0')) return false;
+  const decoded = decodeMediaKey(key);
+  if (!decoded || decoded.includes('\\') || decoded.includes('\0')) return false;
+  if (decoded.split('/').some((seg) => seg === '..' || seg === '.')) return false;
+  return PUBLIC_MEDIA_PREFIXES.some((prefix) => key.startsWith(prefix) && decoded.startsWith(prefix));
+}
+
 app.all('/media/*', async (c) => {
   const key = c.req.path.replace(/^\/media\//, '');
   if (key.startsWith('crests/')) return retiredCrestNotFound();
+  if (!isAllowedPublicMediaKey(key)) return mediaNotFound();
   const staticAsset = isStaticMediaKey(key);
   const cacheReq = staticAsset && c.req.method === 'GET' && !c.req.header('Range')
     ? new Request(c.req.url, { method: 'GET' })

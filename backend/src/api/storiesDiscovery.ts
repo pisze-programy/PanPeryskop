@@ -18,15 +18,16 @@ import { NEW_BADGE_WINDOW_MS } from '../seed/core/signals';
 import type { ProviderId } from '../seed/core/types';
 
 export const DISCOVERY_ISOLATE_TTL_MS = 15 * 60_000;
+export const SEARCH_INDEX_ISOLATE_TTL_MS = 60 * 60_000;
 export const SEARCH_INDEX_CACHE_MAX_ENTRIES = 30;
 export const HIGHLIGHTS_CACHE_MAX_ENTRIES = 40;
 export const HIGHLIGHTS_DEFAULT_LIMIT = 10;
-export const HIGHLIGHTS_MAX_LIMIT = 20;
 export const HIGHLIGHTS_DEFAULT_DAYS = 366;
-export const HIGHLIGHTS_MAX_DAYS = 366;
 export const BY_IDS_MAX = 30;
+export const BY_IDS_MAX_ID_LEN = 64;
 
-const DISCOVERY_CACHE_CONTROL = 'public, max-age=1800, stale-while-revalidate=3600';
+const HIGHLIGHTS_CACHE_CONTROL = 'public, max-age=1800, stale-while-revalidate=3600';
+const SEARCH_INDEX_CACHE_CONTROL = 'public, max-age=7200, stale-while-revalidate=14400';
 const BY_IDS_CACHE_CONTROL = 'public, max-age=300';
 const HIGHLIGHTS_TOTAL_BUDGET = 1600;
 const SEARCH_INDEX_SLICE_LIMIT = 2500;
@@ -56,6 +57,21 @@ interface SerializedCacheEntry {
   body: string;
   etag: string;
 }
+
+interface CachePolicy {
+  isolateTtlMs: number;
+  cacheControl: string;
+}
+
+const HIGHLIGHTS_POLICY: CachePolicy = {
+  isolateTtlMs: DISCOVERY_ISOLATE_TTL_MS,
+  cacheControl: HIGHLIGHTS_CACHE_CONTROL,
+};
+
+const SEARCH_INDEX_POLICY: CachePolicy = {
+  isolateTtlMs: SEARCH_INDEX_ISOLATE_TTL_MS,
+  cacheControl: SEARCH_INDEX_CACHE_CONTROL,
+};
 
 interface HighlightCandidate {
   id: string;
@@ -109,8 +125,8 @@ export function clearStoriesDiscoveryCache(): void {
   searchIndexCache.clear();
 }
 
-function isFresh(storedAt: number, nowMs: number): boolean {
-  return nowMs >= storedAt && nowMs - storedAt < DISCOVERY_ISOLATE_TTL_MS;
+function isFresh(storedAt: number, nowMs: number, ttlMs: number): boolean {
+  return nowMs >= storedAt && nowMs - storedAt < ttlMs;
 }
 
 function evictOldest(cache: Map<string, SerializedCacheEntry>): void {
@@ -179,37 +195,42 @@ function fastFnv1aHex(text: string): string {
   return (hash >>> 0).toString(16).padStart(8, '0');
 }
 
-function buildJsonResponse(body: string, etag: string): Response {
+function buildJsonResponse(body: string, etag: string, cacheControl: string): Response {
   return new Response(body, {
     status: 200,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': DISCOVERY_CACHE_CONTROL,
+      'Cache-Control': cacheControl,
       ETag: etag,
     },
   });
 }
 
-function buildNotModifiedResponse(etag: string): Response {
+function buildNotModifiedResponse(etag: string, cacheControl: string): Response {
   return new Response(null, {
     status: 304,
     headers: {
-      'Cache-Control': DISCOVERY_CACHE_CONTROL,
+      'Cache-Control': cacheControl,
       ETag: etag,
     },
   });
 }
 
-function responseForEntry(ifNoneMatch: string | undefined, entry: SerializedCacheEntry): Response {
+function responseForEntry(
+  ifNoneMatch: string | undefined,
+  entry: SerializedCacheEntry,
+  cacheControl: string,
+): Response {
   return etagMatches(ifNoneMatch, entry.etag)
-    ? buildNotModifiedResponse(entry.etag)
-    : buildJsonResponse(entry.body, entry.etag);
+    ? buildNotModifiedResponse(entry.etag, cacheControl)
+    : buildJsonResponse(entry.body, entry.etag, cacheControl);
 }
 
 async function serveCachedDiscovery(
   c: DiscoveryContext,
   cache: Map<string, SerializedCacheEntry>,
   maxEntries: number,
+  policy: CachePolicy,
   isolateKey: string,
   canonicalUrl: string,
   nowMs: number,
@@ -217,8 +238,8 @@ async function serveCachedDiscovery(
 ): Promise<Response> {
   const ifNoneMatch = c.req.header('If-None-Match');
   const localHit = cache.get(isolateKey);
-  if (localHit && isFresh(localHit.storedAt, nowMs)) {
-    return responseForEntry(ifNoneMatch, localHit);
+  if (localHit && isFresh(localHit.storedAt, nowMs, policy.isolateTtlMs)) {
+    return responseForEntry(ifNoneMatch, localHit, policy.cacheControl);
   }
 
   // Strip Authorization so iOS Bearer requests share the public Cloudflare edge cache entry.
@@ -229,26 +250,17 @@ async function serveCachedDiscovery(
     const etag = edgeHit.headers.get('ETag') ?? `W/"${body.length}-${fastFnv1aHex(body)}"`;
     const entry: SerializedCacheEntry = { storedAt: nowMs, body, etag };
     storeEntry(cache, maxEntries, isolateKey, entry);
-    return responseForEntry(ifNoneMatch, entry);
+    return responseForEntry(ifNoneMatch, entry, policy.cacheControl);
   }
 
   const built = await compute();
   const entry: SerializedCacheEntry = { storedAt: nowMs, body: built.body, etag: built.etag };
   storeEntry(cache, maxEntries, isolateKey, entry);
-  const fullRes = buildJsonResponse(built.body, built.etag);
+  const fullRes = buildJsonResponse(built.body, built.etag, policy.cacheControl);
   putEdgeCache(c, canonicalReq, fullRes.clone());
-  return etagMatches(ifNoneMatch, built.etag) ? buildNotModifiedResponse(built.etag) : fullRes;
-}
-
-function parseClampedInt(raw: string | undefined, fallback: number, min: number, max: number): number {
-  if (!raw) return fallback;
-  const parsed = Number.parseInt(raw, 10);
-  if (!Number.isFinite(parsed)) return fallback;
-  return Math.max(min, Math.min(max, parsed));
-}
-
-function parseBoolFlag(raw: string | undefined): boolean {
-  return raw === '1' || raw === 'true';
+  return etagMatches(ifNoneMatch, built.etag)
+    ? buildNotModifiedResponse(built.etag, policy.cacheControl)
+    : fullRes;
 }
 
 function resolveCityTiles(rawCity: string | undefined): { city: string; bbox: CityBbox; tiles: string[] } | null {
@@ -628,8 +640,48 @@ function parseUniqueIds(raw: string | undefined): string[] {
   const parts = raw
     .split(',')
     .map((id) => id.trim())
-    .filter((id) => id.length > 0);
+    .filter((id) => id.length > 0 && id.length <= BY_IDS_MAX_ID_LEN);
   return [...new Set(parts)];
+}
+
+function buildByIdsResponse(body: string): Response {
+  return new Response(body, {
+    status: 200,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': BY_IDS_CACHE_CONTROL,
+    },
+  });
+}
+
+function parseCachedStories(rawBody: string): Array<Record<string, unknown>> | null {
+  const parsed = parseJsonObjectSafe(rawBody);
+  if (!parsed || !Array.isArray(parsed.stories)) return null;
+  return parsed.stories as Array<Record<string, unknown>>;
+}
+
+function indexStoriesById(
+  stories: Array<Record<string, unknown>>,
+): Map<string, Record<string, unknown>> | null {
+  if (!stories.every((story) => typeof story.id === 'string')) return null;
+  return new Map(stories.map((story) => [story.id as string, story]));
+}
+
+function orderCachedByIds(rawBody: string, ids: string[]): string {
+  const stories = parseCachedStories(rawBody);
+  if (!stories || stories.length <= 1) return rawBody;
+  const byId = indexStoriesById(stories);
+  if (!byId) return rawBody;
+  const ordered = ids
+    .map((id) => byId.get(id))
+    .filter((story): story is Record<string, unknown> => story !== undefined);
+  return JSON.stringify({ stories: ordered });
+}
+
+function pickByOrder<TJson>(ids: string[], byId: Map<string, TJson>): TJson[] {
+  return ids
+    .map((id) => byId.get(id))
+    .filter((story): story is TJson => story !== undefined);
 }
 
 function isPublicHydratedRow(row: StoryRow, liveCutoffMs: number): boolean {
@@ -646,20 +698,18 @@ export function registerStoriesDiscoveryRoutes<TRow extends StoryRow, TJson>(
     const resolved = resolveCityTiles(c.req.query('city'));
     if (!resolved) return c.json({ error: 'Invalid or missing city' }, 400);
 
-    const limit = parseClampedInt(c.req.query('limit'), HIGHLIGHTS_DEFAULT_LIMIT, 1, HIGHLIGHTS_MAX_LIMIT);
-    const days = parseClampedInt(c.req.query('days'), HIGHLIGHTS_DEFAULT_DAYS, 1, HIGHLIGHTS_MAX_DAYS);
-    const includeCinema = parseBoolFlag(c.req.query('includeCinema'));
     const nowMs = Date.now();
     const today = todayWarsaw();
     const origin = originFromRequest(c);
-    const incFlag = includeCinema ? '1' : '0';
-    const isolateKey = `${origin}\n${resolved.city}\n${limit}\n${days}\n${incFlag}\n${today}`;
-    const canonicalUrl = `${origin}/stories/highlights?city=${encodeURIComponent(resolved.city)}&limit=${limit}&days=${days}&includeCinema=${incFlag}`;
+    // Ignore limit, days, and includeCinema query params to cap cache keys at one per city per day.
+    const isolateKey = `${resolved.city}\n${today}`;
+    const canonicalUrl = `${origin}/stories/highlights?city=${encodeURIComponent(resolved.city)}&day=${today}`;
 
     return serveCachedDiscovery(
       c as unknown as DiscoveryContext,
       highlightsCache,
       HIGHLIGHTS_CACHE_MAX_ENTRIES,
+      HIGHLIGHTS_POLICY,
       isolateKey,
       canonicalUrl,
       nowMs,
@@ -670,9 +720,9 @@ export function registerStoriesDiscoveryRoutes<TRow extends StoryRow, TJson>(
           resolved.city,
           resolved.bbox,
           resolved.tiles,
-          limit,
-          days,
-          includeCinema,
+          HIGHLIGHTS_DEFAULT_LIMIT,
+          HIGHLIGHTS_DEFAULT_DAYS,
+          false,
           today,
           nowMs,
           origin,
@@ -694,6 +744,7 @@ export function registerStoriesDiscoveryRoutes<TRow extends StoryRow, TJson>(
       c as unknown as DiscoveryContext,
       searchIndexCache,
       SEARCH_INDEX_CACHE_MAX_ENTRIES,
+      SEARCH_INDEX_POLICY,
       isolateKey,
       canonicalUrl,
       nowMs,
@@ -706,15 +757,29 @@ export function registerStoriesDiscoveryRoutes<TRow extends StoryRow, TJson>(
     if (ids.length > BY_IDS_MAX) {
       return c.json({ error: `max ${BY_IDS_MAX} ids per request` }, 400);
     }
-    c.header('Cache-Control', BY_IDS_CACHE_CONTROL);
-    if (ids.length === 0) return c.json({ stories: [] });
+    if (ids.length === 0) return buildByIdsResponse('{"stories":[]}');
 
-    const rows = await deps.hydrateStoriesByIds(c.env.DB, ids);
-    const liveCutoffMs = Date.now() - TTL_MS;
     const origin = originFromRequest(c);
-    const stories = rows
-      .filter((row) => isPublicHydratedRow(row, liveCutoffMs))
-      .map((row) => deps.storyJson(row, c, origin));
-    return c.json({ stories });
+    const sortedIds = [...ids].sort(compareStringsAsc);
+    const canonicalUrl = `${origin}/stories/by-ids?ids=${sortedIds.map(encodeURIComponent).join(',')}`;
+    // Strip Authorization so iOS Bearer requests share the public Cloudflare edge cache entry.
+    const canonicalReq = new Request(canonicalUrl, { method: 'GET' });
+    const edgeHit = await matchEdgeCache(canonicalReq);
+    if (edgeHit) {
+      const cachedBody = await edgeHit.text();
+      return buildByIdsResponse(orderCachedByIds(cachedBody, ids));
+    }
+
+    const rows = await deps.hydrateStoriesByIds(c.env.DB, sortedIds);
+    const liveCutoffMs = Date.now() - TTL_MS;
+    const byId = new Map(
+      rows
+        .filter((row) => isPublicHydratedRow(row, liveCutoffMs))
+        .map((row) => [row.id, deps.storyJson(row, c, origin)]),
+    );
+    const canonicalBody = JSON.stringify({ stories: pickByOrder(sortedIds, byId) });
+    putEdgeCache(c as unknown as DiscoveryContext, canonicalReq, buildByIdsResponse(canonicalBody));
+    const orderedBody = JSON.stringify({ stories: pickByOrder(ids, byId) });
+    return buildByIdsResponse(orderedBody);
   });
 }

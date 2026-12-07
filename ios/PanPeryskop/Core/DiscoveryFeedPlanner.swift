@@ -58,6 +58,7 @@ struct DiscoveryDedupeState: Sendable {
 
     func contains(_ item: LocalSearchItem) -> Bool {
         if usedIDs.contains(item.id) { return true }
+        guard !usedTitleStems.isEmpty else { return false }
         let stem = DiscoveryFeedPlanner.titleStem(for: item)
         return !stem.isEmpty && usedTitleStems.contains(stem)
     }
@@ -99,7 +100,6 @@ enum DiscoveryFeedPlanner: Sendable {
     private static let photoCategoryLabels: [String: String] = Dictionary(
         uniqueKeysWithValues: photoShelfCategories.map { ($0.id, $0.label) }
     )
-    private static let nativeLandscapeSources: Set<String> = ["ticketmaster", "ebilet", "meetup"]
     private static let titleStemMaxLength = 32
     private static let maxPerTagWhenDiverse = 4
     private static let diverseCategoryThreshold = 3
@@ -142,8 +142,6 @@ enum DiscoveryFeedPlanner: Sendable {
     private struct BannerCandidate {
         let item: LocalSearchItem
         let score: Double
-        let primaryTag: String?
-        let venueKey: String
     }
 
     private struct PlacementCursor {
@@ -243,18 +241,29 @@ enum DiscoveryFeedPlanner: Sendable {
         if filterTagIds != nil, nonCinemaFilter?.isEmpty == true {
             return []
         }
-        let eligibleAll = items.filter {
-            isEligibleBase($0, fromIso: fromIso, toIso: toIso, todayIso: todayIso, tagFilter: nonCinemaFilter, now: now)
-        }
-        let photoEligible = eligibleAll.filter { hasRealImage($0.th) }
+        let eligibility = collectPhotoEligible(
+            from: items,
+            fromIso: fromIso,
+            toIso: toIso,
+            todayIso: todayIso,
+            tagFilter: nonCinemaFilter,
+            now: now
+        )
+        let photoEligible = eligibility.photoEligible
         guard !photoEligible.isEmpty else { return [] }
 
         let activePhotoTags = resolvedActivePhotoTags(filterTagIds: nonCinemaFilter, visibleTagIds: visibleTagIds)
         let allowUntagged = nonCinemaFilter == nil
+        let preparedBuckets = buildMixBuckets(
+            from: photoEligible,
+            allowedTags: activePhotoTags,
+            allowUntagged: allowUntagged,
+            usedIDs: []
+        )
         var dedupe = DiscoveryDedupeState()
 
         let mix = buildMixModule(
-            from: photoEligible,
+            prepared: preparedBuckets,
             allowedTags: activePhotoTags,
             allowUntagged: allowUntagged,
             id: "shelf-mix",
@@ -263,7 +272,7 @@ enum DiscoveryFeedPlanner: Sendable {
             todayIso: todayIso,
             now: now
         )
-        let bannerLimit = maxBanners(for: eligibleAll.count)
+        let bannerLimit = maxBanners(for: eligibility.eligibleCount)
         let banners = buildBannerModules(
             from: photoEligible,
             limit: bannerLimit,
@@ -280,6 +289,7 @@ enum DiscoveryFeedPlanner: Sendable {
         )
         let categoryModules = buildCategoryOrTourModules(
             from: photoEligible,
+            sortedBuckets: preparedBuckets.allBuckets,
             nonCinemaFilter: nonCinemaFilter,
             visibleTagIds: visibleTagIds,
             activePhotoTags: activePhotoTags,
@@ -343,59 +353,199 @@ enum DiscoveryFeedPlanner: Sendable {
     }
 
     static func hasRealImage(_ rawThumb: String?) -> Bool {
-        guard let trimmed = rawThumb?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
-            return false
+        guard let rawThumb else { return false }
+        let trimmed = trimWhitespace(rawThumb)
+        guard !trimmed.isEmpty else { return false }
+        return withUTF8Bytes(trimmed) { bytes in
+            guard hasAllowedImagePrefix(bytes) else { return false }
+            return !containsASCIICaseInsensitive(bytes, lowercaseNeedle: "/defaults/")
         }
-        let lower = trimmed.lowercased()
-        if lower.contains("/media/posts/defaults/") { return false }
-        if lower.contains("/defaults/") || lower.hasPrefix("defaults/") { return false }
-        return lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("/")
     }
 
     static func isEventimImage(_ item: LocalSearchItem) -> Bool {
-        let source = item.s?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        if source == "eventim" { return true }
-        let thumb = item.th?.lowercased() ?? ""
-        return thumb.contains("productserve.com")
+        if equalsTrimmedASCIICaseInsensitive(item.s, lowercaseTarget: "eventim") { return true }
+        guard let thumb = item.th, !thumb.isEmpty else { return false }
+        return withUTF8Bytes(thumb[...]) { containsASCIICaseInsensitive($0, lowercaseNeedle: "productserve.com") }
     }
 
     static func isBaseArtistImage(_ rawThumb: String?) -> Bool {
-        guard let rawThumb else { return false }
-        return rawThumb.lowercased().contains("/img/baza/")
+        guard let rawThumb, !rawThumb.isEmpty else { return false }
+        return withUTF8Bytes(rawThumb[...]) { containsASCIICaseInsensitive($0, lowercaseNeedle: "/img/baza/") }
     }
 
     static func isCinema(_ item: LocalSearchItem) -> Bool {
-        if EventSignalBadge.isCinemaSource(item.s) { return true }
+        if isFastCinemaSource(item.s) { return true }
         guard !item.tg.isEmpty else { return false }
         return item.tg.allSatisfy { $0 == cinemaTagId }
     }
 
     static func hasGenericBannerPrefix(_ title: String) -> Bool {
-        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = trimWhitespace(title)
         guard let first = trimmed.first else { return true }
         if leadingQuoteCharacters.contains(first) { return true }
-        let normalized = PolishFuzzyMatcher.normalize(trimmed)
+        let normalized = PolishFuzzyMatcher.normalize(String(trimmed))
         return genericBannerPrefixes.contains { normalized.hasPrefix($0) }
     }
 
     static func titleStem(for item: LocalSearchItem) -> String {
         let title = PolishFuzzyMatcher.splitEventDescription(item.ds).title
-        let joined = PolishFuzzyMatcher.tokenize(title).joined(separator: " ")
-        return String(joined.prefix(titleStemMaxLength)).trimmingCharacters(in: .whitespaces)
+        let joined = PolishFuzzyMatcher.normalizedTokenPhrase(title)
+        return String(trimWhitespace(joined.prefix(titleStemMaxLength)))
     }
 
     static func normalizedVenueKey(for item: LocalSearchItem) -> String {
         let raw = rawVenueSegment(for: item)
         guard !raw.isEmpty else { return "" }
-        return PolishFuzzyMatcher.tokenize(raw).joined(separator: " ")
+        return PolishFuzzyMatcher.normalizedTokenPhrase(raw)
     }
 
     static func rawVenueSegment(for item: LocalSearchItem) -> String {
-        if let extra = item.lu?.trimmingCharacters(in: .whitespacesAndNewlines), !extra.isEmpty {
+        if let extra = nonEmptyTrimmed(item.lu) {
             return primaryCommaSegment(extra)
         }
         guard let parsed = PolishFuzzyMatcher.splitEventDescription(item.ds).venue else { return "" }
-        return primaryCommaSegment(parsed)
+        return primaryCommaSegment(parsed[...])
+    }
+
+    private static func nonEmptyTrimmed(_ raw: String?) -> Substring? {
+        guard let raw else { return nil }
+        let trimmed = trimWhitespace(raw)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    static func trimWhitespace(_ text: String) -> Substring {
+        trimWhitespace(text[...])
+    }
+
+    static func trimWhitespace(_ slice: Substring) -> Substring {
+        let utf8 = slice.utf8
+        guard let first = utf8.first, let last = utf8.last else { return slice }
+        if first >= 0x80 || last >= 0x80 {
+            return slice.trimmingCharacters(in: .whitespacesAndNewlines)[...]
+        }
+        var start = utf8.startIndex
+        while start < utf8.endIndex && isASCIIWhitespace(utf8[start]) {
+            start = utf8.index(after: start)
+        }
+        var end = utf8.endIndex
+        while end > start && isASCIIWhitespace(utf8[utf8.index(before: end)]) {
+            end = utf8.index(before: end)
+        }
+        return slice[start..<end]
+    }
+
+    static func containsLowercaseASCII(_ text: String, needle: StaticString) -> Bool {
+        guard !text.isEmpty else { return false }
+        return withUTF8Bytes(text[...]) { bytes in
+            needle.withUTF8Buffer { target in
+                guard !target.isEmpty, bytes.count >= target.count else { return false }
+                let limit = bytes.count - target.count
+                var offset = 0
+                while offset <= limit && !matchesExactBytes(bytes, at: offset, needle: target) {
+                    offset += 1
+                }
+                return offset <= limit
+            }
+        }
+    }
+
+    @inline(__always)
+    private static func matchesExactBytes(
+        _ bytes: UnsafeBufferPointer<UInt8>,
+        at offset: Int,
+        needle: UnsafeBufferPointer<UInt8>
+    ) -> Bool {
+        var index = 0
+        while index < needle.count && bytes[offset + index] == needle[index] {
+            index += 1
+        }
+        return index == needle.count
+    }
+
+    static func equalsTrimmedASCIICaseInsensitive(_ raw: String?, lowercaseTarget: StaticString) -> Bool {
+        guard let raw else { return false }
+        let trimmed = trimWhitespace(raw)
+        guard trimmed.utf8.count == lowercaseTarget.utf8CodeUnitCount else { return false }
+        return withUTF8Bytes(trimmed) { bytes in
+            lowercaseTarget.withUTF8Buffer { target in
+                matchesASCIIBytes(bytes, at: 0, lowercaseNeedle: target)
+            }
+        }
+    }
+
+    @inline(__always)
+    private static func isFastCinemaSource(_ raw: String?) -> Bool {
+        guard let raw else { return false }
+        return equalsTrimmedASCIICaseInsensitive(raw, lowercaseTarget: "helios")
+            || equalsTrimmedASCIICaseInsensitive(raw, lowercaseTarget: "multikino")
+            || equalsTrimmedASCIICaseInsensitive(raw, lowercaseTarget: "cinemacity")
+    }
+
+    @inline(__always)
+    private static func hasAllowedImagePrefix(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+        if bytes[0] == 0x2F { return true }
+        return hasPrefixASCIICaseInsensitive(bytes, lowercasePrefix: "https://")
+            || hasPrefixASCIICaseInsensitive(bytes, lowercasePrefix: "http://")
+    }
+
+    private static func withUTF8Bytes<T>(
+        _ slice: Substring,
+        body: (UnsafeBufferPointer<UInt8>) -> T
+    ) -> T {
+        if let result = slice.utf8.withContiguousStorageIfAvailable(body) {
+            return result
+        }
+        let copied = Array(slice.utf8)
+        return copied.withUnsafeBufferPointer(body)
+    }
+
+    @inline(__always)
+    private static func hasPrefixASCIICaseInsensitive(
+        _ bytes: UnsafeBufferPointer<UInt8>,
+        lowercasePrefix: StaticString
+    ) -> Bool {
+        lowercasePrefix.withUTF8Buffer { prefix in
+            guard bytes.count >= prefix.count else { return false }
+            return matchesASCIIBytes(bytes, at: 0, lowercaseNeedle: prefix)
+        }
+    }
+
+    private static func containsASCIICaseInsensitive(
+        _ bytes: UnsafeBufferPointer<UInt8>,
+        lowercaseNeedle: StaticString
+    ) -> Bool {
+        lowercaseNeedle.withUTF8Buffer { needle in
+            guard !needle.isEmpty, bytes.count >= needle.count else { return false }
+            let limit = bytes.count - needle.count
+            var offset = 0
+            while offset <= limit && !matchesASCIIBytes(bytes, at: offset, lowercaseNeedle: needle) {
+                offset += 1
+            }
+            return offset <= limit
+        }
+    }
+
+    @inline(__always)
+    private static func matchesASCIIBytes(
+        _ bytes: UnsafeBufferPointer<UInt8>,
+        at offset: Int,
+        lowercaseNeedle: UnsafeBufferPointer<UInt8>
+    ) -> Bool {
+        var index = 0
+        while index < lowercaseNeedle.count && lowerASCII(bytes[offset + index]) == lowercaseNeedle[index] {
+            index += 1
+        }
+        return index == lowercaseNeedle.count
+    }
+
+    @inline(__always)
+    private static func lowerASCII(_ byte: UInt8) -> UInt8 {
+        (byte >= 0x41 && byte <= 0x5A) ? (byte | 0x20) : byte
+    }
+
+    @inline(__always)
+    private static func isASCIIWhitespace(_ byte: UInt8) -> Bool {
+        byte == 0x20 || (byte >= 0x09 && byte <= 0x0D)
     }
 
     static func earliestLiveShowtimeOrSentinel(
@@ -431,16 +581,54 @@ enum DiscoveryFeedPlanner: Sendable {
         todayIso: String,
         now: Date
     ) -> [LocalSearchItem] {
-        let unused = candidates.filter { !dedupe.contains($0) }
-        guard unused.count >= minimumShelfCards else { return [] }
+        guard candidates.count >= minimumShelfCards else { return [] }
+        let prepared = buildMixBuckets(
+            from: candidates,
+            allowedTags: allowedTags,
+            allowUntagged: allowUntagged,
+            usedIDs: dedupe.usedIDs
+        )
+        return selectMixItems(
+            prepared: prepared,
+            allowedTags: allowedTags,
+            allowUntagged: allowUntagged,
+            dedupe: &dedupe,
+            todayIso: todayIso,
+            now: now
+        )
+    }
 
-        let allBuckets = buildCategoryBuckets(from: unused, allowedTags: allowedTags)
-        let signaledBuckets = buildCategoryBuckets(from: unused.filter(hasAnySignal), allowedTags: allowedTags)
+    struct PreparedMixBuckets {
+        let availableCount: Int
+        let allBuckets: [String: [LocalSearchItem]]
+        let untaggedAll: [LocalSearchItem]
+    }
+
+    static func prepareMixBuckets(
+        from candidates: [LocalSearchItem],
+        allowedTags: [String],
+        allowUntagged: Bool
+    ) -> PreparedMixBuckets {
+        buildMixBuckets(from: candidates, allowedTags: allowedTags, allowUntagged: allowUntagged, usedIDs: [])
+    }
+
+    static func selectMixItems(
+        prepared: PreparedMixBuckets,
+        allowedTags: [String],
+        allowUntagged: Bool,
+        dedupe: inout DiscoveryDedupeState,
+        todayIso: String,
+        now: Date
+    ) -> [LocalSearchItem] {
+        guard prepared.availableCount >= minimumShelfCards else { return [] }
+
+        let allBuckets = prepared.allBuckets
+        let signaledBuckets = allBuckets.mapValues { $0.filter(hasAnySignal) }.filter { !$0.value.isEmpty }
         let orderedAllTags = orderBucketTags(allBuckets, allowedTags: allowedTags)
         let orderedSignaledTags = orderBucketTags(signaledBuckets, allowedTags: allowedTags)
         let tagCap = orderedAllTags.count >= diverseCategoryThreshold ? maxPerTagWhenDiverse : maximumShelfCards
-        let untaggedSignaled = allowUntagged ? sortedUntagged(from: unused.filter(hasAnySignal)) : []
-        let untaggedAll = allowUntagged ? sortedUntagged(from: unused) : []
+        let untaggedAll = prepared.untaggedAll
+        let untaggedSignaled = allowUntagged ? untaggedAll.filter(hasAnySignal) : []
 
         var state = MixPickState(dedupe: dedupe)
         runMixRoundRobin(buckets: signaledBuckets, orderedTags: orderedSignaledTags, tagCap: tagCap, venueCap: strictVenueCap, state: &state)
@@ -455,6 +643,34 @@ enum DiscoveryFeedPlanner: Sendable {
         return sortChronologically(state.selected, todayIso: todayIso, now: now)
     }
 
+    static func selectRankedShelfItems(
+        fromSorted sorted: [LocalSearchItem],
+        dedupe: inout DiscoveryDedupeState,
+        todayIso: String,
+        now: Date
+    ) -> [LocalSearchItem] {
+        guard sorted.count >= minimumShelfCards else { return [] }
+        var localDedupe = dedupe
+        var venueCounts: [String: Int] = [:]
+        var selected: [LocalSearchItem] = []
+        var ignoredCount = 0
+        appendDiverseItems(sorted, venueCap: strictVenueCap, dedupe: &localDedupe, venueCounts: &venueCounts, selected: &selected, counter: &ignoredCount)
+        appendDiverseItems(sorted, venueCap: relaxedVenueCap, dedupe: &localDedupe, venueCounts: &venueCounts, selected: &selected, counter: &ignoredCount)
+
+        guard selected.count >= minimumShelfCards else { return [] }
+        dedupe = localDedupe
+        return sortChronologically(selected, todayIso: todayIso, now: now)
+    }
+
+    static func orderTagsByBucketCount(_ tags: [String], buckets: [String: [LocalSearchItem]]) -> [String] {
+        tags.sorted { lhs, rhs in
+            let leftCount = buckets[lhs]?.count ?? 0
+            let rightCount = buckets[rhs]?.count ?? 0
+            if leftCount != rightCount { return leftCount > rightCount }
+            return (photoCategoryOrder[lhs] ?? 99) < (photoCategoryOrder[rhs] ?? 99)
+        }
+    }
+
     static func selectNewestShelf(
         from candidates: [LocalSearchItem],
         dedupe: inout DiscoveryDedupeState,
@@ -462,14 +678,10 @@ enum DiscoveryFeedPlanner: Sendable {
         now: Date
     ) -> (title: String, items: [LocalSearchItem])? {
         let nowSec = now.timeIntervalSince1970
-        let unused = candidates.filter { !dedupe.contains($0) }
-        let fresh = unused
-            .filter { isFresh($0.fs, nowSec: nowSec) }
-            .sorted(by: compareByRecency)
-        let recent = unused
-            .filter { isRecentTopUp($0.fs, nowSec: nowSec) }
-            .sorted(by: compareByRecency)
-        guard fresh.count + recent.count >= minimumShelfCards else { return nil }
+        let partitioned = partitionRecencyCandidates(from: candidates, usedIDs: dedupe.usedIDs, nowSec: nowSec)
+        guard partitioned.fresh.count + partitioned.recent.count >= minimumShelfCards else { return nil }
+        let fresh = partitioned.fresh.sorted(by: compareByRecency)
+        let recent = partitioned.recent.sorted(by: compareByRecency)
 
         var localDedupe = dedupe
         var venueCounts: [String: Int] = [:]
@@ -494,21 +706,15 @@ enum DiscoveryFeedPlanner: Sendable {
         todayIso: String,
         now: Date
     ) -> [LocalSearchItem] {
-        let sorted = candidates
-            .filter { !dedupe.contains($0) }
-            .sorted(by: compareByRankThenSoonest)
-        guard sorted.count >= minimumShelfCards else { return [] }
-
-        var localDedupe = dedupe
-        var venueCounts: [String: Int] = [:]
-        var selected: [LocalSearchItem] = []
-        var ignoredCount = 0
-        appendDiverseItems(sorted, venueCap: strictVenueCap, dedupe: &localDedupe, venueCounts: &venueCounts, selected: &selected, counter: &ignoredCount)
-        appendDiverseItems(sorted, venueCap: relaxedVenueCap, dedupe: &localDedupe, venueCounts: &venueCounts, selected: &selected, counter: &ignoredCount)
-
-        guard selected.count >= minimumShelfCards else { return [] }
-        dedupe = localDedupe
-        return sortChronologically(selected, todayIso: todayIso, now: now)
+        guard candidates.count >= minimumShelfCards else { return [] }
+        let pool = dedupe.usedIDs.isEmpty ? candidates : candidates.filter { !dedupe.usedIDs.contains($0.id) }
+        guard pool.count >= minimumShelfCards else { return [] }
+        return selectRankedShelfItems(
+            fromSorted: pool.sorted(by: compareByRankThenSoonest),
+            dedupe: &dedupe,
+            todayIso: todayIso,
+            now: now
+        )
     }
 
     static func categoryLabel(for tagId: String) -> String {
@@ -531,7 +737,7 @@ enum DiscoveryFeedPlanner: Sendable {
     }
 
     private static func buildMixModule(
-        from candidates: [LocalSearchItem],
+        prepared: PreparedMixBuckets,
         allowedTags: [String],
         allowUntagged: Bool,
         id: String,
@@ -541,7 +747,7 @@ enum DiscoveryFeedPlanner: Sendable {
         now: Date
     ) -> DiscoveryFeedModule? {
         let items = selectMixItems(
-            from: candidates,
+            prepared: prepared,
             allowedTags: allowedTags,
             allowUntagged: allowUntagged,
             dedupe: &dedupe,
@@ -575,12 +781,14 @@ enum DiscoveryFeedPlanner: Sendable {
         guard limit > 0 else { return [] }
         let horizon120Iso = isoDay(offset: bannerHorizonDays, from: now)
         let scored = candidates
-            .compactMap { makeBannerCandidate($0, horizon120Iso: horizon120Iso, dedupe: dedupe) }
+            .compactMap { makeBannerCandidate($0, horizon120Iso: horizon120Iso, usedIDs: dedupe.usedIDs) }
             .sorted(by: compareBannerCandidates)
 
         var state = BannerPickState(dedupe: dedupe)
-        for candidate in scored {
-            tryAcceptBanner(candidate, limit: limit, state: &state)
+        var index = 0
+        while index < scored.count && state.selected.count < limit {
+            tryAcceptBanner(scored[index], state: &state)
+            index += 1
         }
         guard !state.selected.isEmpty else { return [] }
         dedupe = state.dedupe
@@ -591,20 +799,11 @@ enum DiscoveryFeedPlanner: Sendable {
     private static func makeBannerCandidate(
         _ item: LocalSearchItem,
         horizon120Iso: String,
-        dedupe: DiscoveryDedupeState
+        usedIDs: Set<String>
     ) -> BannerCandidate? {
-        guard !dedupe.contains(item) else { return nil }
-        guard !isEventimImage(item), hasRealImage(item.th) else { return nil }
-        guard hasBannerSignal(item) else { return nil }
-        let title = PolishFuzzyMatcher.splitEventDescription(item.ds).title
-        guard !hasGenericBannerPrefix(title) else { return nil }
-        let score = bannerScore(for: item, horizon120Iso: horizon120Iso)
-        return BannerCandidate(
-            item: item,
-            score: score,
-            primaryTag: primaryPhotoTag(for: item),
-            venueKey: normalizedVenueKey(for: item)
-        )
+        guard !usedIDs.contains(item.id) else { return nil }
+        guard hasBannerSignal(item), !isEventimImage(item) else { return nil }
+        return BannerCandidate(item: item, score: bannerScore(for: item, horizon120Iso: horizon120Iso))
     }
 
     private static func hasBannerSignal(_ item: LocalSearchItem) -> Bool {
@@ -619,10 +818,16 @@ enum DiscoveryFeedPlanner: Sendable {
     }
 
     private static func sourceAspectBoost(for rawSource: String?) -> Double {
-        let source = rawSource?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        if nativeLandscapeSources.contains(source) { return bannerLandscapeBoost }
-        if source == "going" { return bannerGoingBoost }
+        if isNativeLandscapeSource(rawSource) { return bannerLandscapeBoost }
+        if equalsTrimmedASCIICaseInsensitive(rawSource, lowercaseTarget: "going") { return bannerGoingBoost }
         return 0
+    }
+
+    @inline(__always)
+    private static func isNativeLandscapeSource(_ rawSource: String?) -> Bool {
+        equalsTrimmedASCIICaseInsensitive(rawSource, lowercaseTarget: "ticketmaster")
+            || equalsTrimmedASCIICaseInsensitive(rawSource, lowercaseTarget: "ebilet")
+            || equalsTrimmedASCIICaseInsensitive(rawSource, lowercaseTarget: "meetup")
     }
 
     private static func compareBannerCandidates(_ lhs: BannerCandidate, _ rhs: BannerCandidate) -> Bool {
@@ -634,17 +839,20 @@ enum DiscoveryFeedPlanner: Sendable {
 
     private static func tryAcceptBanner(
         _ candidate: BannerCandidate,
-        limit: Int,
         state: inout BannerPickState
     ) {
-        guard state.selected.count < limit else { return }
-        guard !state.dedupe.contains(candidate.item) else { return }
-        guard respectsCap(candidate.venueKey, in: state.venueCounts, cap: bannerMaxPerVenue) else { return }
-        guard respectsCap(candidate.primaryTag ?? "", in: state.tagCounts, cap: bannerMaxPerTag) else { return }
-        state.dedupe.insert(candidate.item)
-        incrementIfNonEmpty(candidate.venueKey, in: &state.venueCounts)
-        incrementIfNonEmpty(candidate.primaryTag ?? "", in: &state.tagCounts)
-        state.selected.append(candidate.item)
+        let item = candidate.item
+        guard !state.dedupe.contains(item) else { return }
+        let title = PolishFuzzyMatcher.splitEventDescription(item.ds).title
+        guard !hasGenericBannerPrefix(title) else { return }
+        let venueKey = normalizedVenueKey(for: item)
+        guard respectsCap(venueKey, in: state.venueCounts, cap: bannerMaxPerVenue) else { return }
+        let primaryTag = primaryPhotoTag(for: item) ?? ""
+        guard respectsCap(primaryTag, in: state.tagCounts, cap: bannerMaxPerTag) else { return }
+        state.dedupe.insert(item)
+        incrementIfNonEmpty(venueKey, in: &state.venueCounts)
+        incrementIfNonEmpty(primaryTag, in: &state.tagCounts)
+        state.selected.append(item)
     }
 
     private static func makeBannerModule(_ item: LocalSearchItem) -> DiscoveryFeedModule {
@@ -660,6 +868,7 @@ enum DiscoveryFeedPlanner: Sendable {
 
     private static func buildCategoryOrTourModules(
         from candidates: [LocalSearchItem],
+        sortedBuckets: [String: [LocalSearchItem]],
         nonCinemaFilter: Set<String>?,
         visibleTagIds: Set<String>,
         activePhotoTags: [String],
@@ -670,10 +879,10 @@ enum DiscoveryFeedPlanner: Sendable {
         if isSingleNonCinemaCategory(nonCinemaFilter: nonCinemaFilter, visibleTagIds: visibleTagIds) {
             return buildTourModule(from: candidates, dedupe: &dedupe, todayIso: todayIso, now: now).map { [$0] } ?? []
         }
-        let ordered = orderedCategoryTagsByCount(activePhotoTags, in: candidates)
+        let ordered = orderTagsByBucketCount(activePhotoTags, buckets: sortedBuckets)
         return ordered.compactMap { tag in
-            let tagCandidates = candidates.filter { $0.tg.contains(tag) }
-            let picked = selectRankedShelfItems(from: tagCandidates, dedupe: &dedupe, todayIso: todayIso, now: now)
+            let tagCandidates = sortedBuckets[tag] ?? []
+            let picked = selectRankedShelfItems(fromSorted: tagCandidates, dedupe: &dedupe, todayIso: todayIso, now: now)
             guard picked.count >= minimumShelfCards else { return nil }
             return .shelf(id: "shelf-cat-\(tag)", title: categoryLabel(for: tag), items: picked)
         }
@@ -883,17 +1092,154 @@ enum DiscoveryFeedPlanner: Sendable {
         }
     }
 
-    private static func buildCategoryBuckets(
+    private static func collectPhotoEligible(
         from items: [LocalSearchItem],
-        allowedTags: [String]
-    ) -> [String: [LocalSearchItem]] {
-        let pairs: [(String, [LocalSearchItem])] = allowedTags.compactMap { tag in
-            let matched = items
-                .filter { $0.tg.contains(tag) }
-                .sorted(by: compareByRankThenSoonest)
-            return matched.isEmpty ? nil : (tag, matched)
+        fromIso: String,
+        toIso: String?,
+        todayIso: String,
+        tagFilter: Set<String>?,
+        now: Date
+    ) -> (eligibleCount: Int, photoEligible: [LocalSearchItem]) {
+        var eligibleCount = 0
+        var photoEligible: [LocalSearchItem] = []
+        for item in items {
+            recordEligibleItem(
+                item,
+                fromIso: fromIso,
+                toIso: toIso,
+                todayIso: todayIso,
+                tagFilter: tagFilter,
+                now: now,
+                eligibleCount: &eligibleCount,
+                photoEligible: &photoEligible
+            )
         }
-        return Dictionary(uniqueKeysWithValues: pairs)
+        return (eligibleCount, photoEligible)
+    }
+
+    private static func recordEligibleItem(
+        _ item: LocalSearchItem,
+        fromIso: String,
+        toIso: String?,
+        todayIso: String,
+        tagFilter: Set<String>?,
+        now: Date,
+        eligibleCount: inout Int,
+        photoEligible: inout [LocalSearchItem]
+    ) {
+        guard isEligibleBase(item, fromIso: fromIso, toIso: toIso, todayIso: todayIso, tagFilter: tagFilter, now: now) else {
+            return
+        }
+        eligibleCount += 1
+        guard hasRealImage(item.th) else { return }
+        photoEligible.append(item)
+    }
+
+    private static func buildMixBuckets(
+        from candidates: [LocalSearchItem],
+        allowedTags: [String],
+        allowUntagged: Bool,
+        usedIDs: Set<String>
+    ) -> PreparedMixBuckets {
+        let allowedSet = Set(allowedTags)
+        var rawBuckets: [String: [LocalSearchItem]] = [:]
+        var untagged: [LocalSearchItem] = []
+        var availableCount = 0
+        for item in candidates {
+            appendToMixBuckets(
+                item,
+                allowedSet: allowedSet,
+                allowUntagged: allowUntagged,
+                usedIDs: usedIDs,
+                availableCount: &availableCount,
+                buckets: &rawBuckets,
+                untagged: &untagged
+            )
+        }
+        let sortedBuckets = rawBuckets.mapValues { $0.sorted(by: compareByRankThenSoonest) }
+        let sortedUntagged = allowUntagged ? untagged.sorted(by: compareByRankThenSoonest) : []
+        return PreparedMixBuckets(availableCount: availableCount, allBuckets: sortedBuckets, untaggedAll: sortedUntagged)
+    }
+
+    private static func appendToMixBuckets(
+        _ item: LocalSearchItem,
+        allowedSet: Set<String>,
+        allowUntagged: Bool,
+        usedIDs: Set<String>,
+        availableCount: inout Int,
+        buckets: inout [String: [LocalSearchItem]],
+        untagged: inout [LocalSearchItem]
+    ) {
+        guard usedIDs.isEmpty || !usedIDs.contains(item.id) else { return }
+        availableCount += 1
+        if item.tg.isEmpty {
+            appendIfAllowedUntagged(item, allowed: allowUntagged, into: &untagged)
+            return
+        }
+        appendItemTags(item, allowedSet: allowedSet, into: &buckets)
+    }
+
+    private static func appendIfAllowedUntagged(
+        _ item: LocalSearchItem,
+        allowed: Bool,
+        into untagged: inout [LocalSearchItem]
+    ) {
+        guard allowed else { return }
+        untagged.append(item)
+    }
+
+    private static func appendItemTags(
+        _ item: LocalSearchItem,
+        allowedSet: Set<String>,
+        into buckets: inout [String: [LocalSearchItem]]
+    ) {
+        if item.tg.count == 1 {
+            appendSingleTag(item, tag: item.tg[0], allowedSet: allowedSet, into: &buckets)
+            return
+        }
+        for tag in Set(item.tg) where allowedSet.contains(tag) {
+            buckets[tag, default: []].append(item)
+        }
+    }
+
+    private static func appendSingleTag(
+        _ item: LocalSearchItem,
+        tag: String,
+        allowedSet: Set<String>,
+        into buckets: inout [String: [LocalSearchItem]]
+    ) {
+        guard allowedSet.contains(tag) else { return }
+        buckets[tag, default: []].append(item)
+    }
+
+    private static func partitionRecencyCandidates(
+        from candidates: [LocalSearchItem],
+        usedIDs: Set<String>,
+        nowSec: TimeInterval
+    ) -> (fresh: [LocalSearchItem], recent: [LocalSearchItem]) {
+        var fresh: [LocalSearchItem] = []
+        var recent: [LocalSearchItem] = []
+        for item in candidates {
+            classifyRecencyCandidate(item, usedIDs: usedIDs, nowSec: nowSec, fresh: &fresh, recent: &recent)
+        }
+        return (fresh, recent)
+    }
+
+    private static func classifyRecencyCandidate(
+        _ item: LocalSearchItem,
+        usedIDs: Set<String>,
+        nowSec: TimeInterval,
+        fresh: inout [LocalSearchItem],
+        recent: inout [LocalSearchItem]
+    ) {
+        guard usedIDs.isEmpty || !usedIDs.contains(item.id) else { return }
+        guard let age = validAgeSeconds(item.fs, nowSec: nowSec) else { return }
+        if age <= freshWindowSeconds {
+            fresh.append(item)
+            return
+        }
+        guard age <= recentWindowSeconds else { return }
+        recent.append(item)
     }
 
     private static func orderBucketTags(
@@ -989,12 +1335,6 @@ enum DiscoveryFeedPlanner: Sendable {
         incrementIfNonEmpty(venueKey, in: &state.venueCounts)
         state.selected.append(item)
         return true
-    }
-
-    private static func sortedUntagged(from items: [LocalSearchItem]) -> [LocalSearchItem] {
-        items
-            .filter(\.tg.isEmpty)
-            .sorted(by: compareByRankThenSoonest)
     }
 
     private static func appendUntaggedIfNeeded(
@@ -1097,16 +1437,6 @@ enum DiscoveryFeedPlanner: Sendable {
         finiteRank(item.rk) > 0 || item.sc >= 2 || item.fl > 0
     }
 
-    private static func isFresh(_ firstSeenSec: Double?, nowSec: TimeInterval) -> Bool {
-        guard let age = validAgeSeconds(firstSeenSec, nowSec: nowSec) else { return false }
-        return age <= freshWindowSeconds
-    }
-
-    private static func isRecentTopUp(_ firstSeenSec: Double?, nowSec: TimeInterval) -> Bool {
-        guard let age = validAgeSeconds(firstSeenSec, nowSec: nowSec) else { return false }
-        return age > freshWindowSeconds && age <= recentWindowSeconds
-    }
-
     private static func validAgeSeconds(_ firstSeenSec: Double?, nowSec: TimeInterval) -> TimeInterval? {
         guard let firstSeenSec, firstSeenSec.isFinite, firstSeenSec > 0 else { return nil }
         guard firstSeenSec <= nowSec + futureSkewSeconds else { return nil }
@@ -1147,9 +1477,9 @@ enum DiscoveryFeedPlanner: Sendable {
         counts[key, default: 0] += 1
     }
 
-    private static func primaryCommaSegment(_ raw: String) -> String {
-        let first = raw.split(separator: ",", maxSplits: 1).first.map(String.init) ?? raw
-        return first.trimmingCharacters(in: .whitespacesAndNewlines)
+    private static func primaryCommaSegment(_ raw: Substring) -> String {
+        let first = raw.split(separator: ",", maxSplits: 1).first ?? raw
+        return String(trimWhitespace(first))
     }
 
     private static func paddedKnownShowtime(_ raw: String) -> String? {

@@ -183,8 +183,9 @@ struct Post: Codable, Identifiable, Equatable, Sendable {
     private static let eventInfoRegex = try! NSRegularExpression(
         pattern: #"^(.+?):\s*(\d{1,2}):(\d{2}),\s*(.+)$"#
     )
-    private static let eventInfoCache = ValueCache<EventInfo>(limit: 1024)
+    private static let eventInfoCache = ValueCache<EventInfo>(limit: 4096)
     private static let clubNightCache = ValueCache<ClubNightMeta?>(limit: 512)
+    private static let clubNightDecoder = LockedJSONDecoder()
 
     var clubNight: ClubNightMeta? {
         guard let meta else { return nil }
@@ -193,7 +194,7 @@ struct Post: Codable, Identifiable, Equatable, Sendable {
 
     private static func decodeClubNight(_ meta: String) -> ClubNightMeta? {
         guard let data = meta.data(using: .utf8) else { return nil }
-        return try? JSONDecoder().decode(ClubNightMeta.self, from: data)
+        return clubNightDecoder.decode(ClubNightMeta.self, from: data)
     }
 
     var coordinate: CLLocationCoordinate2D {
@@ -294,13 +295,24 @@ struct Post: Codable, Identifiable, Equatable, Sendable {
     }
 
     var resolvedThumbURL: URL? {
-        if let url = thumb_url, URL(string: url) != resolvedMediaURL {
-            return URL(string: url)
-        }
+        if let distinct = distinctThumbURL() { return distinct }
         if let key = thumb_key { return URL(string: "\(APIClient.baseURL)/media/\(key)") }
         if let key = derivedThumbKey { return URL(string: "\(APIClient.baseURL)/media/\(key)") }
         if type == .photo { return resolvedMediaURL }
         return nil
+    }
+
+    private func distinctThumbURL() -> URL? {
+        guard let rawThumb = thumb_url else { return nil }
+        if hasSameTrimmedRawURL(rawThumb, media_url) { return nil }
+        guard let parsedThumb = URL(string: rawThumb) else { return nil }
+        guard parsedThumb != resolvedMediaURL else { return nil }
+        return parsedThumb
+    }
+
+    private func hasSameTrimmedRawURL(_ lhs: String, _ rhs: String?) -> Bool {
+        guard let rhs else { return false }
+        return DiscoveryFeedPlanner.trimWhitespace(lhs) == DiscoveryFeedPlanner.trimWhitespace(rhs)
     }
 
     var hasThumb: Bool {
@@ -409,6 +421,17 @@ struct Post: Codable, Identifiable, Equatable, Sendable {
 
     enum MediaType: String, Codable {
         case photo
+    }
+
+    private final class LockedJSONDecoder: @unchecked Sendable {
+        private let lock = NSLock()
+        private let decoder = JSONDecoder()
+
+        func decode<T: Decodable>(_ type: T.Type, from data: Data) -> T? {
+            lock.lock()
+            defer { lock.unlock() }
+            return try? decoder.decode(type, from: data)
+        }
     }
 
     private final class ValueCache<Value: Sendable>: @unchecked Sendable {

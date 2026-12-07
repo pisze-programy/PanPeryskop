@@ -259,8 +259,39 @@ enum PolishFuzzyMatcher: Sendable {
         let score: Int
     }
 
+    private enum FastFoldStatus {
+        case alreadyNormalized
+        case needsFastFold
+        case requiresFallback
+    }
+
     static func normalize(_ text: String) -> String {
         guard !text.isEmpty else { return "" }
+        if let fast = fastNormalize(text) {
+            return fast
+        }
+        return foundationNormalize(text)
+    }
+
+    static func tokenize(_ text: String) -> [String] {
+        let normalized = normalize(text)
+        guard !normalized.isEmpty else { return [] }
+        if let fast = fastTokenize(normalized) {
+            return fast
+        }
+        return normalized.split(whereSeparator: { !isTokenCharacter($0) }).map(String.init)
+    }
+
+    static func normalizedTokenPhrase(_ text: String) -> String {
+        let normalized = normalize(text)
+        guard !normalized.isEmpty else { return "" }
+        if let fast = fastTokenPhrase(normalized) {
+            return fast
+        }
+        return normalized.split(whereSeparator: { !isTokenCharacter($0) }).joined(separator: " ")
+    }
+
+    private static func foundationNormalize(_ text: String) -> String {
         // Foundation diacritic folding does not strip the stroke from Polish ł or Ł.
         let replaced = text
             .replacingOccurrences(of: "ł", with: "l")
@@ -268,8 +299,304 @@ enum PolishFuzzyMatcher: Sendable {
         return replaced.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: polishLocale)
     }
 
-    static func tokenize(_ text: String) -> [String] {
-        extractTokensAndCompounds(from: text).tokens.map(\.text)
+    private static func fastNormalize(_ text: String) -> String? {
+        var result: String?
+        let usedContiguous = text.utf8.withContiguousStorageIfAvailable { bytes in
+            result = foldContiguousUTF8(bytes, original: text)
+        } != nil
+        if usedContiguous { return result }
+        let copied = Array(text.utf8)
+        return copied.withUnsafeBufferPointer { foldContiguousUTF8($0, original: text) }
+    }
+
+    private static func foldContiguousUTF8(
+        _ bytes: UnsafeBufferPointer<UInt8>,
+        original: String
+    ) -> String? {
+        let status = scanFastFoldStatus(bytes)
+        if status == .requiresFallback { return nil }
+        if status == .alreadyNormalized { return original }
+        return String(unsafeUninitializedCapacity: bytes.count) { destination in
+            writeFoldedUTF8(bytes, into: destination)
+        }
+    }
+
+    private static func scanFastFoldStatus(_ bytes: UnsafeBufferPointer<UInt8>) -> FastFoldStatus {
+        var index = 0
+        var changed = false
+        var valid = true
+        while index < bytes.count && valid {
+            let step = classifyUTF8Step(bytes, at: index)
+            valid = step != 0
+            changed = changed || step < 0
+            index += abs(step)
+        }
+        guard valid else { return .requiresFallback }
+        return changed ? .needsFastFold : .alreadyNormalized
+    }
+
+    @inline(__always)
+    private static func classifyUTF8Step(_ bytes: UnsafeBufferPointer<UInt8>, at index: Int) -> Int {
+        let byte = bytes[index]
+        if byte < 0x80 {
+            return isASCIIUppercase(byte) ? -1 : 1
+        }
+        if index + 1 < bytes.count, foldedTwoByteASCII(lead: byte, trail: bytes[index + 1]) != nil {
+            return -2
+        }
+        if byte == 0xC2, index + 1 < bytes.count, isUnchangedLatin1Symbol(bytes[index + 1]) {
+            return 2
+        }
+        if byte == 0xE2, index + 2 < bytes.count, bytes[index + 1] == 0x80, isUnchangedGeneralPunctuation(bytes[index + 2]) {
+            return 3
+        }
+        return 0
+    }
+
+    private static func writeFoldedUTF8(
+        _ source: UnsafeBufferPointer<UInt8>,
+        into destination: UnsafeMutableBufferPointer<UInt8>
+    ) -> Int {
+        var readIndex = 0
+        var writeIndex = 0
+        while readIndex < source.count {
+            copyNextFoldedSequence(source, readIndex: &readIndex, into: destination, writeIndex: &writeIndex)
+        }
+        return writeIndex
+    }
+
+    @inline(__always)
+    private static func copyNextFoldedSequence(
+        _ source: UnsafeBufferPointer<UInt8>,
+        readIndex: inout Int,
+        into destination: UnsafeMutableBufferPointer<UInt8>,
+        writeIndex: inout Int
+    ) {
+        let byte = source[readIndex]
+        if byte < 0x80 {
+            destination[writeIndex] = isASCIIUppercase(byte) ? (byte | 0x20) : byte
+            readIndex += 1
+            writeIndex += 1
+            return
+        }
+        if let folded = foldedTwoByteASCII(lead: byte, trail: source[readIndex + 1]) {
+            destination[writeIndex] = folded
+            readIndex += 2
+            writeIndex += 1
+            return
+        }
+        if byte == 0xC2 {
+            destination[writeIndex] = byte
+            destination[writeIndex + 1] = source[readIndex + 1]
+            readIndex += 2
+            writeIndex += 2
+            return
+        }
+        destination[writeIndex] = byte
+        destination[writeIndex + 1] = source[readIndex + 1]
+        destination[writeIndex + 2] = source[readIndex + 2]
+        readIndex += 3
+        writeIndex += 3
+    }
+
+    @inline(__always)
+    private static func isASCIIUppercase(_ byte: UInt8) -> Bool {
+        byte >= 0x41 && byte <= 0x5A
+    }
+
+    @inline(__always)
+    private static func isASCIITokenByte(_ byte: UInt8) -> Bool {
+        (byte >= 0x61 && byte <= 0x7A) || (byte >= 0x30 && byte <= 0x39)
+    }
+
+    @inline(__always)
+    private static func foldedTwoByteASCII(lead: UInt8, trail: UInt8) -> UInt8? {
+        switch lead {
+        case 0xC3: return foldedLatin1Trail(trail)
+        case 0xC4: return foldedPolishC4Trail(trail)
+        case 0xC5: return foldedPolishC5Trail(trail)
+        default: return nil
+        }
+    }
+
+    @inline(__always)
+    private static func foldedLatin1Trail(_ trail: UInt8) -> UInt8? {
+        switch trail {
+        case 0x80...0x85, 0xA0...0xA5: return 0x61
+        case 0x87, 0xA7: return 0x63
+        case 0x88...0x8B, 0xA8...0xAB: return 0x65
+        case 0x8C...0x8F, 0xAC...0xAF: return 0x69
+        case 0x91, 0xB1: return 0x6E
+        case 0x92...0x96, 0xB2...0xB6: return 0x6F
+        case 0x99...0x9C, 0xB9...0xBC: return 0x75
+        case 0x9D, 0xBD, 0xBF: return 0x79
+        default: return nil
+        }
+    }
+
+    @inline(__always)
+    private static func foldedPolishC4Trail(_ trail: UInt8) -> UInt8? {
+        switch trail {
+        case 0x84, 0x85: return 0x61
+        case 0x86, 0x87: return 0x63
+        case 0x98, 0x99: return 0x65
+        default: return nil
+        }
+    }
+
+    @inline(__always)
+    private static func foldedPolishC5Trail(_ trail: UInt8) -> UInt8? {
+        switch trail {
+        case 0x81, 0x82: return 0x6C
+        case 0x83, 0x84: return 0x6E
+        case 0x9A, 0x9B: return 0x73
+        case 0xB9...0xBC: return 0x7A
+        default: return nil
+        }
+    }
+
+    @inline(__always)
+    private static func isUnchangedLatin1Symbol(_ trail: UInt8) -> Bool {
+        trail == 0xA0 || trail == 0xAB || trail == 0xB7 || trail == 0xBB
+    }
+
+    @inline(__always)
+    private static func isUnchangedGeneralPunctuation(_ trail: UInt8) -> Bool {
+        switch trail {
+        case 0x93, 0x94, 0x98, 0x99, 0x9C, 0x9D, 0x9E, 0xA2, 0xA6:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func fastTokenize(_ normalized: String) -> [String]? {
+        var result: [String]?
+        let usedContiguous = normalized.utf8.withContiguousStorageIfAvailable { bytes in
+            result = tokenizeContiguousUTF8(bytes)
+        } != nil
+        if usedContiguous { return result }
+        let copied = Array(normalized.utf8)
+        return copied.withUnsafeBufferPointer(tokenizeContiguousUTF8)
+    }
+
+    private static func tokenizeContiguousUTF8(_ bytes: UnsafeBufferPointer<UInt8>) -> [String]? {
+        var tokens: [String] = []
+        var index = 0
+        var valid = true
+        while index < bytes.count && valid {
+            valid = consumeNextTokenOrSeparator(bytes, index: &index, into: &tokens)
+        }
+        return valid ? tokens : nil
+    }
+
+    @inline(__always)
+    private static func consumeNextTokenOrSeparator(
+        _ bytes: UnsafeBufferPointer<UInt8>,
+        index: inout Int,
+        into tokens: inout [String]
+    ) -> Bool {
+        let byte = bytes[index]
+        if isASCIITokenByte(byte) {
+            let start = index
+            index = advancePastASCIIToken(bytes, from: index + 1)
+            tokens.append(String(decoding: bytes[start..<index], as: UTF8.self))
+            return true
+        }
+        return advancePastKnownSeparator(bytes, index: &index)
+    }
+
+    private static func fastTokenPhrase(_ normalized: String) -> String? {
+        var result: String?
+        let usedContiguous = normalized.utf8.withContiguousStorageIfAvailable { bytes in
+            result = buildTokenPhraseUTF8(bytes)
+        } != nil
+        if usedContiguous { return result }
+        let copied = Array(normalized.utf8)
+        return copied.withUnsafeBufferPointer(buildTokenPhraseUTF8)
+    }
+
+    private static func buildTokenPhraseUTF8(_ bytes: UnsafeBufferPointer<UInt8>) -> String? {
+        var valid = true
+        let output = String(unsafeUninitializedCapacity: bytes.count) { destination in
+            var readIndex = 0
+            var writeIndex = 0
+            while readIndex < bytes.count && valid {
+                valid = copyNextTokenToPhrase(bytes, readIndex: &readIndex, into: destination, writeIndex: &writeIndex)
+            }
+            return valid ? writeIndex : 0
+        }
+        return valid ? output : nil
+    }
+
+    @inline(__always)
+    private static func copyNextTokenToPhrase(
+        _ source: UnsafeBufferPointer<UInt8>,
+        readIndex: inout Int,
+        into destination: UnsafeMutableBufferPointer<UInt8>,
+        writeIndex: inout Int
+    ) -> Bool {
+        guard isASCIITokenByte(source[readIndex]) else {
+            return advancePastKnownSeparator(source, index: &readIndex)
+        }
+        appendSeparatorSpaceIfNeeded(into: destination, writeIndex: &writeIndex)
+        let end = advancePastASCIIToken(source, from: readIndex + 1)
+        copyByteRange(source, from: readIndex, to: end, into: destination, writeIndex: &writeIndex)
+        readIndex = end
+        return true
+    }
+
+    @inline(__always)
+    private static func appendSeparatorSpaceIfNeeded(
+        into destination: UnsafeMutableBufferPointer<UInt8>,
+        writeIndex: inout Int
+    ) {
+        guard writeIndex > 0 else { return }
+        destination[writeIndex] = 0x20
+        writeIndex += 1
+    }
+
+    @inline(__always)
+    private static func copyByteRange(
+        _ source: UnsafeBufferPointer<UInt8>,
+        from start: Int,
+        to end: Int,
+        into destination: UnsafeMutableBufferPointer<UInt8>,
+        writeIndex: inout Int
+    ) {
+        var cursor = start
+        while cursor < end {
+            destination[writeIndex] = source[cursor]
+            writeIndex += 1
+            cursor += 1
+        }
+    }
+
+    @inline(__always)
+    private static func advancePastASCIIToken(_ bytes: UnsafeBufferPointer<UInt8>, from start: Int) -> Int {
+        var index = start
+        while index < bytes.count && isASCIITokenByte(bytes[index]) {
+            index += 1
+        }
+        return index
+    }
+
+    @inline(__always)
+    private static func advancePastKnownSeparator(_ bytes: UnsafeBufferPointer<UInt8>, index: inout Int) -> Bool {
+        let byte = bytes[index]
+        if byte < 0x80 {
+            index += 1
+            return true
+        }
+        if byte == 0xC2, index + 1 < bytes.count, isUnchangedLatin1Symbol(bytes[index + 1]) {
+            index += 2
+            return true
+        }
+        if byte == 0xE2, index + 2 < bytes.count, bytes[index + 1] == 0x80, isUnchangedGeneralPunctuation(bytes[index + 2]) {
+            index += 3
+            return true
+        }
+        return false
     }
 
     static func prepare(_ items: [LocalSearchItem]) -> [PreparedSearchDocument] {
@@ -381,19 +708,20 @@ enum PolishFuzzyMatcher: Sendable {
     }
 
     static func splitEventDescription(_ description: String) -> (title: String, venue: String?) {
-        findEventSplit(in: description, from: description.startIndex) ?? (description, nil)
+        findEventSplit(in: description, from: description.utf8.startIndex) ?? (description, nil)
     }
 
     private static func findEventSplit(
         in description: String,
         from start: String.Index
     ) -> (title: String, venue: String?)? {
-        guard let colonIndex = description[start...].firstIndex(of: ":") else { return nil }
+        let utf8 = description.utf8
+        guard let colonIndex = utf8[start...].firstIndex(of: 0x3A) else { return nil }
         if let venue = parseVenueAfterTime(in: description, colonIndex: colonIndex) {
-            let title = description[..<colonIndex].trimmingCharacters(in: .whitespaces)
+            let title = trimHorizontalSpaces(description[..<colonIndex])
             return (title.isEmpty ? description : title, venue)
         }
-        return findEventSplit(in: description, from: description.index(after: colonIndex))
+        return findEventSplit(in: description, from: utf8.index(after: colonIndex))
     }
 
     static func combineVenue(parsed: String?, extra: String?) -> String {
@@ -411,41 +739,83 @@ enum PolishFuzzyMatcher: Sendable {
     }
 
     static func earliestKnownShowtime(_ showtimes: [String]) -> String {
-        showtimes
-            .filter { !$0.isEmpty && $0 != AppConstants.unknownTime }
-            .min() ?? unknownSortTime
+        var earliest: String?
+        for time in showtimes {
+            earliest = earlierKnownShowtime(time, current: earliest)
+        }
+        return earliest ?? unknownSortTime
+    }
+
+    @inline(__always)
+    private static func earlierKnownShowtime(_ candidate: String, current: String?) -> String? {
+        guard !candidate.isEmpty, candidate != AppConstants.unknownTime else { return current }
+        guard let current else { return candidate }
+        return candidate < current ? candidate : current
+    }
+
+    private static func trimHorizontalSpaces(_ slice: Substring) -> String {
+        let utf8 = slice.utf8
+        guard let first = utf8.first, let last = utf8.last else { return "" }
+        if first >= 0x80 || last >= 0x80 {
+            return slice.trimmingCharacters(in: .whitespaces)
+        }
+        var start = utf8.startIndex
+        while start < utf8.endIndex && isASCIIHorizontalSpace(utf8[start]) {
+            start = utf8.index(after: start)
+        }
+        var end = utf8.endIndex
+        while end > start && isASCIIHorizontalSpace(utf8[utf8.index(before: end)]) {
+            end = utf8.index(before: end)
+        }
+        return String(slice[start..<end])
+    }
+
+    @inline(__always)
+    private static func isASCIIHorizontalSpace(_ byte: UInt8) -> Bool {
+        byte == 0x20 || byte == 0x09
     }
 
     private static func parseVenueAfterTime(in text: String, colonIndex: String.Index) -> String? {
-        var index = skipSpaces(in: text, from: text.index(after: colonIndex))
-        guard let afterHour = consumeDigits(in: text, from: index, minCount: 1, maxCount: 2) else { return nil }
-        guard afterHour < text.endIndex, text[afterHour] == ":" else { return nil }
-        let minuteStart = text.index(after: afterHour)
-        guard let afterMinute = consumeDigits(in: text, from: minuteStart, minCount: 2, maxCount: 2) else { return nil }
-        guard afterMinute < text.endIndex, text[afterMinute] == "," else { return nil }
-        index = skipSpaces(in: text, from: text.index(after: afterMinute))
-        let venue = text[index...].trimmingCharacters(in: .whitespaces)
+        let utf8 = text.utf8
+        var index = skipSpaces(in: text, from: utf8.index(after: colonIndex))
+        guard let afterHour = consumeDigits(in: utf8, from: index, minCount: 1, maxCount: 2) else { return nil }
+        guard afterHour < utf8.endIndex, utf8[afterHour] == 0x3A else { return nil }
+        let minuteStart = utf8.index(after: afterHour)
+        guard let afterMinute = consumeDigits(in: utf8, from: minuteStart, minCount: 2, maxCount: 2) else { return nil }
+        guard afterMinute < utf8.endIndex, utf8[afterMinute] == 0x2C else { return nil }
+        index = skipSpaces(in: text, from: utf8.index(after: afterMinute))
+        let venue = trimHorizontalSpaces(text[index...])
         return venue.isEmpty ? nil : venue
     }
 
     private static func skipSpaces(in text: String, from start: String.Index) -> String.Index {
+        let utf8 = text.utf8
         var index = start
+        while index < utf8.endIndex && isASCIIWhitespace(utf8[index]) {
+            index = utf8.index(after: index)
+        }
+        guard index < utf8.endIndex, utf8[index] >= 0x80 else { return index }
         while index < text.endIndex && text[index].isWhitespace {
             index = text.index(after: index)
         }
         return index
     }
 
+    @inline(__always)
+    private static func isASCIIWhitespace(_ byte: UInt8) -> Bool {
+        byte == 0x20 || (byte >= 0x09 && byte <= 0x0D)
+    }
+
     private static func consumeDigits(
-        in text: String,
+        in utf8: String.UTF8View,
         from start: String.Index,
         minCount: Int,
         maxCount: Int
     ) -> String.Index? {
         var index = start
         var count = 0
-        while index < text.endIndex && count < maxCount && text[index].isASCII && text[index].isNumber {
-            index = text.index(after: index)
+        while index < utf8.endIndex && count < maxCount && utf8[index] >= 0x30 && utf8[index] <= 0x39 {
+            index = utf8.index(after: index)
             count += 1
         }
         return count >= minCount ? index : nil

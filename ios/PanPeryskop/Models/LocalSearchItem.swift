@@ -18,10 +18,7 @@ struct LocalSearchItem: Codable, Sendable, Identifiable, Hashable {
 
     private static let seededDayHourWarsaw = 6
     private static let showtimeGraceSeconds: TimeInterval = AppConstants.secondsPerHour
-
-    private struct ClubVenueStub: Encodable {
-        let venue: String
-    }
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
 
     private enum CodingKeys: String, CodingKey {
         case id, ds, d, tm, tg, s, th, so, rk, fl, sc, fs, lu, ar
@@ -187,11 +184,49 @@ struct LocalSearchItem: Codable, Sendable, Identifiable, Hashable {
     }
 
     private static func encodedVenueMeta(_ venue: String?) -> String? {
-        guard let trimmed = venue?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
-            return nil
+        guard let venue else { return nil }
+        let trimmed = DiscoveryFeedPlanner.trimWhitespace(venue)
+        guard !trimmed.isEmpty else { return nil }
+        return #"{"venue":""# + escapeJSONString(trimmed) + #""}"#
+    }
+
+    private static func escapeJSONString(_ value: Substring) -> String {
+        guard value.utf8.contains(where: needsJSONEscape) else {
+            return String(value)
         }
-        guard let data = try? JSONEncoder().encode(ClubVenueStub(venue: trimmed)) else { return nil }
-        return String(data: data, encoding: .utf8)
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(value.utf8.count + 8)
+        for byte in value.utf8 {
+            appendJSONEscapedByte(byte, into: &bytes)
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    @inline(__always)
+    private static func needsJSONEscape(_ byte: UInt8) -> Bool {
+        byte < 0x20 || byte == 0x22 || byte == 0x5C
+    }
+
+    @inline(__always)
+    private static func appendJSONEscapedByte(_ byte: UInt8, into output: inout [UInt8]) {
+        switch byte {
+        case 0x22: output.append(contentsOf: [0x5C, 0x22])
+        case 0x5C: output.append(contentsOf: [0x5C, 0x5C])
+        case 0x08: output.append(contentsOf: [0x5C, 0x62])
+        case 0x0C: output.append(contentsOf: [0x5C, 0x66])
+        case 0x0A: output.append(contentsOf: [0x5C, 0x6E])
+        case 0x0D: output.append(contentsOf: [0x5C, 0x72])
+        case 0x09: output.append(contentsOf: [0x5C, 0x74])
+        case 0x00..<0x20: appendControlHexEscape(byte, into: &output)
+        default: output.append(byte)
+        }
+    }
+
+    @inline(__always)
+    private static func appendControlHexEscape(_ byte: UInt8, into output: inout [UInt8]) {
+        let high = hexDigits[Int(byte >> 4)]
+        let low = hexDigits[Int(byte & 0x0F)]
+        output.append(contentsOf: [0x5C, 0x75, 0x30, 0x30, high, low])
     }
 
     // Seeded events use 06:00 Warsaw time so day grouping stays stable across DST transitions.

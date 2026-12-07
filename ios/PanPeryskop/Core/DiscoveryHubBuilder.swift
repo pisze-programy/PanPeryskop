@@ -84,17 +84,7 @@ enum DiscoveryHubBuilder: Sendable {
         "kabaret:",
     ]
 
-    private static let titleDelimiters = [
-        " - ",
-        " | ",
-        " – ",
-        " — ",
-        ": ",
-        "\"",
-        "„",
-    ]
-
-    private static let tributeKeywords = [
+    private static let tributeKeywords: [StaticString] = [
         "przy swiecach",
         "candlelight",
         "tribute",
@@ -118,7 +108,7 @@ enum DiscoveryHubBuilder: Sendable {
         " prezentuje",
     ]
 
-    private static let genericArtistContains = [
+    private static let genericArtistContains: [StaticString] = [
         "wielka gala",
         "wielki koncert",
         "gala operowa",
@@ -216,6 +206,21 @@ enum DiscoveryHubBuilder: Sendable {
         "gliwice": ["gliwic"],
     ]
 
+    private struct CityContext: Sendable {
+        let normalizedTokens: String
+        let locativeStems: [String]
+
+        init(cityName: String) {
+            self.normalizedTokens = PolishFuzzyMatcher.normalizedTokenPhrase(cityName)
+            self.locativeStems = DiscoveryHubBuilder.cityLocativeStems(for: cityName)
+        }
+    }
+
+    private struct HubCandidate {
+        let item: LocalSearchItem
+        let hasRealImage: Bool
+    }
+
     private struct ArtistAccumulator {
         let key: String
         var displayName: String
@@ -246,31 +251,35 @@ enum DiscoveryHubBuilder: Sendable {
         now: Date = Date()
     ) -> DiscoveryHubData {
         let resolvedToday = todayIso ?? AppConstants.isoDayFormatter.string(from: now)
-        let liveItems = items.filter { $0.isLive(todayIso: resolvedToday, now: now) }
-        let availableNonCinema = liveItems.filter { !$0.isSoldOut && !DiscoveryFeedPlanner.isCinema($0) }
-        let photoEligible = availableNonCinema.filter { DiscoveryFeedPlanner.hasRealImage($0.th) }
+        let city = CityContext(cityName: cityName)
+        let collected = collectHubInputs(from: items, todayIso: resolvedToday, now: now)
         let allPhotoTags = DiscoveryFeedPlanner.photoShelfCategories.map(\.id)
 
-        let categories = buildCategories(from: liveItems)
+        let categories = buildCategories(from: collected.categoryCounts)
+        let preparedBuckets = DiscoveryFeedPlanner.prepareMixBuckets(
+            from: collected.photoEligible,
+            allowedTags: allPhotoTags,
+            allowUntagged: true
+        )
         var dedupe = DiscoveryDedupeState()
         let mixShelf = buildMixShelf(
-            from: photoEligible,
+            prepared: preparedBuckets,
             cityName: cityName,
             allowedTags: allPhotoTags,
             dedupe: &dedupe,
             todayIso: resolvedToday,
             now: now
         )
-        let artists = extractArtists(from: availableNonCinema, cityName: cityName)
-        let venues = extractVenues(from: availableNonCinema, cityName: cityName)
+        let artists = extractArtists(from: collected.candidates, city: city)
+        let venues = extractVenues(from: collected.candidates, city: city)
         let newestShelf = buildNewestShelf(
-            from: photoEligible,
+            from: collected.photoEligible,
             dedupe: &dedupe,
             todayIso: resolvedToday,
             now: now
         )
         let categoryShelves = buildCategoryShelves(
-            from: photoEligible,
+            sortedBuckets: preparedBuckets.allBuckets,
             allowedTags: allPhotoTags,
             dedupe: &dedupe,
             todayIso: resolvedToday,
@@ -299,39 +308,97 @@ enum DiscoveryHubBuilder: Sendable {
     }
 
     static func extractArtistName(from item: LocalSearchItem, cityName: String = "") -> String? {
-        if let explicit = cleanedArtistCandidate(item.ar, cityName: cityName, isExplicit: true) {
-            return explicit
-        }
-        guard item.tg.contains(where: { artistEligibleTags.contains($0) }) else { return nil }
-        let fullTitle = PolishFuzzyMatcher.splitEventDescription(item.ds).title
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !fullTitle.isEmpty, !isTributeTitle(fullTitle) else { return nil }
-        let withoutEventPrefix = stripLeadingEventPrefix(fullTitle)
-        let withoutCityShout = stripLeadingCityShoutPrefix(withoutEventPrefix, cityName: cityName)
-        let stripped = stripLeadingEventPrefix(withoutCityShout)
-        guard let first = stripped.first, !leadingQuotes.contains(first) else { return nil }
-        guard let segment = prefixBeforeFirstDelimiter(in: stripped) else { return nil }
-        return cleanedArtistCandidate(segment, cityName: cityName, isExplicit: false)
+        extractArtistName(from: item, city: CityContext(cityName: cityName))
     }
 
     static func cleanVenueName(_ raw: String, cityName: String) -> String? {
-        let firstSegment = raw.split(separator: ",", maxSplits: 1).first.map(String.init) ?? raw
-        let trimmed = trimTrailingNoise(firstSegment)
-        guard !trimmed.isEmpty else { return nil }
-        let normalizedInitial = PolishFuzzyMatcher.normalize(trimmed)
-        guard !normalizedInitial.contains("unnamed road") else { return nil }
-        guard !isOnlinePlaceholder(normalizedInitial) else { return nil }
-        let withoutCity = stripTrailingCitySuffix(trimmed, cityName: cityName)
-        let cleaned = trimTrailingNoise(withoutCity)
-        guard cleaned.count >= venueMinLength else { return nil }
-        guard !isBareCityName(cleaned, cityName: cityName) else { return nil }
-        return normalizeAllCapsIfNeeded(cleaned)
+        cleanedVenueEntry(raw, city: CityContext(cityName: cityName))?.name
     }
 
     static func extractArtists(from items: [LocalSearchItem], cityName: String = "") -> [DiscoveryHubArtist] {
-        var groups: [String: ArtistAccumulator] = [:]
+        let city = CityContext(cityName: cityName)
+        let candidates = items.map { HubCandidate(item: $0, hasRealImage: DiscoveryFeedPlanner.hasRealImage($0.th)) }
+        return extractArtists(from: candidates, city: city)
+    }
+
+    static func extractVenues(from items: [LocalSearchItem], cityName: String) -> [DiscoveryHubVenue] {
+        let city = CityContext(cityName: cityName)
+        let candidates = items.map { HubCandidate(item: $0, hasRealImage: DiscoveryFeedPlanner.hasRealImage($0.th)) }
+        return extractVenues(from: candidates, city: city)
+    }
+
+    private static func collectHubInputs(
+        from items: [LocalSearchItem],
+        todayIso: String,
+        now: Date
+    ) -> (categoryCounts: [String: Int], candidates: [HubCandidate], photoEligible: [LocalSearchItem]) {
+        var counts: [String: Int] = [:]
+        var candidates: [HubCandidate] = []
+        var photoEligible: [LocalSearchItem] = []
         for item in items {
-            recordArtist(from: item, cityName: cityName, into: &groups)
+            recordLiveHubItem(
+                item,
+                todayIso: todayIso,
+                now: now,
+                counts: &counts,
+                candidates: &candidates,
+                photoEligible: &photoEligible
+            )
+        }
+        return (counts, candidates, photoEligible)
+    }
+
+    private static func recordLiveHubItem(
+        _ item: LocalSearchItem,
+        todayIso: String,
+        now: Date,
+        counts: inout [String: Int],
+        candidates: inout [HubCandidate],
+        photoEligible: inout [LocalSearchItem]
+    ) {
+        guard item.isLive(todayIso: todayIso, now: now) else { return }
+        accumulateCategoryCounts(for: item, into: &counts)
+        guard !item.isSoldOut, !DiscoveryFeedPlanner.isCinema(item) else { return }
+        let hasPhoto = DiscoveryFeedPlanner.hasRealImage(item.th)
+        candidates.append(HubCandidate(item: item, hasRealImage: hasPhoto))
+        guard hasPhoto else { return }
+        photoEligible.append(item)
+    }
+
+    private static func extractArtistName(from item: LocalSearchItem, city: CityContext) -> String? {
+        if let explicit = cleanedArtistCandidate(item.ar, city: city, isExplicit: true) {
+            return explicit
+        }
+        guard item.tg.contains(where: { artistEligibleTags.contains($0) }) else { return nil }
+        let fullTitle = String(DiscoveryFeedPlanner.trimWhitespace(PolishFuzzyMatcher.splitEventDescription(item.ds).title))
+        guard !fullTitle.isEmpty, !isTributeTitle(fullTitle) else { return nil }
+        let withoutEventPrefix = stripLeadingEventPrefix(fullTitle)
+        let withoutCityShout = stripLeadingCityShoutPrefix(withoutEventPrefix, city: city)
+        let stripped = stripLeadingEventPrefix(withoutCityShout)
+        guard let first = stripped.first, !leadingQuotes.contains(first) else { return nil }
+        guard let segment = prefixBeforeFirstDelimiter(in: stripped) else { return nil }
+        return cleanedArtistCandidate(segment, city: city, isExplicit: false)
+    }
+
+    private static func cleanedVenueEntry(_ raw: String, city: CityContext) -> (name: String, key: String)? {
+        let firstSegment = raw.split(separator: ",", maxSplits: 1).first ?? raw[...]
+        let trimmed = trimTrailingNoise(firstSegment)
+        guard !trimmed.isEmpty else { return nil }
+        let normalizedInitial = PolishFuzzyMatcher.normalize(trimmed)
+        guard !DiscoveryFeedPlanner.containsLowercaseASCII(normalizedInitial, needle: "unnamed road") else { return nil }
+        guard !isOnlinePlaceholder(normalizedInitial) else { return nil }
+        let withoutCity = stripTrailingCitySuffix(trimmed, city: city)
+        let cleaned = trimTrailingNoise(withoutCity[...])
+        guard cleaned.count >= venueMinLength else { return nil }
+        let key = PolishFuzzyMatcher.normalizedTokenPhrase(cleaned)
+        guard !isBareCityKey(key, city: city) else { return nil }
+        return (normalizeAllCapsIfNeeded(cleaned), key)
+    }
+
+    private static func extractArtists(from candidates: [HubCandidate], city: CityContext) -> [DiscoveryHubArtist] {
+        var groups: [String: ArtistAccumulator] = [:]
+        for candidate in candidates {
+            recordArtist(from: candidate, city: city, into: &groups)
         }
         let ranked = groups.values
             .filter { $0.bestImage != nil }
@@ -347,10 +414,10 @@ enum DiscoveryHubBuilder: Sendable {
         }
     }
 
-    static func extractVenues(from items: [LocalSearchItem], cityName: String) -> [DiscoveryHubVenue] {
+    private static func extractVenues(from candidates: [HubCandidate], city: CityContext) -> [DiscoveryHubVenue] {
         var groups: [String: VenueAccumulator] = [:]
-        for item in items {
-            recordVenue(from: item, cityName: cityName, into: &groups)
+        for candidate in candidates {
+            recordVenue(from: candidate, city: city, into: &groups)
         }
         let withImages = groups.values.filter { $0.bestImage != nil }
         let multiEvent = withImages.filter { $0.eventCount >= 2 }
@@ -367,12 +434,8 @@ enum DiscoveryHubBuilder: Sendable {
         }
     }
 
-    private static func buildCategories(from items: [LocalSearchItem]) -> [DiscoveryHubCategory] {
-        var counts: [String: Int] = [:]
-        for item in items {
-            accumulateCategoryCounts(for: item, into: &counts)
-        }
-        return categorySpecs
+    private static func buildCategories(from counts: [String: Int]) -> [DiscoveryHubCategory] {
+        categorySpecs
             .compactMap { spec in
                 let count = counts[spec.id, default: 0]
                 guard count > 0 else { return nil }
@@ -391,13 +454,23 @@ enum DiscoveryHubBuilder: Sendable {
     }
 
     private static func accumulateCategoryCounts(for item: LocalSearchItem, into counts: inout [String: Int]) {
+        if item.tg.isEmpty { return }
+        if item.tg.count == 1 {
+            incrementCategoryIfKnown(item.tg[0], into: &counts)
+            return
+        }
         for tag in Set(item.tg) where categoryOrder[tag] != nil {
             counts[tag, default: 0] += 1
         }
     }
 
+    private static func incrementCategoryIfKnown(_ tag: String, into counts: inout [String: Int]) {
+        guard categoryOrder[tag] != nil else { return }
+        counts[tag, default: 0] += 1
+    }
+
     private static func buildMixShelf(
-        from candidates: [LocalSearchItem],
+        prepared: DiscoveryFeedPlanner.PreparedMixBuckets,
         cityName: String,
         allowedTags: [String],
         dedupe: inout DiscoveryDedupeState,
@@ -405,7 +478,7 @@ enum DiscoveryHubBuilder: Sendable {
         now: Date
     ) -> DiscoveryHubShelf? {
         let items = DiscoveryFeedPlanner.selectMixItems(
-            from: candidates,
+            prepared: prepared,
             allowedTags: allowedTags,
             allowUntagged: true,
             dedupe: &dedupe,
@@ -413,7 +486,7 @@ enum DiscoveryHubBuilder: Sendable {
             now: now
         )
         guard items.count >= DiscoveryFeedPlanner.minimumShelfCards else { return nil }
-        let trimmedCity = cityName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCity = DiscoveryFeedPlanner.trimWhitespace(cityName)
         let title = trimmedCity.isEmpty ? "Polecane" : "Polecane · \(trimmedCity)"
         return DiscoveryHubShelf(id: "hub-mix", title: title, items: items)
     }
@@ -436,17 +509,17 @@ enum DiscoveryHubBuilder: Sendable {
     }
 
     private static func buildCategoryShelves(
-        from candidates: [LocalSearchItem],
+        sortedBuckets: [String: [LocalSearchItem]],
         allowedTags: [String],
         dedupe: inout DiscoveryDedupeState,
         todayIso: String,
         now: Date
     ) -> [DiscoveryHubShelf] {
-        let ordered = DiscoveryFeedPlanner.orderedCategoryTagsByCount(allowedTags, in: candidates)
+        let ordered = DiscoveryFeedPlanner.orderTagsByBucketCount(allowedTags, buckets: sortedBuckets)
         var shelves: [DiscoveryHubShelf] = []
         var index = 0
         while index < ordered.count && shelves.count < maximumCategoryShelves {
-            appendCategoryShelf(tag: ordered[index], candidates: candidates, dedupe: &dedupe, todayIso: todayIso, now: now, into: &shelves)
+            appendCategoryShelf(tag: ordered[index], sortedCandidates: sortedBuckets[ordered[index]] ?? [], dedupe: &dedupe, todayIso: todayIso, now: now, into: &shelves)
             index += 1
         }
         return shelves
@@ -454,15 +527,14 @@ enum DiscoveryHubBuilder: Sendable {
 
     private static func appendCategoryShelf(
         tag: String,
-        candidates: [LocalSearchItem],
+        sortedCandidates: [LocalSearchItem],
         dedupe: inout DiscoveryDedupeState,
         todayIso: String,
         now: Date,
         into shelves: inout [DiscoveryHubShelf]
     ) {
-        let tagCandidates = candidates.filter { $0.tg.contains(tag) }
         let picked = DiscoveryFeedPlanner.selectRankedShelfItems(
-            from: tagCandidates,
+            fromSorted: sortedCandidates,
             dedupe: &dedupe,
             todayIso: todayIso,
             now: now
@@ -478,12 +550,13 @@ enum DiscoveryHubBuilder: Sendable {
     }
 
     private static func recordArtist(
-        from item: LocalSearchItem,
-        cityName: String,
+        from candidate: HubCandidate,
+        city: CityContext,
         into groups: inout [String: ArtistAccumulator]
     ) {
-        guard let name = extractArtistName(from: item, cityName: cityName) else { return }
-        let key = PolishFuzzyMatcher.tokenize(name).joined(separator: " ")
+        let item = candidate.item
+        guard let name = extractArtistName(from: item, city: city) else { return }
+        let key = PolishFuzzyMatcher.normalizedTokenPhrase(name)
         guard !key.isEmpty else { return }
         var acc = groups[key] ?? ArtistAccumulator(
             key: key,
@@ -496,7 +569,7 @@ enum DiscoveryHubBuilder: Sendable {
         acc.maxRank = max(acc.maxRank, finiteRank(item.rk))
         updateBestImage(
             for: item,
-            tier: artistImageTier(for: item),
+            tier: artistImageTier(for: item, hasRealImage: candidate.hasRealImage),
             bestImage: &acc.bestImage,
             bestTier: &acc.bestImageTier,
             bestRank: &acc.bestImageRank
@@ -505,31 +578,30 @@ enum DiscoveryHubBuilder: Sendable {
     }
 
     private static func recordVenue(
-        from item: LocalSearchItem,
-        cityName: String,
+        from candidate: HubCandidate,
+        city: CityContext,
         into groups: inout [String: VenueAccumulator]
     ) {
+        let item = candidate.item
         guard !isMaratonyPolskie(item) else { return }
         let raw = DiscoveryFeedPlanner.rawVenueSegment(for: item)
-        guard !raw.isEmpty, let name = cleanVenueName(raw, cityName: cityName) else { return }
-        let key = PolishFuzzyMatcher.tokenize(name).joined(separator: " ")
-        guard !key.isEmpty else { return }
-        var acc = groups[key] ?? VenueAccumulator(
-            key: key,
-            displayName: name,
-            hasMixedCase: isMixedCase(name)
+        guard !raw.isEmpty, let entry = cleanedVenueEntry(raw, city: city), !entry.key.isEmpty else { return }
+        var acc = groups[entry.key] ?? VenueAccumulator(
+            key: entry.key,
+            displayName: entry.name,
+            hasMixedCase: isMixedCase(entry.name)
         )
-        updatePreferredDisplayName(name, current: &acc.displayName, hasMixedCase: &acc.hasMixedCase)
+        updatePreferredDisplayName(entry.name, current: &acc.displayName, hasMixedCase: &acc.hasMixedCase)
         acc.eventCount += 1
         acc.maxRank = max(acc.maxRank, finiteRank(item.rk))
         updateBestImage(
             for: item,
-            tier: venueImageTier(for: item),
+            tier: venueImageTier(for: item, hasRealImage: candidate.hasRealImage),
             bestImage: &acc.bestImage,
             bestTier: &acc.bestImageTier,
             bestRank: &acc.bestImageRank
         )
-        groups[key] = acc
+        groups[entry.key] = acc
     }
 
     private static func updatePreferredDisplayName(
@@ -549,26 +621,26 @@ enum DiscoveryHubBuilder: Sendable {
         bestTier: inout Int,
         bestRank: inout Double
     ) {
-        guard tier > 0, let thumb = item.th?.trimmingCharacters(in: .whitespacesAndNewlines), !thumb.isEmpty else {
-            return
-        }
+        guard tier > 0, let rawThumb = item.th else { return }
+        let thumb = DiscoveryFeedPlanner.trimWhitespace(rawThumb)
+        guard !thumb.isEmpty else { return }
         let rank = finiteRank(item.rk)
         let isBetter = tier > bestTier || (tier == bestTier && rank > bestRank)
         guard isBetter else { return }
-        bestImage = thumb
+        bestImage = String(thumb)
         bestTier = tier
         bestRank = rank
     }
 
-    private static func artistImageTier(for item: LocalSearchItem) -> Int {
-        guard DiscoveryFeedPlanner.hasRealImage(item.th) else { return 0 }
+    private static func artistImageTier(for item: LocalSearchItem, hasRealImage: Bool) -> Int {
+        guard hasRealImage else { return 0 }
         if DiscoveryFeedPlanner.isBaseArtistImage(item.th) { return 3 }
         if !DiscoveryFeedPlanner.isEventimImage(item) { return 2 }
         return 1
     }
 
-    private static func venueImageTier(for item: LocalSearchItem) -> Int {
-        guard DiscoveryFeedPlanner.hasRealImage(item.th) else { return 0 }
+    private static func venueImageTier(for item: LocalSearchItem, hasRealImage: Bool) -> Int {
+        guard hasRealImage else { return 0 }
         return DiscoveryFeedPlanner.isEventimImage(item) ? 1 : 2
     }
 
@@ -592,18 +664,17 @@ enum DiscoveryHubBuilder: Sendable {
         return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
     }
 
-    private static func cleanedArtistCandidate(_ raw: String?, cityName: String, isExplicit: Bool) -> String? {
+    private static func cleanedArtistCandidate(_ raw: String?, city: CityContext, isExplicit: Bool) -> String? {
         guard let raw else { return nil }
-        let noiseSet = isExplicit ? explicitTrailingNoiseCharacters : trailingNoiseCharacters
-        let trimmed = trimTrailingNoise(raw, characters: noiseSet)
-        let cleaned = isExplicit ? trimmed : trimTrailingNoise(stripTrailingArtistSuffix(trimmed))
+        let trimmed = trimTrailingNoise(raw[...], stripTrailingPeriod: !isExplicit)
+        let cleaned = isExplicit ? trimmed : trimTrailingNoise(stripTrailingArtistSuffix(trimmed)[...])
         guard (artistMinLength...artistMaxLength).contains(cleaned.count) else { return nil }
         guard let first = cleaned.first, !leadingQuotes.contains(first) else { return nil }
         let normalized = PolishFuzzyMatcher.normalize(cleaned)
         guard !normalized.isEmpty else { return nil }
         guard !isGenericArtist(normalized) else { return nil }
         if !isExplicit, isPromoterLine(normalized) { return nil }
-        if !isExplicit, isBareCityName(cleaned, cityName: cityName) { return nil }
+        if !isExplicit, isBareCityName(cleaned, city: city) { return nil }
         if !isExplicit, isBareSingleFirstName(normalized) { return nil }
         return cleaned
     }
@@ -613,7 +684,7 @@ enum DiscoveryHubBuilder: Sendable {
         guard let suffix = trailingArtistSuffixes.first(where: { lower.hasSuffix($0) }) else {
             return text
         }
-        return String(text.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(DiscoveryFeedPlanner.trimWhitespace(text.dropLast(suffix.count)))
     }
 
     private static func isPromoterLine(_ normalized: String) -> Bool {
@@ -622,7 +693,7 @@ enum DiscoveryHubBuilder: Sendable {
 
     private static func isTributeTitle(_ title: String) -> Bool {
         let normalized = PolishFuzzyMatcher.normalize(title)
-        return tributeKeywords.contains { normalized.contains($0) }
+        return tributeKeywords.contains { DiscoveryFeedPlanner.containsLowercaseASCII(normalized, needle: $0) }
     }
 
     private static func stripLeadingEventPrefix(_ title: String) -> String {
@@ -630,17 +701,14 @@ enum DiscoveryHubBuilder: Sendable {
         guard let prefix = leadingEventPrefixes.first(where: { lower.hasPrefix($0) }) else {
             return title
         }
-        let trimmed = String(title.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? title : trimmed
+        let trimmed = DiscoveryFeedPlanner.trimWhitespace(title.dropFirst(prefix.count))
+        return trimmed.isEmpty ? title : String(trimmed)
     }
 
-    private static func stripLeadingCityShoutPrefix(_ title: String, cityName: String) -> String {
-        guard let bangIndex = title.firstIndex(of: "!") else { return title }
-        let normalizedCity = PolishFuzzyMatcher.tokenize(cityName).joined(separator: " ")
-        guard !normalizedCity.isEmpty else { return title }
+    private static func stripLeadingCityShoutPrefix(_ title: String, city: CityContext) -> String {
+        guard !city.normalizedTokens.isEmpty, let bangIndex = title.firstIndex(of: "!") else { return title }
         let prefix = String(title[..<bangIndex])
-        let normalizedPrefix = PolishFuzzyMatcher.tokenize(prefix).joined(separator: " ")
-        guard normalizedPrefix == normalizedCity else { return title }
+        guard PolishFuzzyMatcher.normalizedTokenPhrase(prefix) == city.normalizedTokens else { return title }
         let afterBangs = title[bangIndex...].drop { $0 == "!" }
         guard let firstAfterBang = afterBangs.first, firstAfterBang.isWhitespace else { return title }
         let remainder = afterBangs.drop(while: \.isWhitespace)
@@ -648,27 +716,65 @@ enum DiscoveryHubBuilder: Sendable {
     }
 
     private static func prefixBeforeFirstDelimiter(in text: String) -> String? {
-        var earliest: String.Index?
-        for delimiter in titleDelimiters {
-            earliest = earlierIndex(in: text, delimiter: delimiter, current: earliest)
+        let utf8 = text.utf8
+        var index = utf8.startIndex
+        while index < utf8.endIndex && !startsTitleDelimiter(utf8, at: index) {
+            index = utf8.index(after: index)
         }
-        guard let earliest else { return nil }
-        return String(text[..<earliest])
+        guard index < utf8.endIndex else { return nil }
+        return String(text[..<index])
     }
 
-    private static func earlierIndex(
-        in text: String,
-        delimiter: String,
-        current: String.Index?
-    ) -> String.Index? {
-        guard let found = text.range(of: delimiter)?.lowerBound else { return current }
-        guard let current else { return found }
-        return found < current ? found : current
+    @inline(__always)
+    private static func startsTitleDelimiter(_ utf8: String.UTF8View, at index: String.Index) -> Bool {
+        let byte = utf8[index]
+        if byte == 0x22 { return true }
+        if byte == 0x3A { return matchesByte(utf8, after: index, expected: 0x20) }
+        if byte == 0x20 { return startsSpacedDashOrPipe(utf8, at: index) }
+        if byte == 0xE2 { return matchesLowDoubleQuote(utf8, at: index) }
+        return false
+    }
+
+    @inline(__always)
+    private static func matchesByte(_ utf8: String.UTF8View, after index: String.Index, expected: UInt8) -> Bool {
+        let next = utf8.index(after: index)
+        return next < utf8.endIndex && utf8[next] == expected
+    }
+
+    @inline(__always)
+    private static func startsSpacedDashOrPipe(_ utf8: String.UTF8View, at spaceIndex: String.Index) -> Bool {
+        let second = utf8.index(after: spaceIndex)
+        guard second < utf8.endIndex else { return false }
+        let mid = utf8[second]
+        if mid == 0x2D || mid == 0x7C {
+            return matchesByte(utf8, after: second, expected: 0x20)
+        }
+        guard mid == 0xE2 else { return false }
+        return matchesTypographicDashThenSpace(utf8, from: second)
+    }
+
+    @inline(__always)
+    private static func matchesTypographicDashThenSpace(_ utf8: String.UTF8View, from lead: String.Index) -> Bool {
+        let b1 = utf8.index(after: lead)
+        guard b1 < utf8.endIndex, utf8[b1] == 0x80 else { return false }
+        let b2 = utf8.index(after: b1)
+        guard b2 < utf8.endIndex, utf8[b2] == 0x93 || utf8[b2] == 0x94 else { return false }
+        return matchesByte(utf8, after: b2, expected: 0x20)
+    }
+
+    @inline(__always)
+    private static func matchesLowDoubleQuote(_ utf8: String.UTF8View, at lead: String.Index) -> Bool {
+        let b1 = utf8.index(after: lead)
+        guard b1 < utf8.endIndex, utf8[b1] == 0x80 else { return false }
+        let b2 = utf8.index(after: b1)
+        return b2 < utf8.endIndex && utf8[b2] == 0x9E
     }
 
     private static func isGenericArtist(_ normalized: String) -> Bool {
         if genericArtistExact.contains(normalized) { return true }
-        if genericArtistContains.contains(where: { normalized.contains($0) }) { return true }
+        if genericArtistContains.contains(where: { DiscoveryFeedPlanner.containsLowercaseASCII(normalized, needle: $0) }) {
+            return true
+        }
         if genericArtistSuffixes.contains(where: { normalized.hasSuffix($0) }) { return true }
         return genericArtistPrefixes.contains { hasPrefixToken(normalized, prefix: $0) }
     }
@@ -685,22 +791,40 @@ enum DiscoveryHubBuilder: Sendable {
         return PolishFuzzyMatcher.isKnownFirstName(String(tokens[0]))
     }
 
-    private static func stripTrailingCitySuffix(_ venue: String, cityName: String) -> String {
-        let stems = cityLocativeStems(for: cityName)
-        guard !stems.isEmpty else { return venue }
-        guard let range = venue.range(of: " w ", options: [.backwards, .caseInsensitive]) else {
-            return venue
+    private static func stripTrailingCitySuffix(_ venue: String, city: CityContext) -> String {
+        guard !city.locativeStems.isEmpty else { return venue }
+        guard let range = lastSpaceWSpaceRange(in: venue) else { return venue }
+        let tail = DiscoveryFeedPlanner.trimWhitespace(
+            PolishFuzzyMatcher.normalize(String(venue[range.upperBound...]))
+        )
+        guard city.locativeStems.contains(where: { tail.hasPrefix($0) }) else { return venue }
+        let prefix = DiscoveryFeedPlanner.trimWhitespace(venue[..<range.lowerBound])
+        return prefix.count >= venueMinLength ? String(prefix) : venue
+    }
+
+    private static func lastSpaceWSpaceRange(in text: String) -> Range<String.Index>? {
+        let utf8 = text.utf8
+        guard utf8.count >= 3 else { return nil }
+        var third = utf8.endIndex
+        var end = utf8.index(before: third)
+        var mid = utf8.index(before: end)
+        var start = utf8.index(before: mid)
+        while !isSpaceWSpace(utf8[start], utf8[mid], utf8[end]) && start > utf8.startIndex {
+            third = end
+            end = mid
+            mid = start
+            start = utf8.index(before: start)
         }
-        let tail = PolishFuzzyMatcher.normalize(String(venue[range.upperBound...]))
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard stems.contains(where: { tail.hasPrefix($0) }) else { return venue }
-        let prefix = String(venue[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-        return prefix.count >= venueMinLength ? prefix : venue
+        return isSpaceWSpace(utf8[start], utf8[mid], utf8[end]) ? start..<third : nil
+    }
+
+    @inline(__always)
+    private static func isSpaceWSpace(_ first: UInt8, _ second: UInt8, _ third: UInt8) -> Bool {
+        first == 0x20 && (second == 0x77 || second == 0x57) && third == 0x20
     }
 
     private static func cityLocativeStems(for cityName: String) -> [String] {
-        let normalized = PolishFuzzyMatcher.normalize(cityName)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = String(DiscoveryFeedPlanner.trimWhitespace(PolishFuzzyMatcher.normalize(cityName)))
         guard normalized.count >= 3 else { return [] }
         if let mapped = irregularCityLocativeStems[normalized] {
             return mapped
@@ -709,11 +833,14 @@ enum DiscoveryHubBuilder: Sendable {
         return [String(normalized.prefix(stemLength))]
     }
 
-    private static func isBareCityName(_ venue: String, cityName: String) -> Bool {
-        let normVenue = PolishFuzzyMatcher.tokenize(venue).joined(separator: " ")
-        let normCity = PolishFuzzyMatcher.tokenize(cityName).joined(separator: " ")
-        guard !normCity.isEmpty else { return false }
-        return normVenue == normCity
+    private static func isBareCityName(_ venue: String, city: CityContext) -> Bool {
+        guard !city.normalizedTokens.isEmpty else { return false }
+        return PolishFuzzyMatcher.normalizedTokenPhrase(venue) == city.normalizedTokens
+    }
+
+    @inline(__always)
+    private static func isBareCityKey(_ key: String, city: CityContext) -> Bool {
+        !city.normalizedTokens.isEmpty && key == city.normalizedTokens
     }
 
     private static func isOnlinePlaceholder(_ normalized: String) -> Bool {
@@ -721,18 +848,46 @@ enum DiscoveryHubBuilder: Sendable {
     }
 
     private static func isMaratonyPolskie(_ item: LocalSearchItem) -> Bool {
-        item.s?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "maratonypolskie"
+        DiscoveryFeedPlanner.equalsTrimmedASCIICaseInsensitive(item.s, lowercaseTarget: "maratonypolskie")
     }
 
-    private static func trimTrailingNoise(
-        _ raw: String,
-        characters: CharacterSet = trailingNoiseCharacters
-    ) -> String {
-        var result = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        while let last = result.unicodeScalars.last, characters.contains(last) {
-            result.unicodeScalars.removeLast()
+    private static func trimTrailingNoise(_ raw: Substring, stripTrailingPeriod: Bool = true) -> String {
+        let trimmed = DiscoveryFeedPlanner.trimWhitespace(raw)
+        let scalars = trimmed.unicodeScalars
+        let noiseSet = stripTrailingPeriod ? trailingNoiseCharacters : explicitTrailingNoiseCharacters
+        var end = scalars.endIndex
+        while end > scalars.startIndex && isTrailingNoiseScalar(scalars[scalars.index(before: end)], stripPeriod: stripTrailingPeriod, fallback: noiseSet) {
+            end = scalars.index(before: end)
         }
-        return result.trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(DiscoveryFeedPlanner.trimWhitespace(trimmed[scalars.startIndex..<end]))
+    }
+
+    @inline(__always)
+    private static func isTrailingNoiseScalar(
+        _ scalar: UnicodeScalar,
+        stripPeriod: Bool,
+        fallback: CharacterSet
+    ) -> Bool {
+        let value = scalar.value
+        if value < 0x80 {
+            return isASCIITrailingNoise(value, stripPeriod: stripPeriod)
+        }
+        if value == 0x2013 || value == 0x2014 || value == 0x2026 {
+            return true
+        }
+        return fallback.contains(scalar)
+    }
+
+    @inline(__always)
+    private static func isASCIITrailingNoise(_ value: UInt32, stripPeriod: Bool) -> Bool {
+        switch value {
+        case 0x09...0x0D, 0x20, 0x21, 0x28, 0x2C, 0x2D, 0x2F, 0x3A, 0x3B, 0x3F:
+            return true
+        case 0x2E:
+            return stripPeriod
+        default:
+            return false
+        }
     }
 
     private static func isAllCaps(_ text: String) -> Bool {

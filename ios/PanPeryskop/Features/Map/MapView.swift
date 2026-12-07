@@ -26,7 +26,7 @@ struct MapScreen: View {
     var body: some View {
         ZStack {
             MapKitMapView(
-                overlays: activeProvider.overlays,
+                overlays: isActiveTab ? activeProvider.overlays : [],
                 currentUserId: authManager.userId,
                 initialRegion: activeProvider.initialRegion,
                 initialDistance: activeProvider.initialDistance,
@@ -39,11 +39,10 @@ struct MapScreen: View {
                     activeProvider.onCameraSettled(region)
                 },
                 onTap: handleTap,
-                cameraController: cameraController
+                cameraController: cameraController,
+                isActiveTab: isActiveTab
             )
             .ignoresSafeArea()
-
-            fpsOverlay
 
             VStack(spacing: 0) {
                 MapFilterBar(
@@ -119,22 +118,6 @@ struct MapScreen: View {
 
     private var sharedCity: City {
         category == .trips ? tripsViewModel.selectedCity : mapViewModel.selectedCity
-    }
-
-    @ViewBuilder
-    private var fpsOverlay: some View {
-        if AppConstants.showsFPS {
-            VStack {
-                Spacer()
-                HStack {
-                    FPSOverlay()
-                    Spacer()
-                }
-                .padding(.leading, Theme.Spacing.l)
-                .padding(.bottom, 4)
-            }
-            .allowsHitTesting(false)
-        }
     }
 
     @ViewBuilder

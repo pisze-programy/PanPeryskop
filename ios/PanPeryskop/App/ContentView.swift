@@ -105,19 +105,26 @@ struct ContentView: View {
     private var bottomOverlay: some View {
         if !router.showStoryViewer {
             ZStack(alignment: .bottom) {
-                bottomBlurBar
+                bottomFadeBar
                 bottomControls
             }
         }
     }
 
     @ViewBuilder
-    private var bottomBlurBar: some View {
+    private var bottomFadeBar: some View {
         if router.activeTab != .map {
             VStack(spacing: 0) {
                 Spacer(minLength: 0)
-                StoryBlurBar(bottomFade: false)
-                    .frame(height: 150)
+                LinearGradient(
+                    colors: [
+                        Color(.systemGroupedBackground).opacity(0),
+                        Color(.systemGroupedBackground).opacity(0.96),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 150)
             }
             .ignoresSafeArea(edges: .bottom)
             .allowsHitTesting(false)
@@ -188,6 +195,7 @@ struct ContentView: View {
             return
         }
         tripsViewModel.syncCity(city)
+        guard router.category == .trips else { return }
         tripsViewModel.loadCities()
     }
 

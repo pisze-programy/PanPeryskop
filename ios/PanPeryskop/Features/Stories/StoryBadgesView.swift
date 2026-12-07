@@ -5,6 +5,9 @@ struct StoryBadgesView: View {
     let tags: [TagPill]
     var showsSponsored: Bool = true
     var truncatesOverflow: Bool = false
+    var singleLineMode: Bool = false
+    var tagLabelById: [String: String]? = nil
+    var onInvertedSurface: Bool = false
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var showPriceInfo = false
@@ -16,21 +19,28 @@ struct StoryBadgesView: View {
     @ViewBuilder
     private func badgeContainer(for items: [EventBadge]) -> some View {
         if !items.isEmpty {
-            badgeStrip(items)
-                .sheet(isPresented: $showPriceInfo) {
-                    PriceInfoSheet()
-                }
+            withPriceInfoSheetIfNeeded(badgeStrip(items))
+        }
+    }
+
+    @ViewBuilder
+    private func withPriceInfoSheetIfNeeded<Content: View>(_ content: Content) -> some View {
+        if includesSponsoredBadge {
+            content.sheet(isPresented: $showPriceInfo) {
+                PriceInfoSheet()
+            }
+        } else {
+            content
         }
     }
 
     @ViewBuilder
     private func badgeStrip(_ items: [EventBadge]) -> some View {
-        let row = badgesHStack(items)
-        if truncatesOverflow {
-            truncatedBadgeRow(items, fullRow: row)
+        if singleLineMode || truncatesOverflow {
+            singleLineBadgeRow(items)
                 .frame(maxWidth: .infinity, alignment: .leading)
         } else {
-            scrollableBadgeRow(row)
+            scrollableBadgeRow(badgesHStack(items))
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
@@ -44,20 +54,48 @@ struct StoryBadgesView: View {
         }
     }
 
-    private func truncatedBadgeRow(_ items: [EventBadge], fullRow: some View) -> some View {
-        ViewThatFits(in: .horizontal) {
-            fullRow
-            firstTruncatedBadge(items)
+    @ViewBuilder
+    private func singleLineBadgeRow(_ items: [EventBadge]) -> some View {
+        if let first = items.first, first.id == "sponsored" {
+            sponsoredSingleLineRow(sponsored: first, rest: Array(items.dropFirst()))
+        } else if let line = joinedBadgeText(items) {
+            line
+                .font(.caption2)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+    }
+
+    private func sponsoredSingleLineRow(sponsored: EventBadge, rest: [EventBadge]) -> some View {
+        HStack(spacing: Theme.Spacing.s) {
+            badgeView(sponsored)
+                .fixedSize(horizontal: true, vertical: false)
+            trailingBadgeText(rest)
         }
     }
 
     @ViewBuilder
-    private func firstTruncatedBadge(_ items: [EventBadge]) -> some View {
-        if let first = items.first {
-            badgeView(first)
+    private func trailingBadgeText(_ items: [EventBadge]) -> some View {
+        if let line = joinedBadgeText(items) {
+            separatorDot
+            line
+                .font(.caption2)
                 .lineLimit(1)
                 .truncationMode(.tail)
         }
+    }
+
+    private func joinedBadgeText(_ items: [EventBadge]) -> Text? {
+        guard let first = items.first else { return nil }
+        let separator = Text("  •  ").foregroundStyle(separatorColor)
+        return items.dropFirst().reduce(badgeTextSegment(first)) { partial, badge in
+            Text("\(partial)\(separator)\(badgeTextSegment(badge))")
+        }
+    }
+
+    private func badgeTextSegment(_ badge: EventBadge) -> Text {
+        Text("\(Image(systemName: badge.icon)) \(badge.text)")
+            .foregroundStyle(badge.color)
     }
 
     private struct EventBadge: Identifiable {
@@ -67,16 +105,30 @@ struct StoryBadgesView: View {
         let color: Color
     }
 
+    private var neutralColor: Color {
+        Theme.Palette.neutral(onInvertedSurface ? .dark : colorScheme)
+    }
+
+    private var separatorColor: Color {
+        onInvertedSurface ? Theme.Palette.Highlight.secondary : .secondary
+    }
+
+    private var separatorDot: some View {
+        Text("•")
+            .font(.caption2)
+            .foregroundColor(separatorColor)
+    }
+
     private var badgeItems: [EventBadge] {
-        let neutralColor = Theme.Palette.neutral(colorScheme)
+        let color = neutralColor
         var items: [EventBadge] = []
         if includesSponsoredBadge {
-            items.append(EventBadge(id: "sponsored", text: "SPONSOROWANE", icon: "megaphone.fill", color: neutralColor))
+            items.append(EventBadge(id: "sponsored", text: "SPONSOROWANE", icon: "megaphone.fill", color: color))
         }
         if post.is_sold_out == true {
             items.append(EventBadge(id: "soldout", text: "WYPRZEDANE", icon: "xmark.circle.fill", color: .red))
         }
-        items.append(contentsOf: tagBadges(neutralColor: neutralColor))
+        items.append(contentsOf: tagBadges(neutralColor: color))
         return items
     }
 
@@ -103,9 +155,7 @@ struct StoryBadgesView: View {
     @ViewBuilder
     private func badgeEntry(index: Int, badge: EventBadge) -> some View {
         if index > 0 {
-            Text("•")
-                .font(.caption2)
-                .foregroundColor(.secondary)
+            separatorDot
         }
         badgeView(badge)
     }
@@ -132,6 +182,9 @@ struct StoryBadgesView: View {
     }
 
     private func tagBadgeLabel(_ id: String) -> String? {
-        tags.first(where: { $0.id == id })?.label
+        if let tagLabelById {
+            return tagLabelById[id]
+        }
+        return tags.first(where: { $0.id == id })?.label
     }
 }

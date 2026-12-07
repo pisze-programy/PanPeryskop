@@ -9,6 +9,8 @@ struct CompactShowtimesPager: View {
 
     private static let indicatorBottomPadding: CGFloat = 7
     private static let clockBottomPadding: CGFloat = 17
+    private static let trackHorizontalPadding: CGFloat = 10
+    private static let compactTrackWidth: CGFloat = EventRowThumbnail.posterWidth - trackHorizontalPadding * 2
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -40,9 +42,9 @@ struct CompactShowtimesPager: View {
 
     private var timesScroller: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 0) {
-                ForEach(Array(times.enumerated()), id: \.offset) { index, time in
-                    pageItem(index: index, time: time)
+            LazyHStack(spacing: 0) {
+                ForEach(times.indices, id: \.self) { index in
+                    pageItem(index: index, time: times[index])
                 }
             }
             .scrollTargetLayout()
@@ -55,13 +57,12 @@ struct CompactShowtimesPager: View {
     private func pageItem(index: Int, time: String) -> some View {
         CompactFlipClockView(time: time)
             .padding(.bottom, Self.clockBottomPadding)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            .frame(width: EventRowThumbnail.posterWidth, height: EventRowThumbnail.posterHeight, alignment: .bottom)
             .contentShape(Rectangle())
             .onTapGesture {
                 Haptics.selection()
                 onTap()
             }
-            .containerRelativeFrame(.horizontal)
             .id(index)
     }
 
@@ -82,17 +83,14 @@ struct CompactShowtimesPager: View {
                     .frame(width: 5, height: 5)
             }
         }
-        .shadow(color: .black.opacity(0.45), radius: 1.5, x: 0, y: 1)
         .allowsHitTesting(false)
     }
 
     private var compactTrack: some View {
-        GeometryReader { geo in
-            compactTrackCapsules(width: geo.size.width)
-        }
-        .frame(height: 4)
-        .padding(.horizontal, 10)
-        .allowsHitTesting(false)
+        compactTrackCapsules(width: Self.compactTrackWidth)
+            .frame(width: Self.compactTrackWidth, height: 4)
+            .padding(.horizontal, Self.trackHorizontalPadding)
+            .allowsHitTesting(false)
     }
 
     private func compactTrackCapsules(width: CGFloat) -> some View {

@@ -12,6 +12,7 @@ struct MapKitMapView: View {
     let onCameraSettled: (MKCoordinateRegion) -> Void
     let onTap: (MapOverlay) -> Void
     let cameraController: MapCameraController
+    let isActiveTab: Bool
 
     @State private var camera: MapCameraPosition
     @State private var visibleRegion: MKCoordinateRegion
@@ -33,7 +34,10 @@ struct MapKitMapView: View {
         let hash: Int
     }
 
+    private static let idleFingerprint = OverlayFingerprint(count: -1, hash: 0)
+
     private var arcsFingerprint: OverlayFingerprint {
+        guard isActiveTab else { return Self.idleFingerprint }
         var hasher = Hasher()
         var count = 0
         for overlay in overlays where Self.hashArc(overlay, into: &hasher) {
@@ -43,6 +47,7 @@ struct MapKitMapView: View {
     }
 
     private var airportsFingerprint: OverlayFingerprint {
+        guard isActiveTab else { return Self.idleFingerprint }
         var hasher = Hasher()
         var count = 0
         for overlay in overlays where Self.hashAirport(overlay, into: &hasher) {
@@ -52,6 +57,7 @@ struct MapKitMapView: View {
     }
 
     private var clusterFingerprint: OverlayFingerprint {
+        guard isActiveTab else { return Self.idleFingerprint }
         var hasher = Hasher()
         hasher.combine(clusterConfig.radiusPixels)
         hasher.combine(clusterConfig.longitudeScale)
@@ -95,7 +101,8 @@ struct MapKitMapView: View {
         onRegionChange: @escaping (Double, Double, Double, Double) -> Void,
         onCameraSettled: @escaping (MKCoordinateRegion) -> Void,
         onTap: @escaping (MapOverlay) -> Void,
-        cameraController: MapCameraController
+        cameraController: MapCameraController,
+        isActiveTab: Bool = true
     ) {
         self.overlays = overlays
         self.currentUserId = currentUserId
@@ -107,6 +114,7 @@ struct MapKitMapView: View {
         self.onCameraSettled = onCameraSettled
         self.onTap = onTap
         self.cameraController = cameraController
+        self.isActiveTab = isActiveTab
         let distance = initialDistance ?? MapKitMapView.cameraDistance(for: initialRegion)
         self._camera = State(initialValue: .camera(MapKitMapView.tiltedCamera(
             center: initialRegion.center,
@@ -138,6 +146,7 @@ struct MapKitMapView: View {
     }
 
     private func handleRegionChange() {
+        guard isActiveTab else { return }
         guard !reclusterIfRadiusChanged() else { return }
         refreshVisible()
     }
@@ -275,19 +284,23 @@ struct MapKitMapView: View {
                 }
                 // Keep arcs separate from clusterFingerprint so loading arc animations never recluster pins.
                 .onChange(of: arcsFingerprint) { _, _ in
+                    guard isActiveTab else { return }
                     arcs = flightArcs(overlays)
                 }
                 .onChange(of: airportsFingerprint) { _, _ in
+                    guard isActiveTab else { return }
                     refreshVisible()
                 }
                 .onChange(of: clusterFingerprint) { _, _ in
+                    guard isActiveTab else { return }
                     recluster()
                 }
                 .onAppear {
                     mapSize = geo.size
+                    bindCameraController(proxy: proxy)
+                    guard isActiveTab else { return }
                     arcs = flightArcs(overlays)
                     recluster()
-                    bindCameraController(proxy: proxy)
                 }
                 .onReceive(NotificationCenter.default.publisher(for: .scrollToPost)) { note in
                     guard let post = note.object as? Post else { return }

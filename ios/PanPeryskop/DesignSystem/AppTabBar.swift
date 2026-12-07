@@ -12,9 +12,11 @@ struct AppTabBar: View {
         }
         .padding(.horizontal, 36)
         .padding(.vertical, Theme.Spacing.m)
-        .background(.ultraThinMaterial)
-        .clipShape(Capsule())
-        .shadow(color: Theme.Palette.shadow, radius: 10, x: 0, y: 4)
+        .background {
+            Capsule()
+                .fill(.ultraThinMaterial)
+                .shadow(color: Theme.Palette.shadow, radius: 10, x: 0, y: 4)
+        }
     }
 
     private func tabButton(for tab: AppTab) -> some View {

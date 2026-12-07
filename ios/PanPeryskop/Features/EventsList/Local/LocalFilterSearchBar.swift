@@ -24,6 +24,7 @@ struct LocalFilterSearchBar: View {
     private static let scrollerOverlapOffset: CGFloat = -6
     private static let filterTrailingExtraPadding: CGFloat = 6
     private static let expandedFieldStrokeOpacity: Double = 0.10
+    private static let opaqueBorderOpacity: Double = 0.08
     private static let morphAnimation = Animation.spring(response: 0.28, dampingFraction: 0.88)
 
     var body: some View {
@@ -73,9 +74,12 @@ struct LocalFilterSearchBar: View {
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.primary)
                 .frame(width: Self.controlHeight, height: Self.controlHeight)
-                .background(.ultraThinMaterial, in: Circle())
-                .overlay(Circle().stroke(Theme.Palette.hairline, lineWidth: 1))
-                .shadow(color: Theme.Palette.shadow, radius: 8, x: 0, y: 3)
+                .background {
+                    Circle()
+                        .fill(Color(.secondarySystemGroupedBackground))
+                        .shadow(color: Theme.Palette.shadow, radius: 8, x: 0, y: 3)
+                }
+                .overlay(Circle().stroke(Color.primary.opacity(Self.opaqueBorderOpacity), lineWidth: 0.75))
                 .frame(width: Self.minHitTarget, height: Self.minHitTarget)
                 .contentShape(Rectangle())
         }
@@ -89,11 +93,13 @@ struct LocalFilterSearchBar: View {
                 MapPickerPill(
                     title: DayLabels.rangePill(dayRange),
                     horizontalPadding: Self.compactPillHorizontalPadding,
+                    usesOpaqueSurface: true,
                     action: onDayTap
                 )
                 MapPickerPill(
                     title: cityName,
                     horizontalPadding: Self.compactPillHorizontalPadding,
+                    usesOpaqueSurface: true,
                     action: onCityTap
                 )
                 .padding(.trailing, Theme.Spacing.xs)
@@ -107,23 +113,23 @@ struct LocalFilterSearchBar: View {
         }
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .mask(leadingFadeMask)
+        .overlay(alignment: .leading) {
+            leadingFadeOverlay
+        }
     }
 
-    private var leadingFadeMask: some View {
-        HStack(spacing: 0) {
-            LinearGradient(
-                stops: [
-                    .init(color: .clear, location: 0),
-                    .init(color: .clear, location: 0.33),
-                    .init(color: .black, location: 1),
-                ],
-                startPoint: .leading,
-                endPoint: .trailing
-            )
-            .frame(width: Self.leadingFadeWidth)
-            Color.black
-        }
+    private var leadingFadeOverlay: some View {
+        LinearGradient(
+            stops: [
+                .init(color: Color(.systemGroupedBackground), location: 0),
+                .init(color: Color(.systemGroupedBackground), location: 0.33),
+                .init(color: Color(.systemGroupedBackground).opacity(0), location: 1),
+            ],
+            startPoint: .leading,
+            endPoint: .trailing
+        )
+        .frame(width: Self.leadingFadeWidth)
+        .allowsHitTesting(false)
     }
 
     private func filterChip(for tag: TagPill) -> some View {
@@ -131,7 +137,8 @@ struct LocalFilterSearchBar: View {
             label: tag.label,
             isSelected: isTagSelected(tag.id),
             badgeCount: tagCounts[tag.id] ?? 0,
-            showsBadgeWhenEmpty: true
+            showsBadgeWhenEmpty: true,
+            usesOpaqueSurface: true
         ) {
             onToggleTag(tag.id)
         }

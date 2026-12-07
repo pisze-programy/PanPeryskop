@@ -6,7 +6,21 @@ struct CompactFlipClockView: View {
     private static let tileWidth: CGFloat = 18
     private static let tileHeight: CGFloat = 27
     private static let tileCornerRadius: CGFloat = 4.5
-    private static let tileBackground = Color(red: 0.12, green: 0.13, blue: 0.15)
+    private static let topFlapColor = Color(red: 0.20, green: 0.21, blue: 0.23)
+    private static let hingeColor = Color(red: 0.054, green: 0.059, blue: 0.068)
+    private static let bottomFlapColor = Color(red: 0.096, green: 0.104, blue: 0.12)
+    private static let flapGradient = LinearGradient(
+        stops: [
+            .init(color: topFlapColor, location: 0),
+            .init(color: topFlapColor, location: 0.481),
+            .init(color: hingeColor, location: 0.481),
+            .init(color: hingeColor, location: 0.519),
+            .init(color: bottomFlapColor, location: 0.519),
+            .init(color: bottomFlapColor, location: 1),
+        ],
+        startPoint: .top,
+        endPoint: .bottom
+    )
 
     var body: some View {
         let digits = digitStrings
@@ -17,7 +31,6 @@ struct CompactFlipClockView: View {
             digitTile(digits[2])
             digitTile(digits[3])
         }
-        .shadow(color: .black.opacity(0.5), radius: 3, x: 0, y: 1.5)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityTitle)
     }
@@ -47,8 +60,7 @@ struct CompactFlipClockView: View {
     private func digitTile(_ text: String) -> some View {
         let shape = RoundedRectangle(cornerRadius: Self.tileCornerRadius, style: .continuous)
         return ZStack {
-            shape.fill(Self.tileBackground)
-            flapShading.clipShape(shape)
+            shape.fill(Self.flapGradient)
             shape.stroke(Color.white.opacity(0.22), lineWidth: 0.5)
             Text(text)
                 .font(.system(size: 14.5, weight: .bold, design: .rounded))
@@ -56,13 +68,5 @@ struct CompactFlipClockView: View {
                 .foregroundStyle(.white)
         }
         .frame(width: Self.tileWidth, height: Self.tileHeight)
-    }
-
-    private var flapShading: some View {
-        VStack(spacing: 0) {
-            Rectangle().fill(Color.white.opacity(0.09))
-            Rectangle().fill(Color.black.opacity(0.55)).frame(height: 1)
-            Rectangle().fill(Color.black.opacity(0.20))
-        }
     }
 }

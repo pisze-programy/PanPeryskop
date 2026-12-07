@@ -16,9 +16,6 @@ enum AppConstants {
     static let postTTLHours: TimeInterval = 24
     static let postTTLMs: Int64 = 24 * hourMs
 
-    /// The small frames-per-second readout on the map. Off for production.
-    static let showsFPS = false
-
     static let localEventsHorizonDays = 365
     static let travelHorizonDays = 365
     static let flightScheduleWindowMonths = 12

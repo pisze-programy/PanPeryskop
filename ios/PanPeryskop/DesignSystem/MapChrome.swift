@@ -39,9 +39,12 @@ struct CategoryPill: View {
             }
         }
         .padding(4)
-        .background(.ultraThinMaterial, in: Capsule())
+        .background {
+            Capsule()
+                .fill(.ultraThinMaterial)
+                .shadow(color: Theme.Palette.shadow, radius: 10, x: 0, y: 4)
+        }
         .overlay(Capsule().stroke(.white.opacity(0.2), lineWidth: 1))
-        .shadow(color: Theme.Palette.shadow, radius: 10, x: 0, y: 4)
     }
 
     private var loader: some View {
@@ -55,7 +58,10 @@ struct CategoryPill: View {
 struct MapPickerPill: View {
     let title: String
     var horizontalPadding: CGFloat = 20
+    var usesOpaqueSurface: Bool = false
     let action: () -> Void
+
+    private static let opaqueBorderOpacity: Double = 0.08
 
     var body: some View {
         Button {
@@ -71,10 +77,30 @@ struct MapPickerPill: View {
             }
             .padding(.horizontal, horizontalPadding)
             .padding(.vertical, Theme.Spacing.s)
-            .background(.ultraThinMaterial, in: Capsule())
-            .overlay(Capsule().stroke(Theme.Palette.hairline, lineWidth: 1))
-            .shadow(color: Theme.Palette.shadow, radius: 8, x: 0, y: 3)
+            .background { pillBackground }
+            .overlay(Capsule().stroke(borderColor, lineWidth: borderWidth))
         }
         .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private var pillBackground: some View {
+        if usesOpaqueSurface {
+            Capsule()
+                .fill(Color(.secondarySystemGroupedBackground))
+                .shadow(color: Theme.Palette.shadow, radius: 8, x: 0, y: 3)
+        } else {
+            Capsule()
+                .fill(.ultraThinMaterial)
+                .shadow(color: Theme.Palette.shadow, radius: 8, x: 0, y: 3)
+        }
+    }
+
+    private var borderColor: Color {
+        usesOpaqueSurface ? Color.primary.opacity(Self.opaqueBorderOpacity) : Theme.Palette.hairline
+    }
+
+    private var borderWidth: CGFloat {
+        usesOpaqueSurface ? 0.75 : 1
     }
 }

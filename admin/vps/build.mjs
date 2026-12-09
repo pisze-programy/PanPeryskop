@@ -28,3 +28,4 @@ build(join(VPS_DIR, 'contentJob.ts'), join(OUT_DIR, 'content-job.mjs'));
 build(join(VPS_DIR, 'viatorJob.ts'), join(OUT_DIR, 'viator-job.mjs'));
 build(join(VPS_DIR, 'cleanupJob.ts'), join(OUT_DIR, 'cleanup-job.mjs'));
 build(join(VPS_DIR, 'travelCli.ts'), join(OUT_DIR, 'travel.mjs'));
+build(join(VPS_DIR, 'holidaysJob.ts'), join(OUT_DIR, 'holidays-job.mjs'));

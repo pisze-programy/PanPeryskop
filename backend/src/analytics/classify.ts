@@ -19,6 +19,7 @@ const ROUTES: Array<{ method: string; prefix: string; spec: RouteSpec }> = [
   { method: 'GET', prefix: '/travel/catalogue', spec: { event: 'catalogue_fetch', dims: [] } },
   { method: 'GET', prefix: '/stories', spec: { event: 'stories_browse', dims: ['day', 'category'] } },
   { method: 'GET', prefix: '/posts/', spec: { event: 'post_open', dims: [] } },
+  { method: 'GET', prefix: '/holidays/origins/', spec: { event: 'holidays_browse', dims: [] } },
 ];
 
 /** Map a request to a usage event, or null when the path is not measured.

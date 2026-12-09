@@ -3,6 +3,7 @@ import SwiftUI
 enum AppTab: String, CaseIterable, Identifiable, Equatable {
     case map
     case list
+    case holidays
     case profile
 
     var id: String { rawValue }
@@ -15,13 +16,18 @@ final class AppRouter {
     var activeTab: AppTab = .map
     var isShowingCityBreakSublist = false
     var listNavigationResetToken = 0
+    var holidaysResetToken = 0
     var showStoryViewer = false
     var selectedStoryIndex = 0
     var storyPosts: [Post] = []
 
     func selectTab(_ tab: AppTab) {
-        guard !(tab == .list && activeTab == .list) else {
+        if tab == .list && activeTab == .list {
             listNavigationResetToken += 1
+            return
+        }
+        if tab == .holidays && activeTab == .holidays {
+            holidaysResetToken += 1
             return
         }
         activeTab = tab

@@ -9,6 +9,8 @@ interface Env {
   // Scoped Bearer for the VPS seed consumer: ONLY the /seed/units/* endpoints.
   // Rotating it never touches the full admin secret.
   SEED_VPS_TOKEN?: string;
+  HOLIDAYS_VPS_TOKEN?: string;
+  HOLIDAYS_ENABLED?: string;
   ADMIN_PASSWORD_HASH?: string;   // PBKDF2-SHA256 "salt:iterations:hex"
   ADMIN_COOKIE_SECRET?: string;   // HMAC key for admin session cookies
   // goingapp scraping (no hardcoded keys — see wrangler secrets/vars).

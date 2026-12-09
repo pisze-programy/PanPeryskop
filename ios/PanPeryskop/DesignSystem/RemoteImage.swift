@@ -6,6 +6,7 @@ struct RemoteImage<Placeholder: View>: View {
     let alignment: Alignment
     let maxPixelSize: Int?
     let clipsToBounds: Bool
+    let onFailure: (() -> Void)?
     let placeholder: Placeholder
 
     private static var fadeDuration: Double { 0.14 }
@@ -20,6 +21,7 @@ struct RemoteImage<Placeholder: View>: View {
         alignment: Alignment = .center,
         maxPixelSize: Int? = nil,
         clipsToBounds: Bool = true,
+        onFailure: (() -> Void)? = nil,
         @ViewBuilder placeholder: () -> Placeholder
     ) {
         self.url = url
@@ -27,6 +29,7 @@ struct RemoteImage<Placeholder: View>: View {
         self.alignment = alignment
         self.maxPixelSize = maxPixelSize
         self.clipsToBounds = clipsToBounds
+        self.onFailure = onFailure
         self.placeholder = placeholder()
 
         let initialHit = url.flatMap { RemoteImageStore.shared.cached($0, maxPixelSize: maxPixelSize) }
@@ -75,6 +78,10 @@ struct RemoteImage<Placeholder: View>: View {
         return RemoteImageStore.shared.cached(url, maxPixelSize: maxPixelSize)
     }
 
+    static func shouldMarkFailed(for loaded: UIImage?) -> Bool {
+        loaded == nil
+    }
+
     private func loadImage() async {
         guard let url else {
             resetState()
@@ -90,7 +97,16 @@ struct RemoteImage<Placeholder: View>: View {
         resetState()
         let loaded = await RemoteImageStore.shared.load(url, maxPixelSize: maxPixelSize)
         guard !Task.isCancelled else { return }
+        if Self.shouldMarkFailed(for: loaded) {
+            markFailed(for: url)
+            return
+        }
         applyLoaded(loaded, for: url)
+    }
+
+    private func markFailed(for url: URL) {
+        applyImmediate(nil, for: url)
+        onFailure?()
     }
 
     private func resetState() {
@@ -131,14 +147,16 @@ extension RemoteImage where Placeholder == EmptyView {
         fadesIn: Bool = true,
         alignment: Alignment = .center,
         maxPixelSize: Int? = nil,
-        clipsToBounds: Bool = true
+        clipsToBounds: Bool = true,
+        onFailure: (() -> Void)? = nil
     ) {
         self.init(
             url: url,
             fadesIn: fadesIn,
             alignment: alignment,
             maxPixelSize: maxPixelSize,
-            clipsToBounds: clipsToBounds
+            clipsToBounds: clipsToBounds,
+            onFailure: onFailure
         ) {
             EmptyView()
         }

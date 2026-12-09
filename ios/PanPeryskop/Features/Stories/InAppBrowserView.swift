@@ -14,6 +14,7 @@ enum AllowedWebDomains {
         "booking.com", "airbnb.com", "espn.com",
         "viator.com",
         "ticketmaster.pl", "ra.co",
+        "wakacje.pl", "tui.pl",
     ]
 
     static func isAllowed(_ host: String) -> Bool {
@@ -71,7 +72,9 @@ enum AffiliateRedirect {
     }
 
     static func externalOpenURL(current: URL?, fallback: URL, hasPainted: Bool) -> URL {
-        guard let current else { return fallback }
+        guard let current, ExternalSchemePolicy.canOpen(current, isUserLinkTap: false) else {
+            return fallback
+        }
         // Keep the original GET tracking link if Safari opens during a transient POST hop.
         if !hasPainted, isRedirectHost(current) {
             return fallback
@@ -196,6 +199,7 @@ struct InAppBrowserView: View {
     let url: URL
     var bottomInset: CGFloat = 0
     var allowAnyHost: Bool = false
+    var showsShareButton: Bool = false
     var onClose: () -> Void = {}
 
     @StateObject private var model = BrowserModel()
@@ -329,36 +333,49 @@ struct InAppBrowserView: View {
         .background(Color(.systemBackground))
     }
 
+    private var shareURL: URL {
+        AffiliateRedirect.externalOpenURL(
+            current: model.currentURL,
+            fallback: url,
+            hasPainted: model.hasPaintedDestination
+        )
+    }
+
     private var toolbar: some View {
-        HStack {
+        HStack(spacing: 0) {
             Button {
                 model.openInSystemBrowser(fallback: url)
             } label: {
                 Image(systemName: "globe")
             }
             .buttonStyle(.borderless)
+            .accessibilityLabel("Otwórz w Safari")
 
             Spacer()
 
-            HStack(spacing: 48) {
-                Button {
-                    model.goBack()
-                } label: {
-                    Image(systemName: "chevron.left")
-                }
-                .buttonStyle(.borderless)
-                .disabled(!model.canGoBack)
-                .opacity(model.canGoBack ? 1 : 0.35)
+            shareToolbarButton
 
-                Button {
-                    model.goForward()
-                } label: {
-                    Image(systemName: "chevron.right")
-                }
-                .buttonStyle(.borderless)
-                .disabled(!model.canGoForward)
-                .opacity(model.canGoForward ? 1 : 0.35)
+            Button {
+                model.goBack()
+            } label: {
+                Image(systemName: "chevron.left")
             }
+            .buttonStyle(.borderless)
+            .disabled(!model.canGoBack)
+            .opacity(model.canGoBack ? 1 : 0.35)
+            .accessibilityLabel("Wstecz")
+
+            Spacer()
+
+            Button {
+                model.goForward()
+            } label: {
+                Image(systemName: "chevron.right")
+            }
+            .buttonStyle(.borderless)
+            .disabled(!model.canGoForward)
+            .opacity(model.canGoForward ? 1 : 0.35)
+            .accessibilityLabel("Dalej")
 
             Spacer()
 
@@ -368,6 +385,7 @@ struct InAppBrowserView: View {
                 Image(systemName: "xmark")
             }
             .buttonStyle(.borderless)
+            .accessibilityLabel("Zamknij")
         }
         .font(.system(size: 17, weight: .semibold))
         .foregroundStyle(.primary)
@@ -375,6 +393,19 @@ struct InAppBrowserView: View {
         .padding(.top, 14)
         .padding(.bottom, bottomInset + 12)
         .background(.regularMaterial)
+    }
+
+    @ViewBuilder
+    private var shareToolbarButton: some View {
+        if showsShareButton {
+            ShareLink(item: shareURL) {
+                Image(systemName: "square.and.arrow.up")
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Udostępnij link")
+
+            Spacer()
+        }
     }
 }
 
@@ -854,7 +885,7 @@ final class BrowserModel: ObservableObject {
             return false
         }
         guard http.statusCode >= 400 else { return false }
-        return !isCloudflareChallenge(http)
+        return !isCloudflareChallenge(http) && !isAwsWafChallenge(http)
     }
 
     nonisolated static func isCloudflareChallenge(_ response: HTTPURLResponse) -> Bool {
@@ -863,6 +894,13 @@ final class BrowserModel: ObservableObject {
             return true
         }
         return normalizedHeader("cf-chl-out", in: response) != nil
+    }
+
+    nonisolated static func isAwsWafChallenge(_ response: HTTPURLResponse) -> Bool {
+        guard let action = normalizedHeader("x-amzn-waf-action", in: response) else {
+            return false
+        }
+        return action.contains("challenge") || action.contains("captcha")
     }
 
     nonisolated private static func normalizedHeader(_ name: String, in response: HTTPURLResponse) -> String? {

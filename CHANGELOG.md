@@ -4,6 +4,33 @@ All notable changes to PanPeryskop. Format based on
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/); versions follow
 [SemVer](https://semver.org/).
 
+## [2.0.0] — build 126, 2026-12-09
+
+### Added
+
+- Added the Wycieczki (`holidays`) module to iOS with a dedicated tab, origin
+  airport picker, filter controls, offer feed, offer detail sheet, and
+  `APIClient+Holidays` client.
+- Added the D1 holiday snapshot pipeline (`0088_holiday_snapshots.sql`),
+  `/holidays/manifest` and `/holidays/snapshot` read endpoints, and
+  token-protected `/admin/holidays/*` ingest and state endpoints.
+- Added the VPS `eve` holiday snapshot job (`holidaysJob.ts`, `holidays-run.sh`,
+  and `deploy-holidays.sh`) with Wakacje.pl and TUI SSR providers, local SQLite
+  price history, multi-stage deduplication, and offer scoring.
+- Added the `HOLIDAYS_ENABLED` remote kill-switch in `backend/wrangler.toml`,
+  set to `"false"` by default.
+
+### Changed
+
+- Updated `InAppBrowserView` to allow `wakacje.pl` and `tui.pl` hosts, add an
+  optional share toolbar button, validate external open URLs, and improve
+  accessibility labels.
+- Updated `DayListSheet` with optional subtitle, clear button, and cross-year
+  date display support.
+- Updated `RemoteImage` with an `onFailure` callback when image decoding fails.
+- Updated `Region` with `localPrice(_:)` PLN formatting and `hotelScoreLabel(_:)`
+  5-point rating labels.
+
 ## [1.5.0] — build 125, 2026-12-07
 
 ### Changed

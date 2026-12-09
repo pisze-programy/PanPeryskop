@@ -4,10 +4,12 @@ import SwiftUI
 struct ContentView: View {
     @EnvironmentObject private var authManager: AuthManager
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.region) private var region
     @Binding var pendingStoryId: String?
 
     @StateObject private var mapViewModel = MapViewModel()
     @StateObject private var tripsViewModel = TripsViewModel()
+    @State private var holidaysViewModel = HolidaysViewModel()
     @State private var router = AppRouter()
     @State private var isRequestingConsent = false
     @ObservedObject private var catalogueStore = CatalogueStore.shared
@@ -17,6 +19,7 @@ struct ContentView: View {
             mapTab
                 .ignoresSafeArea(.keyboard)
             listTab
+            holidaysTab
             profileTab
             bottomOverlay
                 .ignoresSafeArea(.keyboard)
@@ -47,6 +50,12 @@ struct ContentView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             handleScenePhaseChange(phase)
+        }
+        .onChange(of: holidaysViewModel.isHolidaysTabEnabled) { _, enabled in
+            handleHolidaysEnabledChange(enabled)
+        }
+        .onChange(of: region.id) { _, _ in
+            holidaysViewModel.updateRegion(region)
         }
         .sheet(item: $tripsViewModel.selectedEventGroup, onDismiss: {
             tripsViewModel.clearSelectionPublic()
@@ -89,6 +98,17 @@ struct ContentView: View {
                 popToRootToken: router.listNavigationResetToken
             )
             .trackScreen(eventsListScreenName)
+        }
+    }
+
+    @ViewBuilder
+    private var holidaysTab: some View {
+        if router.activeTab == .holidays && holidaysViewModel.isHolidaysTabEnabled {
+            HolidaysScreen(
+                viewModel: holidaysViewModel,
+                resetToken: router.holidaysResetToken
+            )
+            .trackScreen("holidays")
         }
     }
 
@@ -137,6 +157,7 @@ struct ContentView: View {
             categoryPill
             AppTabBar(
                 activeTab: router.activeTab,
+                isHolidaysEnabled: holidaysViewModel.isHolidaysTabEnabled,
                 onSelect: { router.selectTab($0) }
             )
             .padding(.bottom, 32)
@@ -205,6 +226,10 @@ struct ContentView: View {
             tripsViewModel.loadCities()
         }
         await catalogueStore.refresh()
+        await holidaysViewModel.refreshManifestIfNeeded(
+            region: region,
+            preferredCityId: mapViewModel.selectedCity.id
+        )
         await authManager.refreshMe()
         guard let storyId = pendingStoryId else { return }
         pendingStoryId = nil
@@ -214,7 +239,18 @@ struct ContentView: View {
     private func handleScenePhaseChange(_ phase: ScenePhase) {
         guard phase == .active else { return }
         Task { await catalogueStore.refresh() }
+        Task {
+            await holidaysViewModel.refreshManifestIfNeeded(
+                region: region,
+                preferredCityId: mapViewModel.selectedCity.id
+            )
+        }
         Task { await retryConsentIfNeeded() }
+    }
+
+    private func handleHolidaysEnabledChange(_ enabled: Bool) {
+        guard !enabled, router.activeTab == .holidays else { return }
+        router.selectTab(.list)
     }
 
     private func retryConsentIfNeeded() async {

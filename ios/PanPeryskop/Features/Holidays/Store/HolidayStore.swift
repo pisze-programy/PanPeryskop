@@ -1,0 +1,142 @@
+import Foundation
+
+struct CachedHolidayManifest: Codable, Sendable {
+    let manifest: HolidayManifest
+    let etag: String?
+    let savedAt: Date
+}
+
+struct CachedHolidaySnapshot: Codable, Sendable {
+    let snapshot: HolidayOriginSnapshot
+    let etag: String?
+    let savedAt: Date
+}
+
+final class HolidayStore: Sendable {
+    static let shared = HolidayStore()
+
+    private let directoryURL: URL
+    private let defaultsSuiteName: String?
+
+    static let originPrefsKey = "holidays.origin"
+    static let dateRangePrefsKey = "holidays.dateRange"
+    static let manifestEnabledPrefsKey = "holidays.manifestEnabled"
+
+    private static let fromKey = "from"
+    private static let toKey = "to"
+
+    init(directoryURL: URL? = nil, defaultsSuiteName: String? = nil) {
+        self.directoryURL = directoryURL ?? Self.defaultDirectoryURL()
+        self.defaultsSuiteName = defaultsSuiteName
+    }
+
+    private var defaults: UserDefaults {
+        guard let defaultsSuiteName, let suite = UserDefaults(suiteName: defaultsSuiteName) else {
+            return .standard
+        }
+        return suite
+    }
+
+    func loadCachedManifest() -> CachedHolidayManifest? {
+        readJSON(CachedHolidayManifest.self, fileName: "manifest.json")
+    }
+
+    func saveManifest(_ manifest: HolidayManifest, etag: String?, now: Date = Date()) {
+        let entry = CachedHolidayManifest(manifest: manifest, etag: etag, savedAt: now)
+        writeJSON(entry, fileName: "manifest.json")
+        defaults.set(manifest.enabled, forKey: Self.manifestEnabledPrefsKey)
+    }
+
+    func loadLastKnownManifestEnabled() -> Bool {
+        guard defaults.bool(forKey: Self.manifestEnabledPrefsKey),
+              let cached = loadCachedManifest()
+        else {
+            return false
+        }
+        return cached.manifest.enabled
+    }
+
+    func loadSnapshot(for originCode: String) -> CachedHolidaySnapshot? {
+        readJSON(CachedHolidaySnapshot.self, fileName: snapshotFileName(for: originCode))
+    }
+
+    func saveSnapshot(_ snapshot: HolidayOriginSnapshot, originCode: String, etag: String?, now: Date = Date()) {
+        let entry = CachedHolidaySnapshot(snapshot: snapshot, etag: etag, savedAt: now)
+        writeJSON(entry, fileName: snapshotFileName(for: originCode))
+    }
+
+    func loadSavedOriginCode() -> String? {
+        guard let raw = defaults.string(forKey: Self.originPrefsKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased(),
+              !raw.isEmpty
+        else {
+            return nil
+        }
+        return raw
+    }
+
+    func saveOriginCode(_ code: String) {
+        defaults.set(code.uppercased(), forKey: Self.originPrefsKey)
+    }
+
+    func loadDateWindow(todayIso: String) -> HolidayDateWindow? {
+        guard let payload = defaults.dictionary(forKey: Self.dateRangePrefsKey) as? [String: String],
+              let fromIso = payload[Self.fromKey],
+              HolidayISODate.parse(fromIso) != nil
+        else {
+            return nil
+        }
+        if let toIso = payload[Self.toKey] {
+            return loadBoundedDateWindow(fromIso: fromIso, toIso: toIso, todayIso: todayIso)
+        }
+        guard fromIso >= todayIso else { return nil }
+        return HolidayDateWindow(fromIso: fromIso, toIso: nil)
+    }
+
+    private func loadBoundedDateWindow(fromIso: String, toIso: String, todayIso: String) -> HolidayDateWindow? {
+        guard HolidayISODate.parse(toIso) != nil, toIso >= todayIso, toIso >= fromIso else {
+            return nil
+        }
+        return HolidayDateWindow(fromIso: max(fromIso, todayIso), toIso: toIso)
+    }
+
+    func saveDateWindow(_ window: HolidayDateWindow?) {
+        guard let window else {
+            defaults.removeObject(forKey: Self.dateRangePrefsKey)
+            return
+        }
+        var payload = [Self.fromKey: window.fromIso]
+        if let toIso = window.toIso {
+            payload[Self.toKey] = toIso
+        }
+        defaults.set(payload, forKey: Self.dateRangePrefsKey)
+    }
+
+    private func snapshotFileName(for originCode: String) -> String {
+        let safe = originCode.uppercased().filter { $0.isLetter || $0.isNumber }
+        return "origin_\(safe.isEmpty ? HolidayCatalog.allOriginCode : safe).json"
+    }
+
+    private func readJSON<T: Decodable>(_ type: T.Type, fileName: String) -> T? {
+        let url = directoryURL.appendingPathComponent(fileName)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(type, from: data)
+    }
+
+    private func writeJSON<T: Encodable>(_ value: T, fileName: String) {
+        let manager = FileManager.default
+        try? manager.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        guard let data = try? JSONEncoder().encode(value) else { return }
+        let url = directoryURL.appendingPathComponent(fileName)
+        try? data.write(to: url, options: [.atomic])
+    }
+
+    private static func defaultDirectoryURL() -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base
+            .appendingPathComponent("PanPeryskop", isDirectory: true)
+            .appendingPathComponent("holidays", isDirectory: true)
+    }
+}

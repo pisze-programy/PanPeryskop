@@ -1,0 +1,243 @@
+import Foundation
+
+enum HolidayResolvedCornerBadge: Equatable, Hashable, Sendable {
+    case drop(percent: Int)
+    case top10
+    case lastMinuteUrgent
+    case allInclusive
+}
+
+enum HolidayFiltering: Sendable {
+    static let minimumDealsForChip = 3
+    static let urgentDepartureDays = 14
+
+    static func dealsCount(in offers: [HolidayOffer]) -> Int {
+        offers.reduce(0) { count, offer in
+            offer.hasVerifiedDiscount ? count + 1 : count
+        }
+    }
+
+    static func showsDealsChip(in offers: [HolidayOffer]) -> Bool {
+        dealsCount(in: offers) >= minimumDealsForChip
+    }
+
+    static func filterAndSort(
+        _ offers: [HolidayOffer],
+        state: HolidayFilterState,
+        todayIso: String
+    ) -> [HolidayOffer] {
+        let queryTokens = normalizedQueryTokens(state.trimmedQuery)
+        let filtered = offers.filter { offer in
+            matchesOffer(offer, state: state, queryTokens: queryTokens, todayIso: todayIso)
+        }
+        return sortOffers(filtered, by: state.sort)
+    }
+
+    static func matchesOffer(
+        _ offer: HolidayOffer,
+        state: HolidayFilterState,
+        queryTokens: [String],
+        todayIso: String
+    ) -> Bool {
+        if let window = state.dateWindow, !window.matches(offer.departureDate) {
+            return false
+        }
+        if !state.countries.isEmpty && !state.countries.contains(offer.country) {
+            return false
+        }
+        if !matchesTripTypes(offer, tripTypes: state.tripTypes) {
+            return false
+        }
+        if !matchesBoards(offer, boards: state.boards) {
+            return false
+        }
+        if let minStars = state.minStars, !minStars.matches(offer.stars) {
+            return false
+        }
+        if let minRating = state.minRating, !minRating.matches(offer.rating) {
+            return false
+        }
+        if !matchesNights(offer, buckets: state.nightsBuckets) {
+            return false
+        }
+        if let maxPrice = state.maxPricePLN, offer.pricePerPerson > maxPrice {
+            return false
+        }
+        if !queryTokens.isEmpty && !matchesSearch(offer, queryTokens: queryTokens) {
+            return false
+        }
+        return true
+    }
+
+    static func matchesSearch(_ offer: HolidayOffer, query: String) -> Bool {
+        let tokens = normalizedQueryTokens(query)
+        guard !tokens.isEmpty else { return true }
+        return matchesSearch(offer, queryTokens: tokens)
+    }
+
+    static func resolveCornerBadge(
+        for offer: HolidayOffer,
+        filter: HolidayFilterState,
+        todayIso: String
+    ) -> HolidayResolvedCornerBadge? {
+        if offer.hasVerifiedDiscount, let percent = offer.discountPercent {
+            return .drop(percent: percent)
+        }
+        if offer.tagFlags.contains(.top10) {
+            return .top10
+        }
+        if isUrgentLastMinute(offer, todayIso: todayIso) {
+            return .lastMinuteUrgent
+        }
+        if offer.cornerBadge == .hot {
+            return .top10
+        }
+        if offer.boardGroup == .allInclusive || offer.cornerBadge == .allInclusive {
+            return filter.isExclusivelyAllInclusiveBoard ? nil : .allInclusive
+        }
+        return nil
+    }
+
+    static func isUrgentLastMinute(_ offer: HolidayOffer, todayIso: String) -> Bool {
+        guard offer.tagFlags.contains(.lastMinute) || offer.signalFlags.contains(.lastMinute) else {
+            return false
+        }
+        guard let days = HolidayFormatters.daysBetween(fromIso: todayIso, toIso: offer.departureDate) else {
+            return false
+        }
+        return (0...urgentDepartureDays).contains(days)
+    }
+
+    static func countMatching(
+        _ offers: [HolidayOffer],
+        applying mutate: (inout HolidayFilterState) -> Void,
+        from base: HolidayFilterState,
+        todayIso: String
+    ) -> Int {
+        var next = base
+        mutate(&next)
+        let tokens = normalizedQueryTokens(next.trimmedQuery)
+        return offers.reduce(0) { total, offer in
+            matchesOffer(offer, state: next, queryTokens: tokens, todayIso: todayIso) ? total + 1 : total
+        }
+    }
+
+    static func sortOffers(_ offers: [HolidayOffer], by option: HolidaySortOption) -> [HolidayOffer] {
+        offers.sorted { lhs, rhs in
+            compareOffers(lhs, rhs, by: option)
+        }
+    }
+
+    private static func matchesTripTypes(_ offer: HolidayOffer, tripTypes: Set<HolidayTripTypeFilter>) -> Bool {
+        guard !tripTypes.isEmpty else { return true }
+        return tripTypes.allSatisfy { matchesTripType(offer, type: $0) }
+    }
+
+    private static func matchesTripType(_ offer: HolidayOffer, type: HolidayTripTypeFilter) -> Bool {
+        switch type {
+        case .deals:
+            return offer.hasVerifiedDiscount
+        case .lastMinute:
+            return offer.tagFlags.contains(.lastMinute) || offer.signalFlags.contains(.lastMinute)
+        case .firstMinute:
+            return offer.tagFlags.contains(.firstMinute)
+        case .cityBreak:
+            return offer.tagFlags.contains(.cityBreak)
+        case .exotic:
+            return offer.tagFlags.contains(.exotic) || HolidayCatalog.exoticCountries.contains(offer.country)
+        }
+    }
+
+    private static func matchesBoards(_ offer: HolidayOffer, boards: Set<HolidayBoardFilter>) -> Bool {
+        guard !boards.isEmpty else { return true }
+        return boards.contains { $0.matches(offer) }
+    }
+
+    private static func matchesNights(_ offer: HolidayOffer, buckets: Set<HolidayNightsBucket>) -> Bool {
+        guard !buckets.isEmpty else { return true }
+        return buckets.contains { $0.matches(offer.nights) }
+    }
+
+    private static func normalizedQueryTokens(_ query: String) -> [String] {
+        PolishFuzzyMatcher.tokenize(query)
+    }
+
+    private static func matchesSearch(_ offer: HolidayOffer, queryTokens: [String]) -> Bool {
+        let haystack = searchableText(for: offer)
+        let haystackTokens = PolishFuzzyMatcher.tokenize(haystack)
+        return queryTokens.allSatisfy { token in
+            matchesToken(token, haystack: haystack, haystackTokens: haystackTokens)
+        }
+    }
+
+    private static func searchableText(for offer: HolidayOffer) -> String {
+        let raw = "\(offer.hotelName) \(offer.country) \(offer.region) \(offer.operatorName)"
+        return PolishFuzzyMatcher.normalize(raw)
+    }
+
+    private static func matchesToken(
+        _ token: String,
+        haystack: String,
+        haystackTokens: [String]
+    ) -> Bool {
+        if haystack.contains(token) { return true }
+        guard token.count >= 4 else { return false }
+        let maxDist = token.count >= 6 ? 2 : 1
+        return haystackTokens.contains { candidate in
+            PolishFuzzyMatcher.optimalStringAlignmentDistance(token, candidate, maxDistance: maxDist) <= maxDist
+        }
+    }
+
+    private static func compareOffers(
+        _ lhs: HolidayOffer,
+        _ rhs: HolidayOffer,
+        by option: HolidaySortOption
+    ) -> Bool {
+        switch option {
+        case .recommended:
+            return compareRecommended(lhs, rhs)
+        case .cheapest:
+            return compareCheapest(lhs, rhs)
+        case .highestRated:
+            return compareHighestRated(lhs, rhs)
+        case .earliestDeparture:
+            return compareEarliestDeparture(lhs, rhs)
+        case .biggestDiscount:
+            return compareBiggestDiscount(lhs, rhs)
+        }
+    }
+
+    private static func compareRecommended(_ lhs: HolidayOffer, _ rhs: HolidayOffer) -> Bool {
+        if lhs.score != rhs.score { return lhs.score > rhs.score }
+        if lhs.pricePerPerson != rhs.pricePerPerson { return lhs.pricePerPerson < rhs.pricePerPerson }
+        return lhs.id < rhs.id
+    }
+
+    private static func compareCheapest(_ lhs: HolidayOffer, _ rhs: HolidayOffer) -> Bool {
+        if lhs.pricePerPerson != rhs.pricePerPerson { return lhs.pricePerPerson < rhs.pricePerPerson }
+        if lhs.score != rhs.score { return lhs.score > rhs.score }
+        return lhs.id < rhs.id
+    }
+
+    private static func compareHighestRated(_ lhs: HolidayOffer, _ rhs: HolidayOffer) -> Bool {
+        let leftRating = lhs.rating ?? -1
+        let rightRating = rhs.rating ?? -1
+        if leftRating != rightRating { return leftRating > rightRating }
+        let leftReviews = lhs.reviewsCount ?? 0
+        let rightReviews = rhs.reviewsCount ?? 0
+        if leftReviews != rightReviews { return leftReviews > rightReviews }
+        return compareCheapest(lhs, rhs)
+    }
+
+    private static func compareEarliestDeparture(_ lhs: HolidayOffer, _ rhs: HolidayOffer) -> Bool {
+        if lhs.departureDate != rhs.departureDate { return lhs.departureDate < rhs.departureDate }
+        return compareCheapest(lhs, rhs)
+    }
+
+    private static func compareBiggestDiscount(_ lhs: HolidayOffer, _ rhs: HolidayOffer) -> Bool {
+        let leftDiscount = lhs.hasVerifiedDiscount ? (lhs.discountPercent ?? 0) : 0
+        let rightDiscount = rhs.hasVerifiedDiscount ? (rhs.discountPercent ?? 0) : 0
+        if leftDiscount != rightDiscount { return leftDiscount > rightDiscount }
+        return compareRecommended(lhs, rhs)
+    }
+}

@@ -6,6 +6,8 @@ import { storiesRoutes } from './api/stories';
 import { actionsRoutes } from './api/actions';
 import { adminRoutes } from './api/admin';
 import { vpsAdminRoutes } from './api/vpsAdmin';
+import { holidaysRoutes } from './api/holidays';
+import { holidaysAdminRoutes } from './api/holidaysAdmin';
 import { facebookSeedRoutes } from './api/facebookSeed';
 import { dashboardRoutes } from './admin/dashboard';
 import { usersRoutes } from './api/users';
@@ -55,6 +57,7 @@ app.route('/actions', actionsRoutes);
 app.route('/admin', adminRoutes);
 app.route('/admin', facebookSeedRoutes);
 app.route('/admin', vpsAdminRoutes);
+app.route('/admin', holidaysAdminRoutes);
 
 // Register Bearer-protected admin routes before dashboardRoutes cookie auth middleware.
 app.post('/admin/seed', async (c) => {
@@ -103,6 +106,7 @@ app.route('/client', clientErrorRoutes);
 app.route('/apple', appleEventsRoutes);
 app.route('/reports', reportsRoutes);
 app.route('/travel', travelRoutes);
+app.route('/holidays', holidaysRoutes);
 app.route('/plan', planRoutes);
 app.route('/', contentRoutes);
 

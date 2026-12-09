@@ -45,6 +45,24 @@ extension Region {
         let value = Int((usd * usdToLocal).rounded())
         return "\(value.formatted(.number.grouping(.automatic))) \(currencySymbol)"
     }
+
+    func localPrice(_ pln: Int) -> String {
+        let suffix = currency == "PLN" ? currencySymbol : "PLN"
+        let formatted = pln.formatted(.number.locale(locale).grouping(.automatic))
+        return "\(formatted) \(suffix)"
+    }
+
+    func hotelScoreLabel(_ rating5: Double) -> String {
+        switch rating5 {
+        case 4.75...: return "Wyjątkowy"
+        case 4.50...: return "Świetny"
+        case 3.80...: return "Bardzo dobry"
+        case 3.00...: return "Dobry"
+        case 2.00...: return "Przeciętny"
+        default: return "Słaby"
+        }
+    }
+
     func scoreLabel(_ value: Double?) -> String {
         guard let value else { return "---" }
         switch value {

@@ -23,8 +23,17 @@ export const WAKACJE_OFFERS_ENDPOINT = 'https://www.wakacje.pl/v2/api/offers';
 export const WAKACJE_PAGE_LIMIT = 100;
 export const WAKACJE_MAX_PAGE_NUMBER = 10;
 
-const REQUEST_DELAY_MS = 500;
+export const DEFAULT_REQUEST_DELAY_MS = 2_200;
+export const DEFAULT_REQUEST_JITTER_MS = 400;
+export const DEFAULT_THROTTLE_BACKOFF_MS = 60_000;
+const MAX_THROTTLE_BACKOFFS_PER_RUN = 3;
 const REQUEST_TIMEOUT_MS = 20_000;
+
+export interface WakacjeProviderOptions {
+  delayMs?: number;
+  jitterMs?: number;
+  throttleBackoffMs?: number;
+}
 
 export interface WakacjeSliceSpec {
   originIata: string;
@@ -434,6 +443,35 @@ function isWafChallengeResponse(status: number, xIsBot: string | null): boolean 
   return false;
 }
 
+function isPureThrottle403(status: number, xIsBot: string | null): boolean {
+  if (status !== 403) return false;
+  return xIsBot === null || xIsBot.trim() === '' || xIsBot.trim() === '0';
+}
+
+export function computeWakacjeDelayMs(index: number, delayMs: number, jitterMs: number): number {
+  if (delayMs <= 0) return 0;
+  if (jitterMs <= 0) return delayMs;
+  const jitterStep = (index * 73 + 19) % (jitterMs + 1);
+  return delayMs + jitterStep;
+}
+
+function countSlicesPerOrigin(matrix: readonly WakacjeSliceSpec[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const slice of matrix) {
+    counts.set(slice.originIata, (counts.get(slice.originIata) ?? 0) + 1);
+  }
+  return counts;
+}
+
+function collectCompletedOrigins(
+  expectedByOrigin: ReadonlyMap<string, number>,
+  completedByOrigin: ReadonlyMap<string, number>,
+): string[] {
+  return [...expectedByOrigin.entries()]
+    .filter(([origin, expected]) => (completedByOrigin.get(origin) ?? 0) === expected)
+    .map(([origin]) => origin);
+}
+
 async function fetchWakacjeSlice(
   slice: WakacjeSliceSpec,
   fetchImpl: typeof fetch,
@@ -470,23 +508,50 @@ interface WakacjeRunState {
   offersEmitted: number;
   wafBlocked: boolean;
   errors: string[];
+  throttleBackoffsUsed: number;
+  completedSlicesByOrigin: Map<string, number>;
+}
+
+interface WakacjeSliceResult {
+  emitted: number;
+  wafBlocked: boolean;
+  error: string | null;
 }
 
 export class WakacjeProvider implements HolidayProvider {
   readonly host = 'wakacje.pl' as const;
+  private readonly delayMs: number;
+  private readonly jitterMs: number;
+  private readonly throttleBackoffMs: number;
+
+  constructor(options: WakacjeProviderOptions = {}) {
+    this.delayMs = options.delayMs ?? DEFAULT_REQUEST_DELAY_MS;
+    this.jitterMs = options.jitterMs ?? DEFAULT_REQUEST_JITTER_MS;
+    this.throttleBackoffMs = options.throttleBackoffMs ?? DEFAULT_THROTTLE_BACKOFF_MS;
+  }
 
   async fetchOffers(ctx: HolidayProviderContext): Promise<HolidayProviderResult> {
     const fetchImpl = ctx.fetchImpl ?? fetch;
     const sleepFn = ctx.sleepMs ?? defaultSleep;
     const matrix = buildWakacjeSliceMatrix(ctx.todayIso);
+    const expectedByOrigin = countSlicesPerOrigin(matrix);
     const state: WakacjeRunState = {
       requestsSent: 0,
       offersEmitted: 0,
       wafBlocked: false,
       errors: [],
+      throttleBackoffsUsed: 0,
+      completedSlicesByOrigin: new Map(),
     };
     await this.processMatrix(matrix, 0, fetchImpl, sleepFn, ctx, state);
-    return { host: this.host, ...state };
+    return {
+      host: this.host,
+      requestsSent: state.requestsSent,
+      offersEmitted: state.offersEmitted,
+      wafBlocked: state.wafBlocked,
+      errors: state.errors,
+      completedOrigins: collectCompletedOrigins(expectedByOrigin, state.completedSlicesByOrigin),
+    };
   }
 
   private async processMatrix(
@@ -499,25 +564,47 @@ export class WakacjeProvider implements HolidayProvider {
   ): Promise<void> {
     if (index >= matrix.length) return;
     const slice = matrix[index];
-    state.requestsSent++;
-    const step = await this.runOneSlice(slice, fetchImpl, ctx);
+    const step = await this.runOneSlice(slice, fetchImpl, sleepFn, ctx, state);
     state.offersEmitted += step.emitted;
     if (step.error) state.errors.push(`${slice.originIata}/${slice.label}: ${step.error}`);
     if (step.wafBlocked) {
       state.wafBlocked = true;
       return;
     }
-    if (index + 1 < matrix.length) await sleepFn(REQUEST_DELAY_MS);
+    const prev = state.completedSlicesByOrigin.get(slice.originIata) ?? 0;
+    state.completedSlicesByOrigin.set(slice.originIata, prev + 1);
+    const pauseMs = computeWakacjeDelayMs(index, this.delayMs, this.jitterMs);
+    if (index + 1 < matrix.length && pauseMs > 0) await sleepFn(pauseMs);
     await this.processMatrix(matrix, index + 1, fetchImpl, sleepFn, ctx, state);
+  }
+
+  private async fetchWithSingleThrottleBackoff(
+    slice: WakacjeSliceSpec,
+    fetchImpl: typeof fetch,
+    sleepFn: (ms: number) => Promise<void>,
+    state: WakacjeRunState,
+  ): Promise<{ status: number; xIsBot: string | null; offers: WakacjeRawApiOffer[]; error: string | null }> {
+    state.requestsSent++;
+    const first = await fetchWakacjeSlice(slice, fetchImpl);
+    const canBackoff =
+      isPureThrottle403(first.status, first.xIsBot) &&
+      state.throttleBackoffsUsed < MAX_THROTTLE_BACKOFFS_PER_RUN;
+    if (!canBackoff) return first;
+    state.throttleBackoffsUsed++;
+    if (this.throttleBackoffMs > 0) await sleepFn(this.throttleBackoffMs);
+    state.requestsSent++;
+    return fetchWakacjeSlice(slice, fetchImpl);
   }
 
   private async runOneSlice(
     slice: WakacjeSliceSpec,
     fetchImpl: typeof fetch,
+    sleepFn: (ms: number) => Promise<void>,
     ctx: HolidayProviderContext,
-  ): Promise<{ emitted: number; wafBlocked: boolean; error: string | null }> {
+    state: WakacjeRunState,
+  ): Promise<WakacjeSliceResult> {
     try {
-      const res = await fetchWakacjeSlice(slice, fetchImpl);
+      const res = await this.fetchWithSingleThrottleBackoff(slice, fetchImpl, sleepFn, state);
       if (isWafChallengeResponse(res.status, res.xIsBot)) {
         ctx.onWafBlock?.(this.host, res.status, res.xIsBot);
         return { emitted: 0, wafBlocked: true, error: res.error };

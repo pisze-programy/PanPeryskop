@@ -4,11 +4,18 @@ import { AIRPORT_BY_CODE, HOLIDAY_AIRPORTS } from '../src/holidays/airports';
 import {
   buildWakacjeRequestBody,
   buildWakacjeSliceMatrix,
+  computeWakacjeDelayMs,
+  DEFAULT_REQUEST_DELAY_MS,
+  DEFAULT_REQUEST_JITTER_MS,
   mapWakacjeOffer,
   WAKACJE_MAX_PAGE_NUMBER,
   WAKACJE_PAGE_LIMIT,
   WakacjeProvider,
 } from '../src/holidays/providers/wakacjeProvider';
+import {
+  selectAirportsForCommit,
+  shouldCommitAllAndMeta,
+} from '../src/seed/executors/vps/holidaysJob';
 import {
   extractTuiOffersFromHtml,
   mapTuiOffer,
@@ -161,7 +168,7 @@ test('mapTuiOffer rejects self-drive, prefers departureFlight IATA, normalizes W
 test('WakacjeProvider stops immediately on WAF 403 or x-is-bot != 0', async () => {
   let calls = 0;
   let wafCalled = false;
-  const provider = new WakacjeProvider();
+  const provider = new WakacjeProvider({ delayMs: 0, throttleBackoffMs: 0 });
   const res = await provider.fetchOffers({
     todayIso: '2026-12-09',
     fetchImpl: async () => {
@@ -177,6 +184,82 @@ test('WakacjeProvider stops immediately on WAF 403 or x-is-bot != 0', async () =
   assert.equal(calls, 1);
   assert.equal(res.wafBlocked, true);
   assert.equal(wafCalled, true);
+  assert.deepEqual(res.completedOrigins, []);
+});
+
+test('WakacjeProvider backs off once on pure 403 throttle and tracks completedOrigins', async () => {
+  const slept: number[] = [];
+  let calls = 0;
+  const provider = new WakacjeProvider({ delayMs: 0, throttleBackoffMs: 1234 });
+  const res = await provider.fetchOffers({
+    todayIso: '2026-12-09',
+    fetchImpl: async () => {
+      calls++;
+      if (calls === 23) {
+        return new Response('throttled', { status: 403 });
+      }
+      if (calls === 24) {
+        return new Response('still throttled', { status: 403 });
+      }
+      return new Response(JSON.stringify({ success: true, data: { offers: [] } }), { status: 200 });
+    },
+    onOfferBatch: () => {},
+    sleepMs: async (ms) => {
+      slept.push(ms);
+    },
+  });
+  assert.equal(calls, 24);
+  assert.deepEqual(slept, [1234]);
+  assert.equal(res.wafBlocked, true);
+  assert.deepEqual(res.completedOrigins, ['WAW']);
+});
+
+test('WakacjeProvider recovers after single polite backoff on transient 403 throttle', async () => {
+  const slept: number[] = [];
+  let calls = 0;
+  const provider = new WakacjeProvider({ delayMs: 0, throttleBackoffMs: 500 });
+  const res = await provider.fetchOffers({
+    todayIso: '2026-12-09',
+    fetchImpl: async () => {
+      calls++;
+      if (calls === 5) {
+        return new Response('throttled', { status: 403 });
+      }
+      return new Response(JSON.stringify({ success: true, data: { offers: [] } }), { status: 200 });
+    },
+    onOfferBatch: () => {},
+    sleepMs: async (ms) => {
+      slept.push(ms);
+    },
+  });
+  assert.equal(calls, 239);
+  assert.deepEqual(slept, [500]);
+  assert.equal(res.wafBlocked, false);
+  assert.equal(res.completedOrigins?.length, 17);
+});
+
+test('computeWakacjeDelayMs stays in 2200..2600ms range and supports 0ms in tests', () => {
+  assert.equal(DEFAULT_REQUEST_DELAY_MS, 2200);
+  assert.equal(DEFAULT_REQUEST_JITTER_MS, 400);
+  assert.equal(computeWakacjeDelayMs(0, 0, 400), 0);
+  for (let i = 0; i < 30; i++) {
+    const ms = computeWakacjeDelayMs(i, DEFAULT_REQUEST_DELAY_MS, DEFAULT_REQUEST_JITTER_MS);
+    assert.ok(ms >= 2200 && ms <= 2600);
+  }
+});
+
+test('holidaysJob partial commit commits completed origins and gates ALL+META on >= 6 Tier-1', () => {
+  const fiveTier1 = ['WAW', 'KTW', 'GDN', 'KRK', 'WRO'];
+  const fiveAirports = selectAirportsForCommit(true, fiveTier1);
+  assert.equal(fiveAirports.length, 5);
+  assert.equal(shouldCommitAllAndMeta(true, fiveAirports), false);
+
+  const sixTier1 = ['WAW', 'KTW', 'GDN', 'KRK', 'WRO', 'POZ', 'BER'];
+  const sevenAirports = selectAirportsForCommit(true, sixTier1);
+  assert.equal(sevenAirports.length, 7);
+  assert.equal(shouldCommitAllAndMeta(true, sevenAirports), true);
+  assert.equal(selectAirportsForCommit(false, []).length, 17);
+  assert.equal(shouldCommitAllAndMeta(false, []), true);
 });
 
 test('Stratified T1 selection guarantees >= 3 offers in every nights bucket (1-5, 6-8, 9-15, >=16)', () => {

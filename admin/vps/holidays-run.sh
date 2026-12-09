@@ -8,7 +8,7 @@ LOCK_FILE="${LOCK_FILE:-/var/lock/panperyskop-holidays.lock}"
 STATE_DIR="${VPS_STATE_DIR:-/var/lib/panperyskop}"
 MAX_OLD_SPACE_MB="${MAX_OLD_SPACE_MB:-160}"
 MIN_MEM_MB="${MIN_MEM_MB:-320}"
-TIMEOUT_SEC="${TIMEOUT_SEC:-1800}"
+TIMEOUT_SEC="${TIMEOUT_SEC:-2400}"
 
 if [ ! -r "$ENV_FILE" ] && [ -r "$REPO_DIR/admin/vps/.env" ]; then
   ENV_FILE="$REPO_DIR/admin/vps/.env"

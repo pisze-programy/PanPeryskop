@@ -14,6 +14,7 @@ export interface HolidayProviderResult {
   offersEmitted: number;
   wafBlocked: boolean;
   errors: string[];
+  completedOrigins?: string[];
 }
 
 export interface HolidayProvider {

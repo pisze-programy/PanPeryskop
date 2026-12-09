@@ -355,78 +355,129 @@ async function commitManifestSummary(
   );
 }
 
+const MIN_TIER1_FOR_ALL_AND_META = 6;
+
+export function selectAirportsForCommit(
+  wafBlocked: boolean,
+  completedOrigins: readonly string[] | undefined,
+): HolidayAirportSpec[] {
+  if (!wafBlocked) return [...HOLIDAY_AIRPORTS];
+  const completed = new Set(completedOrigins ?? []);
+  return HOLIDAY_AIRPORTS.filter((airport) => completed.has(airport.code));
+}
+
+export function shouldCommitAllAndMeta(
+  wafBlocked: boolean,
+  airports: readonly HolidayAirportSpec[],
+): boolean {
+  if (!wafBlocked) return true;
+  const completedTier1 = airports.filter((airport) => airport.fetchTier === 't1').length;
+  return completedTier1 >= MIN_TIER1_FOR_ALL_AND_META;
+}
+
+async function uploadAllAndCommitManifest(
+  allCandidates: readonly HolidayScoredOffer[],
+  uploads: OriginUploadSummary[],
+  opts: HolidaysJobOptions,
+): Promise<void> {
+  const allSelected = selectDiverse(allCandidates, HOLIDAY_ALL_ORIGIN.snapshotCap, 1, 20);
+  const allUpload = await uploadOriginSnapshot(
+    HOLIDAY_ALL_ORIGIN.code,
+    allSelected.map(toWireOffer),
+    opts,
+  );
+  if (allUpload) uploads.push(allUpload);
+  await commitManifestSummary(uploads, opts);
+}
+
+async function processEligibleOrigins(
+  db: HolidaysLocalDb,
+  airports: readonly HolidayAirportSpec[],
+  runDay: number,
+  opts: HolidaysJobOptions,
+): Promise<{ uploads: OriginUploadSummary[]; allCandidates: HolidayScoredOffer[] }> {
+  const uploads: OriginUploadSummary[] = [];
+  const allCandidates: HolidayScoredOffer[] = [];
+  for (const airport of airports) {
+    const { selected, upload } = await processOrigin(db, airport, runDay, opts);
+    allCandidates.push(...selected.slice(0, 60));
+    if (upload) uploads.push(upload);
+  }
+  return { uploads, allCandidates };
+}
+
 export async function runHolidaysJob(opts: HolidaysJobOptions): Promise<{
   wafBlocked: boolean;
   uploads: OriginUploadSummary[];
 }> {
   const db = openHolidaysLocalDb(opts.dbPath);
-  const fetchImpl = opts.fetchImpl ?? fetch;
   try {
-    clearStagedRawOffers(db.sqlite);
-    const wakacje = new WakacjeProvider();
-    const tui = new TuiSsrProvider();
-    const wkRes = await wakacje.fetchOffers({
-      todayIso: opts.todayIso,
-      fetchImpl,
-      onOfferBatch: (batch) => {
-        stageRawOfferBatch(db.sqlite, batch);
-      },
-      onWafBlock: (host, status, xIsBot) => {
-        log(`WAF block detected on ${host} (status=${status}, x-is-bot=${xIsBot ?? 'none'})`);
-      },
-    });
-    log(`wakacje.pl done: reqs=${wkRes.requestsSent} offers=${wkRes.offersEmitted} waf=${wkRes.wafBlocked}`);
-    if (wkRes.wafBlocked) {
-      await snitchReport(opts.snitchEnv, 'panperyskop/holidays/waf-block', 'failed', {
-        message: 'WAF block detected on wakacje.pl; stopped without overwriting snapshots',
-        data: {
-          host: 'wakacje.pl',
-          requestsSent: wkRes.requestsSent,
-          errors: wkRes.errors.slice(0, 5),
-        },
-      });
-      return { wafBlocked: true, uploads: [] };
-    }
-    const tuiRes = await tui.fetchOffers({
-      todayIso: opts.todayIso,
-      fetchImpl,
-      onOfferBatch: (batch) => {
-        stageRawOfferBatch(db.sqlite, batch);
-      },
-      onWafBlock: (host, status) => {
-        log(`WAF block detected on ${host} (status=${status}); continuing with wakacje.pl`);
-      },
-    });
-    log(`tui.pl done: reqs=${tuiRes.requestsSent} offers=${tuiRes.offersEmitted} waf=${tuiRes.wafBlocked}`);
-
-    const runDay = epochDayFromIso(opts.todayIso);
-    const uploads: OriginUploadSummary[] = [];
-    const allCandidates: HolidayScoredOffer[] = [];
-
-    for (const airport of HOLIDAY_AIRPORTS) {
-      const { selected, upload } = await processOrigin(db, airport, runDay, opts);
-      allCandidates.push(...selected.slice(0, 60));
-      if (upload) uploads.push(upload);
-    }
-
-    const allSelected = selectDiverse(allCandidates, HOLIDAY_ALL_ORIGIN.snapshotCap, 1, 20);
-    const allUpload = await uploadOriginSnapshot(
-      HOLIDAY_ALL_ORIGIN.code,
-      allSelected.map(toWireOffer),
-      opts,
-    );
-    if (allUpload) uploads.push(allUpload);
-
-    await commitManifestSummary(uploads, opts);
-    const baselines = refreshRouteMonthBaselines(db.sqlite, runDay);
-    const pruned = pruneAndCheckpointHolidaysDb(db.sqlite, runDay, opts.nowMs);
-    log(
-      `complete: origins=${uploads.length} baselines=${baselines} prunedHist=${pruned.historyDeleted}`,
-    );
-    return { wafBlocked: false, uploads };
+    return await executeHolidaysPipeline(db, opts);
   } finally {
     db.close();
   }
+}
+
+async function executeHolidaysPipeline(
+  db: HolidaysLocalDb,
+  opts: HolidaysJobOptions,
+): Promise<{ wafBlocked: boolean; uploads: OriginUploadSummary[] }> {
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  clearStagedRawOffers(db.sqlite);
+  const wakacje = new WakacjeProvider();
+  const tui = new TuiSsrProvider();
+  const wkRes = await wakacje.fetchOffers({
+    todayIso: opts.todayIso,
+    fetchImpl,
+    onOfferBatch: (batch) => {
+      stageRawOfferBatch(db.sqlite, batch);
+    },
+    onWafBlock: (host, status, xIsBot) => {
+      log(`WAF block detected on ${host} (status=${status}, x-is-bot=${xIsBot ?? 'none'})`);
+    },
+  });
+  const completedOrigins = wkRes.completedOrigins ?? [];
+  log(
+    `wakacje.pl done: reqs=${wkRes.requestsSent} offers=${wkRes.offersEmitted} waf=${wkRes.wafBlocked} completedOrigins=${completedOrigins.length}`,
+  );
+  if (wkRes.wafBlocked) {
+    await snitchReport(opts.snitchEnv, 'panperyskop/holidays/waf-block', 'failed', {
+      message: 'WAF block detected on wakacje.pl; committing completed origins only',
+      data: {
+        host: 'wakacje.pl',
+        requestsSent: wkRes.requestsSent,
+        completedOrigins,
+        errors: wkRes.errors.slice(0, 5),
+      },
+    });
+  }
+  const eligibleAirports = selectAirportsForCommit(wkRes.wafBlocked, completedOrigins);
+  if (eligibleAirports.length === 0) {
+    return { wafBlocked: wkRes.wafBlocked, uploads: [] };
+  }
+  const tuiRes = await tui.fetchOffers({
+    todayIso: opts.todayIso,
+    fetchImpl,
+    onOfferBatch: (batch) => {
+      stageRawOfferBatch(db.sqlite, batch);
+    },
+    onWafBlock: (host, status) => {
+      log(`WAF block detected on ${host} (status=${status}); continuing with wakacje.pl`);
+    },
+  });
+  log(`tui.pl done: reqs=${tuiRes.requestsSent} offers=${tuiRes.offersEmitted} waf=${tuiRes.wafBlocked}`);
+
+  const runDay = epochDayFromIso(opts.todayIso);
+  const { uploads, allCandidates } = await processEligibleOrigins(db, eligibleAirports, runDay, opts);
+  if (shouldCommitAllAndMeta(wkRes.wafBlocked, eligibleAirports)) {
+    await uploadAllAndCommitManifest(allCandidates, uploads, opts);
+  }
+  const baselines = refreshRouteMonthBaselines(db.sqlite, runDay);
+  const pruned = pruneAndCheckpointHolidaysDb(db.sqlite, runDay, opts.nowMs);
+  log(
+    `complete: origins=${uploads.length} baselines=${baselines} prunedHist=${pruned.historyDeleted} wafBlocked=${wkRes.wafBlocked}`,
+  );
+  return { wafBlocked: wkRes.wafBlocked, uploads };
 }
 
 export function resolveHolidaysEnvFile(

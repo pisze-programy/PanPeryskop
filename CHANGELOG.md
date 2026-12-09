@@ -4,6 +4,36 @@ All notable changes to PanPeryskop. Format based on
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/); versions follow
 [SemVer](https://semver.org/).
 
+## [2.0.0] — build 127, 2026-12-09
+
+### Added
+
+- Added the Wycieczki Search Discovery Hub (`HolidaySearchDiscoveryHubView`) and
+  Polish fuzzy matcher (`HolidayFuzzyMatcher`) for instant hotel, country, and
+  region lookup.
+- Added multiselect departure airport filtering with `City (IATA)` labels and
+  default airport sync with the selected Local city.
+- Added Local-parity interleaved discovery shelves and per-bucket dark highlight
+  cards in the Wycieczki offer feed.
+
+### Changed
+
+- Set `.cheapest` as the default Wycieczki sort order.
+- Pinned the `[Search] [Filtry]` action bar and standardized sheet toolbars on
+  `Anuluj` and `Gotowe` buttons.
+- Updated `InAppBrowserView` sheet detents to expand smoothly from `.medium` to
+  `.large` on scroll.
+- Removed the redundant wineglass board badge from holiday offer cards.
+- Optimized Wycieczki scrolling for 120 Hz with isolated `HolidayLoadMoreState`
+  and precomputed card presentations.
+- Raised the backend `ALL` snapshot cap to `1,200` stratified offers across
+  origins.
+
+### Fixed
+
+- Fixed sort chip layout overflow in the Wycieczki filter bar.
+- Fixed TUI SSR parser handling and Wakacje.pl offer identifier normalization.
+
 ## [2.0.0] — build 126, 2026-12-09
 
 ### Added

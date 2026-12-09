@@ -2,9 +2,6 @@ import SwiftUI
 
 struct HolidayEmptyStateView: View {
     let fallbackShelves: [HolidayOfferShelf]
-    let filter: HolidayFilterState
-    let todayIso: String
-    let referenceYear: Int
     let onSelectOffer: (HolidayOffer) -> Void
 
     var body: some View {
@@ -18,14 +15,8 @@ struct HolidayEmptyStateView: View {
             .padding(.top, Theme.Spacing.m)
 
             ForEach(fallbackShelves) { shelf in
-                HolidayShelfView(
-                    shelf: shelf,
-                    filter: filter,
-                    todayIso: todayIso,
-                    referenceYear: referenceYear,
-                    onSelect: onSelectOffer
-                )
-                .equatable()
+                HolidayShelfView(shelf: shelf, onSelect: onSelectOffer)
+                    .equatable()
             }
         }
     }

@@ -2,19 +2,29 @@ import SwiftUI
 
 struct HolidayAirportPickerSheet: View {
     let options: [HolidayAirportOption]
-    let selectedCode: String
-    let onSelect: (String) -> Void
+    let selectedCodes: Set<String>
+    let onApply: (Set<String>) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @State private var draft: Set<String>
     @State private var query = ""
     @State private var detent: PresentationDetent = .large
+
+    init(
+        options: [HolidayAirportOption],
+        selectedCodes: Set<String>,
+        onApply: @escaping (Set<String>) -> Void
+    ) {
+        self.options = options
+        self.selectedCodes = selectedCodes
+        self.onApply = onApply
+        _draft = State(initialValue: selectedCodes)
+    }
 
     private var filteredOptions: [HolidayAirportOption] {
         let normalized = PolishFuzzyMatcher.normalize(query).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalized.isEmpty else { return options }
-        return options.filter { option in
-            matchesOption(option, query: normalized)
-        }
+        return options.filter { matchesOption($0, query: normalized) }
     }
 
     private var allAirportsOption: HolidayAirportOption? {
@@ -43,7 +53,15 @@ struct HolidayAirportPickerSheet: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button("Zamknij") { dismiss() }
+                        Button("Anuluj") { dismiss() }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Gotowe") {
+                            Haptics.selection()
+                            onApply(draft)
+                            dismiss()
+                        }
+                        .fontWeight(.bold)
                     }
                 }
             }
@@ -82,21 +100,20 @@ struct HolidayAirportPickerSheet: View {
     }
 
     private func airportRow(_ option: HolidayAirportOption) -> some View {
-        Button {
+        let selected = isOptionSelected(option)
+        return Button {
             Haptics.selection()
-            onSelect(option.code)
-            dismiss()
+            toggleOption(option)
         } label: {
             HStack(spacing: Theme.Spacing.m) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(option.name)
+                    Text(HolidayCatalog.airportRowTitle(for: option))
                         .font(.body)
                         .foregroundStyle(.primary)
                     airportSubtitle(option)
                 }
                 Spacer(minLength: 8)
-                codeBadge(option)
-                selectionCheckmark(for: option)
+                selectionCheckmark(isSelected: selected)
             }
             .contentShape(Rectangle())
         }
@@ -108,29 +125,35 @@ struct HolidayAirportPickerSheet: View {
         if let count = option.offerCount, count > 0 {
             Text(HolidayFormatters.offersCountText(count))
                 .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    @ViewBuilder
-    private func codeBadge(_ option: HolidayAirportOption) -> some View {
-        if !option.isAllAirports {
-            Text(option.code)
-                .font(.caption.weight(.semibold))
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(Theme.Palette.surface, in: Capsule())
         }
     }
 
     @ViewBuilder
-    private func selectionCheckmark(for option: HolidayAirportOption) -> some View {
-        if option.code.uppercased() == selectedCode.uppercased() {
+    private func selectionCheckmark(isSelected: Bool) -> some View {
+        if isSelected {
             Image(systemName: "checkmark")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(Color.accentColor)
+        }
+    }
+
+    private func isOptionSelected(_ option: HolidayAirportOption) -> Bool {
+        if option.isAllAirports { return draft.isEmpty }
+        return draft.contains(option.code.uppercased())
+    }
+
+    private func toggleOption(_ option: HolidayAirportOption) {
+        if option.isAllAirports {
+            draft.removeAll()
+            return
+        }
+        let code = option.code.uppercased()
+        if draft.contains(code) {
+            draft.remove(code)
+        } else {
+            draft.insert(code)
         }
     }
 

@@ -31,17 +31,22 @@ struct HolidayFilterBar: View {
     @Environment(\.region) private var region
 
     private static let leadingFadeWidth: CGFloat = 12
-    private static let controlHeight: CGFloat = 38
+    private static let controlHeight: CGFloat = 40
+    private static let minHitTarget: CGFloat = 44
+    private static let searchButtonOuterLeading: CGFloat = 14
+    private static let scrollerOverlapOffset: CGFloat = -6
     private static let borderOpacity: Double = 0.08
     private static let expandedStrokeOpacity: Double = 0.10
+    private static let morphAnimation = Animation.spring(response: 0.28, dampingFraction: 0.88)
 
     var body: some View {
         VStack(spacing: 0) {
             topRow
-            secondRow
+            secondaryChipsRow
             Divider()
         }
         .background(Color(.systemGroupedBackground))
+        .animation(Self.morphAnimation, value: isSearchPresented)
         .onChange(of: isSearchPresented) { _, presented in
             focusSearchIfNeeded(presented)
         }
@@ -51,40 +56,122 @@ struct HolidayFilterBar: View {
     private var topRow: some View {
         if isSearchPresented {
             expandedSearchRow
+                .transition(.opacity)
         } else {
             primaryPillsRow
+                .transition(.opacity)
+        }
+    }
+
+    @ViewBuilder
+    private var secondaryChipsRow: some View {
+        if !isSearchPresented {
+            secondRowChipsScroller
+                .transition(.opacity)
         }
     }
 
     private var primaryPillsRow: some View {
+        HStack(spacing: 0) {
+            pinnedLeadingControls
+                .padding(.leading, Self.searchButtonOuterLeading)
+                .zIndex(1)
+            primaryPillsScroller
+                .padding(.leading, Self.scrollerOverlapOffset)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.top, Theme.Spacing.s)
+        .padding(.bottom, Theme.Spacing.xs)
+    }
+
+    private var pinnedLeadingControls: some View {
+        HStack(spacing: Theme.Spacing.s) {
+            searchTriggerButton
+            filterSheetButton
+        }
+    }
+
+    private var primaryPillsScroller: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: Theme.Spacing.s) {
-                searchTriggerButton
                 airportPill
                 datePill
                 destinationPill
             }
-            .padding(.horizontal, Theme.Spacing.l)
-            .padding(.top, Theme.Spacing.s)
-            .padding(.bottom, Theme.Spacing.xs)
+            .padding(.leading, Self.leadingFadeWidth)
+            .padding(.trailing, Theme.Spacing.l)
+            .padding(.vertical, 2)
         }
         .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .overlay(alignment: .leading) {
+            leadingFadeOverlay
+        }
     }
 
     private var searchTriggerButton: some View {
         Button {
             Haptics.selection()
-            onOpenSearch()
+            withAnimation(Self.morphAnimation) {
+                onOpenSearch()
+            }
         } label: {
             Image(systemName: "magnifyingglass")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.primary)
                 .frame(width: Self.controlHeight, height: Self.controlHeight)
-                .background(Color(.secondarySystemGroupedBackground), in: Circle())
+                .background {
+                    Circle()
+                        .fill(Color(.secondarySystemGroupedBackground))
+                        .shadow(color: Theme.Palette.shadow, radius: 6, x: 0, y: 2)
+                }
                 .overlay(Circle().stroke(Color.primary.opacity(Self.borderOpacity), lineWidth: 0.75))
+                .frame(width: Self.minHitTarget, height: Self.minHitTarget)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Szukaj wycieczek")
+    }
+
+    private var filterSheetButton: some View {
+        Button {
+            Haptics.selection()
+            onFilterSheetTap()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.subheadline.weight(.semibold))
+                Text("Filtry")
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                filterCountBadge
+            }
+            .foregroundStyle(filter.sheetFilterCount > 0 ? Color.accentColor : Color.primary)
+            .padding(.horizontal, 13)
+            .frame(height: Self.controlHeight)
+            .background {
+                Capsule()
+                    .fill(Color(.secondarySystemGroupedBackground))
+                    .shadow(color: Theme.Palette.shadow, radius: 6, x: 0, y: 2)
+            }
+            .overlay(Capsule().stroke(filterButtonBorderColor, lineWidth: filter.sheetFilterCount > 0 ? 1 : 0.75))
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(filterAccessibilityLabel)
+    }
+
+    @ViewBuilder
+    private var filterCountBadge: some View {
+        if filter.sheetFilterCount > 0 {
+            Text("\(filter.sheetFilterCount)")
+                .font(.caption2.weight(.bold))
+                .monospacedDigit()
+                .foregroundStyle(.white)
+                .padding(.horizontal, 5)
+                .frame(minWidth: 16, minHeight: 16)
+                .background(Color.accentColor, in: Capsule())
+        }
     }
 
     private var airportPill: some View {
@@ -115,43 +202,6 @@ struct HolidayFilterBar: View {
             action: onDestinationTap
         )
         .accessibilityLabel("Kierunek: \(destinationPillTitle)")
-    }
-
-    private var filterSheetButton: some View {
-        Button {
-            Haptics.selection()
-            onFilterSheetTap()
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "slider.horizontal.3")
-                    .font(.caption.weight(.semibold))
-                Text("Filtry")
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
-                filterCountBadge
-            }
-            .foregroundStyle(filter.sheetFilterCount > 0 ? Color.accentColor : Color.primary)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(Color(.secondarySystemGroupedBackground), in: Capsule())
-            .overlay(Capsule().stroke(filterButtonBorderColor, lineWidth: filter.sheetFilterCount > 0 ? 1 : 0.75))
-            .fixedSize(horizontal: true, vertical: false)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(filterAccessibilityLabel)
-    }
-
-    @ViewBuilder
-    private var filterCountBadge: some View {
-        if filter.sheetFilterCount > 0 {
-            Text("\(filter.sheetFilterCount)")
-                .font(.caption2.weight(.bold))
-                .monospacedDigit()
-                .foregroundStyle(.white)
-                .padding(.horizontal, 5)
-                .frame(minWidth: 16, minHeight: 16)
-                .background(Color.accentColor, in: Capsule())
-        }
     }
 
     private func pickerPill(
@@ -188,19 +238,11 @@ struct HolidayFilterBar: View {
     private var expandedSearchRow: some View {
         HStack(spacing: Theme.Spacing.m) {
             searchField
-            Button("Anuluj") {
-                Haptics.selection()
-                isSearchFocused = false
-                onCancelSearch()
-            }
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(Color.accentColor)
-            .buttonStyle(.plain)
-            .fixedSize(horizontal: true, vertical: false)
+            cancelSearchButton
         }
         .padding(.horizontal, Theme.Spacing.l)
-        .padding(.top, Theme.Spacing.s)
-        .padding(.bottom, Theme.Spacing.xs)
+        .padding(.vertical, Theme.Spacing.m)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var searchField: some View {
@@ -237,21 +279,26 @@ struct HolidayFilterBar: View {
                 Image(systemName: "xmark.circle.fill")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Wyczyść")
         }
     }
 
-    private var secondRow: some View {
-        HStack(spacing: 0) {
-            filterSheetButton
-                .padding(.leading, Theme.Spacing.l)
-                .padding(.vertical, Theme.Spacing.s)
-                .zIndex(1)
-            secondRowChipsScroller
+    private var cancelSearchButton: some View {
+        Button("Anuluj") {
+            Haptics.selection()
+            isSearchFocused = false
+            withAnimation(Self.morphAnimation) {
+                onCancelSearch()
+            }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .font(.subheadline.weight(.semibold))
+        .foregroundStyle(Color.accentColor)
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     private var secondRowChipsScroller: some View {
@@ -266,15 +313,12 @@ struct HolidayFilterBar: View {
                 quickExoticChip
                 removableExtraChips
             }
-            .padding(.leading, Self.leadingFadeWidth)
-            .padding(.trailing, Theme.Spacing.l)
-            .padding(.vertical, Theme.Spacing.s)
+            .padding(.horizontal, Theme.Spacing.l)
+            .padding(.top, Theme.Spacing.xs)
+            .padding(.bottom, Theme.Spacing.s)
         }
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .overlay(alignment: .leading) {
-            leadingFadeOverlay
-        }
     }
 
     private var visibleSortOptions: [HolidaySortOption] {
@@ -299,13 +343,16 @@ struct HolidayFilterBar: View {
                 Image(systemName: "chevron.down")
                     .font(.system(size: 10, weight: .semibold))
             }
-            .foregroundStyle(filter.sort == .recommended ? Color.primary : Color.accentColor)
+            .foregroundStyle(filter.sort == .cheapest ? Color.primary : Color.accentColor)
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
             .background(Color(.secondarySystemGroupedBackground), in: Capsule())
             .overlay(Capsule().stroke(Color.primary.opacity(Self.borderOpacity), lineWidth: 0.75))
             .fixedSize(horizontal: true, vertical: false)
         }
+        .id(filter.sort.rawValue)
+        .fixedSize(horizontal: true, vertical: false)
+        .transaction { $0.animation = nil }
     }
 
     @ViewBuilder

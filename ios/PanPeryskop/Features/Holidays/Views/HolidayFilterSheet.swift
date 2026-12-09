@@ -28,7 +28,7 @@ struct HolidayFilterSheet: View {
     }
 
     private var matchingCount: Int {
-        HolidayFiltering.filterAndSort(offers, state: draft, todayIso: todayIso).count
+        HolidayFiltering.countMatching(offers, state: draft, todayIso: todayIso)
     }
 
     private var visibleTripTypes: [HolidayTripTypeFilter] {
@@ -59,7 +59,7 @@ struct HolidayFilterSheet: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button("Zamknij") { dismiss() }
+                        Button("Anuluj") { dismiss() }
                     }
                     ToolbarItem(placement: .confirmationAction) {
                         clearButton

@@ -36,6 +36,19 @@ final class HolidaysTests: XCTestCase {
         HolidayStore(directoryURL: tempDir, defaultsSuiteName: defaultsSuiteName)
     }
 
+    private func makeViewModel(
+        store: HolidayStore? = nil,
+        nowProvider: @escaping () -> Date = Date.init,
+        defaultCityId: String? = nil
+    ) -> HolidaysViewModel {
+        HolidaysViewModel(
+            httpClient: makeClient(),
+            store: store ?? makeStore(),
+            nowProvider: nowProvider,
+            defaultCityIdProvider: { defaultCityId }
+        )
+    }
+
     private func makeOffer(
         id: String = "wakacje.pl:1",
         hotel: String = "Sunrise Resort",
@@ -156,6 +169,99 @@ final class HolidaysTests: XCTestCase {
         XCTAssertThrowsError(try JSONDecoder().decode(HolidayOffer.self, from: evilImageJSON))
     }
 
+    func testDefaultSortIsCheapestAndCitySyncCoversAllCities() {
+        XCTAssertEqual(HolidayFilterState().sort, .cheapest)
+
+        XCTAssertEqual(HolidayCatalog.originCode(forCityId: "poznan"), "POZ")
+        XCTAssertEqual(HolidayCatalog.originCode(forCityId: "bialystok"), "SZY")
+        XCTAssertEqual(HolidayCatalog.originCode(forCityId: "koszalin"), "SZZ")
+        XCTAssertEqual(HolidayCatalog.originCode(forCityId: "kolobrzeg"), "SZZ")
+        XCTAssertEqual(HolidayCatalog.originCode(forCityId: "warszawa"), "WAW")
+
+        let vm = makeViewModel(defaultCityId: "poznan")
+        XCTAssertEqual(vm.selectedOriginCodes, ["POZ"])
+        XCTAssertEqual(vm.selectedOriginCode, "POZ")
+        XCTAssertEqual(vm.selectedOriginCityLabel, "Poznań")
+
+        let bialystok = City(id: "bialystok", name: "Białystok", lat: 53.13, lng: 23.16)
+        vm.syncCity(bialystok)
+        XCTAssertEqual(vm.selectedOriginCodes, ["SZY"])
+        XCTAssertEqual(vm.selectedOriginCode, "SZY")
+    }
+
+    func testMultiselectOriginPersistenceFormattingAndDeduplication() async {
+        let store = makeStore()
+        XCTAssertNil(store.loadSavedOriginCodes())
+
+        store.saveOriginCode("POZ")
+        XCTAssertEqual(store.loadSavedOriginCodes(), ["POZ"])
+
+        store.saveOriginCodes(["POZ", "BER"])
+        XCTAssertEqual(store.loadSavedOriginCodes(), ["POZ", "BER"])
+
+        store.saveOriginCodes([])
+        XCTAssertEqual(store.loadSavedOriginCodes(), [])
+
+        let options = [HolidayCatalog.allAirportsOption] + HolidayCatalog.defaultAirports
+        XCTAssertEqual(HolidayCatalog.displayOriginsLabel(for: [], in: options), "Wszystkie")
+        XCTAssertEqual(HolidayCatalog.displayOriginsLabel(for: ["POZ"], in: options), "Poznań")
+        XCTAssertEqual(HolidayCatalog.displayOriginsLabel(for: ["POZ", "BER"], in: options), "Poznań +1")
+
+        let pozOption = HolidayCatalog.defaultAirports.first { $0.code == "POZ" }!
+        let berOption = HolidayCatalog.defaultAirports.first { $0.code == "BER" }!
+        let wawOption = HolidayCatalog.defaultAirports.first { $0.code == "WAW" }!
+        let wmiOption = HolidayCatalog.defaultAirports.first { $0.code == "WMI" }!
+        XCTAssertEqual(HolidayCatalog.airportRowTitle(for: pozOption), "Poznań (POZ)")
+        XCTAssertEqual(HolidayCatalog.airportRowTitle(for: berOption), "Berlin (BER)")
+        XCTAssertEqual(HolidayCatalog.airportRowTitle(for: wawOption), "Warszawa (WAW)")
+        XCTAssertEqual(HolidayCatalog.airportRowTitle(for: wmiOption), "Warszawa-Modlin (WMI)")
+        XCTAssertEqual(HolidayCatalog.airportRowTitle(for: HolidayCatalog.allAirportsOption), "Wszystkie lotniska")
+
+        let duplicateFromPoz = makeOffer(id: "poz:1", hotel: "Royal Bay", origin: "POZ", price: 2499)
+        let cheaperFromBer = makeOffer(id: "ber:1", hotel: "Royal Bay", origin: "BER", price: 2199)
+        let uniqueFromBer = makeOffer(id: "ber:2", hotel: "Sun Palace", origin: "BER", price: 2599)
+        let merged = HolidayFiltering.deduplicateMultiOriginOffers([duplicateFromPoz, cheaperFromBer, uniqueFromBer])
+        XCTAssertEqual(Set(merged.map(\.id)), ["ber:1", "ber:2"])
+
+        StubURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path == "/holidays/manifest" {
+                let body = """
+                {"v":1,"enabled":true,"disabledMessage":null,"updatedAt":1700000000000,"origins":[
+                  {"code":"POZ","city":"Poznań","name":"Poznań","country":"PL","tier":1,"gen":"g1","etag":"\\"e1\\"","offerCount":1,"updatedAt":1700000000000},
+                  {"code":"BER","city":"Berlin","name":"Berlin","country":"DE","tier":2,"gen":"g1","etag":"\\"e2\\"","offerCount":2,"updatedAt":1700000000000}
+                ]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if path.hasSuffix("/POZ") {
+                let body = """
+                {"v":1,"origin":"POZ","gen":"g1","updatedAt":1700000000000,"offers":[
+                  {"id":"poz:1","h":"Royal Bay","c":"Egipt","r":"Hurghada","o":"Itaka","s":5,"or":"POZ","d":"2026-12-20","n":7,"b":"all_inclusive","bd":"All Inclusive","z":2499,"im":"https://i.wakacje.pl/no-index/hotel/a-570-428.jpg","u":"https://www.wakacje.pl/oferty/egipt/hurghada/hurghada/royal-1.html","sh":"wakacje.pl","sc":78.0}
+                ]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            let body = """
+            {"v":1,"origin":"BER","gen":"g1","updatedAt":1700000000000,"offers":[
+              {"id":"ber:1","h":"Royal Bay","c":"Egipt","r":"Hurghada","o":"Itaka","s":5,"or":"BER","d":"2026-12-20","n":7,"b":"all_inclusive","bd":"All Inclusive","z":2199,"im":"https://i.wakacje.pl/no-index/hotel/a-570-428.jpg","u":"https://www.wakacje.pl/oferty/egipt/hurghada/hurghada/royal-2.html","sh":"wakacje.pl","sc":78.0},
+              {"id":"ber:2","h":"Sun Palace","c":"Grecja","r":"Kreta","o":"TUI","s":5,"or":"BER","d":"2026-12-22","n":7,"b":"all_inclusive","bd":"All Inclusive","z":2599,"im":"https://i.wakacje.pl/no-index/hotel/b-570-428.jpg","u":"https://www.wakacje.pl/oferty/grecja/kreta/heraklion/sun-2.html","sh":"wakacje.pl","sc":80.0}
+            ]}
+            """.data(using: .utf8)!
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+        }
+
+        let vm = makeViewModel(defaultCityId: "poznan")
+        await vm.refreshManifestIfNeeded(region: .europePoland, force: true)
+        vm.selectOrigins(["POZ", "BER"])
+        await vm.waitForOriginFetchForTesting()
+        await vm.waitForPlanForTesting()
+
+        XCTAssertTrue(vm.showsOriginTag)
+        XCTAssertEqual(vm.selectedOriginCityLabel, "Poznań +1")
+        XCTAssertEqual(Set(vm.currentOriginOffers.map(\.id)), ["ber:1", "ber:2"])
+    }
+
     func testKillSwitchHidesTabAndBlocksOriginRequests() async {
         var requestedPaths: [String] = []
         StubURLProtocol.handler = { request in
@@ -167,7 +273,7 @@ final class HolidaysTests: XCTestCase {
             return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
         }
 
-        let vm = HolidaysViewModel(httpClient: makeClient(), store: makeStore())
+        let vm = makeViewModel()
         XCTAssertFalse(vm.isHolidaysTabEnabled)
         XCTAssertEqual(AppTabBar.visibleTabs(isHolidaysEnabled: false), [.map, .list, .profile])
         XCTAssertEqual(AppTabBar.visibleTabs(isHolidaysEnabled: true), [.map, .list, .holidays, .profile])
@@ -203,7 +309,7 @@ final class HolidaysTests: XCTestCase {
         }
 
         var currentDate = Date(timeIntervalSince1970: 1_796_800_000)
-        let vm = HolidaysViewModel(httpClient: makeClient(), store: makeStore(), nowProvider: { currentDate })
+        let vm = makeViewModel(nowProvider: { currentDate })
         await vm.refreshManifestIfNeeded(region: .europePoland, preferredCityId: "poznan", force: true)
         XCTAssertTrue(vm.isHolidaysTabEnabled)
         XCTAssertEqual(vm.selectedOriginCode, "POZ")
@@ -254,6 +360,7 @@ final class HolidaysTests: XCTestCase {
             makeOffer(id: "4", nights: 14, price: 4200, rating: 3.9, discountPercent: 12, referencePricePLN: 4800, discountSource: "hist"),
         ]
         XCTAssertTrue(HolidayFiltering.showsDealsChip(in: threeDrops))
+        XCTAssertEqual(HolidayFiltering.countMatching(threeDrops, state: HolidayFilterState(), todayIso: "2026-12-09"), 4)
         XCTAssertTrue(HolidayNightsBucket.longStay.matches(16))
         XCTAssertTrue(HolidayNightsBucket.longStay.matches(28))
         XCTAssertFalse(HolidayNightsBucket.longStay.matches(15))
@@ -302,9 +409,8 @@ final class HolidaysTests: XCTestCase {
         XCTAssertTrue(crossYearTitle.contains("2027"))
     }
 
-    func testCornerBadgeCascadeAndSearchByOperatorName() {
+    func testCornerBadgeRemovesWineglassAndKeepsDropTop10UrgentLastMinute() {
         let todayIso = "2026-12-09"
-        let baseFilter = HolidayFilterState()
 
         let verifiedDrop = makeOffer(
             id: "d1",
@@ -312,10 +418,16 @@ final class HolidaysTests: XCTestCase {
             referencePricePLN: 3200,
             discountSource: "hist"
         )
-        XCTAssertEqual(
-            HolidayFiltering.resolveCornerBadge(for: verifiedDrop, filter: baseFilter, todayIso: todayIso),
-            .drop(percent: 22)
-        )
+        XCTAssertEqual(HolidayFiltering.resolveCornerBadge(for: verifiedDrop, todayIso: todayIso), .drop(percent: 22))
+
+        let top10Offer = makeOffer(id: "t1", tagFlags: [.top10])
+        XCTAssertEqual(HolidayFiltering.resolveCornerBadge(for: top10Offer, todayIso: todayIso), .top10)
+
+        let urgentLastMinute = makeOffer(id: "lm1", departureDate: "2026-12-15", tagFlags: [.lastMinute])
+        XCTAssertEqual(HolidayFiltering.resolveCornerBadge(for: urgentLastMinute, todayIso: todayIso), .lastMinuteUrgent)
+
+        let regularAllInclusive = makeOffer(id: "ai1", departureDate: "2027-06-15", boardGroup: .allInclusive, cornerBadge: .allInclusive)
+        XCTAssertNil(HolidayFiltering.resolveCornerBadge(for: regularAllInclusive, todayIso: todayIso))
 
         let fakeArbitrage = makeOffer(
             id: "a1",
@@ -324,21 +436,46 @@ final class HolidaysTests: XCTestCase {
             referencePricePLN: 3000,
             discountSource: "arb"
         )
-        XCTAssertNil(HolidayFiltering.resolveCornerBadge(for: fakeArbitrage, filter: baseFilter, todayIso: todayIso))
+        XCTAssertNil(HolidayFiltering.resolveCornerBadge(for: fakeArbitrage, todayIso: todayIso))
+    }
 
-        let allInclusiveOffer = makeOffer(id: "allinc1", boardGroup: .allInclusive)
-        XCTAssertEqual(
-            HolidayFiltering.resolveCornerBadge(for: allInclusiveOffer, filter: baseFilter, todayIso: todayIso),
-            .allInclusive
+    func testHolidayFuzzyMatcherAndSearchDiscoveryHub() {
+        let offers = [
+            makeOffer(id: "1", hotel: "Sunrise Crystal Bay", country: "Egipt", region: "Hurghada", operatorName: "Coral Travel", stars: 5, departureDate: "2027-07-10", price: 2400, score: 88, rating: 4.8, reviewsCount: 300, tagFlags: [.firstMinute, .ultraOr24hAllInclusive]),
+            makeOffer(id: "2", hotel: "Creta Maris Beach", country: "Grecja", region: "Kreta", operatorName: "Itaka", stars: 5, departureDate: "2027-06-12", price: 2900, score: 86, rating: 4.7, reviewsCount: 250, tagFlags: [.firstMinute]),
+            makeOffer(id: "3", hotel: "Delphin Imperial", country: "Turcja", region: "Antalya", operatorName: "TUI", stars: 5, departureDate: "2026-12-14", price: 2100, score: 84, rating: 4.6, reviewsCount: 180, tagFlags: [.lastMinute, .top10]),
+            makeOffer(id: "4", hotel: "Albatros Citadel", country: "Egipt", region: "Hurghada", operatorName: "Rainbow", stars: 5, departureDate: "2027-07-20", price: 2600, score: 82, rating: 4.6, reviewsCount: 210, tagFlags: [.firstMinute]),
+            makeOffer(id: "5", hotel: "Titanic Mardan", country: "Egipt", region: "Sharm el Sheikh", operatorName: "Itaka", stars: 5, departureDate: "2027-08-02", price: 2700, score: 81, rating: 4.5, reviewsCount: 150, tagFlags: [.firstMinute]),
+            makeOffer(id: "6", hotel: "Zanzibar Dream", country: "Zanzibar", region: "Nungwi", operatorName: "Itaka", stars: 4, departureDate: "2027-01-20", price: 4900, score: 79, rating: 4.5, reviewsCount: 90, tagFlags: [.exotic]),
+        ]
+
+        let docs = HolidayFuzzyMatcher.prepareDocuments(from: offers)
+        XCTAssertEqual(HolidayFuzzyMatcher.search(query: "sunrize", in: docs).first?.offer.id, "1")
+        XCTAssertEqual(HolidayFuzzyMatcher.search(query: "Coral", in: docs).first?.offer.id, "1")
+        XCTAssertFalse(HolidayFuzzyMatcher.search(query: "hurgada", in: docs).isEmpty)
+        XCTAssertFalse(HolidayFuzzyMatcher.search(query: "Lato 2027", in: docs).isEmpty)
+        XCTAssertEqual(HolidayFuzzyMatcher.search(query: "5 gwiazdek", in: docs).count, 5)
+
+        let partitioned = HolidayFuzzyMatcher.search(
+            query: "Itaka",
+            in: docs,
+            matchesFilter: { $0.country == "Grecja" }
         )
-        var onlyAllInclusive = HolidayFilterState()
-        onlyAllInclusive.boards = [.allInclusive]
-        XCTAssertNil(HolidayFiltering.resolveCornerBadge(for: allInclusiveOffer, filter: onlyAllInclusive, todayIso: todayIso))
+        XCTAssertEqual(partitioned.inFilter.count, 1)
+        XCTAssertEqual(partitioned.outsideFilterCount, 2)
 
-        let coralOffer = makeOffer(id: "op1", hotel: "Palace", operatorName: "Coral Travel")
-        XCTAssertTrue(HolidayFiltering.matchesSearch(coralOffer, query: "Coral"))
-        XCTAssertTrue(HolidayFiltering.matchesSearch(coralOffer, query: "egipt"))
-        XCTAssertFalse(HolidayFiltering.matchesSearch(coralOffer, query: "Rainbow"))
+        let hub = HolidayDiscoveryHubBuilder.build(
+            offers: offers,
+            originLabel: "Poznań",
+            showsOriginTag: false,
+            todayIso: "2026-12-09"
+        )
+        XCTAssertFalse(hub.themes.isEmpty)
+        XCTAssertFalse(hub.themes.contains { $0.id == "deals" })
+        XCTAssertEqual(hub.recommendedShelf?.title, "Polecane · Poznań")
+        XCTAssertEqual(hub.popularCountries.count, 4)
+        XCTAssertEqual(hub.valueShelf?.title, "Świetna cena do jakości")
+        XCTAssertTrue(hub.countryShelves.contains { $0.title == "Top hotele: Egipt" })
     }
 
     func testInAppBrowserAwsWafAndAllowedDomainsAndRemoteImageFailure() {
@@ -387,39 +524,74 @@ final class HolidaysTests: XCTestCase {
         XCTAssertTrue(upgraded.absoluteString.contains("dsth=540"))
     }
 
-    func testDiscoveryPlannerDetachedSendableDiversityAndNoAdjacentBanners() async {
+    func testRichDiscoveryInterleavingUnderDefaultCheapestAndHighlightPacing() async {
         let countries = ["Egipt", "Grecja", "Hiszpania", "Turcja", "Portugalia", "Cypr"]
-        let offers: [HolidayOffer] = (0..<24).map { index in
+        let cheapLowRated = makeOffer(
+            id: "cheap-bad",
+            hotel: "Cheap Motel",
+            country: "Malta",
+            stars: 3,
+            departureDate: "2026-12-12",
+            nights: 3,
+            boardGroup: .ro,
+            price: 589,
+            score: 20,
+            rating: 3.1,
+            reviewsCount: 15
+        )
+        let richOffers: [HolidayOffer] = (0..<36).map { index in
             makeOffer(
                 id: "wk:\(index)",
-                hotel: "Hotel \(index)",
+                hotel: "Resort \(index)",
                 country: countries[index % countries.count],
-                departureDate: index % 2 == 0 ? "2026-12-12" : "2027-02-10",
-                price: 1500 + index * 100,
-                score: 90 - Double(index),
-                tagFlags: index % 2 == 0 ? [.lastMinute] : [.exotic]
+                departureDate: index % 3 == 0 ? "2026-12-12" : "2027-06-15",
+                price: 1500 + index * 90,
+                score: 92 - Double(index),
+                rating: 4.7,
+                reviewsCount: 180,
+                tagFlags: index % 3 == 0 ? [.lastMinute, .top10] : [.firstMinute, .exotic]
             )
         }
+        let allOffers = [cheapLowRated] + richOffers
 
         let plan = await Task.detached {
             HolidayDiscoveryPlanner.buildPlan(
-                originOffers: offers,
-                allCountryFallbackOffers: offers,
-                originCode: "POZ",
+                originOffers: allOffers,
+                allCountryFallbackOffers: allOffers,
+                showsOriginTag: false,
                 originCityLabel: "Poznań",
                 filter: HolidayFilterState(),
                 todayIso: "2026-12-09"
             )
         }.value
 
-        XCTAssertEqual(plan.filteredOffers.count, 24)
-        XCTAssertFalse(plan.topModules.isEmpty)
+        XCTAssertEqual(plan.filteredOffers.count, 37)
+        XCTAssertEqual(plan.filteredOffers.first?.id, "cheap-bad")
+
         let inlineModules = plan.verticalEntries.compactMap { entry -> HolidayDiscoveryModule? in
             if case .module(let mod) = entry { return mod }
             return nil
         }
+        XCTAssertFalse(inlineModules.isEmpty)
         for pair in zip(inlineModules, inlineModules.dropFirst()) {
             XCTAssertFalse(pair.0.isHeroBanner && pair.1.isHeroBanner)
+        }
+        let heroBanner = inlineModules.compactMap { mod -> HolidayHeroBanner? in
+            if case .heroBanner(let banner) = mod { return banner }
+            return nil
+        }.first
+        XCTAssertNotNil(heroBanner)
+        XCTAssertNotEqual(heroBanner?.offer.id, "cheap-bad")
+
+        let offerEntries = plan.verticalEntries.compactMap { entry -> (String, Bool)? in
+            if case .offer(let offer, _, let highlighted) = entry { return (offer.id, highlighted) }
+            return nil
+        }
+        let highlightedIndices = offerEntries.enumerated().compactMap { $0.element.1 ? $0.offset : nil }
+        XCTAssertGreaterThanOrEqual(highlightedIndices.count, 2)
+        XCTAssertLessThanOrEqual(highlightedIndices.filter { $0 < 4 }.count, 1)
+        for pair in zip(highlightedIndices, highlightedIndices.dropFirst()) {
+            XCTAssertGreaterThanOrEqual(pair.1 - pair.0, 4)
         }
 
         let router = AppRouter()
@@ -427,6 +599,89 @@ final class HolidaysTests: XCTestCase {
         XCTAssertEqual(router.holidaysResetToken, 0)
         router.selectTab(.holidays)
         XCTAssertEqual(router.holidaysResetToken, 1)
+    }
+
+    func testHighlightsAppearOnFirstPageUnderCheapestWithLiveLikeCatalogAndBannerFloor() {
+        let countries = ["Egipt", "Grecja", "Hiszpania", "Turcja", "Portugalia", "Cypr"]
+        let cheapThreeStar: [HolidayOffer] = (0..<200).map { index in
+            makeOffer(
+                id: "cheap:\(index)",
+                hotel: "Budget Inn \(index)",
+                country: countries[index % countries.count],
+                stars: 3,
+                origin: "BER",
+                departureDate: "2026-12-14",
+                nights: 5,
+                boardGroup: .bb,
+                price: 600 + index * 3,
+                score: 30 + Double(index % 15),
+                rating: 3.6,
+                reviewsCount: 40
+            )
+        }
+        let premiumFiveStar: [HolidayOffer] = (0..<1000).map { index in
+            makeOffer(
+                id: "prem:\(index)",
+                hotel: "Grand Resort \(index)",
+                country: countries[index % countries.count],
+                stars: 5,
+                origin: "POZ",
+                departureDate: "2027-06-15",
+                nights: 7,
+                boardGroup: .allInclusive,
+                price: 2500 + index * 2,
+                score: 85 + Double(index % 10),
+                rating: 4.8,
+                reviewsCount: 250,
+                tagFlags: [.top10, .firstMinute]
+            )
+        }
+
+        let plan = HolidayDiscoveryPlanner.buildPlan(
+            originOffers: cheapThreeStar + premiumFiveStar,
+            allCountryFallbackOffers: [],
+            showsOriginTag: true,
+            originCityLabel: "Poznań +1",
+            originCityByCode: ["BER": "Berlin", "POZ": "Poznań"],
+            filter: HolidayFilterState(),
+            todayIso: "2026-12-09"
+        )
+
+        let offerEntries = plan.verticalEntries.compactMap { entry -> (String, Bool)? in
+            if case .offer(let offer, _, let highlighted) = entry { return (offer.id, highlighted) }
+            return nil
+        }
+        let highlightedIndices = offerEntries.enumerated().compactMap { $0.element.1 ? $0.offset : nil }
+        let firstPageHighlights = highlightedIndices.filter { $0 < 25 }
+        XCTAssertGreaterThanOrEqual(firstPageHighlights.count, 2)
+        XCTAssertLessThanOrEqual(highlightedIndices.filter { $0 < 4 }.count, 1)
+        for pair in zip(highlightedIndices, highlightedIndices.dropFirst()) {
+            XCTAssertGreaterThanOrEqual(pair.1 - pair.0, 4)
+        }
+
+        let shelfCard = HolidayShelfCardPresentation.make(
+            for: cheapThreeStar[0],
+            todayIso: "2026-12-09",
+            referenceYear: 2026,
+            showsOriginTag: true,
+            originCityByCode: ["BER": "Berlin"],
+            region: .europePoland
+        )
+        XCTAssertEqual(shelfCard.topMetaText, "Berlin · Egipt")
+
+        let onlyThreeStarPlan = HolidayDiscoveryPlanner.buildPlan(
+            originOffers: Array(cheapThreeStar.prefix(40)),
+            allCountryFallbackOffers: [],
+            showsOriginTag: false,
+            originCityLabel: "Berlin",
+            filter: HolidayFilterState(),
+            todayIso: "2026-12-09"
+        )
+        let threeStarBanners = onlyThreeStarPlan.verticalEntries.compactMap { entry -> HolidayHeroBanner? in
+            if case .module(.heroBanner(let banner)) = entry { return banner }
+            return nil
+        }
+        XCTAssertTrue(threeStarBanners.isEmpty)
     }
 
     func testRapidAirportSwitchIgnoresStaleFailureAndDuplicateManifestCodesDoNotTrap() async {
@@ -461,7 +716,7 @@ final class HolidaysTests: XCTestCase {
             return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
         }
 
-        let vm = HolidaysViewModel(httpClient: makeClient(), store: makeStore())
+        let vm = makeViewModel()
         await vm.refreshManifestIfNeeded(region: .europePoland, preferredCityId: "poznan", force: true)
         vm.selectOrigin("POZ")
         vm.selectOrigin("WAW")
@@ -527,7 +782,7 @@ final class HolidaysTests: XCTestCase {
     }
 
     func testToggleQuickAllInclusivePreservesOtherBoards() {
-        let vm = HolidaysViewModel(httpClient: makeClient(), store: makeStore())
+        let vm = makeViewModel()
         vm.filter.boards = [.allInclusive, .halfBoard]
 
         vm.toggleQuickAllInclusive()
@@ -557,7 +812,7 @@ final class HolidaysTests: XCTestCase {
             return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
         }
 
-        let vm = HolidaysViewModel(httpClient: makeClient(), store: makeStore())
+        let vm = makeViewModel()
         await vm.refreshManifestIfNeeded(region: .europePoland, preferredCityId: "poznan", force: true)
         vm.setLoadedOffersForTesting([makeOffer(id: "poz1", origin: "POZ")], originCode: "POZ")
         XCTAssertEqual(vm.feedPlan.filteredOffers.map(\.id), ["poz1"])
@@ -598,7 +853,7 @@ final class HolidaysTests: XCTestCase {
             return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
         }
 
-        let vm = HolidaysViewModel(httpClient: makeClient(), store: makeStore())
+        let vm = makeViewModel()
         await vm.refreshManifestIfNeeded(region: .europePoland, force: true)
         await vm.loadCurrentOriginIfNeeded()
         XCTAssertEqual(vm.selectedOriginCode, "ALL")
@@ -647,7 +902,7 @@ final class HolidaysTests: XCTestCase {
             return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
         }
 
-        let vm = HolidaysViewModel(httpClient: makeClient(), store: makeStore())
+        let vm = makeViewModel()
         await vm.refreshManifestIfNeeded(region: .europePoland, preferredCityId: "zielona-gora", force: true)
         await vm.loadCurrentOriginIfNeeded()
         await vm.waitForPlanForTesting()
@@ -661,9 +916,9 @@ final class HolidaysTests: XCTestCase {
         XCTAssertEqual(vm.feedPlan.emptyFallbackShelves.first?.title, "Najlepsze okazje z Polski")
     }
 
-    func testBiggestDiscountSortVisibilityCornerBadgeAndAccessibilitySummary() {
+    func testBiggestDiscountSortVisibilityAndRowPresentation() {
         XCTAssertFalse(
-            HolidaySortOption.visibleOptions(showsDealsChip: false, currentSort: .recommended)
+            HolidaySortOption.visibleOptions(showsDealsChip: false, currentSort: .cheapest)
                 .contains(.biggestDiscount)
         )
         XCTAssertTrue(
@@ -671,7 +926,7 @@ final class HolidaysTests: XCTestCase {
                 .contains(.biggestDiscount)
         )
         XCTAssertTrue(
-            HolidaySortOption.visibleOptions(showsDealsChip: true, currentSort: .recommended)
+            HolidaySortOption.visibleOptions(showsDealsChip: true, currentSort: .cheapest)
                 .contains(.biggestDiscount)
         )
 
@@ -682,13 +937,7 @@ final class HolidaysTests: XCTestCase {
             tagFlags: [.lastMinute],
             cornerBadge: .hot
         )
-        XCTAssertNil(
-            HolidayFiltering.resolveCornerBadge(
-                for: expiredLastMinuteHot,
-                filter: HolidayFilterState(),
-                todayIso: "2026-12-09"
-            )
-        )
+        XCTAssertNil(HolidayFiltering.resolveCornerBadge(for: expiredLastMinuteHot, todayIso: "2026-12-09"))
 
         let overCapHist = makeOffer(
             id: "overcap",
@@ -711,6 +960,7 @@ final class HolidaysTests: XCTestCase {
         let validOpDrop = makeOffer(
             id: "op-ok",
             stars: 5,
+            origin: "BER",
             price: 2000,
             rating: 4.8,
             discountPercent: 22,
@@ -721,16 +971,21 @@ final class HolidaysTests: XCTestCase {
         )
         XCTAssertTrue(validOpDrop.hasVerifiedDiscount)
 
-        let summary = HolidayOfferRow.makeAccessibilitySummary(
-            offer: validOpDrop,
-            cornerBadge: .drop(percent: 22),
+        let presentation = HolidayRowPresentation.make(
+            for: validOpDrop,
+            todayIso: "2026-12-09",
             referenceYear: 2026,
+            showsOriginTag: true,
+            originCityByCode: ["BER": "Berlin"],
             region: .europePoland
         )
-        XCTAssertTrue(summary.contains("5 gwiazdek"))
-        XCTAssertTrue(summary.contains("Obniżka 22 procent"))
-        XCTAssertTrue(summary.contains("250"))
-        XCTAssertTrue(summary.contains("taniej"))
+        XCTAssertEqual(presentation.originBadgeText, "Berlin")
+        XCTAssertEqual(presentation.cornerBadge, .drop(percent: 22))
+        XCTAssertTrue(presentation.accessibilitySummary.contains("5 gwiazdek"))
+        XCTAssertTrue(presentation.accessibilitySummary.contains("Obniżka 22 procent"))
+        XCTAssertTrue(presentation.accessibilitySummary.contains("250"))
+        XCTAssertTrue(presentation.accessibilitySummary.contains("taniej"))
+        XCTAssertTrue(presentation.accessibilitySummary.contains("Berlin"))
     }
 
     func testPullRefreshFailureDoesNotLockCooldownAndCorruptStoreFileRemoved() async throws {
@@ -760,7 +1015,7 @@ final class HolidaysTests: XCTestCase {
 
         let currentDate = Date(timeIntervalSince1970: 1_796_800_000)
         let store = makeStore()
-        let vm = HolidaysViewModel(httpClient: makeClient(), store: store, nowProvider: { currentDate })
+        let vm = makeViewModel(store: store, nowProvider: { currentDate })
         await vm.refreshManifestIfNeeded(region: .europePoland, preferredCityId: "poznan", force: true)
 
         await vm.refreshByPull()
@@ -781,7 +1036,16 @@ final class HolidaysTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: corruptURL.path))
 
         let entries: [HolidayFeedEntry] = (0..<5).map { idx in
-            .offer(makeOffer(id: "e-\(idx)"), isHighlighted: false)
+            let offer = makeOffer(id: "e-\(idx)")
+            let presentation = HolidayRowPresentation.make(
+                for: offer,
+                todayIso: "2026-12-09",
+                referenceYear: 2026,
+                showsOriginTag: false,
+                originCityByCode: [:],
+                region: .europePoland
+            )
+            return .offer(offer, presentation: presentation, isHighlighted: false)
         }
         XCTAssertEqual(HolidaysViewModel.sliceVerticalEntries(entries, maxOfferRows: 2).count, 2)
     }

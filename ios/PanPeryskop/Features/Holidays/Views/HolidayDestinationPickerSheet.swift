@@ -32,6 +32,7 @@ struct HolidayDestinationPickerSheet: View {
         SheetShell(detent: $detent) {
             NavigationStack {
                 List {
+                    clearSelectionSection
                     ForEach(HolidayDestinationGroup.allCases) { group in
                         groupSection(group)
                     }
@@ -44,8 +45,7 @@ struct HolidayDestinationPickerSheet: View {
                     ToolbarItem(placement: .cancellationAction) {
                         Button("Anuluj") { dismiss() }
                     }
-                    ToolbarItemGroup(placement: .confirmationAction) {
-                        clearButton
+                    ToolbarItem(placement: .confirmationAction) {
                         Button("Gotowe") {
                             Haptics.selection()
                             onApply(draft)
@@ -59,13 +59,14 @@ struct HolidayDestinationPickerSheet: View {
     }
 
     @ViewBuilder
-    private var clearButton: some View {
+    private var clearSelectionSection: some View {
         if !draft.isEmpty {
-            Button("Wyczyść") {
-                Haptics.selection()
-                draft.removeAll()
-                onApply([])
-                dismiss()
+            Section {
+                Button("Odznacz wszystkie") {
+                    Haptics.selection()
+                    draft.removeAll()
+                }
+                .foregroundStyle(Color.accentColor)
             }
         }
     }
@@ -99,15 +100,20 @@ struct HolidayDestinationPickerSheet: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 8)
-                if selected {
-                    Image(systemName: "checkmark")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Color.accentColor)
-                }
+                selectionCheckmark(isSelected: selected)
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func selectionCheckmark(isSelected: Bool) -> some View {
+        if isSelected {
+            Image(systemName: "checkmark")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Color.accentColor)
+        }
     }
 
     private func toggleCountry(_ country: String) {

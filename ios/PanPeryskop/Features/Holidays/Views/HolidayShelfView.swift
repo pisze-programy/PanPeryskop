@@ -2,9 +2,6 @@ import SwiftUI
 
 struct HolidayShelfView: View, Equatable {
     let shelf: HolidayOfferShelf
-    let filter: HolidayFilterState
-    let todayIso: String
-    let referenceYear: Int
     let onSelect: (HolidayOffer) -> Void
 
     static let minimumCards = HolidayDiscoveryPlanner.minimumShelfCards
@@ -12,13 +9,10 @@ struct HolidayShelfView: View, Equatable {
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.shelf == rhs.shelf
-            && lhs.filter.boards == rhs.filter.boards
-            && lhs.todayIso == rhs.todayIso
-            && lhs.referenceYear == rhs.referenceYear
     }
 
     var body: some View {
-        if shelf.offers.count >= Self.minimumCards {
+        if shelf.items.count >= Self.minimumCards {
             shelfContent
         }
     }
@@ -38,18 +32,9 @@ struct HolidayShelfView: View, Equatable {
     private var cardsScroller: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(spacing: Self.cardSpacing) {
-                ForEach(shelf.offers) { offer in
-                    HolidayShelfCardView(
-                        offer: offer,
-                        cornerBadge: HolidayFiltering.resolveCornerBadge(
-                            for: offer,
-                            filter: filter,
-                            todayIso: todayIso
-                        ),
-                        referenceYear: referenceYear,
-                        showsOriginTag: shelf.showsOriginTag
-                    ) {
-                        onSelect(offer)
+                ForEach(shelf.items) { item in
+                    HolidayShelfCardView(offer: item.offer, presentation: item.presentation) {
+                        onSelect(item.offer)
                     }
                     .equatable()
                 }

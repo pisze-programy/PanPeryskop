@@ -6,7 +6,7 @@ struct HolidayOfferThumbnail: View, Equatable {
 
     static let defaultSize: CGFloat = 84
     private static let cornerRadius: CGFloat = 10
-    private static let maxPixelSize = 280
+    private static let maxPixelSize = 450
 
     @State private var didFail = false
 
@@ -20,6 +20,7 @@ struct HolidayOfferThumbnail: View, Equatable {
             url: url,
             alignment: .center,
             maxPixelSize: Self.maxPixelSize,
+            clipsToBounds: false,
             onFailure: { didFail = true }
         ) {
             placeholderView
@@ -38,13 +39,8 @@ struct HolidayOfferThumbnail: View, Equatable {
         if didFail {
             failedPlaceholder
         } else {
-            loadingPlaceholder
+            Color(.tertiarySystemFill)
         }
-    }
-
-    private var loadingPlaceholder: some View {
-        Color(.tertiarySystemFill)
-            .skeletonPulse()
     }
 
     private var failedPlaceholder: some View {

@@ -85,11 +85,15 @@ enum HolidayCatalog: Sendable {
         offerCount: nil
     )
 
+    static let knownOriginCodes: Set<String> = Set(defaultAirports.map(\.code))
+
     private static let cityIdToOriginCode: [String: String] = [
         "warszawa": "WAW",
         "warsaw": "WAW",
         "katowice": "KTW",
         "gdansk": "GDN",
+        "gdynia": "GDN",
+        "sopot": "GDN",
         "trojmiasto": "GDN",
         "krakow": "KRK",
         "wroclaw": "WRO",
@@ -100,18 +104,81 @@ enum HolidayCatalog: Sendable {
         "radom": "RDO",
         "bydgoszcz": "BZG",
         "szczecin": "SZZ",
+        "koszalin": "SZZ",
+        "kolobrzeg": "SZZ",
         "zielona-gora": "IEG",
         "olsztyn": "SZY",
+        "bialystok": "SZY",
         "berlin": "BER",
         "praga": "PRG",
         "prague": "PRG",
     ]
 
     static func originCode(forCityId cityId: String) -> String {
-        let key = PolishFuzzyMatcher.normalize(cityId)
+        let key = normalizedCityKey(cityId)
+        return cityIdToOriginCode[key] ?? allOriginCode
+    }
+
+    @MainActor
+    static func resolvedOriginCode(forCityId cityId: String) -> String {
+        let key = normalizedCityKey(cityId)
+        if let airport = CatalogueStore.shared.catalogue.city(id: key)?.airports.first?.uppercased(),
+           knownOriginCodes.contains(airport)
+        {
+            return airport
+        }
+        return cityIdToOriginCode[key] ?? allOriginCode
+    }
+
+    static func orderedOriginCodes(
+        _ codes: Set<String>,
+        in options: [HolidayAirportOption]
+    ) -> [String] {
+        let normalized = codes
+            .map { $0.uppercased() }
+            .filter { $0 != allOriginCode && APIClient.isValidHolidayOriginCode($0) }
+        let unique = Set(normalized)
+        let rankByCode = Dictionary(
+            options.enumerated().map { ($0.element.code.uppercased(), $0.offset) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return unique.sorted { lhs, rhs in
+            let leftRank = rankByCode[lhs] ?? Int.max
+            let rightRank = rankByCode[rhs] ?? Int.max
+            if leftRank != rightRank { return leftRank < rightRank }
+            return lhs < rhs
+        }
+    }
+
+    static func displayOriginsLabel(
+        for codes: Set<String>,
+        in options: [HolidayAirportOption]
+    ) -> String {
+        let ordered = orderedOriginCodes(codes, in: options)
+        guard let first = ordered.first else { return "Wszystkie" }
+        let firstCity = displayCity(for: first, in: options)
+        guard ordered.count > 1 else { return firstCity }
+        return "\(firstCity) +\(ordered.count - 1)"
+    }
+
+    static func airportRowTitle(for option: HolidayAirportOption) -> String {
+        if option.isAllAirports { return "Wszystkie lotniska" }
+        let label = airportDisplayName(for: option)
+        return "\(label) (\(option.code))"
+    }
+
+    private static func airportDisplayName(for option: HolidayAirportOption) -> String {
+        switch option.code {
+        case "WMI": return "Warszawa-Modlin"
+        case "RDO": return "Warszawa-Radom"
+        default: return option.city
+        }
+    }
+
+    private static func normalizedCityKey(_ cityId: String) -> String {
+        PolishFuzzyMatcher.normalize(cityId)
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: " ", with: "-")
-        return cityIdToOriginCode[key] ?? allOriginCode
     }
 
     static func airportOptions(from manifestOrigins: [HolidayOriginMeta]) -> [HolidayAirportOption] {

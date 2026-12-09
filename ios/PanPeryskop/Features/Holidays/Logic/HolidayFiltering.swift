@@ -4,14 +4,12 @@ enum HolidayResolvedCornerBadge: Equatable, Hashable, Sendable {
     case drop(percent: Int)
     case top10
     case lastMinuteUrgent
-    case allInclusive
 
     var accessibilityLabel: String {
         switch self {
         case .drop(let percent): return "Obniżka \(percent) procent"
         case .top10: return "Wyróżniona oferta"
         case .lastMinuteUrgent: return "Wylot wkrótce"
-        case .allInclusive: return "All Inclusive"
         }
     }
 }
@@ -40,6 +38,25 @@ enum HolidayFiltering: Sendable {
             matchesOffer(offer, state: state, queryTokens: queryTokens, todayIso: todayIso)
         }
         return sortOffers(filtered, by: state.sort)
+    }
+
+    static func countMatching(
+        _ offers: [HolidayOffer],
+        state: HolidayFilterState,
+        todayIso: String
+    ) -> Int {
+        let tokens = normalizedQueryTokens(state.trimmedQuery)
+        return offers.reduce(0) { total, offer in
+            matchesOffer(offer, state: state, queryTokens: tokens, todayIso: todayIso) ? total + 1 : total
+        }
+    }
+
+    static func matchesWithoutSearch(
+        _ offer: HolidayOffer,
+        state: HolidayFilterState,
+        todayIso: String
+    ) -> Bool {
+        matchesOffer(offer, state: state, queryTokens: [], todayIso: todayIso)
     }
 
     static func matchesOffer(
@@ -86,7 +103,6 @@ enum HolidayFiltering: Sendable {
 
     static func resolveCornerBadge(
         for offer: HolidayOffer,
-        filter: HolidayFilterState,
         todayIso: String
     ) -> HolidayResolvedCornerBadge? {
         if offer.hasVerifiedDiscount, let percent = offer.discountPercent {
@@ -97,9 +113,6 @@ enum HolidayFiltering: Sendable {
         }
         if isUrgentLastMinute(offer, todayIso: todayIso) {
             return .lastMinuteUrgent
-        }
-        if offer.boardGroup == .allInclusive || offer.cornerBadge == .allInclusive {
-            return filter.isExclusivelyAllInclusiveBoard ? nil : .allInclusive
         }
         return nil
     }
@@ -122,16 +135,39 @@ enum HolidayFiltering: Sendable {
     ) -> Int {
         var next = base
         mutate(&next)
-        let tokens = normalizedQueryTokens(next.trimmedQuery)
-        return offers.reduce(0) { total, offer in
-            matchesOffer(offer, state: next, queryTokens: tokens, todayIso: todayIso) ? total + 1 : total
-        }
+        return countMatching(offers, state: next, todayIso: todayIso)
     }
 
     static func sortOffers(_ offers: [HolidayOffer], by option: HolidaySortOption) -> [HolidayOffer] {
         offers.sorted { lhs, rhs in
             compareOffers(lhs, rhs, by: option)
         }
+    }
+
+    static func deduplicateMultiOriginOffers(_ offers: [HolidayOffer]) -> [HolidayOffer] {
+        var bestByKey: [String: HolidayOffer] = [:]
+        bestByKey.reserveCapacity(offers.count)
+        for offer in offers {
+            let key = multiOriginDedupKey(for: offer)
+            bestByKey[key] = preferredDuplicate(existing: bestByKey[key], candidate: offer)
+        }
+        return Array(bestByKey.values)
+    }
+
+    private static func multiOriginDedupKey(for offer: HolidayOffer) -> String {
+        let foldedHotel = PolishFuzzyMatcher.normalize(offer.hotelName)
+        return "\(offer.country)|\(foldedHotel)|\(offer.departureDate)|\(offer.nights)|\(offer.boardGroup.rawValue)"
+    }
+
+    private static func preferredDuplicate(existing: HolidayOffer?, candidate: HolidayOffer) -> HolidayOffer {
+        guard let existing else { return candidate }
+        if candidate.pricePerPerson != existing.pricePerPerson {
+            return candidate.pricePerPerson < existing.pricePerPerson ? candidate : existing
+        }
+        if candidate.score != existing.score {
+            return candidate.score > existing.score ? candidate : existing
+        }
+        return candidate.id < existing.id ? candidate : existing
     }
 
     private static func matchesTripTypes(_ offer: HolidayOffer, tripTypes: Set<HolidayTripTypeFilter>) -> Bool {

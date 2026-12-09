@@ -212,6 +212,7 @@ struct ContentView: View {
         ProductAnalytics.contentOpened(kind: .city, id: city.id)
         mapViewModel.selectCity(city)
         syncTripsCity(city)
+        holidaysViewModel.syncCity(city)
     }
 
     private func syncTripsCity(_ city: City) {

@@ -2,9 +2,7 @@ import SwiftUI
 
 struct HolidayShelfCardView: View, Equatable {
     let offer: HolidayOffer
-    let cornerBadge: HolidayResolvedCornerBadge?
-    let referenceYear: Int
-    let showsOriginTag: Bool
+    let presentation: HolidayShelfCardPresentation
     let onTap: () -> Void
 
     static let cardWidth: CGFloat = 150
@@ -17,15 +15,13 @@ struct HolidayShelfCardView: View, Equatable {
     private static let textVerticalPadding: CGFloat = 7
     private static let borderOpacity: Double = 0.06
 
-    @Environment(\.region) private var region
     @Environment(\.colorScheme) private var colorScheme
     @State private var imageFailed = false
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.offer == rhs.offer
-            && lhs.cornerBadge == rhs.cornerBadge
-            && lhs.referenceYear == rhs.referenceYear
-            && lhs.showsOriginTag == rhs.showsOriginTag
+        lhs.offer.id == rhs.offer.id
+            && lhs.offer.imageURL == rhs.offer.imageURL
+            && lhs.presentation == rhs.presentation
     }
 
     var body: some View {
@@ -37,7 +33,7 @@ struct HolidayShelfCardView: View, Equatable {
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(accessibilityText)
+        .accessibilityLabel(presentation.accessibilityText)
         .accessibilityAddTraits(.isButton)
     }
 
@@ -59,11 +55,13 @@ struct HolidayShelfCardView: View, Equatable {
             url: offer.imageURL,
             alignment: .center,
             maxPixelSize: Self.artworkMaxPixelSize,
+            clipsToBounds: false,
             onFailure: { imageFailed = true }
         ) {
             artworkPlaceholder
         }
         .frame(width: Self.cardWidth, height: Self.artworkHeight)
+        .clipped()
         .onChange(of: offer.imageURL) { _, _ in
             imageFailed = false
         }
@@ -81,13 +79,12 @@ struct HolidayShelfCardView: View, Equatable {
             }
         } else {
             Color(.tertiarySystemFill)
-                .skeletonPulse()
         }
     }
 
     @ViewBuilder
     private var cornerBadgeSlot: some View {
-        if let cornerBadge {
+        if let cornerBadge = presentation.cornerBadge {
             HolidayCornerBadgeView(badge: cornerBadge, onInvertedSurface: false, isCompact: true)
                 .equatable()
         }
@@ -95,7 +92,7 @@ struct HolidayShelfCardView: View, Equatable {
 
     private var topMetaRow: some View {
         HStack(alignment: .center, spacing: 4) {
-            Text(topMetaText)
+            Text(presentation.topMetaText)
                 .font(.caption2.weight(.semibold))
                 .monospacedDigit()
                 .foregroundStyle(Theme.Palette.neutral(colorScheme))
@@ -123,11 +120,11 @@ struct HolidayShelfCardView: View, Equatable {
 
     private var priceRow: some View {
         HStack(alignment: .firstTextBaseline, spacing: 3) {
-            Text(region.localPrice(offer.pricePerPerson))
+            Text(presentation.priceText)
                 .font(.caption.weight(.bold))
                 .monospacedDigit()
                 .foregroundStyle(priceColor)
-            Text("· \(HolidayFormatters.nightsLabel(offer.nights))")
+            Text(presentation.nightsSuffixText)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -135,18 +132,6 @@ struct HolidayShelfCardView: View, Equatable {
     }
 
     private var priceColor: Color {
-        offer.hasVerifiedDiscount ? Theme.Palette.priceLow(colorScheme) : .primary
-    }
-
-    private var topMetaText: String {
-        let dateText = HolidayFormatters.cardDepartureDate(offer.departureDate, referenceYear: referenceYear)
-        if showsOriginTag {
-            return "\(offer.originCode) · \(offer.country)"
-        }
-        return "\(offer.country) · \(dateText)"
-    }
-
-    private var accessibilityText: String {
-        "\(offer.hotelName), \(offer.country), \(region.localPrice(offer.pricePerPerson)), \(HolidayFormatters.nightsLabel(offer.nights))"
+        presentation.hasVerifiedDiscount ? Theme.Palette.priceLow(colorScheme) : .primary
     }
 }

@@ -4,7 +4,6 @@ struct HolidaysScreen: View {
     @Bindable var viewModel: HolidaysViewModel
     let resetToken: Int
 
-    @Environment(\.region) private var region
     @FocusState private var isSearchFocused: Bool
 
     @State private var showAirportSheet = false
@@ -13,14 +12,13 @@ struct HolidaysScreen: View {
     @State private var showFilterSheet = false
     @State private var browserOffer: HolidayOffer? = nil
     @State private var shareOffer: HolidayOffer? = nil
-    @State private var browserDetent: PresentationDetent = .medium
 
     private static let topAnchorID = "holidays-top"
     private static let bottomContentInset: CGFloat = 140
 
     private var searchQueryBinding: Binding<String> {
         Binding(
-            get: { viewModel.filter.searchQuery },
+            get: { viewModel.searchQuery },
             set: { viewModel.updateSearchQuery($0) }
         )
     }
@@ -36,7 +34,7 @@ struct HolidaysScreen: View {
     var body: some View {
         VStack(spacing: 0) {
             filterBar
-            feedScrollView
+            activeFeedContent
         }
         .background(Color(.systemGroupedBackground).ignoresSafeArea())
         .task {
@@ -45,8 +43,8 @@ struct HolidaysScreen: View {
         .sheet(isPresented: $showAirportSheet) {
             HolidayAirportPickerSheet(
                 options: viewModel.airportOptions,
-                selectedCode: viewModel.selectedOriginCode,
-                onSelect: { viewModel.selectOrigin($0) }
+                selectedCodes: viewModel.selectedOriginCodes,
+                onApply: { viewModel.selectOrigins($0) }
             )
         }
         .sheet(isPresented: $showDateSheet) {
@@ -83,9 +81,7 @@ struct HolidaysScreen: View {
                 showsShareButton: true,
                 onClose: { browserOffer = nil }
             )
-            .presentationDetents([.medium, .large], selection: $browserDetent)
-            .presentationDragIndicator(.visible)
-            .presentationContentInteraction(.scrolls)
+            .presentationDetents([.medium, .large])
         }
         .sheet(item: $shareOffer) { offer in
             ActivityViewController(items: [offer.offerURL])
@@ -120,6 +116,38 @@ struct HolidaysScreen: View {
             onClearStars: { viewModel.clearMinStars() },
             onClearRating: { viewModel.clearMinRating() },
             onClearMaxPrice: { viewModel.clearMaxPrice() }
+        )
+    }
+
+    @ViewBuilder
+    private var activeFeedContent: some View {
+        if viewModel.isSearchPresented {
+            searchResultsContent
+        } else {
+            feedScrollView
+        }
+    }
+
+    private var searchResultsContent: some View {
+        HolidaySearchResultsView(
+            trimmedQuery: viewModel.trimmedSearchQuery,
+            results: viewModel.searchResultRows,
+            discoveryHub: viewModel.searchDiscoveryHub,
+            filter: viewModel.filter,
+            datePillTitle: datePillTitle,
+            destinationPillTitle: destinationPillTitle,
+            inFilterCount: viewModel.inFilterSearchCount,
+            outsideFilterCount: viewModel.outsideFilterSearchCount,
+            ignoreFiltersInSearch: viewModel.ignoreFiltersInSearch,
+            isSearchDebouncing: viewModel.isSearchDebouncing,
+            bottomContentInset: Self.bottomContentInset,
+            onSelectOffer: openOfferInBrowser,
+            onOpenInSafari: openOfferInSafari,
+            onShare: { shareOffer = $0 },
+            onSelectQuery: selectSearchHubQuery,
+            onShowAll: { viewModel.setIgnoreFiltersInSearch(true) },
+            onRestoreFilter: { viewModel.setIgnoreFiltersInSearch(false) },
+            onClearSearch: clearSearchAndFocus
         )
     }
 
@@ -168,9 +196,6 @@ struct HolidaysScreen: View {
         } else if viewModel.feedPlan.filteredOffers.isEmpty {
             HolidayEmptyStateView(
                 fallbackShelves: viewModel.feedPlan.emptyFallbackShelves,
-                filter: viewModel.filter,
-                todayIso: viewModel.todayIso,
-                referenceYear: viewModel.referenceYear,
                 onSelectOffer: openOfferInBrowser
             )
         } else {
@@ -180,101 +205,32 @@ struct HolidaysScreen: View {
 
     @ViewBuilder
     private var populatedFeed: some View {
-        searchResultsHeader
-        ForEach(viewModel.feedPlan.topModules) { module in
-            discoveryModuleView(module)
-        }
-        verticalEntriesList
-        HolidayPaginationFooter(hasMore: viewModel.hasMoreRows) {
+        HolidayFeedEntriesView(
+            feedPlan: viewModel.feedPlan,
+            loadMoreState: viewModel.loadMoreState,
+            onLoadNextPage: { viewModel.loadNextPage() },
+            onSelectOffer: openOfferInBrowser,
+            onOpenInSafari: openOfferInSafari,
+            onShare: { shareOffer = $0 },
+            onSelectCountry: { viewModel.selectSingleCountry($0) }
+        )
+        HolidayPaginationFooter(state: viewModel.loadMoreState) {
             viewModel.loadNextPage()
         }
     }
 
-    @ViewBuilder
-    private var searchResultsHeader: some View {
-        if viewModel.filter.hasActiveSearch {
-            Text(PolishFuzzyMatcher.resultsCountLabel(viewModel.feedPlan.totalMatchingCount))
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, Theme.Spacing.l)
-                .padding(.top, Theme.Spacing.xs)
-        }
+    private func selectSearchHubQuery(_ query: String) {
+        isSearchFocused = false
+        viewModel.selectHubQuery(query)
     }
 
-    private var verticalEntriesList: some View {
-        let prefetchIDs = viewModel.prefetchOfferIDs
-        let showsOriginTag = viewModel.selectedOriginCode == HolidayCatalog.allOriginCode
-        return ForEach(viewModel.visibleVerticalEntries) { entry in
-            verticalEntryView(entry, prefetchIDs: prefetchIDs, showsOriginTag: showsOriginTag)
-        }
-    }
-
-    @ViewBuilder
-    private func verticalEntryView(
-        _ entry: HolidayFeedEntry,
-        prefetchIDs: Set<String>,
-        showsOriginTag: Bool
-    ) -> some View {
-        switch entry {
-        case .offer(let offer, let isHighlighted):
-            HolidayOfferRow(
-                offer: offer,
-                cornerBadge: HolidayFiltering.resolveCornerBadge(
-                    for: offer,
-                    filter: viewModel.filter,
-                    todayIso: viewModel.todayIso
-                ),
-                referenceYear: viewModel.referenceYear,
-                isHighlighted: isHighlighted,
-                showsOriginTag: showsOriginTag,
-                onSelect: openOfferInBrowser,
-                onOpenInSafari: openOfferInSafari,
-                onShare: { shareOffer = $0 }
-            )
-            .equatable()
-            .padding(.horizontal, Theme.Spacing.l)
-            .onAppear {
-                prefetchNextPageIfNeeded(offerID: offer.id, prefetchIDs: prefetchIDs)
-            }
-        case .module(let module):
-            discoveryModuleView(module)
-                .padding(.top, Theme.Spacing.m)
-        }
-    }
-
-    @ViewBuilder
-    private func discoveryModuleView(_ module: HolidayDiscoveryModule) -> some View {
-        switch module {
-        case .offerShelf(let shelf):
-            HolidayShelfView(
-                shelf: shelf,
-                filter: viewModel.filter,
-                todayIso: viewModel.todayIso,
-                referenceYear: viewModel.referenceYear,
-                onSelect: openOfferInBrowser
-            )
-            .equatable()
-        case .countryTiles(_, let title, let countries):
-            HolidayCountryTilesShelf(title: title, countries: countries) { country in
-                viewModel.selectSingleCountry(country)
-            }
-            .equatable()
-        case .heroBanner(let banner):
-            HolidayHeroBannerView(banner: banner) {
-                openOfferInBrowser(banner.offer)
-            }
-            .equatable()
-        }
-    }
-
-    private func prefetchNextPageIfNeeded(offerID: String, prefetchIDs: Set<String>) {
-        guard prefetchIDs.contains(offerID) else { return }
-        viewModel.loadNextPage()
+    private func clearSearchAndFocus() {
+        viewModel.updateSearchQuery("")
+        isSearchFocused = true
     }
 
     private func openOfferInBrowser(_ offer: HolidayOffer) {
         isSearchFocused = false
-        browserDetent = .medium
         browserOffer = offer
     }
 

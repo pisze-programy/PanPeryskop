@@ -153,7 +153,7 @@ struct HolidayFilterState: Equatable, Hashable, Sendable {
     var minRating: HolidayRatingTier? = nil
     var nightsBuckets: Set<HolidayNightsBucket> = []
     var maxPricePLN: Int? = nil
-    var sort: HolidaySortOption = .recommended
+    var sort: HolidaySortOption = .cheapest
     var searchQuery: String = ""
 
     var hasActiveDateFilter: Bool { dateWindow != nil }

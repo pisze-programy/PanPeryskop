@@ -1,11 +1,11 @@
 import SwiftUI
 
 struct HolidayPaginationFooter: View {
-    let hasMore: Bool
+    @ObservedObject var state: HolidayLoadMoreState
     let onLoadMore: () -> Void
 
     var body: some View {
-        if hasMore {
+        if state.hasMore {
             ProgressView()
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, Theme.Spacing.l)

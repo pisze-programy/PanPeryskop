@@ -202,14 +202,30 @@ struct DayListSheet: View {
 
     @ViewBuilder
     private var subtitleBanner: some View {
+        if hasSubtitleHeader {
+            HStack(spacing: Theme.Spacing.s) {
+                subtitleText
+                Spacer(minLength: Theme.Spacing.s)
+                clearRangeButton
+            }
+            .padding(.horizontal, Theme.Spacing.l)
+            .padding(.top, Theme.Spacing.xs)
+        }
+    }
+
+    @ViewBuilder
+    private var subtitleText: some View {
         if let subtitle, !subtitle.isEmpty {
             Text(subtitle)
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, Theme.Spacing.l)
-                .padding(.top, Theme.Spacing.xs)
         }
+    }
+
+    private var hasSubtitleHeader: Bool {
+        let hasText = !(subtitle?.isEmpty ?? true)
+        let hasClear = isRangeMode && showsClearButton && !draft.range.isDefaultOpen
+        return hasText || hasClear
     }
 
     private var stickyWeekdayHeader: some View {
@@ -250,8 +266,7 @@ struct DayListSheet: View {
     @ToolbarContentBuilder
     private var rangeConfirmationItem: some ToolbarContent {
         if isRangeMode {
-            ToolbarItemGroup(placement: .confirmationAction) {
-                clearRangeButton
+            ToolbarItem(placement: .confirmationAction) {
                 Button {
                     commitDraftRange()
                 } label: {
@@ -264,10 +279,13 @@ struct DayListSheet: View {
 
     @ViewBuilder
     private var clearRangeButton: some View {
-        if showsClearButton, !draft.range.isDefaultOpen {
+        if isRangeMode, showsClearButton, !draft.range.isDefaultOpen {
             Button("Wyczyść") {
                 clearDraftRange()
             }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(Color.accentColor)
+            .buttonStyle(.plain)
         }
     }
 

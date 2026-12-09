@@ -2,15 +2,12 @@ import SwiftUI
 
 struct HolidayOfferRow: View, Equatable {
     let offer: HolidayOffer
-    let cornerBadge: HolidayResolvedCornerBadge?
-    let referenceYear: Int
+    let presentation: HolidayRowPresentation
     let isHighlighted: Bool
-    let showsOriginTag: Bool
     let onSelect: (HolidayOffer) -> Void
     let onOpenInSafari: (HolidayOffer) -> Void
     let onShare: (HolidayOffer) -> Void
 
-    @Environment(\.region) private var region
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -18,11 +15,10 @@ struct HolidayOfferRow: View, Equatable {
     private static let accentWashRadius: CGFloat = 220
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.offer == rhs.offer
-            && lhs.cornerBadge == rhs.cornerBadge
-            && lhs.referenceYear == rhs.referenceYear
+        lhs.offer.id == rhs.offer.id
+            && lhs.offer.imageURL == rhs.offer.imageURL
+            && lhs.presentation == rhs.presentation
             && lhs.isHighlighted == rhs.isHighlighted
-            && lhs.showsOriginTag == rhs.showsOriginTag
     }
 
     private var usesAccessibilityLayout: Bool {
@@ -37,11 +33,8 @@ struct HolidayOfferRow: View, Equatable {
             cardContent
         }
         .buttonStyle(.plain)
-        .contextMenu {
-            contextMenuItems
-        }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(accessibilitySummary)
+        .accessibilityLabel(presentation.accessibilitySummary)
         .accessibilityAddTraits(.isButton)
         .accessibilityAction(named: "Otwórz w Safari") {
             onOpenInSafari(offer)
@@ -112,7 +105,7 @@ struct HolidayOfferRow: View, Equatable {
 
     private var eyebrowLine: some View {
         HStack(alignment: .top, spacing: Theme.Spacing.s) {
-            Text(eyebrowText)
+            Text(presentation.eyebrowText)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(secondaryStyle)
                 .lineLimit(1)
@@ -123,7 +116,7 @@ struct HolidayOfferRow: View, Equatable {
 
     @ViewBuilder
     private var cornerBadgeSlot: some View {
-        if let cornerBadge {
+        if let cornerBadge = presentation.cornerBadge {
             HolidayCornerBadgeView(badge: cornerBadge, onInvertedSurface: isHighlighted)
                 .equatable()
         }
@@ -140,7 +133,7 @@ struct HolidayOfferRow: View, Equatable {
 
     @ViewBuilder
     private var starsAndRatingLine: some View {
-        if offer.stars > 0 || offer.rating != nil {
+        if presentation.starsText != nil || presentation.ratingText != nil {
             HStack(spacing: 5) {
                 starsView
                 ratingWordView
@@ -151,8 +144,8 @@ struct HolidayOfferRow: View, Equatable {
 
     @ViewBuilder
     private var starsView: some View {
-        if offer.stars > 0 {
-            Text(HolidayFormatters.starsText(offer.stars))
+        if let starsText = presentation.starsText {
+            Text(starsText)
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(starColor)
         }
@@ -160,8 +153,8 @@ struct HolidayOfferRow: View, Equatable {
 
     @ViewBuilder
     private var ratingWordView: some View {
-        if let rating = offer.rating {
-            Text(ratingDisplayText(rating))
+        if let ratingText = presentation.ratingText {
+            Text(ratingText)
                 .font(.caption)
                 .foregroundStyle(secondaryStyle)
         }
@@ -169,7 +162,7 @@ struct HolidayOfferRow: View, Equatable {
 
     @ViewBuilder
     private var savingsLine: some View {
-        if let savingsText = HolidayFormatters.operatorSavingsText(for: offer, region: region) {
+        if let savingsText = presentation.savingsText {
             Text(savingsText)
                 .font(.caption2.weight(.medium))
                 .foregroundStyle(savingsColor)
@@ -188,7 +181,7 @@ struct HolidayOfferRow: View, Equatable {
     private var footerMetaText: some View {
         HStack(spacing: 4) {
             originMicroTag
-            Text(tripSummaryText)
+            Text(presentation.tripSummaryText)
                 .font(.caption)
                 .monospacedDigit()
                 .foregroundStyle(secondaryStyle)
@@ -198,11 +191,11 @@ struct HolidayOfferRow: View, Equatable {
 
     @ViewBuilder
     private var originMicroTag: some View {
-        if showsOriginTag {
+        if let originBadge = presentation.originBadgeText {
             HStack(spacing: 2) {
                 Image(systemName: "airplane")
                     .font(.caption2)
-                Text(offer.originCode)
+                Text(originBadge)
                     .font(.caption2.weight(.semibold))
             }
             .foregroundStyle(secondaryStyle)
@@ -211,7 +204,7 @@ struct HolidayOfferRow: View, Equatable {
 
     private var priceBlock: some View {
         HStack(alignment: .firstTextBaseline, spacing: 2) {
-            Text(region.localPrice(offer.pricePerPerson))
+            Text(presentation.priceText)
                 .font(.subheadline.weight(.bold))
                 .monospacedDigit()
                 .foregroundStyle(priceColor)
@@ -268,25 +261,10 @@ struct HolidayOfferRow: View, Equatable {
     }
 
     private var highlightBorderColor: Color {
-        if case .drop = cornerBadge {
+        if case .drop = presentation.cornerBadge {
             return Color(red: 0.29, green: 0.87, blue: 0.50).opacity(colorScheme == .dark ? 0.55 : 0.45)
         }
-        if case .allInclusive = cornerBadge {
-            return Color(red: 0.45, green: 0.84, blue: 1.0).opacity(colorScheme == .dark ? 0.55 : 0.45)
-        }
         return Color(red: 1.0, green: 0.76, blue: 0.30).opacity(colorScheme == .dark ? 0.55 : 0.45)
-    }
-
-    @ViewBuilder
-    private var contextMenuItems: some View {
-        ShareLink(item: offer.offerURL) {
-            Label("Udostępnij link", systemImage: "square.and.arrow.up")
-        }
-        Button {
-            onOpenInSafari(offer)
-        } label: {
-            Label("Otwórz w Safari", systemImage: "safari")
-        }
     }
 
     private var primaryStyle: AnyShapeStyle {
@@ -306,7 +284,7 @@ struct HolidayOfferRow: View, Equatable {
     }
 
     private var priceColor: Color {
-        if offer.hasVerifiedDiscount {
+        if presentation.hasVerifiedDiscount {
             return Theme.Palette.priceLow(isHighlighted ? .dark : colorScheme)
         }
         return isHighlighted ? Theme.Palette.Highlight.title : Color.primary
@@ -314,60 +292,5 @@ struct HolidayOfferRow: View, Equatable {
 
     private var savingsColor: Color {
         Theme.Palette.priceLow(isHighlighted ? .dark : colorScheme)
-    }
-
-    private var eyebrowText: String {
-        [offer.country, offer.region, offer.operatorName]
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .joined(separator: " · ")
-    }
-
-    private var tripSummaryText: String {
-        let dateText = HolidayFormatters.cardDepartureDate(offer.departureDate, referenceYear: referenceYear)
-        let nightsText = HolidayFormatters.nightsLabel(offer.nights)
-        let boardText = HolidayFormatters.boardLabel(for: offer, languageCode: region.languageCode)
-        return "\(dateText) · \(nightsText) · \(boardText)"
-    }
-
-    private func ratingDisplayText(_ rating: Double) -> String {
-        let word = region.hotelScoreLabel(rating)
-        return offer.stars > 0 ? "· \(word)" : word
-    }
-
-    private var accessibilitySummary: String {
-        Self.makeAccessibilitySummary(
-            offer: offer,
-            cornerBadge: cornerBadge,
-            referenceYear: referenceYear,
-            region: region
-        )
-    }
-
-    static func makeAccessibilitySummary(
-        offer: HolidayOffer,
-        cornerBadge: HolidayResolvedCornerBadge?,
-        referenceYear: Int,
-        region: Region
-    ) -> String {
-        var parts = [offer.hotelName, offer.country, offer.operatorName]
-        if let starsText = HolidayFormatters.starsAccessibilityLabel(offer.stars) {
-            parts.append(starsText)
-        }
-        if let rating = offer.rating {
-            parts.append(region.hotelScoreLabel(rating))
-        }
-        if let cornerBadge {
-            parts.append(cornerBadge.accessibilityLabel)
-        }
-        if let savingsText = HolidayFormatters.operatorSavingsText(for: offer, region: region) {
-            parts.append(savingsText)
-        }
-        let dateText = HolidayFormatters.cardDepartureDate(offer.departureDate, referenceYear: referenceYear)
-        let nightsText = HolidayFormatters.nightsLabel(offer.nights)
-        let boardText = HolidayFormatters.boardLabel(for: offer, languageCode: region.languageCode)
-        parts.append("\(dateText) · \(nightsText) · \(boardText)")
-        parts.append("\(region.localPrice(offer.pricePerPerson)) za osobę")
-        return parts.joined(separator: ", ")
     }
 }

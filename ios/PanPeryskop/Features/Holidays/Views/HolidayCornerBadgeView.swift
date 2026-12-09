@@ -25,8 +25,6 @@ struct HolidayCornerBadgeView: View, Equatable {
             flameIcon
         case .lastMinuteUrgent:
             clockIcon
-        case .allInclusive:
-            wineglassIcon
         }
     }
 
@@ -43,7 +41,7 @@ struct HolidayCornerBadgeView: View, Equatable {
 
     private var flameIcon: some View {
         Image(systemName: "flame.fill")
-            .font(.system(size: isCompact ? 12 : 14, weight: .semibold))
+            .font(.system(size: isCompact ? 11 : 13, weight: .semibold))
             .foregroundStyle(flameForeground)
             .padding(isCompact ? 4 : 5)
             .background(flameBackground, in: Circle())
@@ -52,16 +50,11 @@ struct HolidayCornerBadgeView: View, Equatable {
 
     private var clockIcon: some View {
         Image(systemName: "clock.fill")
-            .font(.system(size: isCompact ? 12 : 14, weight: .semibold))
+            .font(.system(size: isCompact ? 11 : 13, weight: .semibold))
             .foregroundStyle(clockForeground)
+            .padding(isCompact ? 4 : 5)
+            .background(clockBackground, in: Circle())
             .accessibilityLabel("Wylot wkrótce")
-    }
-
-    private var wineglassIcon: some View {
-        Image(systemName: "wineglass.fill")
-            .font(.system(size: isCompact ? 12 : 13.5, weight: .semibold))
-            .foregroundStyle(allInclusiveForeground)
-            .accessibilityLabel("All Inclusive")
     }
 
     private var dropForeground: Color {
@@ -84,19 +77,19 @@ struct HolidayCornerBadgeView: View, Equatable {
 
     private var flameBackground: Color {
         usesDarkPalette
-            ? Color(red: 1.0, green: 0.66, blue: 0.14).opacity(0.18)
+            ? Color(red: 1.0, green: 0.66, blue: 0.14).opacity(0.20)
             : Color(red: 0.996, green: 0.941, blue: 0.871)
     }
 
     private var clockForeground: Color {
         usesDarkPalette
-            ? Color(red: 0.98, green: 0.75, blue: 0.14)
-            : Color(red: 0.71, green: 0.33, blue: 0.04)
+            ? Color(red: 0.99, green: 0.82, blue: 0.28)
+            : Color(red: 0.57, green: 0.35, blue: 0.01)
     }
 
-    private var allInclusiveForeground: Color {
+    private var clockBackground: Color {
         usesDarkPalette
-            ? Color(red: 0.45, green: 0.84, blue: 1.0)
-            : Color(red: 0.04, green: 0.36, blue: 0.64)
+            ? Color(red: 0.98, green: 0.75, blue: 0.14).opacity(0.20)
+            : Color(red: 0.996, green: 0.953, blue: 0.780)
     }
 }

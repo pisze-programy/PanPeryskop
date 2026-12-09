@@ -1,5 +1,5 @@
 export const HOLIDAYS_ISOLATE_TTL_MS = 15 * 60 * 1000;
-const MAX_ISOLATE_ENTRIES = 64;
+const MAX_ISOLATE_ENTRIES = 24;
 
 export interface CachedHolidayEntry {
   body: string;
@@ -8,7 +8,13 @@ export interface CachedHolidayEntry {
   expiresAt: number;
 }
 
+interface ActiveGenEntry {
+  generation: string;
+  expiresAt: number;
+}
+
 const isolateCache = new Map<string, CachedHolidayEntry>();
+const activeGenByOrigin = new Map<string, ActiveGenEntry>();
 
 export function getIsolateHolidayEntry(key: string, nowMs = Date.now()): CachedHolidayEntry | null {
   const entry = isolateCache.get(key);
@@ -40,12 +46,33 @@ export function setIsolateHolidayEntry(
   isolateCache.set(key, { body, etag, cacheControl, expiresAt: nowMs + ttlMs });
 }
 
+export function getActiveOriginGeneration(originCode: string, nowMs = Date.now()): string | null {
+  const entry = activeGenByOrigin.get(originCode);
+  if (!entry) return null;
+  if (nowMs >= entry.expiresAt) {
+    activeGenByOrigin.delete(originCode);
+    return null;
+  }
+  return entry.generation;
+}
+
+export function setActiveOriginGeneration(
+  originCode: string,
+  generation: string,
+  ttlMs = HOLIDAYS_ISOLATE_TTL_MS,
+  nowMs = Date.now(),
+): void {
+  activeGenByOrigin.set(originCode, { generation, expiresAt: nowMs + ttlMs });
+}
+
 export function clearHolidaysCache(): void {
   isolateCache.clear();
+  activeGenByOrigin.clear();
 }
 
 export function invalidateHolidaysOrigin(originCode: string): void {
   isolateCache.delete('manifest');
+  activeGenByOrigin.delete(originCode);
   const prefix = `origin:${originCode}:`;
   const matching = [...isolateCache.keys()].filter((key) => key.startsWith(prefix));
   matching.forEach((key) => isolateCache.delete(key));

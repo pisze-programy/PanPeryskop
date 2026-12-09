@@ -1,4 +1,5 @@
 import { isExoticCountry, normalizeOriginCode, stripDiacriticsLower } from '../airports';
+import { normalizeRegionCluster } from '../dedup';
 import type { HolidayProvider, HolidayProviderContext, HolidayProviderResult } from '../provider';
 import {
   isUltraOr24hAllInclusive,
@@ -89,6 +90,8 @@ export interface TuiOfferAttribute {
   label?: string;
 }
 
+export type TuiBreadcrumbItem = string | { label?: string; url?: string };
+
 export interface TuiRawSsrOffer {
   offerCode?: string;
   hotelCode?: string;
@@ -106,13 +109,18 @@ export interface TuiRawSsrOffer {
   hotelStandard?: number | string | null;
   boardCode?: string;
   boardType?: string;
-  breadcrumbs?: string[];
+  breadcrumbs?: TuiBreadcrumbItem[];
   city?: string | null;
   destinationCode?: string | null;
   departureDate?: string;
   duration?: number | string;
   departureFlight?: TuiFlightInfo | null;
   imageUrl?: string;
+}
+
+function extractBreadcrumbLabel(item: TuiBreadcrumbItem | undefined): string {
+  if (typeof item === 'string') return item.trim();
+  return typeof item?.label === 'string' ? item.label.trim() : '';
 }
 
 export function parsePolishDateToIso(raw: string | undefined): string | null {
@@ -124,20 +132,19 @@ export function parsePolishDateToIso(raw: string | undefined): string | null {
   return `${match[3]}-${match[2]}-${match[1]}`;
 }
 
-export function normalizeTuiCountry(breadcrumbs: readonly string[] | undefined): {
+export function normalizeTuiCountry(breadcrumbs: readonly TuiBreadcrumbItem[] | undefined): {
   country: string;
   region: string;
 } | null {
   if (!breadcrumbs || breadcrumbs.length === 0) return null;
-  const first = breadcrumbs[0]?.trim() ?? '';
+  const first = extractBreadcrumbLabel(breadcrumbs[0]);
   if (!first) return null;
+  const second = extractBreadcrumbLabel(breadcrumbs[1]);
   const normFirst = stripDiacriticsLower(first);
   if (normFirst === 'wyspy kanaryjskie') {
-    const region = breadcrumbs[1]?.trim() || 'Wyspy Kanaryjskie';
-    return { country: 'Hiszpania', region };
+    return { country: 'Hiszpania', region: second || 'Wyspy Kanaryjskie' };
   }
-  const region = breadcrumbs[1]?.trim() || first;
-  return { country: first, region };
+  return { country: first, region: second || first };
 }
 
 export function mapTuiBoardGroup(boardCode: string | undefined, boardType: string | undefined): BoardGroup {
@@ -264,8 +271,16 @@ function buildMappedTuiOffer(
     tagsMask: buildTuiTags(raw, offerUrl, boardGroup, boardDesc, geo.country),
     flagsMask: 0,
     giataCode: giataCode || null,
-    regionCluster: raw.destinationCode?.trim() || geo.region,
+    regionCluster: normalizeRegionCluster(geo.region),
   };
+}
+
+function safeMapTuiOffer(raw: TuiRawSsrOffer, todayIso: string): HolidayRawOffer | null {
+  try {
+    return mapTuiOffer(raw, todayIso);
+  } catch {
+    return null;
+  }
 }
 
 export function extractTuiNextDataJson(html: string): unknown | null {
@@ -296,11 +311,7 @@ export function extractTuiOffersFromHtml(html: string): TuiRawSsrOffer[] {
   } | null;
   const groups = parsed?.props?.pageProps?.initialOffersData;
   if (!Array.isArray(groups)) return [];
-  const collected: TuiRawSsrOffer[] = [];
-  for (const group of groups) {
-    if (Array.isArray(group?.offers)) collected.push(...group.offers);
-  }
-  return collected;
+  return groups.flatMap((group) => (Array.isArray(group?.offers) ? group.offers : []));
 }
 
 function isTuiWafBlocked(status: number, headers: Headers): boolean {
@@ -381,7 +392,7 @@ export class TuiSsrProvider implements HolidayProvider {
       const html = await res.text();
       const rawOffers = extractTuiOffersFromHtml(html);
       const mapped = rawOffers
-        .map((offer) => mapTuiOffer(offer, ctx.todayIso))
+        .map((offer) => safeMapTuiOffer(offer, ctx.todayIso))
         .filter((offer): offer is HolidayRawOffer => offer !== null);
       if (mapped.length > 0) ctx.onOfferBatch(mapped);
       return { emitted: mapped.length, wafBlocked: false, error: null };

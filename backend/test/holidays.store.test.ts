@@ -334,6 +334,24 @@ test('Gate 2 returns 422 with 0 D1 writes and daily commit cap returns 429 on 4t
   assert.equal(badRes.status, 422);
   assert.equal(h.queries.length, 0);
 
+  const dupRes = await h.app.request(
+    '/admin/holidays/origins/POZ/chunks/0',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer vps-secret-token',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        generation: 'aaaaaaaa',
+        offers: [makeWireOffer('wk:dup'), makeWireOffer('wk:dup')],
+      }),
+    },
+    h.env,
+  );
+  assert.equal(dupRes.status, 422);
+  assert.equal(h.queries.length, 0);
+
   assert.equal((await uploadAndCommit(h, 'WAW', 'aaaa0001', [[makeWireOffer('wk:1')]])).status, 200);
   assert.equal((await uploadAndCommit(h, 'WAW', 'aaaa0002', [[makeWireOffer('wk:2')]])).status, 200);
   assert.equal((await uploadAndCommit(h, 'WAW', 'aaaa0003', [[makeWireOffer('wk:3')]])).status, 200);
@@ -440,17 +458,32 @@ test('Edge cache honors If-None-Match 304 and Layer-2 status immediately evicts 
   }
 });
 
-test('resolveHolidaysEnvFile returns file path (never repo directory) and loadVpsEnv reads it cleanly', () => {
+test('Isolate cache shares resolved generation entry between pinned and active origin reads', async () => {
+  const h = createHarness();
+  assert.equal((await uploadAndCommit(h, 'POZ', 'abcd5678', [[makeWireOffer('wk:20')]])).status, 200);
+
+  h.resetQueries();
+  const pinnedRes = await h.app.request('https://api.panperyskop.app/holidays/origins/POZ?gen=abcd5678', {}, h.env);
+  assert.equal(pinnedRes.status, 200);
+  assert.match(pinnedRes.headers.get('Cache-Control') ?? '', /s-maxage=21600/);
+  assert.ok(h.queries.length > 0);
+
+  h.resetQueries();
+  const activeRes = await h.app.request('https://api.panperyskop.app/holidays/origins/POZ', {}, h.env);
+  assert.equal(activeRes.status, 200);
+  assert.match(activeRes.headers.get('Cache-Control') ?? '', /s-maxage=1800/);
+  assert.equal(h.queries.length, 0);
+});
+
+test('resolveHolidaysEnvFile fails closed to .env.holidays (never falls back to shared .env)', () => {
   const dir = mkdtempSync(join(tmpdir(), 'pp-holidays-env-'));
   try {
     const vpsDir = join(dir, 'admin', 'vps');
     mkdirSync(vpsDir, { recursive: true });
-    const fallbackFile = join(vpsDir, '.env');
-    writeFileSync(fallbackFile, 'HOLIDAYS_VPS_TOKEN=from-fallback\n');
-    assert.equal(resolveHolidaysEnvFile(dir), fallbackFile);
-    assert.equal(loadVpsEnv(resolveHolidaysEnvFile(dir)).HOLIDAYS_VPS_TOKEN, 'from-fallback');
-
+    writeFileSync(join(vpsDir, '.env'), 'HOLIDAYS_VPS_TOKEN=from-shared\n');
     const dedicatedFile = join(vpsDir, '.env.holidays');
+    assert.equal(resolveHolidaysEnvFile(dir), dedicatedFile);
+
     writeFileSync(dedicatedFile, 'HOLIDAYS_VPS_TOKEN=from-holidays\n');
     assert.equal(resolveHolidaysEnvFile(dir), dedicatedFile);
     assert.equal(loadVpsEnv(resolveHolidaysEnvFile(dir)).HOLIDAYS_VPS_TOKEN, 'from-holidays');

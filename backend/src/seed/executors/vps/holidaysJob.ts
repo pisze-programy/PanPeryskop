@@ -28,7 +28,6 @@ import {
 import {
   epochDayFromIso,
   recordAndEvaluateBatch,
-  refreshRouteMonthBaselines,
   type OfferHistoryEvaluation,
 } from '../../../holidays/priceHistory';
 import { TuiSsrProvider } from '../../../holidays/providers/tuiSsrProvider';
@@ -300,14 +299,86 @@ async function uploadOriginSnapshot(
   };
 }
 
+export function countWakacjeErrorsByOrigin(errors: readonly string[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  const origins = errors
+    .map((entry) => entry.split('/')[0]?.trim().toUpperCase() ?? '')
+    .filter((code) => /^[A-Z]{3}$/.test(code));
+  for (const origin of origins) {
+    counts.set(origin, (counts.get(origin) ?? 0) + 1);
+  }
+  return counts;
+}
+
+export function shouldSkipThinOriginCommit(
+  sliceErrors: number,
+  previousOfferCount: number,
+  nextOfferCount: number,
+): string | null {
+  if (sliceErrors > 0) {
+    return `slice errors (${sliceErrors})`;
+  }
+  const minExpected = Math.floor(previousOfferCount * 0.5);
+  if (previousOfferCount >= 20 && nextOfferCount < minExpected) {
+    return `thin snapshot (${nextOfferCount} < ${minExpected}, prev=${previousOfferCount})`;
+  }
+  return null;
+}
+
+function parsePreviousOriginCounts(body: {
+  origins?: Array<{ origin_code?: string; offer_count?: number }>;
+}): Map<string, number> {
+  const counts = new Map<string, number>();
+  const rows = Array.isArray(body.origins) ? body.origins : [];
+  for (const row of rows) {
+    recordOriginCount(counts, row.origin_code, row.offer_count);
+  }
+  return counts;
+}
+
+async function fetchPreviousOriginCounts(opts: HolidaysJobOptions): Promise<Map<string, number>> {
+  if (opts.dryRun || !opts.token) return new Map();
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  try {
+    const res = await fetchImpl(`${opts.baseUrl}/admin/holidays/state`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${opts.token}` },
+      signal: AbortSignal.timeout(WORKER_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+      log(`WARN: state fetch returned ${res.status}; thin-snapshot guard has no baseline`);
+      return new Map();
+    }
+    const body = (await res.json()) as {
+      origins?: Array<{ origin_code?: string; offer_count?: number }>;
+    };
+    return parsePreviousOriginCounts(body);
+  } catch (err) {
+    log(`WARN: state fetch failed (${(err as Error).message}); thin-snapshot guard has no baseline`);
+    return new Map();
+  }
+}
+
+function recordOriginCount(
+  counts: Map<string, number>,
+  originCode: string | undefined,
+  offerCount: number | undefined,
+): void {
+  if (typeof originCode !== 'string' || !originCode) return;
+  const count = Number(offerCount ?? 0);
+  if (Number.isFinite(count) && count >= 0) counts.set(originCode, count);
+}
+
 async function processOrigin(
   db: HolidaysLocalDb,
   airport: HolidayAirportSpec,
   runDay: number,
+  sliceErrors: number,
+  previousOfferCount: number,
   opts: HolidaysJobOptions,
-): Promise<{ selected: HolidayScoredOffer[]; upload: OriginUploadSummary | null }> {
+): Promise<{ selected: HolidayScoredOffer[]; upload: OriginUploadSummary | null; skippedReason: string | null }> {
   const staged = loadStagedOffersForOrigin(db.sqlite, airport.code);
-  if (staged.length === 0) return { selected: [], upload: null };
+  if (staged.length === 0) return { selected: [], upload: null, skippedReason: null };
   const stage1 = dedupStage1ExactSource(staged);
   const evalMap = recordAndEvaluateBatch(db.sqlite, stage1, runDay, opts.nowMs);
   const withHistory = stage1
@@ -324,9 +395,14 @@ async function processOrigin(
   );
   const scored = scoreHolidayOffers(verified, opts.todayIso);
   const selected = selectStratifiedSnapshot(scored, airport.snapshotCap, airport.fetchTier, opts.todayIso);
+  const skipReason = shouldSkipThinOriginCommit(sliceErrors, previousOfferCount, selected.length);
+  if (skipReason) {
+    log(`skipping commit for ${airport.code}: ${skipReason}`);
+    return { selected: [], upload: null, skippedReason: skipReason };
+  }
   const wireOffers = selected.map(toWireOffer);
   const upload = await uploadOriginSnapshot(airport.code, wireOffers, opts);
-  return { selected, upload };
+  return { selected, upload, skippedReason: null };
 }
 
 async function commitManifestSummary(
@@ -390,25 +466,70 @@ async function uploadAllAndCommitManifest(
   await commitManifestSummary(uploads, opts);
 }
 
+async function runOriginSafely(
+  db: HolidaysLocalDb,
+  airport: HolidayAirportSpec,
+  runDay: number,
+  sliceErrors: number,
+  previousOfferCount: number,
+  opts: HolidaysJobOptions,
+  uploads: OriginUploadSummary[],
+  allCandidates: HolidayScoredOffer[],
+  originErrors: string[],
+): Promise<void> {
+  try {
+    const { selected, upload } = await processOrigin(
+      db,
+      airport,
+      runDay,
+      sliceErrors,
+      previousOfferCount,
+      opts,
+    );
+    allCandidates.push(...selected.slice(0, 60));
+    if (upload) uploads.push(upload);
+  } catch (err) {
+    const message = `${airport.code}: ${(err as Error).message}`;
+    log(`ERROR origin commit failed (${message}); continuing remaining origins`);
+    originErrors.push(message);
+  }
+}
+
 async function processEligibleOrigins(
   db: HolidaysLocalDb,
   airports: readonly HolidayAirportSpec[],
   runDay: number,
+  sliceErrorsByOrigin: ReadonlyMap<string, number>,
+  previousOfferCounts: ReadonlyMap<string, number>,
   opts: HolidaysJobOptions,
-): Promise<{ uploads: OriginUploadSummary[]; allCandidates: HolidayScoredOffer[] }> {
+): Promise<{
+  uploads: OriginUploadSummary[];
+  allCandidates: HolidayScoredOffer[];
+  originErrors: string[];
+}> {
   const uploads: OriginUploadSummary[] = [];
   const allCandidates: HolidayScoredOffer[] = [];
+  const originErrors: string[] = [];
   for (const airport of airports) {
-    const { selected, upload } = await processOrigin(db, airport, runDay, opts);
-    allCandidates.push(...selected.slice(0, 60));
-    if (upload) uploads.push(upload);
+    await runOriginSafely(
+      db,
+      airport,
+      runDay,
+      sliceErrorsByOrigin.get(airport.code) ?? 0,
+      previousOfferCounts.get(airport.code) ?? 0,
+      opts,
+      uploads,
+      allCandidates,
+      originErrors,
+    );
   }
-  return { uploads, allCandidates };
+  return { uploads, allCandidates, originErrors };
 }
 
 export async function runHolidaysJob(opts: HolidaysJobOptions): Promise<{
   wafBlocked: boolean;
   uploads: OriginUploadSummary[];
+  originErrors: string[];
 }> {
   const db = openHolidaysLocalDb(opts.dbPath);
   try {
@@ -421,8 +542,9 @@ export async function runHolidaysJob(opts: HolidaysJobOptions): Promise<{
 async function executeHolidaysPipeline(
   db: HolidaysLocalDb,
   opts: HolidaysJobOptions,
-): Promise<{ wafBlocked: boolean; uploads: OriginUploadSummary[] }> {
+): Promise<{ wafBlocked: boolean; uploads: OriginUploadSummary[]; originErrors: string[] }> {
   const fetchImpl = opts.fetchImpl ?? fetch;
+  const previousOfferCounts = await fetchPreviousOriginCounts(opts);
   clearStagedRawOffers(db.sqlite);
   const wakacje = new WakacjeProvider();
   const tui = new TuiSsrProvider();
@@ -437,8 +559,9 @@ async function executeHolidaysPipeline(
     },
   });
   const completedOrigins = wkRes.completedOrigins ?? [];
+  const sliceErrorsByOrigin = countWakacjeErrorsByOrigin(wkRes.errors);
   log(
-    `wakacje.pl done: reqs=${wkRes.requestsSent} offers=${wkRes.offersEmitted} waf=${wkRes.wafBlocked} completedOrigins=${completedOrigins.length}`,
+    `wakacje.pl done: reqs=${wkRes.requestsSent} offers=${wkRes.offersEmitted} waf=${wkRes.wafBlocked} completedOrigins=${completedOrigins.length} errors=${wkRes.errors.length}`,
   );
   if (wkRes.wafBlocked) {
     await snitchReport(opts.snitchEnv, 'panperyskop/holidays/waf-block', 'failed', {
@@ -453,7 +576,7 @@ async function executeHolidaysPipeline(
   }
   const eligibleAirports = selectAirportsForCommit(wkRes.wafBlocked, completedOrigins);
   if (eligibleAirports.length === 0) {
-    return { wafBlocked: wkRes.wafBlocked, uploads: [] };
+    return { wafBlocked: wkRes.wafBlocked, uploads: [], originErrors: [] };
   }
   const tuiRes = await tui.fetchOffers({
     todayIso: opts.todayIso,
@@ -465,19 +588,33 @@ async function executeHolidaysPipeline(
       log(`WAF block detected on ${host} (status=${status}); continuing with wakacje.pl`);
     },
   });
-  log(`tui.pl done: reqs=${tuiRes.requestsSent} offers=${tuiRes.offersEmitted} waf=${tuiRes.wafBlocked}`);
+  log(
+    `tui.pl done: reqs=${tuiRes.requestsSent} offers=${tuiRes.offersEmitted} waf=${tuiRes.wafBlocked} errors=${tuiRes.errors.length}`,
+  );
 
   const runDay = epochDayFromIso(opts.todayIso);
-  const { uploads, allCandidates } = await processEligibleOrigins(db, eligibleAirports, runDay, opts);
+  const { uploads, allCandidates, originErrors } = await processEligibleOrigins(
+    db,
+    eligibleAirports,
+    runDay,
+    sliceErrorsByOrigin,
+    previousOfferCounts,
+    opts,
+  );
   if (shouldCommitAllAndMeta(wkRes.wafBlocked, eligibleAirports)) {
     await uploadAllAndCommitManifest(allCandidates, uploads, opts);
   }
-  const baselines = refreshRouteMonthBaselines(db.sqlite, runDay);
+  if (originErrors.length > 0) {
+    await snitchReport(opts.snitchEnv, 'panperyskop/holidays/origin-error', 'failed', {
+      message: `${originErrors.length} origin upload(s) failed; remaining origins committed`,
+      data: { originErrors: originErrors.slice(0, 10), uploadedCount: uploads.length },
+    });
+  }
   const pruned = pruneAndCheckpointHolidaysDb(db.sqlite, runDay, opts.nowMs);
   log(
-    `complete: origins=${uploads.length} baselines=${baselines} prunedHist=${pruned.historyDeleted} wafBlocked=${wkRes.wafBlocked}`,
+    `complete: origins=${uploads.length} originErrors=${originErrors.length} prunedHist=${pruned.historyDeleted} wafBlocked=${wkRes.wafBlocked}`,
   );
-  return { wafBlocked: wkRes.wafBlocked, uploads };
+  return { wafBlocked: wkRes.wafBlocked, uploads, originErrors };
 }
 
 export function resolveHolidaysEnvFile(
@@ -486,15 +623,17 @@ export function resolveHolidaysEnvFile(
 ): string {
   const override = envFileOverride?.trim();
   if (override) return override;
-  const dedicated = join(repoDir, 'admin', 'vps', '.env.holidays');
-  if (existsSync(dedicated)) return dedicated;
-  return join(repoDir, 'admin', 'vps', '.env');
+  return join(repoDir, 'admin', 'vps', '.env.holidays');
 }
 
 async function main(): Promise<void> {
   assertDirectNoProxy('holidays-job');
   const repoDir = findRepoDir(import.meta.url);
-  const env = loadVpsEnv(resolveHolidaysEnvFile(repoDir, process.env.ENV_FILE));
+  const envFile = resolveHolidaysEnvFile(repoDir, process.env.ENV_FILE);
+  if (!existsSync(envFile)) {
+    throw new Error(`Missing holidays env file: ${envFile}`);
+  }
+  const env = loadVpsEnv(envFile);
   const baseUrl = (env.BASE_URL ?? 'https://api.panperyskop.app').replace(/\/$/, '');
   const token = env.HOLIDAYS_VPS_TOKEN ?? '';
   const dryRun = process.argv.includes('--dry-run');

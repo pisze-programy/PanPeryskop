@@ -8,9 +8,11 @@ import {
 import {
   canonicalEdgeRequest,
   etagMatches,
+  getActiveOriginGeneration,
   getIsolateHolidayEntry,
   holidaysEdgeCache,
   putInHolidaysEdgeCache,
+  setActiveOriginGeneration,
   setIsolateHolidayEntry,
 } from '../holidays/cache';
 import {
@@ -97,16 +99,12 @@ function manifestItemForRow(row: HolidaySnapshotMetaRow): HolidayOriginManifestI
 
 function buildOrderedManifestItems(rows: readonly HolidaySnapshotMetaRow[]): HolidayOriginManifestItem[] {
   const byCode = new Map(rows.map((row) => [row.origin_code, row]));
-  const items: HolidayOriginManifestItem[] = [];
-  const allRow = byCode.get(HOLIDAY_ALL_ORIGIN.code);
-  const allItem = allRow ? manifestItemForRow(allRow) : null;
-  if (allItem) items.push(allItem);
-  for (const airport of HOLIDAY_AIRPORTS) {
-    const row = byCode.get(airport.code);
-    const item = row ? manifestItemForRow(row) : null;
-    if (item) items.push(item);
-  }
-  return items;
+  const codes = [HOLIDAY_ALL_ORIGIN.code, ...HOLIDAY_AIRPORTS.map((airport) => airport.code)];
+  return codes
+    .map((code) => byCode.get(code))
+    .filter((row): row is HolidaySnapshotMetaRow => row !== undefined)
+    .map((row) => manifestItemForRow(row))
+    .filter((item): item is HolidayOriginManifestItem => item !== null);
 }
 
 function computeManifestEtag(metaRow: HolidaySnapshotMetaRow | undefined, origins: readonly HolidayOriginManifestItem[]): string {
@@ -125,21 +123,19 @@ function resolveUpdatedAt(
   origins: readonly HolidayOriginManifestItem[],
 ): number {
   if (metaRow && Number(metaRow.updated_at) > 0) return Number(metaRow.updated_at);
-  let maxTs = 0;
-  for (const item of origins) {
-    if (item.updatedAt > maxTs) maxTs = item.updatedAt;
-  }
-  return maxTs;
+  return origins.reduce((maxTs, item) => Math.max(maxTs, item.updatedAt), 0);
 }
 
 function respondFromIsolate(
   entry: { body: string; etag: string; cacheControl: string },
   ifNoneMatch: string | undefined,
+  cacheControlOverride?: string,
 ): Response {
+  const cacheControl = cacheControlOverride ?? entry.cacheControl;
   if (etagMatches(ifNoneMatch, entry.etag)) {
-    return notModifiedResponse(entry.etag, entry.cacheControl);
+    return notModifiedResponse(entry.etag, cacheControl);
   }
-  return jsonResponse(entry.body, 200, entry.cacheControl, entry.etag);
+  return jsonResponse(entry.body, 200, cacheControl, entry.etag);
 }
 
 function respondFromEdge(
@@ -251,8 +247,9 @@ async function loadOriginFromD1(
     return jsonResponse(JSON.stringify({ error: 'Snapshot incomplete' }), 503, CC_NO_STORE);
   }
   const body = assembleOriginSnapshotJson(origin, target.generation, Number(meta.updated_at), chunks);
-  const cacheKey = `origin:${origin}:${genParam ?? 'active'}`;
+  const cacheKey = `origin:${origin}:${target.generation}`;
   setIsolateHolidayEntry(cacheKey, body, etag, cacheControl);
+  if (target.isActive) setActiveOriginGeneration(origin, target.generation);
   const res = jsonResponse(body, 200, cacheControl, etag);
   putInHolidaysEdgeCache(c, cacheReq, res.clone());
   return res;
@@ -268,9 +265,11 @@ holidaysRoutes.get('/origins/:iata', async (c) => {
   }
   const genParam = parseWhitelistedGen(c.req.query('gen'));
   const ifNoneMatch = c.req.header('If-None-Match');
-  const isolateKey = `origin:${origin}:${genParam ?? 'active'}`;
-  const isolateHit = getIsolateHolidayEntry(isolateKey);
-  if (isolateHit) return respondFromIsolate(isolateHit, ifNoneMatch);
+  const resolvedGen = genParam ?? getActiveOriginGeneration(origin);
+  const isolateHit = resolvedGen ? getIsolateHolidayEntry(`origin:${origin}:${resolvedGen}`) : null;
+  if (isolateHit) {
+    return respondFromIsolate(isolateHit, ifNoneMatch, genParam ? CC_ORIGIN_PINNED : CC_ORIGIN_ACTIVE);
+  }
   const cacheReq = canonicalEdgeRequest(c.req.url, `/holidays/origins/${origin}`, genParam);
   const edgeHit = await holidaysEdgeCache()?.match(cacheReq);
   if (edgeHit) return respondFromEdge(edgeHit, ifNoneMatch, genParam ? CC_ORIGIN_PINNED : CC_ORIGIN_ACTIVE);

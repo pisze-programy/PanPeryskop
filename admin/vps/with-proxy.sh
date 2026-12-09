@@ -50,14 +50,12 @@ export VPS_STATE_DIR="${VPS_STATE_DIR:-/var/lib/panperyskop}"
 
 mkdir -p "$(dirname "$LOCK_FILE")" "$VPS_STATE_DIR"
 
-MAX_OLD_SPACE_MB="${MAX_OLD_SPACE_MB:-96}"
-
 case "$1" in
   *.mjs)
-    exec flock "$LOCK_FILE" node --max-old-space-size="$MAX_OLD_SPACE_MB" "$@"
+    exec flock "$LOCK_FILE" node --max-old-space-size=96 "$@"
     ;;
   *)
-    export NODE_OPTIONS="--max-old-space-size=$MAX_OLD_SPACE_MB"
+    export NODE_OPTIONS="--max-old-space-size=96"
     exec flock "$LOCK_FILE" "$@"
     ;;
 esac

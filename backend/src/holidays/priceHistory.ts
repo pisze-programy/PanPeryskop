@@ -106,56 +106,59 @@ function isLowest30dPrice(pricePln: number, priorPrices: readonly number[]): boo
   return pricePln <= minPrior && pricePln <= Math.round(median * 0.95);
 }
 
+interface PriceHistoryStatements {
+  upsertOfferKey: ReturnType<DatabaseSync['prepare']>;
+  readPrior30d: ReturnType<DatabaseSync['prepare']>;
+  upsertPriceHistory: ReturnType<DatabaseSync['prepare']>;
+}
+
+function preparePriceHistoryStatements(sqlite: DatabaseSync): PriceHistoryStatements {
+  return {
+    upsertOfferKey: sqlite.prepare(
+      `INSERT INTO local_offer_keys (offer_key, route_month_key, first_seen_at, last_seen_day, last_price_pln)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(offer_key) DO UPDATE SET
+         route_month_key = excluded.route_month_key,
+         last_seen_day = excluded.last_seen_day,
+         last_price_pln = excluded.last_price_pln
+       RETURNING offer_seq, first_seen_at`,
+    ),
+    readPrior30d: sqlite.prepare(
+      `SELECT price_pln FROM local_price_history
+       WHERE offer_seq = ? AND run_day >= ? AND run_day < ?
+       ORDER BY run_day ASC`,
+    ),
+    upsertPriceHistory: sqlite.prepare(
+      `INSERT INTO local_price_history (offer_seq, run_day, price_pln, op_ref_pln)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(offer_seq, run_day) DO UPDATE SET
+         price_pln = excluded.price_pln,
+         op_ref_pln = excluded.op_ref_pln`,
+    ),
+  };
+}
+
 function upsertOfferKeyRow(
-  sqlite: DatabaseSync,
+  stmts: PriceHistoryStatements,
   offerKey: string,
   routeMonthKey: string,
   runDay: number,
   pricePln: number,
   nowMs: number,
 ): { offerSeq: number; firstSeenAt: number } {
-  sqlite
-    .prepare(
-      `INSERT INTO local_offer_keys (offer_key, route_month_key, first_seen_at, last_seen_day, last_price_pln)
-       VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(offer_key) DO UPDATE SET
-         route_month_key = excluded.route_month_key,
-         last_seen_day = excluded.last_seen_day,
-         last_price_pln = excluded.last_price_pln`,
-    )
-    .run(offerKey, routeMonthKey, nowMs, runDay, pricePln);
-  const row = sqlite
-    .prepare('SELECT offer_seq, first_seen_at FROM local_offer_keys WHERE offer_key = ?')
-    .get(offerKey) as { offer_seq: number; first_seen_at: number };
+  const row = stmts.upsertOfferKey.get(offerKey, routeMonthKey, nowMs, runDay, pricePln) as {
+    offer_seq: number;
+    first_seen_at: number;
+  };
   return { offerSeq: Number(row.offer_seq), firstSeenAt: Number(row.first_seen_at) };
 }
 
-function upsertPriceHistoryRow(
-  sqlite: DatabaseSync,
+function readPrior30dPrices(
+  stmts: PriceHistoryStatements,
   offerSeq: number,
   runDay: number,
-  pricePln: number,
-  opRefPln: number | null,
-): void {
-  sqlite
-    .prepare(
-      `INSERT INTO local_price_history (offer_seq, run_day, price_pln, op_ref_pln)
-       VALUES (?, ?, ?, ?)
-       ON CONFLICT(offer_seq, run_day) DO UPDATE SET
-         price_pln = excluded.price_pln,
-         op_ref_pln = excluded.op_ref_pln`,
-    )
-    .run(offerSeq, runDay, pricePln, opRefPln);
-}
-
-function readPrior30dPrices(sqlite: DatabaseSync, offerSeq: number, runDay: number): number[] {
-  const rows = sqlite
-    .prepare(
-      `SELECT price_pln FROM local_price_history
-       WHERE offer_seq = ? AND run_day >= ? AND run_day < ?
-       ORDER BY run_day ASC`,
-    )
-    .all(offerSeq, runDay - 30, runDay) as Array<{ price_pln: number }>;
+): number[] {
+  const rows = stmts.readPrior30d.all(offerSeq, runDay - 30, runDay) as Array<{ price_pln: number }>;
   return rows.map((row) => Number(row.price_pln));
 }
 
@@ -172,8 +175,8 @@ function buildExtraFlags(
   return flags;
 }
 
-export function recordAndEvaluatePriceHistory(
-  sqlite: DatabaseSync,
+function evaluateWithStatements(
+  stmts: PriceHistoryStatements,
   offer: HolidayRawOffer,
   runDay: number,
   nowMs: number,
@@ -181,15 +184,15 @@ export function recordAndEvaluatePriceHistory(
   const offerKey = buildOfferKey(offer);
   const routeMonthKey = buildRouteMonthKey(offer);
   const { offerSeq, firstSeenAt } = upsertOfferKeyRow(
-    sqlite,
+    stmts,
     offerKey,
     routeMonthKey,
     runDay,
     offer.pricePln,
     nowMs,
   );
-  const priorPrices = readPrior30dPrices(sqlite, offerSeq, runDay);
-  upsertPriceHistoryRow(sqlite, offerSeq, runDay, offer.pricePln, offer.operatorRefPln);
+  const priorPrices = readPrior30dPrices(stmts, offerSeq, runDay);
+  stmts.upsertPriceHistory.run(offerSeq, runDay, offer.pricePln, offer.operatorRefPln);
   const opCandidate = evaluateOperatorPromo(offer.pricePln, offer.operatorRefPln);
   const histCandidate = evaluateHistDrop(offer.pricePln, priorPrices);
   const chosen = pickConservativeDiscount(opCandidate, histCandidate);
@@ -207,6 +210,16 @@ export function recordAndEvaluatePriceHistory(
   };
 }
 
+export function recordAndEvaluatePriceHistory(
+  sqlite: DatabaseSync,
+  offer: HolidayRawOffer,
+  runDay: number,
+  nowMs: number,
+): OfferHistoryEvaluation {
+  const stmts = preparePriceHistoryStatements(sqlite);
+  return evaluateWithStatements(stmts, offer, runDay, nowMs);
+}
+
 export function recordAndEvaluateBatch(
   sqlite: DatabaseSync,
   offers: readonly HolidayRawOffer[],
@@ -215,9 +228,10 @@ export function recordAndEvaluateBatch(
 ): Map<string, OfferHistoryEvaluation> {
   const results = new Map<string, OfferHistoryEvaluation>();
   if (offers.length === 0) return results;
+  const stmts = preparePriceHistoryStatements(sqlite);
   sqlite.exec('BEGIN');
   try {
-    evaluateBatchRows(sqlite, offers, runDay, nowMs, results);
+    evaluateBatchRows(stmts, offers, runDay, nowMs, results);
     sqlite.exec('COMMIT');
     return results;
   } catch (err) {
@@ -227,75 +241,14 @@ export function recordAndEvaluateBatch(
 }
 
 function evaluateBatchRows(
-  sqlite: DatabaseSync,
+  stmts: PriceHistoryStatements,
   offers: readonly HolidayRawOffer[],
   runDay: number,
   nowMs: number,
   results: Map<string, OfferHistoryEvaluation>,
 ): void {
   for (const offer of offers) {
-    const evaluated = recordAndEvaluatePriceHistory(sqlite, offer, runDay, nowMs);
+    const evaluated = evaluateWithStatements(stmts, offer, runDay, nowMs);
     results.set(evaluated.offerKey, evaluated);
-  }
-}
-
-export function refreshRouteMonthBaselines(sqlite: DatabaseSync, runDay: number): number {
-  const rows = sqlite
-    .prepare(
-      `SELECT k.route_month_key, h.price_pln
-       FROM local_offer_keys k
-       JOIN local_price_history h ON h.offer_seq = k.offer_seq
-       WHERE h.run_day >= ? AND h.run_day <= ?`,
-    )
-    .all(runDay - 30, runDay) as Array<{ route_month_key: string; price_pln: number }>;
-  const grouped = groupPricesByRouteMonth(rows);
-  const upsert = sqlite.prepare(
-    `INSERT INTO hotel_route_baseline (route_month_key, obs_count_30d, min_30d_pln, median_30d_pln, max_30d_pln, updated_day)
-     VALUES (?, ?, ?, ?, ?, ?)
-     ON CONFLICT(route_month_key) DO UPDATE SET
-       obs_count_30d = excluded.obs_count_30d,
-       min_30d_pln = excluded.min_30d_pln,
-       median_30d_pln = excluded.median_30d_pln,
-       max_30d_pln = excluded.max_30d_pln,
-       updated_day = excluded.updated_day`,
-  );
-  sqlite.exec('BEGIN');
-  try {
-    writeBaselineRows(upsert, grouped, runDay);
-    sqlite.exec('COMMIT');
-    return grouped.size;
-  } catch (err) {
-    sqlite.exec('ROLLBACK');
-    throw err;
-  }
-}
-
-function groupPricesByRouteMonth(
-  rows: readonly Array<{ route_month_key: string; price_pln: number }>[number][],
-): Map<string, number[]> {
-  const grouped = new Map<string, number[]>();
-  for (const row of rows) {
-    const list = grouped.get(row.route_month_key) ?? [];
-    list.push(Number(row.price_pln));
-    grouped.set(row.route_month_key, list);
-  }
-  return grouped;
-}
-
-function writeBaselineRows(
-  upsert: ReturnType<DatabaseSync['prepare']>,
-  grouped: Map<string, number[]>,
-  runDay: number,
-): void {
-  for (const [routeMonthKey, prices] of grouped) {
-    prices.sort((a, b) => a - b);
-    upsert.run(
-      routeMonthKey,
-      prices.length,
-      prices[0],
-      medianOfSorted(prices),
-      prices[prices.length - 1],
-      runDay,
-    );
   }
 }

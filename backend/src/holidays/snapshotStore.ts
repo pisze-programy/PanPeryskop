@@ -76,10 +76,7 @@ export function assembleOriginSnapshotJson(
 }
 
 export function hasContiguousChunkIndices(chunks: readonly StoredChunkSlice[]): boolean {
-  for (let i = 0; i < chunks.length; i++) {
-    if (Number(chunks[i].chunk_idx) !== i) return false;
-  }
-  return true;
+  return chunks.every((chunk, idx) => Number(chunk.chunk_idx) === idx);
 }
 
 function estimateRowDailyWrites(row: HolidaySnapshotMetaRow, utcDay: string): number {

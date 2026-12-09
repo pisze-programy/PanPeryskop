@@ -13,15 +13,24 @@ import {
   WakacjeProvider,
 } from '../src/holidays/providers/wakacjeProvider';
 import {
+  countWakacjeErrorsByOrigin,
   selectAirportsForCommit,
   shouldCommitAllAndMeta,
+  shouldSkipThinOriginCommit,
 } from '../src/seed/executors/vps/holidaysJob';
+import {
+  loadStagedOffersForOrigin,
+  openHolidaysLocalDb,
+  stageRawOfferBatch,
+} from '../src/holidays/holidaysLocalDb';
 import {
   extractTuiOffersFromHtml,
   mapTuiOffer,
   TUI_SSR_PATHS,
+  TuiSsrProvider,
 } from '../src/holidays/providers/tuiSsrProvider';
-import { selectStratifiedSnapshot } from '../src/holidays/scoring';
+import { selectStratifiedSnapshot, toWireOffer } from '../src/holidays/scoring';
+import { validateOfferWire } from '../src/holidays/urlSanitizer';
 import { TG_CHARTER_DIRECT, TG_EXOTIC, TG_ULTRA_OR_24H_ALL_INCLUSIVE } from '../src/holidays/signals';
 import type { HolidayScoredOffer } from '../src/holidays/types';
 
@@ -108,7 +117,7 @@ test('mapWakacjeOffer enforces all_inclusive guard on TG_ULTRA_OR_24H_ALL_INCLUS
   assert.equal((ultraAllInc.tagsMask & TG_EXOTIC) !== 0, true);
 });
 
-test('mapTuiOffer rejects self-drive, prefers departureFlight IATA, normalizes Wyspy Kanaryjskie', () => {
+test('mapTuiOffer rejects self-drive, prefers departureFlight IATA, supports live object and string breadcrumbs', () => {
   const selfDrive = mapTuiOffer(
     {
       offerCode: 'WAWSSH202701121505L07SSH12021',
@@ -119,7 +128,10 @@ test('mapTuiOffer rejects self-drive, prefers departureFlight IATA, normalizes W
       duration: 7,
       departureDate: '12.01.2027',
       departureFlight: null,
-      breadcrumbs: ['Egipt', 'Sharm el Sheikh'],
+      breadcrumbs: [
+        { label: 'Egipt', url: '/wypoczynek/egipt' },
+        { label: 'Sharm el Sheikh', url: '/wypoczynek/egipt/sharm-el-sheikh' },
+      ],
       boardCode: 'GT06-HB',
       boardType: 'Dwa posiłki',
       imageUrl: 'https://r.dcs.redcdn.pl/http/o2/TUI/hotels/SSH12021/w2324/25233117.jpg',
@@ -140,7 +152,10 @@ test('mapTuiOffer rejects self-drive, prefers departureFlight IATA, normalizes W
       departureDate: '12.01.2027',
       departureFlight: { segments: [{ departureAirportCode: 'KTW', arrivalAirportCode: 'TFS' }] },
       tags: ['CHARTER_FLIGHT'],
-      breadcrumbs: ['Wyspy Kanaryjskie', 'Teneryfa'],
+      breadcrumbs: [
+        { label: 'Wyspy Kanaryjskie', url: '/wypoczynek/wyspy-kanaryjskie' },
+        { label: 'Teneryfa', url: '/wypoczynek/wyspy-kanaryjskie/teneryfa' },
+      ],
       boardCode: 'GT06-AI',
       boardType: 'All Inclusive',
       hotelStandard: 4,
@@ -152,8 +167,32 @@ test('mapTuiOffer rejects self-drive, prefers departureFlight IATA, normalizes W
   assert.equal(canary.originIata, 'KTW');
   assert.equal(canary.country, 'Hiszpania');
   assert.equal(canary.region, 'Teneryfa');
+  assert.equal(canary.regionCluster, 'teneryfa');
   assert.equal(canary.boardGroup, 'all_inclusive');
   assert.equal((canary.tagsMask & TG_CHARTER_DIRECT) !== 0, true);
+
+  const legacyStringBreadcrumbs = mapTuiOffer(
+    {
+      offerCode: 'WAWHRG202701121505L07HRG12021',
+      hotelCode: 'HRG12021',
+      hotelName: 'Hotel String Crumb',
+      offerUrl: '/wypoczynek/egipt/hurghada/hotel-hrg12021/OfferCodeWS/WAWHRG202701121505L07HRG12021',
+      discountPerPersonPrice: '1999',
+      duration: 7,
+      departureDate: '12.01.2027',
+      departureFlight: { segments: [{ departureAirportCode: 'WAW', arrivalAirportCode: 'HRG' }] },
+      breadcrumbs: ['Egipt', 'Hurghada'],
+      boardCode: 'GT06-AI',
+      boardType: 'All Inclusive',
+      hotelStandard: 4,
+      imageUrl: 'https://r.dcs.redcdn.pl/http/o2/TUI/hotels/HRG12021/w2324/222.jpg',
+    },
+    '2026-12-09',
+  );
+  assert.ok(legacyStringBreadcrumbs);
+  assert.equal(legacyStringBreadcrumbs.country, 'Egipt');
+  assert.equal(legacyStringBreadcrumbs.region, 'Hurghada');
+  assert.equal(legacyStringBreadcrumbs.regionCluster, 'hurghada');
 
   const nextData = Buffer.from(
     JSON.stringify({ props: { pageProps: { initialOffersData: [{ offers: [{ hotelName: 'Decoded' }] }] } } }),
@@ -163,6 +202,153 @@ test('mapTuiOffer rejects self-drive, prefers departureFlight IATA, normalizes W
   const extracted = extractTuiOffersFromHtml(html);
   assert.equal(extracted.length, 1);
   assert.equal(extracted[0].hotelName, 'Decoded');
+});
+
+test('TuiSsrProvider isolates one malformed offer without dropping valid offers on the same page', async () => {
+  const malformedOffer = {
+    offerCode: 'BAD001',
+    hotelName: 'Broken Offer',
+    departureDate: 12345,
+    duration: 7,
+    discountPerPersonPrice: '1999',
+    departureFlight: { segments: [{ departureAirportCode: 'WAW' }] },
+  };
+  const validOffer = {
+    offerCode: 'KTWHRG202701151200L07HRG55555',
+    hotelCode: 'HRG55555',
+    hotelName: 'Hotel Healthy',
+    offerUrl: '/wypoczynek/egipt/hurghada/hotel-healthy-hrg55555/OfferCodeWS/KTWHRG202701151200L07HRG55555',
+    discountPerPersonPrice: '2199',
+    duration: 7,
+    departureDate: '15.01.2027',
+    departureFlight: { segments: [{ departureAirportCode: 'KTW', arrivalAirportCode: 'HRG' }] },
+    breadcrumbs: [
+      { label: 'Egipt', url: '/wypoczynek/egipt' },
+      { label: 'Hurghada', url: '/wypoczynek/egipt/hurghada' },
+    ],
+    boardCode: 'GT06-AI',
+    boardType: 'All Inclusive',
+    hotelStandard: 5,
+    imageUrl: 'https://r.dcs.redcdn.pl/http/o2/TUI/hotels/HRG55555/w2324/333.jpg',
+  };
+  const nextData = Buffer.from(
+    JSON.stringify({
+      props: { pageProps: { initialOffersData: [{ offers: [malformedOffer, validOffer] }] } },
+    }),
+    'utf8',
+  ).toString('base64');
+  const html = `<html><script id="__NEXT_DATA__" type="application/json">${nextData}</script></html>`;
+  let emittedCount = 0;
+  let calls = 0;
+  const provider = new TuiSsrProvider();
+  const res = await provider.fetchOffers({
+    todayIso: '2026-12-09',
+    fetchImpl: async () => {
+      calls++;
+      if (calls === 1) return new Response(html, { status: 200 });
+      return new Response('<html></html>', { status: 200 });
+    },
+    onOfferBatch: (batch) => {
+      emittedCount += batch.length;
+    },
+    sleepMs: async () => {},
+  });
+  assert.equal(res.wafBlocked, false);
+  assert.equal(res.errors.length, 0);
+  assert.equal(emittedCount, 1);
+});
+
+test('Wakacje shared product ID 1222407 across WAW, KTW, and multiple dates survives staging without collisions', () => {
+  const baseRaw = {
+    id: 1222407,
+    hotelId: 8888,
+    name: 'Hotel Shared Product',
+    urlName: 'hotel-shared-product',
+    tourOperatorName: 'Itaka',
+    tourOpCode: 'ITAK',
+    durationNights: 7,
+    departureType: 1,
+    service: 1,
+    serviceDesc: 'All Inclusive',
+    category: 4,
+    place: {
+      country: { name: 'Malta', urlName: 'malta' },
+      region: { name: 'Wyspa Malta', urlName: 'wyspa-malta' },
+      city: { name: 'Bugibba', urlName: 'bugibba' },
+    },
+    photos: { '570,428': ['/no-index/hotel/shared-570-428.jpg'] },
+  };
+  const wawFeb = mapWakacjeOffer(
+    { ...baseRaw, departurePlaceCode: 'WAW', departureDate: '2027-02-28', price: 644 },
+    'WAW',
+    '2026-12-09',
+  );
+  const wawMar = mapWakacjeOffer(
+    { ...baseRaw, departurePlaceCode: 'WAW', departureDate: '2027-03-07', price: 710 },
+    'WAW',
+    '2026-12-09',
+  );
+  const ktwFeb = mapWakacjeOffer(
+    { ...baseRaw, departurePlaceCode: 'KTW', departureDate: '2027-02-26', price: 755 },
+    'KTW',
+    '2026-12-09',
+  );
+  assert.ok(wawFeb && wawMar && ktwFeb);
+  assert.equal(wawFeb.sourceOfferId, '1222407-WAW-20270228-7-1');
+  assert.equal(wawMar.sourceOfferId, '1222407-WAW-20270307-7-1');
+  assert.equal(ktwFeb.sourceOfferId, '1222407-KTW-20270226-7-1');
+  assert.equal(
+    wawFeb.offerUrl,
+    'https://www.wakacje.pl/oferty/malta/wyspa-malta/bugibba/hotel-shared-product-1222407.html',
+  );
+  assert.equal(wawFeb.offerUrl, ktwFeb.offerUrl);
+
+  const wire = toWireOffer({
+    ...wawFeb,
+    offerKey: 'k',
+    routeMonthKey: 'rm',
+    firstSeenAt: 1,
+    discountPercent: null,
+    previousPricePln: null,
+    discountSource: null,
+    cornerBadge: 'all_inclusive',
+    operatorCount: 1,
+    maxOperatorPricePln: null,
+    score: 70,
+  });
+  assert.equal(wire.id, 'wk:1222407-WAW-20270228-7-1');
+  assert.ok(wire.id.length <= 96);
+  assert.equal(validateOfferWire(wire), null);
+
+  const db = openHolidaysLocalDb(':memory:');
+  try {
+    stageRawOfferBatch(db.sqlite, [wawFeb, wawMar]);
+    stageRawOfferBatch(db.sqlite, [ktwFeb]);
+    const wawStaged = loadStagedOffersForOrigin(db.sqlite, 'WAW');
+    const ktwStaged = loadStagedOffersForOrigin(db.sqlite, 'KTW');
+    assert.equal(wawStaged.length, 2);
+    assert.equal(ktwStaged.length, 1);
+    assert.equal(ktwStaged[0].pricePln, 755);
+  } finally {
+    db.close();
+  }
+});
+
+test('Thin-snapshot guard counts wakacje origin slice errors and guards >=50% drops', () => {
+  const errCounts = countWakacjeErrorsByOrigin([
+    'WAW/w1-s1: HTTP 502',
+    'WAW/w2-s1: timeout',
+    'KTW/exotic-h1: HTTP 500',
+    '/all-inclusive: HTTP 500',
+  ]);
+  assert.equal(errCounts.get('WAW'), 2);
+  assert.equal(errCounts.get('KTW'), 1);
+  assert.equal(errCounts.size, 2);
+
+  assert.ok(shouldSkipThinOriginCommit(1, 200, 200));
+  assert.ok(shouldSkipThinOriginCommit(0, 100, 49));
+  assert.equal(shouldSkipThinOriginCommit(0, 100, 50), null);
+  assert.equal(shouldSkipThinOriginCommit(0, 19, 5), null);
 });
 
 test('WakacjeProvider stops immediately on WAF 403 or x-is-bot != 0', async () => {

@@ -30,10 +30,7 @@ export function tokenizeHotelName(hotelName: string): Set<string> {
 
 export function tokenJaccard(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
   if (a.size === 0 || b.size === 0) return 0;
-  let shared = 0;
-  for (const token of a) {
-    if (b.has(token)) shared++;
-  }
+  const shared = [...a].filter((token) => b.has(token)).length;
   const union = a.size + b.size - shared;
   return union === 0 ? 0 : shared / union;
 }
@@ -184,14 +181,9 @@ function mergeCrossSourceBucket(bucket: readonly HolidayScoredOffer[]): HolidayS
   const tui = bucket.filter((offer) => offer.sourceHost === 'tui.pl');
   if (wakacje.length === 0 || tui.length === 0) return [...bucket];
   const matchedTui = new Set<number>();
-  const output: HolidayScoredOffer[] = [];
-  for (const wkOffer of wakacje) {
-    output.push(matchOrKeepWakacje(wkOffer, tui, matchedTui));
-  }
-  for (let i = 0; i < tui.length; i++) {
-    if (!matchedTui.has(i)) output.push(tui[i]);
-  }
-  return output;
+  const matched = wakacje.map((wkOffer) => matchOrKeepWakacje(wkOffer, tui, matchedTui));
+  const unmatchedTui = tui.filter((_, idx) => !matchedTui.has(idx));
+  return [...matched, ...unmatchedTui];
 }
 
 function matchOrKeepWakacje(
@@ -210,10 +202,19 @@ function findMatchingTuiIndex(
   tuiList: readonly HolidayScoredOffer[],
   matchedTui: ReadonlySet<number>,
 ): number {
-  for (let i = 0; i < tuiList.length; i++) {
-    if (!matchedTui.has(i) && canMergeCrossSourceHotels(wkOffer, tuiList[i])) return i;
-  }
-  return -1;
+  return tuiList.findIndex(
+    (candidate, idx) => !matchedTui.has(idx) && canMergeCrossSourceHotels(wkOffer, candidate),
+  );
+}
+
+function addToCrossSourceBuckets(
+  buckets: Map<string, HolidayScoredOffer[]>,
+  offer: HolidayScoredOffer,
+): void {
+  const key = crossSourceBucketKey(offer);
+  const list = buckets.get(key) ?? [];
+  list.push(offer);
+  buckets.set(key, list);
 }
 
 export function dedupStage3CrossSource(
@@ -221,14 +222,7 @@ export function dedupStage3CrossSource(
 ): HolidayScoredOffer[] {
   const buckets = new Map<string, HolidayScoredOffer[]>();
   for (const offer of offers) {
-    const key = crossSourceBucketKey(offer);
-    const list = buckets.get(key) ?? [];
-    list.push(offer);
-    buckets.set(key, list);
+    addToCrossSourceBuckets(buckets, offer);
   }
-  const merged: HolidayScoredOffer[] = [];
-  for (const bucket of buckets.values()) {
-    merged.push(...mergeCrossSourceBucket(bucket));
-  }
-  return merged;
+  return [...buckets.values()].flatMap(mergeCrossSourceBucket);
 }

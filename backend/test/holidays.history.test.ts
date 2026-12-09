@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { openHolidaysLocalDb } from '../src/holidays/holidaysLocalDb';
 import {
   epochDayFromIso,
+  recordAndEvaluateBatch,
   recordAndEvaluatePriceHistory,
-  refreshRouteMonthBaselines,
 } from '../src/holidays/priceHistory';
 import { HOLIDAY_SIGNAL_HIST_DROP, HOLIDAY_SIGNAL_LOWEST_30D } from '../src/holidays/signals';
 import type { HolidayRawOffer } from '../src/holidays/types';
@@ -72,27 +72,25 @@ test('local_price_history uses WITHOUT ROWID and enforces strict Omnibus min_30d
   }
 });
 
-test('Yo-yo spike and hotel_route_baseline never emit fake -X% drops', () => {
+test('Yo-yo spike and other operators never emit fake -X% drops, and batch hoisting matches single-offer eval', () => {
   const db = openHolidaysLocalDb(':memory:');
   try {
     const day0 = epochDayFromIso('2026-12-09');
     const day0Ms = Date.parse('2026-12-09T04:20:00Z');
 
-    recordAndEvaluatePriceHistory(db.sqlite, makeRaw(2000), day0, day0Ms);
-    recordAndEvaluatePriceHistory(db.sqlite, makeRaw(2600), day0 + 1, day0Ms + 86_400_000);
-    const backTo2000 = recordAndEvaluatePriceHistory(db.sqlite, makeRaw(2000), day0 + 2, day0Ms + 2 * 86_400_000);
-    assert.equal(backTo2000.discountPercent, null);
-    assert.equal(backTo2000.discountSource, null);
-
-    refreshRouteMonthBaselines(db.sqlite, day0 + 2);
-    const otherOp = recordAndEvaluatePriceHistory(
+    recordAndEvaluateBatch(db.sqlite, [makeRaw(2000)], day0, day0Ms);
+    recordAndEvaluateBatch(db.sqlite, [makeRaw(2600)], day0 + 1, day0Ms + 86_400_000);
+    const batchDay2 = recordAndEvaluateBatch(
       db.sqlite,
-      makeRaw(1500, { operatorCode: 'CORAL' }),
+      [makeRaw(2000), makeRaw(1500, { operatorCode: 'CORAL' })],
       day0 + 2,
       day0Ms + 2 * 86_400_000,
     );
-    assert.equal(otherOp.discountPercent, null);
-    assert.equal(otherOp.discountSource, null);
+    assert.equal(batchDay2.size, 2);
+    for (const evaluation of batchDay2.values()) {
+      assert.equal(evaluation.discountPercent, null);
+      assert.equal(evaluation.discountSource, null);
+    }
   } finally {
     db.close();
   }

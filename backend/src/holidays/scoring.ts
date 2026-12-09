@@ -68,11 +68,10 @@ function addPpn(map: Map<string, number[]>, key: string, ppn: number): void {
 }
 
 function toMedians(map: Map<string, number[]>, minSize: number): Map<string, number> {
-  const result = new Map<string, number>();
-  for (const [key, values] of map) {
-    if (values.length >= minSize) result.set(key, medianOf(values));
-  }
-  return result;
+  const entries = [...map.entries()]
+    .filter(([, values]) => values.length >= minSize)
+    .map(([key, values]): [string, number] => [key, medianOf(values)]);
+  return new Map(entries);
 }
 
 export function buildPeerMedianIndex(offers: readonly HolidayScoredOffer[]): PeerMedianIndex {
@@ -217,13 +216,14 @@ function pickQuotaSlice(
   target: number,
   cap: number,
 ): void {
-  let count = 0;
-  for (const offer of sorted) {
-    if (count >= target || selected.length >= cap) return;
-    if (selectedIds.has(offer.offerKey) || !predicate(offer)) continue;
+  const remaining = Math.min(target, cap - selected.length);
+  if (remaining <= 0) return;
+  const picked = sorted
+    .filter((offer) => !selectedIds.has(offer.offerKey) && predicate(offer))
+    .slice(0, remaining);
+  for (const offer of picked) {
     selectedIds.add(offer.offerKey);
     selected.push(offer);
-    count++;
   }
 }
 
@@ -284,6 +284,25 @@ export function selectStratifiedSnapshot(
   return selected.sort(compareByScoreDesc);
 }
 
+function tryPickDiverseOffer(
+  offer: HolidayScoredOffer,
+  limit: number,
+  maxPerHotel: number,
+  maxPerCountry: number,
+  hotelCounts: Map<string, number>,
+  countryCounts: Map<string, number>,
+  picked: HolidayScoredOffer[],
+): void {
+  if (picked.length >= limit) return;
+  const hotelKey = `${offer.sourceHost}:${offer.hotelKey}`;
+  const countryKey = stripDiacriticsLower(offer.country);
+  if ((hotelCounts.get(hotelKey) ?? 0) >= maxPerHotel) return;
+  if ((countryCounts.get(countryKey) ?? 0) >= maxPerCountry) return;
+  hotelCounts.set(hotelKey, (hotelCounts.get(hotelKey) ?? 0) + 1);
+  countryCounts.set(countryKey, (countryCounts.get(countryKey) ?? 0) + 1);
+  picked.push(offer);
+}
+
 export function selectDiverse(
   offers: readonly HolidayScoredOffer[],
   limit: number,
@@ -295,14 +314,7 @@ export function selectDiverse(
   const countryCounts = new Map<string, number>();
   const picked: HolidayScoredOffer[] = [];
   for (const offer of sorted) {
-    if (picked.length >= limit) break;
-    const hotelKey = `${offer.sourceHost}:${offer.hotelKey}`;
-    const countryKey = stripDiacriticsLower(offer.country);
-    if ((hotelCounts.get(hotelKey) ?? 0) >= maxPerHotel) continue;
-    if ((countryCounts.get(countryKey) ?? 0) >= maxPerCountry) continue;
-    hotelCounts.set(hotelKey, (hotelCounts.get(hotelKey) ?? 0) + 1);
-    countryCounts.set(countryKey, (countryCounts.get(countryKey) ?? 0) + 1);
-    picked.push(offer);
+    tryPickDiverseOffer(offer, limit, maxPerHotel, maxPerCountry, hotelCounts, countryCounts, picked);
   }
   return picked;
 }

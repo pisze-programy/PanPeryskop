@@ -10,20 +10,30 @@ MAX_OLD_SPACE_MB="${MAX_OLD_SPACE_MB:-160}"
 MIN_MEM_MB="${MIN_MEM_MB:-320}"
 TIMEOUT_SEC="${TIMEOUT_SEC:-2400}"
 
-if [ ! -r "$ENV_FILE" ] && [ -r "$REPO_DIR/admin/vps/.env" ]; then
-  ENV_FILE="$REPO_DIR/admin/vps/.env"
+if [ ! -r "$ENV_FILE" ]; then
+  echo "ERROR: $ENV_FILE is missing or not readable" >&2
+  exit 1
 fi
 
 set -a
-if [ -r "$ENV_FILE" ]; then
-  case "$ENV_FILE" in
-    */*) . "$ENV_FILE" ;;
-    *) . "./$ENV_FILE" ;;
-  esac
-fi
+case "$ENV_FILE" in
+  */*) . "$ENV_FILE" ;;
+  *) . "./$ENV_FILE" ;;
+esac
 set +a
 
 unset HTTPS_PROXY HTTP_PROXY ALL_PROXY https_proxy http_proxy all_proxy NODE_USE_ENV_PROXY
+
+send_failure_alert() {
+  code="$1"
+  reason="${2:-job_exit}"
+  if [ -z "${SNITCH_URL:-}" ] || [ -z "${SNITCH_TOKEN:-}" ]; then return 0; fi
+  curl -fsS -m 10 -X POST "${SNITCH_URL%/}/v1/report" \
+    -H "Authorization: Bearer $SNITCH_TOKEN" \
+    -H "Content-Type: application/json" \
+    -d "{\"source\":\"panperyskop/holidays/cron\",\"status\":\"failed\",\"notify\":\"always\",\"data\":{\"exitCode\":$code,\"reason\":\"$reason\"}}" \
+    >/dev/null 2>&1 || true
+}
 
 check_mem_headroom() {
   if [ "${IGNORE_MEM_CHECK:-0}" = "1" ]; then return 0; fi
@@ -31,18 +41,10 @@ check_mem_headroom() {
   avail_kb=$(awk '/^MemAvailable:/ { print $2; exit }' /proc/meminfo)
   if [ -z "$avail_kb" ]; then return 0; fi
   if [ "$avail_kb" -ge $((MIN_MEM_MB * 1024)) ]; then return 0; fi
-  echo "WARN: MemAvailable $((avail_kb / 1024)) MB < ${MIN_MEM_MB} MB; skipping holidays-job" >&2
-  exit 0
-}
-
-send_failure_alert() {
-  code="$1"
-  if [ -z "${SNITCH_URL:-}" ] || [ -z "${SNITCH_TOKEN:-}" ]; then return 0; fi
-  curl -fsS -m 10 -X POST "${SNITCH_URL%/}/v1/report" \
-    -H "Authorization: Bearer $SNITCH_TOKEN" \
-    -H "Content-Type: application/json" \
-    -d "{\"source\":\"panperyskop/holidays/cron\",\"status\":\"failed\",\"notify\":\"always\",\"data\":{\"exitCode\":$code}}" \
-    >/dev/null 2>&1 || true
+  avail_mb=$((avail_kb / 1024))
+  echo "ERROR: MemAvailable ${avail_mb} MB < ${MIN_MEM_MB} MB; aborting holidays-job" >&2
+  send_failure_alert 75 "low_memory_${avail_mb}MB"
+  exit 75
 }
 
 check_mem_headroom

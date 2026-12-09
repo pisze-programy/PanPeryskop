@@ -7,6 +7,8 @@ import {
   dedupStage3CrossSource,
   tokenizeHotelName,
 } from '../src/holidays/dedup';
+import { mapTuiOffer } from '../src/holidays/providers/tuiSsrProvider';
+import { mapWakacjeOffer } from '../src/holidays/providers/wakacjeProvider';
 import { HOLIDAY_SIGNAL_MULTI_SOURCE, TG_CHARTER_DIRECT, TG_TOP_10 } from '../src/holidays/signals';
 import type { HolidayScoredOffer } from '../src/holidays/types';
 
@@ -144,4 +146,65 @@ test('Stage 3 keeps distinguishing tokens (Aqua Park vs Aqua Blu) and requires r
   assert.equal(merged[0].firstSeenAt, 500);
   assert.equal((merged[0].flagsMask & HOLIDAY_SIGNAL_MULTI_SOURCE) !== 0, true);
   assert.equal((merged[0].tagsMask & (TG_TOP_10 | TG_CHARTER_DIRECT)) === (TG_TOP_10 | TG_CHARTER_DIRECT), true);
+});
+
+test('Stage 3 merges real mapped wakacje.pl and tui.pl offers via matching Polish regionCluster', () => {
+  const wkRaw = mapWakacjeOffer(
+    {
+      id: 777001,
+      hotelId: 4444,
+      name: 'Pickalbatros Laguna Club Resort',
+      urlName: 'pickalbatros-laguna-club',
+      tourOperatorName: 'Coral Travel',
+      tourOpCode: 'CORAL',
+      price: 2350,
+      durationNights: 7,
+      departureDate: '2027-02-15',
+      departureType: 1,
+      departurePlaceCode: 'WAW',
+      returnDestinationPlace: 'Sharm El Sheikh',
+      service: 1,
+      serviceDesc: 'All Inclusive',
+      category: 4,
+      place: {
+        country: { name: 'Egipt', urlName: 'egipt' },
+        region: { name: 'Sharm el Sheikh', urlName: 'sharm-el-sheikh' },
+      },
+      photos: { '570,428': ['/no-index/hotel/laguna-570-428.jpg'] },
+    },
+    'WAW',
+    '2026-12-09',
+  );
+  const tuiRaw = mapTuiOffer(
+    {
+      offerCode: 'WAWSSH202702151200L07SSH44444',
+      hotelCode: 'SSH44444',
+      hotelName: 'Pickalbatros Laguna Club Hotel',
+      offerUrl: '/wypoczynek/egipt/sharm-el-sheikh/pickalbatros-laguna-club-ssh44444/OfferCodeWS/WAWSSH202702151200L07SSH44444',
+      discountPerPersonPrice: '2290',
+      duration: 7,
+      departureDate: '15.02.2027',
+      departureFlight: { segments: [{ departureAirportCode: 'WAW', arrivalAirportCode: 'SSH' }] },
+      destinationCode: 'SSH',
+      breadcrumbs: [
+        { label: 'Egipt', url: '/wypoczynek/egipt' },
+        { label: 'Sharm el Sheikh', url: '/wypoczynek/egipt/sharm-el-sheikh' },
+      ],
+      boardCode: 'GT06-AI',
+      boardType: 'All Inclusive',
+      hotelStandard: 4,
+      imageUrl: 'https://r.dcs.redcdn.pl/http/o2/TUI/hotels/SSH44444/w2324/100.jpg',
+    },
+    '2026-12-09',
+  );
+  assert.ok(wkRaw && tuiRaw);
+  assert.equal(wkRaw.regionCluster, tuiRaw.regionCluster);
+  const merged = dedupStage3CrossSource([
+    makeOffer({ ...wkRaw, offerKey: 'k-wk', routeMonthKey: 'rm-wk' }),
+    makeOffer({ ...tuiRaw, offerKey: 'k-tui', routeMonthKey: 'rm-tui' }),
+  ]);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].sourceHost, 'tui.pl');
+  assert.equal(merged[0].pricePln, 2290);
+  assert.equal((merged[0].flagsMask & HOLIDAY_SIGNAL_MULTI_SOURCE) !== 0, true);
 });

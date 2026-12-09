@@ -5,6 +5,7 @@ import {
   normalizeOriginCode,
   type HolidayAirportSpec,
 } from '../airports';
+import { normalizeRegionCluster } from '../dedup';
 import type { HolidayProvider, HolidayProviderContext, HolidayProviderResult } from '../provider';
 import {
   isUltraOr24hAllInclusive,
@@ -329,11 +330,11 @@ function firstWakacjePhoto(photos: Record<string, string[]> | undefined): string
   if (!photos) return null;
   const list = photos['570,428'] ?? Object.values(photos)[0];
   if (!Array.isArray(list)) return null;
-  for (const path of list) {
-    const clean = canonicalizeWakacjeImageUrl(path);
-    if (clean) return clean;
-  }
-  return null;
+  return (
+    list
+      .map((path) => canonicalizeWakacjeImageUrl(path))
+      .find((url): url is string => url !== null) ?? null
+  );
 }
 
 function buildWakacjeTags(
@@ -353,11 +354,24 @@ function buildWakacjeTags(
   return mask;
 }
 
-function extractOfferId(raw: WakacjeRawApiOffer): string | null {
+function extractNumericOfferId(raw: WakacjeRawApiOffer): string | null {
   const id = raw.id ?? raw.offerId;
   if (id === undefined || id === null) return null;
   const text = String(id).trim();
   return /^\d+$/.test(text) ? text : null;
+}
+
+function buildWakacjeSourceOfferId(
+  numericOfferId: string,
+  originIata: string,
+  departureDate: string,
+  nights: number,
+  serviceCode: number | undefined,
+): string | null {
+  const yyyymmdd = departureDate.replace(/-/g, '');
+  const service = typeof serviceCode === 'number' && Number.isInteger(serviceCode) ? serviceCode : 0;
+  const composite = `${numericOfferId}-${originIata}-${yyyymmdd}-${nights}-${service}`;
+  return composite.length <= 90 ? composite : null;
 }
 
 export function mapWakacjeOffer(
@@ -366,18 +380,18 @@ export function mapWakacjeOffer(
   todayIso: string,
 ): HolidayRawOffer | null {
   if (raw.departureType !== undefined && raw.departureType !== 1) return null;
-  const sourceOfferId = extractOfferId(raw);
+  const numericOfferId = extractNumericOfferId(raw);
   const price = Math.round(Number(raw.price ?? 0));
   const nights = Math.round(Number(raw.durationNights ?? raw.duration ?? 0));
   const departureDate = (raw.departureDate ?? '').trim();
-  if (!sourceOfferId || price <= 0 || nights < 1 || nights > 60) return null;
+  if (!numericOfferId || price <= 0 || nights < 1 || nights > 60) return null;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(departureDate) || departureDate <= todayIso) return null;
-  return buildMappedWakacjeOffer(raw, sourceOfferId, price, nights, departureDate, fallbackOrigin);
+  return buildMappedWakacjeOffer(raw, numericOfferId, price, nights, departureDate, fallbackOrigin);
 }
 
 function buildMappedWakacjeOffer(
   raw: WakacjeRawApiOffer,
-  sourceOfferId: string,
+  numericOfferId: string,
   price: number,
   nights: number,
   departureDate: string,
@@ -388,12 +402,20 @@ function buildMappedWakacjeOffer(
   const region = raw.place?.region?.name?.trim() ?? '';
   const hotelName = raw.name?.trim() ?? '';
   if (!originIata || !country || !region || !hotelName) return null;
+  const sourceOfferId = buildWakacjeSourceOfferId(
+    numericOfferId,
+    originIata,
+    departureDate,
+    nights,
+    raw.service,
+  );
+  if (!sourceOfferId) return null;
   const offerUrl = buildWakacjeOfferUrl(
     raw.place?.country?.urlName ?? '',
     raw.place?.region?.urlName ?? '',
     raw.place?.city?.urlName ?? null,
     raw.urlName ?? '',
-    sourceOfferId,
+    numericOfferId,
   );
   const imageUrl = firstWakacjePhoto(raw.photos);
   if (!offerUrl || !imageUrl) return null;
@@ -405,9 +427,9 @@ function buildMappedWakacjeOffer(
   const priceOld = Math.round(Number(raw.priceOld ?? 0));
   const operatorRefPln = priceOld > price ? priceOld : null;
   const stars = Math.min(5, Math.max(0, Math.round(Number(raw.category ?? 0))));
-  const hotelKey = String(raw.hotelId ?? sourceOfferId).trim();
+  const hotelKey = String(raw.hotelId ?? numericOfferId).trim();
   const operatorCode = (raw.tourOpCode ?? raw.tourOperatorName ?? 'WAK').trim().toUpperCase();
-  const regionCluster = (raw.returnDestinationPlace ?? region).trim();
+  const regionCluster = normalizeRegionCluster(region || country);
   return {
     sourceHost: 'wakacje.pl',
     sourceOfferId,

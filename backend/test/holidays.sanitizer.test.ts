@@ -131,3 +131,26 @@ test('validateAndStripChunk enforces 200 offer and 128 KiB byte ceilings fail-cl
   const resBytes = validateAndStripChunk(oversized);
   assert.equal(resBytes.ok, false);
 });
+
+test('validateAndStripChunk strips unknown keys and rejects duplicate offer ids', () => {
+  const withExtras = [
+    { ...sampleOffer({ id: 'wk:101' }), injected: 'drop-me', debugScore: 999 },
+    sampleOffer({ id: 'wk:102' }),
+  ];
+  const stripped = validateAndStripChunk(withExtras);
+  assert.equal(stripped.ok, true);
+  if (stripped.ok) {
+    assert.equal('injected' in (stripped.value.offers[0] as unknown as Record<string, unknown>), false);
+    assert.equal(stripped.value.innerPayload.includes('injected'), false);
+    assert.equal(stripped.value.innerPayload.includes('debugScore'), false);
+  }
+
+  const duplicated = validateAndStripChunk([
+    sampleOffer({ id: 'wk:101' }),
+    sampleOffer({ id: 'wk:101' }),
+  ]);
+  assert.equal(duplicated.ok, false);
+  if (!duplicated.ok) {
+    assert.match(duplicated.error, /duplicate offer id/i);
+  }
+});

@@ -197,11 +197,55 @@ export interface ValidatedChunk {
 }
 
 function findFirstOfferError(rawOffers: unknown[]): string | null {
-  for (let i = 0; i < rawOffers.length; i++) {
-    const err = validateOfferWire(rawOffers[i]);
-    if (err) return `offer[${i}]: ${err}`;
-  }
-  return null;
+  const badIdx = rawOffers.findIndex((offer) => validateOfferWire(offer) !== null);
+  if (badIdx < 0) return null;
+  return `offer[${badIdx}]: ${validateOfferWire(rawOffers[badIdx])}`;
+}
+
+function attachOptionalValidatedFields(clean: HolidayOfferWire, o: Record<string, unknown>): void {
+  if (o.rt !== undefined) clean.rt = o.rt as number;
+  if (o.rc !== undefined) clean.rc = o.rc as number;
+  if (o.fl !== undefined) clean.fl = o.fl as number;
+  if (o.tg !== undefined) clean.tg = o.tg as number;
+  if (o.dp !== undefined) clean.dp = o.dp as number;
+  if (o.pp !== undefined) clean.pp = o.pp as number;
+  if (o.ds !== undefined) clean.ds = o.ds as HolidayDiscountSource;
+  if (o.bg !== undefined) clean.bg = o.bg as HolidayCornerBadge;
+  if (o.oc !== undefined) clean.oc = o.oc as number;
+  if (o.mp !== undefined) clean.mp = o.mp as number;
+}
+
+function stripOfferWire(o: Record<string, unknown>): HolidayOfferWire {
+  const clean: HolidayOfferWire = {
+    id: o.id as string,
+    h: o.h as string,
+    c: o.c as string,
+    r: o.r as string,
+    o: o.o as string,
+    s: o.s as number,
+    or: o.or as string,
+    d: o.d as string,
+    n: o.n as number,
+    b: o.b as BoardGroup,
+    bd: o.bd as string,
+    z: o.z as number,
+    im: o.im as string,
+    u: o.u as string,
+    sh: o.sh as HolidaySourceHost,
+    sc: o.sc as number,
+  };
+  attachOptionalValidatedFields(clean, o);
+  return clean;
+}
+
+function findDuplicateOfferId(offers: readonly HolidayOfferWire[]): string | null {
+  const seen = new Set<string>();
+  const duplicate = offers.find((offer) => {
+    if (seen.has(offer.id)) return true;
+    seen.add(offer.id);
+    return false;
+  });
+  return duplicate ? duplicate.id : null;
 }
 
 export function validateAndStripChunk(
@@ -214,7 +258,10 @@ export function validateAndStripChunk(
   }
   const offerErr = findFirstOfferError(rawOffers);
   if (offerErr) return { ok: false, error: offerErr };
-  const serialized = JSON.stringify(rawOffers);
+  const stripped = rawOffers.map((item) => stripOfferWire(item as Record<string, unknown>));
+  const duplicateId = findDuplicateOfferId(stripped);
+  if (duplicateId) return { ok: false, error: `duplicate offer id: ${duplicateId}` };
+  const serialized = JSON.stringify(stripped);
   const rawBytes = new TextEncoder().encode(serialized).byteLength;
   if (rawBytes > MAX_CHUNK_BYTES) {
     return { ok: false, error: `chunk exceeds ${MAX_CHUNK_BYTES} bytes` };
@@ -222,6 +269,6 @@ export function validateAndStripChunk(
   const innerPayload = serialized.slice(1, -1);
   return {
     ok: true,
-    value: { offers: rawOffers as HolidayOfferWire[], innerPayload, rawBytes },
+    value: { offers: stripped, innerPayload, rawBytes },
   };
 }

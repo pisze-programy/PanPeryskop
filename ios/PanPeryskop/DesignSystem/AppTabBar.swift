@@ -74,6 +74,7 @@ struct AppTabBar: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(accessibilityLabel(for: tab))
+        .accessibilityAddTraits(activeTab == tab ? .isSelected : [])
     }
 
     private func iconName(for tab: AppTab) -> String {

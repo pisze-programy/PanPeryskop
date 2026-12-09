@@ -54,7 +54,7 @@ struct ContentView: View {
         .onChange(of: holidaysViewModel.isHolidaysTabEnabled) { _, enabled in
             handleHolidaysEnabledChange(enabled)
         }
-        .onChange(of: region.id) { _, _ in
+        .onChange(of: region.id, initial: true) { _, _ in
             holidaysViewModel.updateRegion(region)
         }
         .sheet(item: $tripsViewModel.selectedEventGroup, onDismiss: {
@@ -101,9 +101,13 @@ struct ContentView: View {
         }
     }
 
+    private var isHolidaysTabVisible: Bool {
+        holidaysViewModel.isHolidaysTabEnabled && region.id == Region.europePoland.id
+    }
+
     @ViewBuilder
     private var holidaysTab: some View {
-        if router.activeTab == .holidays && holidaysViewModel.isHolidaysTabEnabled {
+        if router.activeTab == .holidays && isHolidaysTabVisible {
             HolidaysScreen(
                 viewModel: holidaysViewModel,
                 resetToken: router.holidaysResetToken
@@ -157,7 +161,7 @@ struct ContentView: View {
             categoryPill
             AppTabBar(
                 activeTab: router.activeTab,
-                isHolidaysEnabled: holidaysViewModel.isHolidaysTabEnabled,
+                isHolidaysEnabled: isHolidaysTabVisible,
                 onSelect: { router.selectTab($0) }
             )
             .padding(.bottom, 32)

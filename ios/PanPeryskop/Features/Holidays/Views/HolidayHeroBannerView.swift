@@ -19,13 +19,15 @@ struct HolidayHeroBannerView: View, Equatable {
     }
 
     var body: some View {
-        if !didFailImage {
-            bannerButton
-                .padding(.horizontal, Theme.Spacing.l)
-                .padding(.vertical, Theme.Spacing.s)
-                .onChange(of: banner.id) { _, _ in
-                    didFailImage = false
-                }
+        Group {
+            if !didFailImage {
+                bannerButton
+                    .padding(.horizontal, Theme.Spacing.l)
+                    .padding(.vertical, Theme.Spacing.s)
+            }
+        }
+        .onChange(of: banner.heroImageURL) { _, _ in
+            didFailImage = false
         }
     }
 

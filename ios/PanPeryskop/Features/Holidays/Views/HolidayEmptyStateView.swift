@@ -10,7 +10,7 @@ struct HolidayEmptyStateView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.l) {
             EmptyState(
-                icon: "beach.umbrella",
+                icon: "beach.umbrella.fill",
                 title: "Brak ofert dla wybranych filtrów",
                 message: "Usuń część filtrów powyżej lub sprawdź polecane oferty."
             )

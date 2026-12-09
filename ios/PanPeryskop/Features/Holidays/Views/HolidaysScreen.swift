@@ -12,6 +12,7 @@ struct HolidaysScreen: View {
     @State private var showDestinationSheet = false
     @State private var showFilterSheet = false
     @State private var browserOffer: HolidayOffer? = nil
+    @State private var shareOffer: HolidayOffer? = nil
     @State private var browserDetent: PresentationDetent = .medium
 
     private static let topAnchorID = "holidays-top"
@@ -86,6 +87,9 @@ struct HolidaysScreen: View {
             .presentationDragIndicator(.visible)
             .presentationContentInteraction(.scrolls)
         }
+        .sheet(item: $shareOffer) { offer in
+            ActivityViewController(items: [offer.offerURL])
+        }
     }
 
     private var filterBar: some View {
@@ -142,9 +146,18 @@ struct HolidaysScreen: View {
         }
     }
 
+    private var shouldShowSkeleton: Bool {
+        if viewModel.isInitialLoading {
+            return true
+        }
+        return viewModel.isPlanning
+            && viewModel.feedPlan.filteredOffers.isEmpty
+            && !viewModel.currentOriginOffers.isEmpty
+    }
+
     @ViewBuilder
     private var feedContent: some View {
-        if viewModel.isInitialLoading && viewModel.currentOriginOffers.isEmpty {
+        if shouldShowSkeleton {
             HolidaySkeletonFeedView()
         } else if let error = viewModel.errorMessage, viewModel.currentOriginOffers.isEmpty {
             ErrorState(message: error) {
@@ -215,7 +228,8 @@ struct HolidaysScreen: View {
                 isHighlighted: isHighlighted,
                 showsOriginTag: showsOriginTag,
                 onSelect: openOfferInBrowser,
-                onOpenInSafari: openOfferInSafari
+                onOpenInSafari: openOfferInSafari,
+                onShare: { shareOffer = $0 }
             )
             .equatable()
             .padding(.horizontal, Theme.Spacing.l)

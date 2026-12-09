@@ -5,6 +5,15 @@ enum HolidayResolvedCornerBadge: Equatable, Hashable, Sendable {
     case top10
     case lastMinuteUrgent
     case allInclusive
+
+    var accessibilityLabel: String {
+        switch self {
+        case .drop(let percent): return "Obniżka \(percent) procent"
+        case .top10: return "Wyróżniona oferta"
+        case .lastMinuteUrgent: return "Wylot wkrótce"
+        case .allInclusive: return "All Inclusive"
+        }
+    }
 }
 
 enum HolidayFiltering: Sendable {
@@ -88,9 +97,6 @@ enum HolidayFiltering: Sendable {
         }
         if isUrgentLastMinute(offer, todayIso: todayIso) {
             return .lastMinuteUrgent
-        }
-        if offer.cornerBadge == .hot {
-            return .top10
         }
         if offer.boardGroup == .allInclusive || offer.cornerBadge == .allInclusive {
             return filter.isExclusivelyAllInclusiveBoard ? nil : .allInclusive

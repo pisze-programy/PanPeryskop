@@ -63,7 +63,6 @@ struct HolidayFilterBar: View {
                 airportPill
                 datePill
                 destinationPill
-                filterSheetButton
             }
             .padding(.horizontal, Theme.Spacing.l)
             .padding(.top, Theme.Spacing.s)
@@ -125,12 +124,15 @@ struct HolidayFilterBar: View {
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: "slider.horizontal.3")
-                    .font(.subheadline.weight(.semibold))
+                    .font(.caption.weight(.semibold))
+                Text("Filtry")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
                 filterCountBadge
             }
             .foregroundStyle(filter.sheetFilterCount > 0 ? Color.accentColor : Color.primary)
             .padding(.horizontal, 12)
-            .frame(height: Self.controlHeight)
+            .padding(.vertical, 7)
             .background(Color(.secondarySystemGroupedBackground), in: Capsule())
             .overlay(Capsule().stroke(filterButtonBorderColor, lineWidth: filter.sheetFilterCount > 0 ? 1 : 0.75))
             .fixedSize(horizontal: true, vertical: false)
@@ -242,6 +244,17 @@ struct HolidayFilterBar: View {
     }
 
     private var secondRow: some View {
+        HStack(spacing: 0) {
+            filterSheetButton
+                .padding(.leading, Theme.Spacing.l)
+                .padding(.vertical, Theme.Spacing.s)
+                .zIndex(1)
+            secondRowChipsScroller
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var secondRowChipsScroller: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: Theme.Spacing.s) {
                 sortMenuChip
@@ -253,19 +266,24 @@ struct HolidayFilterBar: View {
                 quickExoticChip
                 removableExtraChips
             }
-            .padding(.leading, Theme.Spacing.l)
+            .padding(.leading, Self.leadingFadeWidth)
             .padding(.trailing, Theme.Spacing.l)
             .padding(.vertical, Theme.Spacing.s)
         }
         .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .overlay(alignment: .leading) {
             leadingFadeOverlay
         }
     }
 
+    private var visibleSortOptions: [HolidaySortOption] {
+        HolidaySortOption.visibleOptions(showsDealsChip: showsDealsChip, currentSort: filter.sort)
+    }
+
     private var sortMenuChip: some View {
         Menu {
-            ForEach(HolidaySortOption.allCases) { option in
+            ForEach(visibleSortOptions) { option in
                 Button {
                     Haptics.selection()
                     onSelectSort(option)
@@ -423,6 +441,7 @@ struct HolidayFilterBar: View {
         LinearGradient(
             stops: [
                 .init(color: Color(.systemGroupedBackground), location: 0),
+                .init(color: Color(.systemGroupedBackground), location: 0.33),
                 .init(color: Color(.systemGroupedBackground).opacity(0), location: 1),
             ],
             startPoint: .leading,

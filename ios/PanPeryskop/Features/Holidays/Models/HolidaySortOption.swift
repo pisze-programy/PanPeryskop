@@ -18,4 +18,13 @@ enum HolidaySortOption: String, CaseIterable, Identifiable, Hashable, Sendable {
         case .biggestDiscount: return "Największa zniżka"
         }
     }
+
+    static func visibleOptions(
+        showsDealsChip: Bool,
+        currentSort: HolidaySortOption
+    ) -> [HolidaySortOption] {
+        allCases.filter { option in
+            option != .biggestDiscount || showsDealsChip || currentSort == .biggestDiscount
+        }
+    }
 }

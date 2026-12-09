@@ -14,7 +14,7 @@ struct HolidayShelfCardView: View, Equatable {
 
     private static let artworkMaxPixelSize = 450
     private static let textHorizontalPadding: CGFloat = 10
-    private static let textVerticalPadding: CGFloat = 8
+    private static let textVerticalPadding: CGFloat = 7
     private static let borderOpacity: Double = 0.06
 
     @Environment(\.region) private var region
@@ -64,9 +64,6 @@ struct HolidayShelfCardView: View, Equatable {
             artworkPlaceholder
         }
         .frame(width: Self.cardWidth, height: Self.artworkHeight)
-        .overlay(alignment: .topTrailing) {
-            cornerBadgeOverlay
-        }
         .onChange(of: offer.imageURL) { _, _ in
             imageFailed = false
         }
@@ -89,21 +86,28 @@ struct HolidayShelfCardView: View, Equatable {
     }
 
     @ViewBuilder
-    private var cornerBadgeOverlay: some View {
+    private var cornerBadgeSlot: some View {
         if let cornerBadge {
             HolidayCornerBadgeView(badge: cornerBadge, onInvertedSurface: false, isCompact: true)
                 .equatable()
-                .padding(6)
         }
     }
 
-    private var textStack: some View {
-        VStack(alignment: .leading, spacing: 2) {
+    private var topMetaRow: some View {
+        HStack(alignment: .center, spacing: 4) {
             Text(topMetaText)
                 .font(.caption2.weight(.semibold))
                 .monospacedDigit()
                 .foregroundStyle(Theme.Palette.neutral(colorScheme))
                 .lineLimit(1)
+            Spacer(minLength: 2)
+            cornerBadgeSlot
+        }
+    }
+
+    private var textStack: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            topMetaRow
             Text(offer.hotelName)
                 .font(.caption.weight(.bold))
                 .foregroundStyle(.primary)

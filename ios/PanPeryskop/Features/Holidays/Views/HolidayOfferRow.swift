@@ -8,6 +8,7 @@ struct HolidayOfferRow: View, Equatable {
     let showsOriginTag: Bool
     let onSelect: (HolidayOffer) -> Void
     let onOpenInSafari: (HolidayOffer) -> Void
+    let onShare: (HolidayOffer) -> Void
 
     @Environment(\.region) private var region
     @Environment(\.colorScheme) private var colorScheme
@@ -44,6 +45,9 @@ struct HolidayOfferRow: View, Equatable {
         .accessibilityAddTraits(.isButton)
         .accessibilityAction(named: "Otwórz w Safari") {
             onOpenInSafari(offer)
+        }
+        .accessibilityAction(named: "Udostępnij link") {
+            onShare(offer)
         }
     }
 
@@ -332,11 +336,37 @@ struct HolidayOfferRow: View, Equatable {
     }
 
     private var accessibilitySummary: String {
+        Self.makeAccessibilitySummary(
+            offer: offer,
+            cornerBadge: cornerBadge,
+            referenceYear: referenceYear,
+            region: region
+        )
+    }
+
+    static func makeAccessibilitySummary(
+        offer: HolidayOffer,
+        cornerBadge: HolidayResolvedCornerBadge?,
+        referenceYear: Int,
+        region: Region
+    ) -> String {
         var parts = [offer.hotelName, offer.country, offer.operatorName]
+        if let starsText = HolidayFormatters.starsAccessibilityLabel(offer.stars) {
+            parts.append(starsText)
+        }
         if let rating = offer.rating {
             parts.append(region.hotelScoreLabel(rating))
         }
-        parts.append(tripSummaryText)
+        if let cornerBadge {
+            parts.append(cornerBadge.accessibilityLabel)
+        }
+        if let savingsText = HolidayFormatters.operatorSavingsText(for: offer, region: region) {
+            parts.append(savingsText)
+        }
+        let dateText = HolidayFormatters.cardDepartureDate(offer.departureDate, referenceYear: referenceYear)
+        let nightsText = HolidayFormatters.nightsLabel(offer.nights)
+        let boardText = HolidayFormatters.boardLabel(for: offer, languageCode: region.languageCode)
+        parts.append("\(dateText) · \(nightsText) · \(boardText)")
         parts.append("\(region.localPrice(offer.pricePerPerson)) za osobę")
         return parts.joined(separator: ", ")
     }

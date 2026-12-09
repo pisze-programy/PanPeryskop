@@ -228,14 +228,18 @@ struct HolidayOffer: Codable, Identifiable, Hashable, Sendable {
         guard let discountPercent,
               discountPercent >= 10,
               let discountSource,
-              discountSource == "op" || discountSource == "hist"
+              let referencePricePLN,
+              referencePricePLN - pricePerPerson >= 100
         else {
             return false
         }
-        if let referencePricePLN {
-            return referencePricePLN > pricePerPerson
+        if discountSource == "hist" {
+            return discountPercent <= 60
         }
-        return true
+        if discountSource == "op" {
+            return discountPercent <= 75
+        }
+        return false
     }
 
     var isAllInclusive24h: Bool {
@@ -276,6 +280,15 @@ struct HolidayManifest: Codable, Equatable, Sendable {
     let origins: [HolidayOriginMeta]
 }
 
+struct LossyDecodable<Element: Decodable>: Decodable {
+    let value: Element?
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        value = try? container.decode(Element.self)
+    }
+}
+
 struct HolidayOriginSnapshot: Codable, Equatable, Sendable {
     let v: Int
     let origin: String
@@ -305,6 +318,7 @@ struct HolidayOriginSnapshot: Codable, Equatable, Sendable {
         origin = try container.decodeIfPresent(String.self, forKey: .origin) ?? ""
         gen = try container.decode(String.self, forKey: .gen)
         updatedAt = try container.decode(Int64.self, forKey: .updatedAt)
-        offers = try container.decode([HolidayOffer].self, forKey: .offers)
+        let decodedOffers = try container.decode([LossyDecodable<HolidayOffer>].self, forKey: .offers)
+        offers = decodedOffers.compactMap(\.value)
     }
 }

@@ -19,6 +19,11 @@ extension APIClient {
         return (manifest: decoded, etag: result.etag)
     }
 
+    static func isValidHolidayOriginCode(_ code: String) -> Bool {
+        guard (2...4).contains(code.count) else { return false }
+        return code.unicodeScalars.allSatisfy(isASCIIUpperOrDigit)
+    }
+
     static func fetchHolidaysOriginSnapshot(
         originCode: String,
         gen: String? = nil,
@@ -26,6 +31,9 @@ extension APIClient {
         using client: HTTPClient = http
     ) async throws -> (snapshot: HolidayOriginSnapshot?, etag: String?) {
         let code = originCode.uppercased()
+        guard isValidHolidayOriginCode(code) else {
+            throw APIError.invalidResponse
+        }
         var params: [String: String] = [:]
         if let gen, !gen.isEmpty {
             params["gen"] = gen
@@ -41,5 +49,10 @@ extension APIClient {
         }
         let decoded = try JSONDecoder().decode(HolidayOriginSnapshot.self, from: data)
         return (snapshot: decoded, etag: result.etag)
+    }
+
+    private static func isASCIIUpperOrDigit(_ scalar: UnicodeScalar) -> Bool {
+        let value = scalar.value
+        return (65...90).contains(value) || (48...57).contains(value)
     }
 }

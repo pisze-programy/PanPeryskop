@@ -97,7 +97,7 @@ enum HolidayRatingTier: String, CaseIterable, Identifiable, Hashable, Sendable {
     }
 
     func label(for region: Region) -> String {
-        region.hotelScoreLabel(minScore5)
+        "Min. \(region.hotelScoreLabel(minScore5))"
     }
 
     func matches(_ rating: Double?) -> Bool {

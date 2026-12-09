@@ -21,6 +21,7 @@ final class HolidaysViewModel {
     var feedPlan: HolidayFeedPlan = .empty
     var visibleRowCount: Int = HolidaysViewModel.pageSize
     var isInitialLoading = false
+    var isPlanning = false
     var isRefreshing = false
     var errorMessage: String? = nil
     var isSearchPresented = false
@@ -36,7 +37,9 @@ final class HolidaysViewModel {
     private var originFetchGeneration = 0
     private var planTask: Task<Void, Never>? = nil
     private var originFetchTask: Task<Void, Never>? = nil
+    private var allFallbackFetchTask: Task<Void, Never>? = nil
     private var didSeedOriginFromCity = false
+    private var didAttemptAllFallbackFetch = false
 
     init(
         httpClient: HTTPClient = .shared,
@@ -113,6 +116,11 @@ final class HolidaysViewModel {
         guard !didSeedOriginFromCity else { return }
         didSeedOriginFromCity = true
         let mapped = HolidayCatalog.originCode(forCityId: cityId)
+        guard mapped != selectedOriginCode else { return }
+        if offersByOrigin[selectedOriginCode] != nil || originFetchTask != nil {
+            selectOrigin(mapped)
+            return
+        }
         selectedOriginCode = mapped
     }
 
@@ -149,19 +157,29 @@ final class HolidaysViewModel {
         hydrateAllOriginFallbackFromDiskIfNeeded()
         if offersByOrigin[code] != nil {
             schedulePlanRebuild()
+            isInitialLoading = false
         }
         guard needsOriginNetworkFetch(for: code) else { return }
-        await fetchOriginSnapshot(code: code, force: false)
+        _ = await fetchOriginSnapshot(code: code, force: false)
     }
 
     func selectOrigin(_ code: String) {
         let normalized = code.uppercased()
-        guard normalized != selectedOriginCode else { return }
+        guard APIClient.isValidHolidayOriginCode(normalized), normalized != selectedOriginCode else {
+            return
+        }
         selectedOriginCode = normalized
         didSeedOriginFromCity = true
         store.saveOriginCode(normalized)
         visibleRowCount = Self.pageSize
         errorMessage = nil
+        planGeneration += 1
+        planTask?.cancel()
+        planTask = nil
+        feedPlan = .empty
+        let hasCachedOrigin = offersByOrigin[normalized] != nil
+        isPlanning = hasCachedOrigin
+        isInitialLoading = isHolidaysTabEnabled && !hasCachedOrigin
         originFetchGeneration += 1
         originFetchTask?.cancel()
         originFetchTask = Task { [weak self] in
@@ -175,10 +193,13 @@ final class HolidaysViewModel {
         guard canPullRefresh(originCode: code) else { return }
         isRefreshing = true
         defer { isRefreshing = false }
-        lastOriginRefreshAt[code] = nowProvider()
         await refreshManifestIfNeeded(region: activeRegion, force: true)
         guard isHolidaysTabEnabled, code == selectedOriginCode else { return }
-        await fetchOriginSnapshot(code: code, force: true)
+        originFetchTask?.cancel()
+        let succeeded = await fetchOriginSnapshot(code: code, force: true)
+        if succeeded {
+            lastOriginRefreshAt[code] = nowProvider()
+        }
     }
 
     func retryLoad() {
@@ -187,7 +208,7 @@ final class HolidaysViewModel {
         originFetchTask?.cancel()
         originFetchTask = Task { [weak self] in
             guard let self else { return }
-            await self.fetchOriginSnapshot(code: self.selectedOriginCode, force: true)
+            _ = await self.fetchOriginSnapshot(code: self.selectedOriginCode, force: true)
         }
     }
 
@@ -235,10 +256,10 @@ final class HolidaysViewModel {
     }
 
     func toggleQuickAllInclusive() {
-        if filter.boards == [.allInclusive] {
-            filter.boards.removeAll()
+        if filter.boards.contains(.allInclusive) {
+            filter.boards.remove(.allInclusive)
         } else {
-            filter.boards = [.allInclusive]
+            filter.boards.insert(.allInclusive)
         }
         resetPaginationAndRebuild()
     }
@@ -317,6 +338,10 @@ final class HolidaysViewModel {
     }
 
     func rebuildPlanSynchronously() {
+        planGeneration += 1
+        planTask?.cancel()
+        planTask = nil
+        isPlanning = false
         let plan = HolidayDiscoveryPlanner.buildPlan(
             originOffers: currentOriginOffers,
             allCountryFallbackOffers: offersByOrigin[HolidayCatalog.allOriginCode] ?? [],
@@ -331,7 +356,8 @@ final class HolidaysViewModel {
     static func sliceVerticalEntries(_ entries: [HolidayFeedEntry], maxOfferRows: Int) -> [HolidayFeedEntry] {
         var result: [HolidayFeedEntry] = []
         var offersSeen = 0
-        for entry in entries where offersSeen < maxOfferRows {
+        for entry in entries {
+            guard offersSeen < maxOfferRows else { break }
             offersSeen += isOfferEntry(entry) ? 1 : 0
             result.append(entry)
         }
@@ -363,6 +389,22 @@ final class HolidaysViewModel {
         store.saveManifest(fetched, etag: manifestEtag, now: nowProvider())
         let enabled = fetched.enabled && activeRegion.id == Region.europePoland.id
         applyEnabledState(enabled)
+        refreshActiveOriginIfStale(enabled: enabled)
+    }
+
+    private func refreshActiveOriginIfStale(enabled: Bool) {
+        guard enabled,
+              !isRefreshing,
+              offersByOrigin[selectedOriginCode] != nil,
+              needsOriginNetworkFetch(for: selectedOriginCode)
+        else {
+            return
+        }
+        let code = selectedOriginCode
+        originFetchTask?.cancel()
+        originFetchTask = Task { [weak self] in
+            _ = await self?.fetchOriginSnapshot(code: code, force: false)
+        }
     }
 
     private func applyEnabledState(_ enabled: Bool) {
@@ -371,9 +413,13 @@ final class HolidaysViewModel {
         originFetchGeneration += 1
         originFetchTask?.cancel()
         originFetchTask = nil
+        allFallbackFetchTask?.cancel()
+        allFallbackFetchTask = nil
+        planGeneration += 1
         planTask?.cancel()
         planTask = nil
         isInitialLoading = false
+        isPlanning = false
         isRefreshing = false
     }
 
@@ -409,8 +455,9 @@ final class HolidaysViewModel {
         manifest?.origins.first { $0.code.uppercased() == code.uppercased() }
     }
 
-    private func fetchOriginSnapshot(code: String, force: Bool) async {
-        guard isHolidaysTabEnabled, code == selectedOriginCode else { return }
+    @discardableResult
+    private func fetchOriginSnapshot(code: String, force: Bool) async -> Bool {
+        guard isHolidaysTabEnabled, code == selectedOriginCode else { return false }
         originFetchGeneration += 1
         let generation = originFetchGeneration
         let hasExistingOffers = !(offersByOrigin[code]?.isEmpty ?? true)
@@ -427,7 +474,7 @@ final class HolidaysViewModel {
                 ifNoneMatch: existingEtag,
                 using: httpClient
             )
-            handleOriginSnapshotResult(
+            return handleOriginSnapshotResult(
                 result.snapshot,
                 etag: result.etag,
                 existingEtag: existingEtag,
@@ -442,6 +489,7 @@ final class HolidaysViewModel {
                 generation: generation,
                 hasExistingOffers: hasExistingOffers
             )
+            return false
         }
     }
 
@@ -452,8 +500,8 @@ final class HolidaysViewModel {
         code: String,
         generation: Int,
         preservePagination: Bool
-    ) {
-        guard !Task.isCancelled, isHolidaysTabEnabled else { return }
+    ) -> Bool {
+        guard !Task.isCancelled, isHolidaysTabEnabled else { return false }
         if let etag {
             etagByOrigin[code] = etag
         }
@@ -462,14 +510,18 @@ final class HolidaysViewModel {
             generationByOrigin[code] = snapshot.gen
             store.saveSnapshot(snapshot, originCode: code, etag: etag ?? existingEtag, now: nowProvider())
         }
-        guard isCurrentOriginFetch(code: code, generation: generation) else { return }
-        isInitialLoading = false
+        guard isCurrentOriginFetch(code: code, generation: generation) else { return false }
         errorMessage = nil
-        guard snapshot != nil else { return }
+        guard snapshot != nil else {
+            isInitialLoading = false
+            return true
+        }
         if !preservePagination {
             visibleRowCount = Self.pageSize
         }
         schedulePlanRebuild()
+        isInitialLoading = false
+        return true
     }
 
     private func handleOriginSnapshotFailure(
@@ -502,6 +554,14 @@ final class HolidaysViewModel {
         await originFetchTask?.value
     }
 
+    func waitForPlanForTesting() async {
+        await planTask?.value
+    }
+
+    func waitForAllFallbackForTesting() async {
+        await allFallbackFetchTask?.value
+    }
+
     private func resetPaginationAndRebuild() {
         visibleRowCount = Self.pageSize
         schedulePlanRebuild()
@@ -517,6 +577,7 @@ final class HolidaysViewModel {
         let currentFilter = filter
         let currentTodayIso = todayIso
 
+        isPlanning = true
         planTask?.cancel()
         planTask = Task.detached(priority: .userInitiated) {
             let plan = HolidayDiscoveryPlanner.buildPlan(
@@ -530,7 +591,69 @@ final class HolidaysViewModel {
             await MainActor.run { [weak self] in
                 guard let self, self.planGeneration == generation else { return }
                 self.feedPlan = plan
+                self.isPlanning = false
+                self.fetchAllFallbackIfNeeded(for: plan)
             }
         }
+    }
+
+    private func fetchAllFallbackIfNeeded(for plan: HolidayFeedPlan) {
+        let allCode = HolidayCatalog.allOriginCode
+        guard isHolidaysTabEnabled,
+              selectedOriginCode != allCode,
+              offersByOrigin[selectedOriginCode] != nil,
+              offersByOrigin[allCode] == nil,
+              !didAttemptAllFallbackFetch,
+              needsAllFallback(for: plan)
+        else {
+            return
+        }
+        didAttemptAllFallbackFetch = true
+        allFallbackFetchTask?.cancel()
+        allFallbackFetchTask = Task { [weak self] in
+            await self?.fetchAllFallbackSnapshot()
+        }
+    }
+
+    private func needsAllFallback(for plan: HolidayFeedPlan) -> Bool {
+        if currentOriginOffers.count < HolidayDiscoveryPlanner.minimumShelfCards {
+            return true
+        }
+        return plan.filteredOffers.isEmpty && plan.emptyFallbackShelves.isEmpty
+    }
+
+    private func fetchAllFallbackSnapshot() async {
+        let allCode = HolidayCatalog.allOriginCode
+        let targetGen = manifestOriginMeta(for: allCode)?.gen
+        let existingEtag = etagByOrigin[allCode]
+        do {
+            let result = try await APIClient.fetchHolidaysOriginSnapshot(
+                originCode: allCode,
+                gen: targetGen,
+                ifNoneMatch: existingEtag,
+                using: httpClient
+            )
+            handleAllFallbackResult(result.snapshot, etag: result.etag, existingEtag: existingEtag)
+        } catch {
+            return
+        }
+    }
+
+    private func handleAllFallbackResult(
+        _ snapshot: HolidayOriginSnapshot?,
+        etag: String?,
+        existingEtag: String?
+    ) {
+        guard !Task.isCancelled, isHolidaysTabEnabled else { return }
+        let allCode = HolidayCatalog.allOriginCode
+        if let etag {
+            etagByOrigin[allCode] = etag
+        }
+        guard let snapshot else { return }
+        offersByOrigin[allCode] = snapshot.offers
+        generationByOrigin[allCode] = snapshot.gen
+        store.saveSnapshot(snapshot, originCode: allCode, etag: etag ?? existingEtag, now: nowProvider())
+        guard selectedOriginCode != allCode else { return }
+        schedulePlanRebuild()
     }
 }

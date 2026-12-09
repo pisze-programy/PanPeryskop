@@ -12,7 +12,8 @@ struct CachedHolidaySnapshot: Codable, Sendable {
     let savedAt: Date
 }
 
-final class HolidayStore: Sendable {
+@MainActor
+final class HolidayStore {
     static let shared = HolidayStore()
 
     private let directoryURL: URL
@@ -69,7 +70,7 @@ final class HolidayStore: Sendable {
         guard let raw = defaults.string(forKey: Self.originPrefsKey)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .uppercased(),
-              !raw.isEmpty
+              APIClient.isValidHolidayOriginCode(raw)
         else {
             return nil
         }
@@ -121,7 +122,12 @@ final class HolidayStore: Sendable {
     private func readJSON<T: Decodable>(_ type: T.Type, fileName: String) -> T? {
         let url = directoryURL.appendingPathComponent(fileName)
         guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(type, from: data)
+        do {
+            return try JSONDecoder().decode(type, from: data)
+        } catch {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
     }
 
     private func writeJSON<T: Encodable>(_ value: T, fileName: String) {

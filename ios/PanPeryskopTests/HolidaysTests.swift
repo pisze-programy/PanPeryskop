@@ -285,9 +285,11 @@ final class HolidaysTests: XCTestCase {
         XCTAssertNil(store.loadDateWindow(todayIso: "2027-01-11"))
 
         XCTAssertEqual(HolidayFormatters.dateRangePill(nil, referenceYear: 2026), "Wybierz daty")
-        XCTAssertEqual(HolidayFormatters.dateRangePill(window, referenceYear: 2026), "15 gru – 10 sty 27")
+        XCTAssertEqual(HolidayFormatters.dateRangePill(window, referenceYear: 2026), "15 gru – 10 sty 2027")
         XCTAssertEqual(HolidayFormatters.cardDepartureDate("2026-12-15", referenceYear: 2026), "15.12")
         XCTAssertEqual(HolidayFormatters.cardDepartureDate("2027-01-20", referenceYear: 2026), "20.01.27")
+        XCTAssertEqual(HolidayRatingTier.good.label(for: .europePoland), "Min. Dobry")
+        XCTAssertEqual(HolidayRatingTier.exceptional.label(for: .europePoland), "Min. Wyjątkowy")
 
         let cal = AppConstants.warsawCalendar
         let dec1 = cal.date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 12))!
@@ -469,5 +471,318 @@ final class HolidaysTests: XCTestCase {
         XCTAssertNil(vm.errorMessage)
         XCTAssertFalse(vm.isInitialLoading)
         XCTAssertEqual(vm.currentOriginOffers.first?.id, "wakacje.pl:99")
+    }
+
+    func testLossySnapshotDecodingDropsInvalidOfferAndKeepsValidOffers() throws {
+        let json = """
+        {
+          "v": 1,
+          "origin": "POZ",
+          "gen": "g1",
+          "updatedAt": 1700000000000,
+          "offers": [
+            {"id":"wakacje.pl:1","h":"Good One","c":"Egipt","r":"Hurghada","o":"Itaka","s":5,"or":"POZ","d":"2026-12-20","n":7,"b":"all_inclusive","bd":"All Inclusive","z":2100,"im":"https://i.wakacje.pl/no-index/hotel/a-570-428.jpg","u":"https://www.wakacje.pl/oferty/egipt/hurghada/hurghada/good-1.html","sh":"wakacje.pl","sc":75.0},
+            {"id":"wakacje.pl:bad","h":"Bad URL","c":"Egipt","r":"Hurghada","o":"Itaka","s":5,"or":"POZ","d":"2026-12-20","n":7,"b":"all_inclusive","bd":"All Inclusive","z":2100,"im":"https://evil.example.com/bad.jpg","u":"https://www.wakacje.pl/oferty/egipt/hurghada/hurghada/bad.html","sh":"wakacje.pl","sc":70.0},
+            {"id":"wakacje.pl:2","h":"Good Two","c":"Grecja","r":"Kreta","o":"Coral","s":4,"or":"POZ","d":"2026-12-22","n":7,"b":"hb","bd":"Half Board","z":2400,"im":"https://i.wakacje.pl/no-index/hotel/b-570-428.jpg","u":"https://www.wakacje.pl/oferty/grecja/kreta/heraklion/good-2.html","sh":"wakacje.pl","sc":72.0}
+          ]
+        }
+        """.data(using: .utf8)!
+
+        let snapshot = try JSONDecoder().decode(HolidayOriginSnapshot.self, from: json)
+        XCTAssertEqual(snapshot.offers.map(\.id), ["wakacje.pl:1", "wakacje.pl:2"])
+    }
+
+    func testOriginCodeValidationRejectsMalformedCodes() async {
+        XCTAssertTrue(APIClient.isValidHolidayOriginCode("POZ"))
+        XCTAssertTrue(APIClient.isValidHolidayOriginCode("ALL"))
+        XCTAssertTrue(APIClient.isValidHolidayOriginCode("A1"))
+        XCTAssertTrue(APIClient.isValidHolidayOriginCode("ABCD"))
+        XCTAssertFalse(APIClient.isValidHolidayOriginCode(""))
+        XCTAssertFalse(APIClient.isValidHolidayOriginCode("A"))
+        XCTAssertFalse(APIClient.isValidHolidayOriginCode("ABCDE"))
+        XCTAssertFalse(APIClient.isValidHolidayOriginCode("POZ "))
+        XCTAssertFalse(APIClient.isValidHolidayOriginCode("POZ/x"))
+        XCTAssertFalse(APIClient.isValidHolidayOriginCode("POZ?a=1"))
+        XCTAssertFalse(APIClient.isValidHolidayOriginCode("POŻ"))
+
+        var requestCount = 0
+        StubURLProtocol.handler = { request in
+            requestCount += 1
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data())
+        }
+
+        let client = makeClient()
+        do {
+            _ = try await APIClient.fetchHolidaysOriginSnapshot(originCode: "../etc", using: client)
+            XCTFail("Expected invalid origin code to throw")
+        } catch let error as APIError {
+            guard case .invalidResponse = error else {
+                XCTFail("Unexpected APIError: \(error)")
+                return
+            }
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        XCTAssertEqual(requestCount, 0)
+    }
+
+    func testToggleQuickAllInclusivePreservesOtherBoards() {
+        let vm = HolidaysViewModel(httpClient: makeClient(), store: makeStore())
+        vm.filter.boards = [.allInclusive, .halfBoard]
+
+        vm.toggleQuickAllInclusive()
+        XCTAssertEqual(vm.filter.boards, [.halfBoard])
+
+        vm.toggleQuickAllInclusive()
+        XCTAssertEqual(vm.filter.boards, [.allInclusive, .halfBoard])
+    }
+
+    func testSelectOriginResetsFeedPlanAndUpdatesPlanningState() async {
+        StubURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path == "/holidays/manifest" {
+                let body = """
+                {"v":1,"enabled":true,"disabledMessage":null,"updatedAt":1700000000000,"origins":[
+                  {"code":"POZ","city":"Poznań","name":"Poznań","country":"PL","tier":1,"gen":"g1","etag":"\\"e1\\"","offerCount":1,"updatedAt":1700000000000},
+                  {"code":"KTW","city":"Katowice","name":"Katowice","country":"PL","tier":1,"gen":"g2","etag":"\\"e2\\"","offerCount":1,"updatedAt":1700000000000}
+                ]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            let body = """
+            {"v":1,"origin":"KTW","gen":"g2","updatedAt":1700000000000,"offers":[
+              {"id":"wakacje.pl:ktw1","h":"Katowice Sun","c":"Grecja","r":"Kreta","o":"Itaka","s":4,"or":"KTW","d":"2026-12-20","n":7,"b":"all_inclusive","bd":"All Inclusive","z":2200,"im":"https://i.wakacje.pl/no-index/hotel/k-570-428.jpg","u":"https://www.wakacje.pl/oferty/grecja/kreta/heraklion/ktw-1.html","sh":"wakacje.pl","sc":76.0}
+            ]}
+            """.data(using: .utf8)!
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+        }
+
+        let vm = HolidaysViewModel(httpClient: makeClient(), store: makeStore())
+        await vm.refreshManifestIfNeeded(region: .europePoland, preferredCityId: "poznan", force: true)
+        vm.setLoadedOffersForTesting([makeOffer(id: "poz1", origin: "POZ")], originCode: "POZ")
+        XCTAssertEqual(vm.feedPlan.filteredOffers.map(\.id), ["poz1"])
+
+        vm.selectOrigin("KTW")
+        XCTAssertEqual(vm.feedPlan, .empty)
+        XCTAssertTrue(vm.isInitialLoading)
+
+        await vm.waitForOriginFetchForTesting()
+        await vm.waitForPlanForTesting()
+        XCTAssertFalse(vm.isInitialLoading)
+        XCTAssertFalse(vm.isPlanning)
+        XCTAssertEqual(vm.feedPlan.filteredOffers.map(\.id), ["wakacje.pl:ktw1"])
+    }
+
+    func testSeedInitialOriginAndManifestGenChangeReloadActiveOrigin() async {
+        var currentGen = "g1"
+        var fetchedPaths: [String] = []
+        StubURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            fetchedPaths.append(path)
+            if path == "/holidays/manifest" {
+                let body = """
+                {"v":1,"enabled":true,"disabledMessage":null,"updatedAt":1700000000000,"origins":[
+                  {"code":"ALL","city":"Wszystkie","name":"Wszystkie","country":"ALL","tier":0,"gen":"g1","etag":"\\"ea\\"","offerCount":1,"updatedAt":1700000000000},
+                  {"code":"POZ","city":"Poznań","name":"Poznań","country":"PL","tier":1,"gen":"\(currentGen)","etag":"\\"ep\\"","offerCount":1,"updatedAt":1700000000000}
+                ]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            let origin = path.hasSuffix("/POZ") ? "POZ" : "ALL"
+            let offerId = "\(origin):\(currentGen)"
+            let body = """
+            {"v":1,"origin":"\(origin)","gen":"\(currentGen)","updatedAt":1700000000000,"offers":[
+              {"id":"\(offerId)","h":"Hotel \(origin)","c":"Egipt","r":"Hurghada","o":"Itaka","s":5,"or":"\(origin)","d":"2026-12-20","n":7,"b":"all_inclusive","bd":"All Inclusive","z":2100,"im":"https://i.wakacje.pl/no-index/hotel/a-570-428.jpg","u":"https://www.wakacje.pl/oferty/egipt/hurghada/hurghada/hotel-1.html","sh":"wakacje.pl","sc":75.0}
+            ]}
+            """.data(using: .utf8)!
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+        }
+
+        let vm = HolidaysViewModel(httpClient: makeClient(), store: makeStore())
+        await vm.refreshManifestIfNeeded(region: .europePoland, force: true)
+        await vm.loadCurrentOriginIfNeeded()
+        XCTAssertEqual(vm.selectedOriginCode, "ALL")
+
+        vm.seedInitialOriginIfNeeded(cityId: "poznan")
+        await vm.waitForOriginFetchForTesting()
+        XCTAssertEqual(vm.selectedOriginCode, "POZ")
+        XCTAssertEqual(vm.currentOriginOffers.first?.id, "POZ:g1")
+
+        currentGen = "g2"
+        await vm.refreshManifestIfNeeded(region: .europePoland, force: true)
+        await vm.waitForOriginFetchForTesting()
+        XCTAssertEqual(vm.currentOriginOffers.first?.id, "POZ:g2")
+        XCTAssertTrue(fetchedPaths.contains("/holidays/origins/POZ"))
+    }
+
+    func testSmallOriginLazilyFetchesAllFallbackOnce() async {
+        var allFetchCount = 0
+        StubURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path == "/holidays/manifest" {
+                let body = """
+                {"v":1,"enabled":true,"disabledMessage":null,"updatedAt":1700000000000,"origins":[
+                  {"code":"ALL","city":"Wszystkie","name":"Wszystkie","country":"ALL","tier":0,"gen":"g1","etag":"\\"ea\\"","offerCount":3,"updatedAt":1700000000000},
+                  {"code":"IEG","city":"Zielona Góra","name":"Zielona Góra","country":"PL","tier":3,"gen":"g1","etag":"\\"ei\\"","offerCount":1,"updatedAt":1700000000000}
+                ]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if path.hasSuffix("/ALL") {
+                allFetchCount += 1
+                let body = """
+                {"v":1,"origin":"ALL","gen":"g1","updatedAt":1700000000000,"offers":[
+                  {"id":"all:1","h":"Alpha","c":"Egipt","r":"Hurghada","o":"Itaka","s":5,"or":"WAW","d":"2026-12-20","n":7,"b":"all_inclusive","bd":"All Inclusive","z":2100,"im":"https://i.wakacje.pl/no-index/hotel/a-570-428.jpg","u":"https://www.wakacje.pl/oferty/egipt/hurghada/hurghada/a-1.html","sh":"wakacje.pl","sc":80.0},
+                  {"id":"all:2","h":"Beta","c":"Grecja","r":"Kreta","o":"Coral","s":4,"or":"KRK","d":"2026-12-21","n":7,"b":"all_inclusive","bd":"All Inclusive","z":2300,"im":"https://i.wakacje.pl/no-index/hotel/b-570-428.jpg","u":"https://www.wakacje.pl/oferty/grecja/kreta/heraklion/b-2.html","sh":"wakacje.pl","sc":78.0},
+                  {"id":"all:3","h":"Gamma","c":"Turcja","r":"Antalya","o":"TUI","s":5,"or":"KTW","d":"2026-12-22","n":7,"b":"all_inclusive","bd":"All Inclusive","z":2400,"im":"https://i.wakacje.pl/no-index/hotel/c-570-428.jpg","u":"https://www.wakacje.pl/oferty/turcja/antalya/belek/c-3.html","sh":"wakacje.pl","sc":76.0}
+                ]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            let body = """
+            {"v":1,"origin":"IEG","gen":"g1","updatedAt":1700000000000,"offers":[
+              {"id":"ieg:1","h":"Small Airport Hotel","c":"Egipt","r":"Hurghada","o":"Itaka","s":4,"or":"IEG","d":"2026-12-20","n":7,"b":"hb","bd":"Half Board","z":2500,"im":"https://i.wakacje.pl/no-index/hotel/i-570-428.jpg","u":"https://www.wakacje.pl/oferty/egipt/hurghada/hurghada/i-1.html","sh":"wakacje.pl","sc":70.0}
+            ]}
+            """.data(using: .utf8)!
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+        }
+
+        let vm = HolidaysViewModel(httpClient: makeClient(), store: makeStore())
+        await vm.refreshManifestIfNeeded(region: .europePoland, preferredCityId: "zielona-gora", force: true)
+        await vm.loadCurrentOriginIfNeeded()
+        await vm.waitForPlanForTesting()
+        await vm.waitForAllFallbackForTesting()
+        await vm.waitForPlanForTesting()
+
+        XCTAssertEqual(allFetchCount, 1)
+        vm.updateCountries(["Malediwy"])
+        await vm.waitForPlanForTesting()
+        XCTAssertEqual(allFetchCount, 1)
+        XCTAssertEqual(vm.feedPlan.emptyFallbackShelves.first?.title, "Najlepsze okazje z Polski")
+    }
+
+    func testBiggestDiscountSortVisibilityCornerBadgeAndAccessibilitySummary() {
+        XCTAssertFalse(
+            HolidaySortOption.visibleOptions(showsDealsChip: false, currentSort: .recommended)
+                .contains(.biggestDiscount)
+        )
+        XCTAssertTrue(
+            HolidaySortOption.visibleOptions(showsDealsChip: false, currentSort: .biggestDiscount)
+                .contains(.biggestDiscount)
+        )
+        XCTAssertTrue(
+            HolidaySortOption.visibleOptions(showsDealsChip: true, currentSort: .recommended)
+                .contains(.biggestDiscount)
+        )
+
+        let expiredLastMinuteHot = makeOffer(
+            id: "lm-expired",
+            departureDate: "2027-01-25",
+            boardGroup: .ro,
+            tagFlags: [.lastMinute],
+            cornerBadge: .hot
+        )
+        XCTAssertNil(
+            HolidayFiltering.resolveCornerBadge(
+                for: expiredLastMinuteHot,
+                filter: HolidayFilterState(),
+                todayIso: "2026-12-09"
+            )
+        )
+
+        let overCapHist = makeOffer(
+            id: "overcap",
+            price: 1000,
+            discountPercent: 61,
+            referencePricePLN: 2600,
+            discountSource: "hist"
+        )
+        XCTAssertFalse(overCapHist.hasVerifiedDiscount)
+
+        let tinyDrop = makeOffer(
+            id: "tiny",
+            price: 900,
+            discountPercent: 10,
+            referencePricePLN: 999,
+            discountSource: "hist"
+        )
+        XCTAssertFalse(tinyDrop.hasVerifiedDiscount)
+
+        let validOpDrop = makeOffer(
+            id: "op-ok",
+            stars: 5,
+            price: 2000,
+            rating: 4.8,
+            discountPercent: 22,
+            referencePricePLN: 2600,
+            discountSource: "op",
+            operatorCount: 2,
+            maxOperatorPricePLN: 2250
+        )
+        XCTAssertTrue(validOpDrop.hasVerifiedDiscount)
+
+        let summary = HolidayOfferRow.makeAccessibilitySummary(
+            offer: validOpDrop,
+            cornerBadge: .drop(percent: 22),
+            referenceYear: 2026,
+            region: .europePoland
+        )
+        XCTAssertTrue(summary.contains("5 gwiazdek"))
+        XCTAssertTrue(summary.contains("Obniżka 22 procent"))
+        XCTAssertTrue(summary.contains("250"))
+        XCTAssertTrue(summary.contains("taniej"))
+    }
+
+    func testPullRefreshFailureDoesNotLockCooldownAndCorruptStoreFileRemoved() async throws {
+        var shouldFailOrigin = true
+        var originRequests = 0
+        StubURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path == "/holidays/manifest" {
+                let body = """
+                {"v":1,"enabled":true,"disabledMessage":null,"updatedAt":1700000000000,"origins":[
+                  {"code":"POZ","city":"Poznań","name":"Poznań","country":"PL","tier":1,"gen":"g1","etag":"\\"e1\\"","offerCount":1,"updatedAt":1700000000000}
+                ]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            originRequests += 1
+            if shouldFailOrigin {
+                return (HTTPURLResponse(url: request.url!, statusCode: 503, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
+            }
+            let body = """
+            {"v":1,"origin":"POZ","gen":"g1","updatedAt":1700000000000,"offers":[
+              {"id":"wakacje.pl:1","h":"Hotel One","c":"Egipt","r":"Hurghada","o":"Itaka","s":5,"or":"POZ","d":"2026-12-20","n":7,"b":"all_inclusive","bd":"All Inclusive","z":2100,"im":"https://i.wakacje.pl/no-index/hotel/a-570-428.jpg","u":"https://www.wakacje.pl/oferty/egipt/hurghada/hurghada/hotel-1.html","sh":"wakacje.pl","sc":75.0}
+            ]}
+            """.data(using: .utf8)!
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+        }
+
+        let currentDate = Date(timeIntervalSince1970: 1_796_800_000)
+        let store = makeStore()
+        let vm = HolidaysViewModel(httpClient: makeClient(), store: store, nowProvider: { currentDate })
+        await vm.refreshManifestIfNeeded(region: .europePoland, preferredCityId: "poznan", force: true)
+
+        await vm.refreshByPull()
+        XCTAssertEqual(originRequests, 1)
+
+        shouldFailOrigin = false
+        await vm.refreshByPull()
+        XCTAssertEqual(originRequests, 2)
+
+        await vm.refreshByPull()
+        XCTAssertEqual(originRequests, 2)
+
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let corruptURL = tempDir.appendingPathComponent("origin_KTW.json")
+        try Data("{corrupt".utf8).write(to: corruptURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: corruptURL.path))
+        XCTAssertNil(store.loadSnapshot(for: "KTW"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: corruptURL.path))
+
+        let entries: [HolidayFeedEntry] = (0..<5).map { idx in
+            .offer(makeOffer(id: "e-\(idx)"), isHighlighted: false)
+        }
+        XCTAssertEqual(HolidaysViewModel.sliceVerticalEntries(entries, maxOfferRows: 2).count, 2)
     }
 }

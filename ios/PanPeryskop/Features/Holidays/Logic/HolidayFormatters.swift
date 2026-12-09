@@ -186,6 +186,14 @@ enum HolidayFormatters: Sendable {
         return String(repeating: "★", count: clamped)
     }
 
+    static func starsAccessibilityLabel(_ stars: Int) -> String? {
+        let clamped = max(0, min(5, stars))
+        guard clamped > 0 else { return nil }
+        if clamped == 1 { return "1 gwiazdka" }
+        if (2...4).contains(clamped) { return "\(clamped) gwiazdki" }
+        return "\(clamped) gwiazdek"
+    }
+
     static func operatorSavingsText(for offer: HolidayOffer, region: Region) -> String? {
         guard let savings = offer.operatorSpreadSavingsPLN, savings >= 100 else {
             return nil
@@ -206,6 +214,6 @@ enum HolidayFormatters: Sendable {
         guard includeYear else {
             return "\(date.day) \(monthName)"
         }
-        return String(format: "%d %@ %02d", date.day, monthName, date.year % 100)
+        return "\(date.day) \(monthName) \(date.year)"
     }
 }

@@ -34,7 +34,7 @@ export interface CornerBadgeInput {
   priceDiffPln: number;
   tagsMask: number;
   daysUntilDeparture: number;
-  boardGroup: BoardGroup;
+  boardGroup?: BoardGroup;
 }
 
 export function isVerifiedDropBadge(
@@ -55,7 +55,6 @@ export function resolveCornerBadge(input: CornerBadgeInput): HolidayCornerBadge 
   }
   if ((input.tagsMask & TG_TOP_10) !== 0) return 'hot';
   if ((input.tagsMask & TG_LAST_MINUTE) !== 0 && input.daysUntilDeparture <= 14) return 'hot';
-  if (input.boardGroup === 'all_inclusive') return 'all_inclusive';
   return null;
 }
 

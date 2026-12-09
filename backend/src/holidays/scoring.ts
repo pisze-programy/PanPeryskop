@@ -208,23 +208,88 @@ function windowIndexForOffer(offer: HolidayScoredOffer, todayIso: string): numbe
   return Math.min(5, Math.floor(days / 60));
 }
 
+export interface SnapshotDiversityLimits {
+  maxPerCountry?: number;
+  maxPerHotelMonth?: number;
+}
+
+interface StratifiedSelectionState {
+  selectedIds: Set<string>;
+  selectedWireIds: Set<string>;
+  countryCounts: Map<string, number>;
+  hotelMonthCounts: Map<string, number>;
+  selected: HolidayScoredOffer[];
+  cap: number;
+  limits: SnapshotDiversityLimits | undefined;
+}
+
+function hotelMonthKey(offer: HolidayScoredOffer): string {
+  return `${offer.sourceHost}:${offer.hotelKey}:${offer.departureDate.slice(0, 7)}`;
+}
+
+function exceedsLimit(
+  counts: ReadonlyMap<string, number>,
+  key: string,
+  max: number | undefined,
+): boolean {
+  if (max === undefined) return false;
+  return (counts.get(key) ?? 0) >= max;
+}
+
+function incrementCount(counts: Map<string, number>, key: string): void {
+  counts.set(key, (counts.get(key) ?? 0) + 1);
+}
+
+function canAcceptStratifiedOffer(
+  state: StratifiedSelectionState,
+  offer: HolidayScoredOffer,
+): boolean {
+  if (state.selectedIds.has(offer.offerKey)) return false;
+  if (state.selectedWireIds.has(wireOfferId(offer))) return false;
+  if (!state.limits) return true;
+  if (exceedsLimit(state.hotelMonthCounts, hotelMonthKey(offer), state.limits.maxPerHotelMonth)) {
+    return false;
+  }
+  if (exceedsLimit(state.countryCounts, stripDiacriticsLower(offer.country), state.limits.maxPerCountry)) {
+    return false;
+  }
+  return true;
+}
+
+function recordStratifiedOffer(
+  state: StratifiedSelectionState,
+  offer: HolidayScoredOffer,
+): void {
+  state.selectedIds.add(offer.offerKey);
+  state.selectedWireIds.add(wireOfferId(offer));
+  state.selected.push(offer);
+  if (!state.limits) return;
+  incrementCount(state.hotelMonthCounts, hotelMonthKey(offer));
+  incrementCount(state.countryCounts, stripDiacriticsLower(offer.country));
+}
+
+function tryPickStratifiedOffer(
+  state: StratifiedSelectionState,
+  offer: HolidayScoredOffer,
+  predicate: (offer: HolidayScoredOffer) => boolean,
+  maxTotal: number,
+): boolean {
+  if (state.selected.length >= maxTotal) return true;
+  if (!predicate(offer)) return false;
+  if (!canAcceptStratifiedOffer(state, offer)) return false;
+  recordStratifiedOffer(state, offer);
+  return state.selected.length >= maxTotal;
+}
+
 function pickQuotaSlice(
   sorted: readonly HolidayScoredOffer[],
-  selectedIds: Set<string>,
-  selected: HolidayScoredOffer[],
+  state: StratifiedSelectionState,
   predicate: (offer: HolidayScoredOffer) => boolean,
   target: number,
-  cap: number,
 ): void {
-  const remaining = Math.min(target, cap - selected.length);
-  if (remaining <= 0) return;
-  const picked = sorted
-    .filter((offer) => !selectedIds.has(offer.offerKey) && predicate(offer))
-    .slice(0, remaining);
-  for (const offer of picked) {
-    selectedIds.add(offer.offerKey);
-    selected.push(offer);
-  }
+  const maxTotal = Math.min(state.cap, state.selected.length + target);
+  if (maxTotal <= state.selected.length) return;
+  sorted.some((offer) => tryPickStratifiedOffer(state, offer, predicate, maxTotal));
 }
 
 export function selectStratifiedSnapshot(
@@ -232,56 +297,54 @@ export function selectStratifiedSnapshot(
   cap: number,
   fetchTier: HolidayFetchTier,
   todayIso: string,
+  limits?: SnapshotDiversityLimits,
 ): HolidayScoredOffer[] {
   const sorted = [...offers].sort(compareByScoreDesc);
-  if (sorted.length <= cap) return sorted;
+  if (!limits && sorted.length <= cap) return sorted;
   const quota = quotaForTier(fetchTier);
-  const selectedIds = new Set<string>();
-  const selected: HolidayScoredOffer[] = [];
+  const state: StratifiedSelectionState = {
+    selectedIds: new Set(),
+    selectedWireIds: new Set(),
+    countryCounts: new Map(),
+    hotelMonthCounts: new Map(),
+    selected: [],
+    cap,
+    limits,
+  };
   for (let w = 0; w < 6; w++) {
     pickQuotaSlice(
       sorted,
-      selectedIds,
-      selected,
+      state,
       (offer) => windowIndexForOffer(offer, todayIso) === w,
       quota.perWindowMin,
-      cap,
     );
   }
   pickQuotaSlice(
     sorted,
-    selectedIds,
-    selected,
+    state,
     (offer) => offer.nights >= 1 && offer.nights <= 5,
     quota.nights1To5Min,
-    cap,
   );
   pickQuotaSlice(
     sorted,
-    selectedIds,
-    selected,
+    state,
     (offer) => offer.nights >= 9 && offer.nights <= 15,
     quota.nights9To15Min,
-    cap,
   );
   pickQuotaSlice(
     sorted,
-    selectedIds,
-    selected,
+    state,
     (offer) => offer.nights >= 16,
     quota.nights16PlusMin,
-    cap,
   );
   pickQuotaSlice(
     sorted,
-    selectedIds,
-    selected,
+    state,
     (offer) => (offer.tagsMask & TG_EXOTIC) !== 0,
     quota.exoticMin,
-    cap,
   );
-  pickQuotaSlice(sorted, selectedIds, selected, () => true, cap, cap);
-  return selected.sort(compareByScoreDesc);
+  pickQuotaSlice(sorted, state, () => true, cap);
+  return state.selected.sort(compareByScoreDesc);
 }
 
 function tryPickDiverseOffer(

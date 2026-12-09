@@ -7,8 +7,18 @@ import {
   selectStratifiedSnapshot,
   toWireOffer,
 } from '../src/holidays/scoring';
-import { TG_EXOTIC } from '../src/holidays/signals';
+import { HOLIDAY_ALL_ORIGIN } from '../src/holidays/airports';
+import {
+  resolveCornerBadge,
+  TG_EXOTIC,
+  TG_LAST_MINUTE,
+  TG_TOP_10,
+} from '../src/holidays/signals';
 import type { HolidayScoredOffer } from '../src/holidays/types';
+import {
+  sampleOriginCandidatesForAll,
+  selectAllOriginSnapshot,
+} from '../src/seed/executors/vps/holidaysJob';
 
 function makeOffer(idx: number, overrides: Partial<HolidayScoredOffer> = {}): HolidayScoredOffer {
   return {
@@ -121,20 +131,167 @@ test('selectDiverse limits per hotel and country, and toWireOffer omits null opt
   assert.equal(diverse.length, 3);
   assert.equal(diverse.filter((o) => o.country === 'Egipt').length, 2);
 
-  const wire = toWireOffer(
+  const wirePlain = toWireOffer(
     makeOffer(99, {
       rating5: null,
       reviewsCount: null,
       flagsMask: 0,
       tagsMask: 0,
-      cornerBadge: 'all_inclusive',
+      cornerBadge: null,
       boardGroup: 'all_inclusive',
     }),
   );
-  assert.equal(wire.b, 'all_inclusive');
-  assert.equal(wire.bg, 'all_inclusive');
-  assert.equal('rt' in wire, false);
-  assert.equal('rc' in wire, false);
-  assert.equal('dp' in wire, false);
-  assert.equal('oc' in wire, false);
+  assert.equal(wirePlain.b, 'all_inclusive');
+  assert.equal(wirePlain.bg, undefined);
+  assert.equal('bg' in wirePlain, false);
+  assert.equal('rt' in wirePlain, false);
+  assert.equal('rc' in wirePlain, false);
+  assert.equal('dp' in wirePlain, false);
+  assert.equal('oc' in wirePlain, false);
+
+  const wireHot = toWireOffer(makeOffer(100, { cornerBadge: 'hot' }));
+  assert.equal(wireHot.bg, 'hot');
+});
+
+test('resolveCornerBadge emits drop or hot only and omits badge for regular All Inclusive offers', () => {
+  assert.equal(
+    resolveCornerBadge({
+      discountPercent: 20,
+      discountSource: 'hist',
+      priceDiffPln: 400,
+      tagsMask: 0,
+      daysUntilDeparture: 40,
+      boardGroup: 'all_inclusive',
+    }),
+    'drop',
+  );
+  assert.equal(
+    resolveCornerBadge({
+      discountPercent: null,
+      discountSource: null,
+      priceDiffPln: 0,
+      tagsMask: TG_TOP_10,
+      daysUntilDeparture: 60,
+      boardGroup: 'hb',
+    }),
+    'hot',
+  );
+  assert.equal(
+    resolveCornerBadge({
+      discountPercent: null,
+      discountSource: null,
+      priceDiffPln: 0,
+      tagsMask: TG_LAST_MINUTE,
+      daysUntilDeparture: 14,
+      boardGroup: 'bb',
+    }),
+    'hot',
+  );
+  assert.equal(
+    resolveCornerBadge({
+      discountPercent: null,
+      discountSource: null,
+      priceDiffPln: 0,
+      tagsMask: TG_LAST_MINUTE,
+      daysUntilDeparture: 15,
+      boardGroup: 'all_inclusive',
+    }),
+    null,
+  );
+  assert.equal(
+    resolveCornerBadge({
+      discountPercent: null,
+      discountSource: null,
+      priceDiffPln: 0,
+      tagsMask: 0,
+      daysUntilDeparture: 45,
+      boardGroup: 'all_inclusive',
+    }),
+    null,
+  );
+
+  const [scoredRegular] = scoreHolidayOffers(
+    [makeOffer(201, { departureDate: '2027-03-10', boardGroup: 'all_inclusive' })],
+    '2026-12-09',
+  );
+  assert.equal(scoredRegular.cornerBadge, null);
+  assert.equal(toWireOffer(scoredRegular).bg, undefined);
+});
+
+function buildCountryOffers(
+  country: string,
+  countryIdx: number,
+  windowDates: readonly string[],
+  startSeq: number,
+): HolidayScoredOffer[] {
+  return Array.from({ length: 150 }, (_, i) => {
+    const wIdx = i % 6;
+    const nights = i < 10 ? 4 : i < 20 ? 12 : i < 26 ? 18 : 7;
+    const isExotic = countryIdx === 0 && i >= 26 && i < 66;
+    return makeOffer(startSeq + i, {
+      country: isExotic ? 'Dominikana' : country,
+      hotelKey: `c${countryIdx}-h${i}`,
+      departureDate: windowDates[wIdx],
+      nights,
+      tagsMask: isExotic ? TG_EXOTIC : 0,
+      score: wIdx === 0 ? 95 - i * 0.01 : 55 - i * 0.01,
+    });
+  });
+}
+
+test('selectAllOriginSnapshot caps at 1200, deduplicates hotel-month across airports, and preserves year-round diversity', () => {
+  assert.equal(HOLIDAY_ALL_ORIGIN.snapshotCap, 1200);
+  const todayIso = '2026-12-09';
+  const windowDates = [
+    '2027-01-10',
+    '2027-03-10',
+    '2027-05-10',
+    '2027-07-10',
+    '2027-09-10',
+    '2027-11-10',
+  ];
+  const countries = [
+    'Egipt',
+    'Turcja',
+    'Grecja',
+    'Hiszpania',
+    'Tunezja',
+    'Cypr',
+    'Włochy',
+    'Bułgaria',
+    'Albania',
+    'Malta',
+    'Portugalia',
+    'Chorwacja',
+  ];
+
+  const dupPool = [
+    makeOffer(1, { originIata: 'WAW', hotelKey: 'shared', departureDate: '2027-01-12', score: 90 }),
+    makeOffer(2, { originIata: 'KTW', hotelKey: 'shared', departureDate: '2027-01-20', score: 85 }),
+    makeOffer(3, { originIata: 'KTW', hotelKey: 'shared', departureDate: '2027-07-15', score: 80 }),
+  ];
+  const deduped = selectAllOriginSnapshot(dupPool, todayIso);
+  assert.equal(deduped.length, 2);
+  assert.deepEqual(
+    deduped.map((offer) => offer.sourceOfferId),
+    ['1', '3'],
+  );
+
+  const pool = countries.flatMap((country, idx) =>
+    buildCountryOffers(country, idx, windowDates, 10 + idx * 150),
+  );
+
+  const sampled = sampleOriginCandidatesForAll(pool, todayIso);
+  assert.equal(sampled.length, 140);
+
+  const allSelected = selectAllOriginSnapshot(pool, todayIso);
+  assert.equal(allSelected.length, 1200);
+  const egyptCount = allSelected.filter((offer) => offer.country === 'Egipt').length;
+  assert.ok(egyptCount <= 120);
+  for (const date of windowDates) {
+    assert.ok(allSelected.filter((offer) => offer.departureDate === date).length >= 30);
+  }
+  assert.ok(allSelected.filter((offer) => offer.nights >= 9 && offer.nights <= 15).length >= 40);
+  assert.ok(allSelected.filter((offer) => offer.nights >= 16).length >= 20);
+  assert.ok(allSelected.filter((offer) => (offer.tagsMask & TG_EXOTIC) !== 0).length >= 30);
 });

@@ -34,7 +34,6 @@ import { TuiSsrProvider } from '../../../holidays/providers/tuiSsrProvider';
 import { WakacjeProvider } from '../../../holidays/providers/wakacjeProvider';
 import {
   scoreHolidayOffers,
-  selectDiverse,
   selectStratifiedSnapshot,
   toWireOffer,
 } from '../../../holidays/scoring';
@@ -432,6 +431,9 @@ async function commitManifestSummary(
 }
 
 const MIN_TIER1_FOR_ALL_AND_META = 6;
+const ALL_CANDIDATES_PER_ORIGIN = 140;
+const ALL_MAX_PER_COUNTRY = 120;
+const ALL_MAX_PER_HOTEL_MONTH = 1;
 
 export function selectAirportsForCommit(
   wafBlocked: boolean,
@@ -451,12 +453,35 @@ export function shouldCommitAllAndMeta(
   return completedTier1 >= MIN_TIER1_FOR_ALL_AND_META;
 }
 
+export function sampleOriginCandidatesForAll(
+  selected: readonly HolidayScoredOffer[],
+  todayIso: string,
+): HolidayScoredOffer[] {
+  return selectStratifiedSnapshot(selected, ALL_CANDIDATES_PER_ORIGIN, 't2', todayIso);
+}
+
+export function selectAllOriginSnapshot(
+  allCandidates: readonly HolidayScoredOffer[],
+  todayIso: string,
+): HolidayScoredOffer[] {
+  return selectStratifiedSnapshot(
+    allCandidates,
+    HOLIDAY_ALL_ORIGIN.snapshotCap,
+    't1',
+    todayIso,
+    {
+      maxPerCountry: ALL_MAX_PER_COUNTRY,
+      maxPerHotelMonth: ALL_MAX_PER_HOTEL_MONTH,
+    },
+  );
+}
+
 async function uploadAllAndCommitManifest(
   allCandidates: readonly HolidayScoredOffer[],
   uploads: OriginUploadSummary[],
   opts: HolidaysJobOptions,
 ): Promise<void> {
-  const allSelected = selectDiverse(allCandidates, HOLIDAY_ALL_ORIGIN.snapshotCap, 1, 20);
+  const allSelected = selectAllOriginSnapshot(allCandidates, opts.todayIso);
   const allUpload = await uploadOriginSnapshot(
     HOLIDAY_ALL_ORIGIN.code,
     allSelected.map(toWireOffer),
@@ -486,7 +511,7 @@ async function runOriginSafely(
       previousOfferCount,
       opts,
     );
-    allCandidates.push(...selected.slice(0, 60));
+    allCandidates.push(...sampleOriginCandidatesForAll(selected, opts.todayIso));
     if (upload) uploads.push(upload);
   } catch (err) {
     const message = `${airport.code}: ${(err as Error).message}`;

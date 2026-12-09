@@ -74,13 +74,17 @@ test('40,000-offer table without ANALYZE uses index SEARCH (zero SCAN) and meets
     assert.ok(chunksPlan.some((row) => /SEARCH holiday_snapshot_chunks USING/i.test(row.detail)));
     assert.equal(chunksPlan.some((row) => /SCAN holiday_snapshot_chunks/i.test(row.detail)), false);
 
-    const richChunks = 71;
+    const richChunks =
+      Math.ceil(HOLIDAY_ALL_ORIGIN.snapshotCap / 200) +
+      HOLIDAY_AIRPORTS.reduce((sum, airport) => sum + Math.ceil(airport.snapshotCap / 200), 0);
     const richMetaRows = 19;
     const coldWrites = (richChunks + richMetaRows) * 2;
     const stagedWrites = (richChunks * 2 + richMetaRows) * 2;
-    assert.equal(coldWrites, 180);
-    assert.equal(stagedWrites, 322);
+    assert.equal(richChunks, 75);
+    assert.equal(coldWrites, 188);
+    assert.equal(stagedWrites, 338);
     assert.ok(stagedWrites <= 80_000 * 0.005);
+    assert.ok(stagedWrites <= 1000);
 
     const t1ColdReads = 1 + 6;
     const t1NotModifiedReads = 1;

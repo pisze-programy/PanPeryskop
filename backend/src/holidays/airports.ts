@@ -25,7 +25,7 @@ export const HOLIDAY_ALL_ORIGIN = {
   name: 'Wszystkie lotniska',
   country: 'PL',
   tier: 0,
-  snapshotCap: 400,
+  snapshotCap: 1200,
 } as const;
 
 export const HOLIDAY_AIRPORTS: readonly HolidayAirportSpec[] = [

@@ -14,7 +14,10 @@ echo "▸ Building Worker (outdir $OUT)"
 npx wrangler deploy --config wrangler.toml --outdir "$OUT" --dry-run >/dev/null
 
 echo "▸ Deploying"
-DEPLOY_LOG=$(npx wrangler deploy --config wrangler.toml 2>&1)
+if ! DEPLOY_LOG=$(npx wrangler deploy --config wrangler.toml 2>&1); then
+  echo "$DEPLOY_LOG" >&2
+  exit 1
+fi
 echo "$DEPLOY_LOG" | tail -5
 
 if [[ -z "${SENTRY_AUTH_TOKEN:-}" ]]; then

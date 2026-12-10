@@ -1,5 +1,7 @@
 name = "panperyskop-api"
 main = "src/index.ts"
+# Pin the account that owns panperyskop-api and panperyskop-db-v2 for non-interactive deploys.
+account_id = "4cbb0e2525b95e5c6bad38c787c97bb6"
 
 # workers.dev is intentionally disabled (no `workers_dev` key) — the only entrypoint
 # is the custom domain api.panperyskop.app.

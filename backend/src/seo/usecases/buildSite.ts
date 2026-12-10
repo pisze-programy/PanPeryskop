@@ -17,7 +17,10 @@ import {
 import { buildMetaFiles, countByGroup, countBySection } from '../render/meta';
 import { generateCityBreakPages } from '../verticals/citybreak';
 import { generateLotyPages } from '../verticals/loty';
+import { generateMichelinPages } from '../verticals/michelin';
+import { generateSportPages } from '../verticals/sport';
 import { generateWakacjePages } from '../verticals/wakacje';
+import { generateWydarzeniaPages } from '../verticals/wydarzenia';
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(MODULE_DIR, '../../../..');
@@ -28,6 +31,9 @@ export const verticalGenerators: VerticalGenerator[] = [
   generateWakacjePages,
   generateLotyPages,
   generateCityBreakPages,
+  generateWydarzeniaPages,
+  generateSportPages,
+  generateMichelinPages,
 ];
 
 const LEGAL_PAGE_SPECS: readonly LegalPageSpec[] = [

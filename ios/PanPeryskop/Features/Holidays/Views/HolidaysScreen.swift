@@ -10,6 +10,10 @@ struct HolidaysScreen: View {
     @State private var showDateSheet = false
     @State private var showDestinationSheet = false
     @State private var showFilterSheet = false
+    @State private var showInspirationsSheet = false
+    @State private var activeCollection: HolidayInspiration? = nil
+    @State private var pendingCollection: HolidayInspiration? = nil
+    @State private var scrollRootToTopToken = 0
     @State private var browserOffer: HolidayOffer? = nil
     @State private var shareOffer: HolidayOffer? = nil
 
@@ -32,13 +36,22 @@ struct HolidaysScreen: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            filterBar
-            activeFeedContent
+        NavigationStack {
+            rootContent
+                .toolbar(.hidden, for: .navigationBar)
+                .navigationDestination(item: $activeCollection) { inspiration in
+                    HolidayCollectionScreen(
+                        inspiration: inspiration,
+                        holidaysViewModel: viewModel
+                    )
+                }
         }
         .background(Color(.systemGroupedBackground).ignoresSafeArea())
         .task {
             await viewModel.loadCurrentOriginIfNeeded()
+        }
+        .onChange(of: resetToken) { _, _ in
+            handleTabReset()
         }
         .sheet(isPresented: $showAirportSheet) {
             HolidayAirportPickerSheet(
@@ -75,6 +88,12 @@ struct HolidaysScreen: View {
                 onApply: { viewModel.applyFilterSheet($0) }
             )
         }
+        .sheet(isPresented: $showInspirationsSheet, onDismiss: pushPendingCollection) {
+            HolidayInspirationsSheet(
+                sections: viewModel.inspirationSections,
+                onSelect: { pendingCollection = $0 }
+            )
+        }
         .sheet(item: $browserOffer) { offer in
             InAppBrowserView(
                 url: HolidayURLValidator.launchURL(for: offer),
@@ -88,6 +107,14 @@ struct HolidaysScreen: View {
         }
     }
 
+    private var rootContent: some View {
+        VStack(spacing: 0) {
+            filterBar
+            activeFeedContent
+        }
+        .background(Color(.systemGroupedBackground).ignoresSafeArea())
+    }
+
     private var filterBar: some View {
         HolidayFilterBar(
             originCityLabel: viewModel.selectedOriginCityLabel,
@@ -95,6 +122,7 @@ struct HolidaysScreen: View {
             datePillTitle: datePillTitle,
             destinationPillTitle: destinationPillTitle,
             filter: viewModel.filter,
+            availableQuickChips: viewModel.feedPlan.availableQuickChips,
             showsDealsChip: viewModel.showsDealsChip,
             isSearchPresented: viewModel.isSearchPresented,
             searchQuery: searchQueryBinding,
@@ -103,13 +131,12 @@ struct HolidaysScreen: View {
             onDateTap: { showDateSheet = true },
             onDestinationTap: { showDestinationSheet = true },
             onFilterSheetTap: { showFilterSheet = true },
+            onInspirationsTap: { showInspirationsSheet = true },
             onOpenSearch: { viewModel.openSearch() },
             onCancelSearch: { viewModel.dismissSearch() },
             onSelectSort: { viewModel.updateSort($0) },
             onToggleTripType: { viewModel.toggleTripType($0) },
-            onToggleQuickAllInclusive: { viewModel.toggleQuickAllInclusive() },
-            onToggleQuickFourStars: { viewModel.toggleQuickFourStars() },
-            onToggleQuickWeekStay: { viewModel.toggleQuickWeekStay() },
+            onToggleQuickChip: { viewModel.toggleQuickChip($0) },
             onClearDate: { viewModel.clearDateRange() },
             onClearCountries: { viewModel.clearCountries() },
             onRemoveBoard: { viewModel.removeBoard($0) },
@@ -146,7 +173,7 @@ struct HolidaysScreen: View {
             onOpenInSafari: openOfferInSafari,
             onShare: { shareOffer = $0 },
             onSelectQuery: selectSearchHubQuery,
-            onSelectInspiration: applyInspirationPreset,
+            onSelectInspiration: openInspirationCollection,
             onShowAll: { viewModel.setIgnoreFiltersInSearch(true) },
             onRestoreFilter: { viewModel.setIgnoreFiltersInSearch(false) },
             onClearSearch: clearSearchAndFocus
@@ -168,12 +195,7 @@ struct HolidaysScreen: View {
             .refreshable {
                 await viewModel.refreshByPull()
             }
-            .onChange(of: resetToken) { _, _ in
-                withAnimation(AppConstants.springStandard) {
-                    proxy.scrollTo(Self.topAnchorID, anchor: .top)
-                }
-            }
-            .onChange(of: viewModel.scrollToTopToken) { _, _ in
+            .onChange(of: scrollRootToTopToken) { _, _ in
                 withAnimation(AppConstants.springStandard) {
                     proxy.scrollTo(Self.topAnchorID, anchor: .top)
                 }
@@ -215,7 +237,7 @@ struct HolidaysScreen: View {
             onOpenInSafari: openOfferInSafari,
             onShare: { shareOffer = $0 },
             onSelectCountry: { viewModel.selectSingleCountry($0) },
-            onSelectInspiration: applyInspirationPreset
+            onSelectInspiration: openInspirationCollection
         )
         HolidayPaginationFooter(state: viewModel.loadMoreState) {
             viewModel.loadNextPage()
@@ -227,9 +249,29 @@ struct HolidaysScreen: View {
         viewModel.selectHubQuery(query)
     }
 
-    private func applyInspirationPreset(_ preset: HolidayInspirationPreset) {
+    private func openInspirationCollection(_ inspiration: HolidayInspiration) {
         isSearchFocused = false
-        viewModel.applyInspirationPreset(preset)
+        viewModel.dismissSearch()
+        activeCollection = inspiration
+    }
+
+    private func pushPendingCollection() {
+        guard let pending = pendingCollection else { return }
+        pendingCollection = nil
+        activeCollection = pending
+    }
+
+    private func handleTabReset() {
+        if activeCollection != nil {
+            activeCollection = nil
+            return
+        }
+        if viewModel.isSearchPresented {
+            isSearchFocused = false
+            viewModel.dismissSearch()
+            return
+        }
+        scrollRootToTopToken += 1
     }
 
     private func clearSearchAndFocus() {

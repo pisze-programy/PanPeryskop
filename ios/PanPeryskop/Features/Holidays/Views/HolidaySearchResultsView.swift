@@ -16,7 +16,7 @@ struct HolidaySearchResultsView: View {
     let onOpenInSafari: (HolidayOffer) -> Void
     let onShare: (HolidayOffer) -> Void
     let onSelectQuery: (String) -> Void
-    let onSelectInspiration: (HolidayInspirationPreset) -> Void
+    let onSelectInspiration: (HolidayInspiration) -> Void
     let onShowAll: () -> Void
     let onRestoreFilter: () -> Void
     let onClearSearch: () -> Void

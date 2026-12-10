@@ -8,7 +8,7 @@ struct HolidayFeedEntriesView: View {
     let onOpenInSafari: (HolidayOffer) -> Void
     let onShare: (HolidayOffer) -> Void
     let onSelectCountry: (String) -> Void
-    let onSelectInspiration: (HolidayInspirationPreset) -> Void
+    let onSelectInspiration: (HolidayInspiration) -> Void
 
     var body: some View {
         let visibleCount = loadMoreState.visibleRowCount
@@ -55,7 +55,7 @@ struct HolidayFeedEntriesView: View {
             HolidayInspirationsShelfView(
                 section: section,
                 layout: .horizontalShelf,
-                onSelectPreset: onSelectInspiration
+                onSelectInspiration: onSelectInspiration
             )
             .equatable()
         case .heroBanner(let banner):

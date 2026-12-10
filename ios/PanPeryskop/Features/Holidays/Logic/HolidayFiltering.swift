@@ -51,6 +51,17 @@ enum HolidayFiltering: Sendable {
         }
     }
 
+    static func hasMatchingOffer(
+        _ offers: [HolidayOffer],
+        state: HolidayFilterState,
+        todayIso: String
+    ) -> Bool {
+        let tokens = normalizedQueryTokens(state.trimmedQuery)
+        return offers.contains { offer in
+            matchesOffer(offer, state: state, queryTokens: tokens, todayIso: todayIso)
+        }
+    }
+
     static func matchesWithoutSearch(
         _ offer: HolidayOffer,
         state: HolidayFilterState,
@@ -175,7 +186,7 @@ enum HolidayFiltering: Sendable {
         return tripTypes.allSatisfy { matchesTripType(offer, type: $0) }
     }
 
-    private static func matchesTripType(_ offer: HolidayOffer, type: HolidayTripTypeFilter) -> Bool {
+    static func matchesTripType(_ offer: HolidayOffer, type: HolidayTripTypeFilter) -> Bool {
         switch type {
         case .deals:
             return offer.hasVerifiedDiscount

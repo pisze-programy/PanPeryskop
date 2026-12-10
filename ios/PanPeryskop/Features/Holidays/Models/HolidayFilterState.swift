@@ -28,6 +28,7 @@ enum HolidayBoardFilter: String, CaseIterable, Identifiable, Hashable, Sendable 
     case fullBoard = "fb"
     case halfBoard = "hb"
     case bedAndBreakfast = "bb"
+    case program = "prog"
     case roomOnly = "ro"
 
     var id: String { rawValue }
@@ -39,6 +40,7 @@ enum HolidayBoardFilter: String, CaseIterable, Identifiable, Hashable, Sendable 
         case .fullBoard: return "Trzy posiłki"
         case .halfBoard: return "Dwa posiłki"
         case .bedAndBreakfast: return "Śniadania"
+        case .program: return "Wg programu"
         case .roomOnly: return "Własne"
         }
     }
@@ -55,6 +57,8 @@ enum HolidayBoardFilter: String, CaseIterable, Identifiable, Hashable, Sendable 
             return offer.boardGroup == .hb
         case .bedAndBreakfast:
             return offer.boardGroup == .bb
+        case .program:
+            return offer.boardGroup == .prog
         case .roomOnly:
             return offer.boardGroup == .ro
         }

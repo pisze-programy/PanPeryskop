@@ -7,6 +7,62 @@ struct HolidayInspirationPreset: Equatable, Hashable, Sendable {
     let boards: Set<HolidayBoardFilter>
 }
 
+struct HolidayInspiration: Identifiable, Equatable, Hashable, Sendable {
+    let id: String
+    let title: String
+    let preset: HolidayInspirationPreset
+    let locksLastMinute: Bool
+
+    init(
+        id: String,
+        title: String,
+        preset: HolidayInspirationPreset,
+        locksLastMinute: Bool = false
+    ) {
+        self.id = id
+        self.title = title
+        self.preset = preset
+        self.locksLastMinute = locksLastMinute
+    }
+
+    var baseFilterState: HolidayFilterState {
+        var state = HolidayFilterState()
+        state.countries = preset.countries
+        state.dateWindow = preset.dateWindow
+        state.tripTypes = preset.tripTypes
+        state.boards = preset.boards
+        return state
+    }
+
+    var locksExotic: Bool {
+        if preset.tripTypes.contains(.exotic) { return true }
+        guard !preset.countries.isEmpty else { return false }
+        return preset.countries.allSatisfy { HolidayCatalog.exoticCountries.contains($0) }
+    }
+
+    var lockedQuickChips: Set<HolidayQuickChip> {
+        var locked: Set<HolidayQuickChip> = []
+        if preset.boards.contains(.allInclusive) { locked.insert(.allInclusive) }
+        if preset.boards.contains(.halfBoard) { locked.insert(.halfBoard) }
+        if preset.boards.contains(.program) { locked.insert(.programBoard) }
+        if preset.boards.contains(.bedAndBreakfast) { locked.insert(.bedAndBreakfast) }
+        if locksLastMinute || preset.tripTypes.contains(.lastMinute) { locked.insert(.lastMinute) }
+        if locksExotic { locked.insert(.exotic) }
+        return locked
+    }
+
+    var excludedTripTypes: Set<HolidayTripTypeFilter> {
+        var excluded = preset.tripTypes
+        if locksLastMinute { excluded.insert(.lastMinute) }
+        if locksExotic { excluded.insert(.exotic) }
+        return excluded
+    }
+
+    var excludedBoards: Set<HolidayBoardFilter> {
+        preset.boards
+    }
+}
+
 struct HolidayInspirationTile: Identifiable, Equatable, Hashable, Sendable {
     let id: String
     let title: String
@@ -15,6 +71,41 @@ struct HolidayInspirationTile: Identifiable, Equatable, Hashable, Sendable {
     let minPricePLN: Int
     let coverCandidates: [URL]
     let preset: HolidayInspirationPreset
+    let locksLastMinute: Bool
+
+    init(
+        id: String,
+        title: String,
+        subtitle: String,
+        offerCount: Int,
+        minPricePLN: Int,
+        coverCandidates: [URL],
+        preset: HolidayInspirationPreset,
+        locksLastMinute: Bool = false
+    ) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.offerCount = offerCount
+        self.minPricePLN = minPricePLN
+        self.coverCandidates = coverCandidates
+        self.preset = preset
+        self.locksLastMinute = locksLastMinute
+    }
+
+    var inspiration: HolidayInspiration {
+        HolidayInspiration(
+            id: id,
+            title: title,
+            preset: preset,
+            locksLastMinute: locksLastMinute
+        )
+    }
+
+    var flagCountry: String? {
+        guard preset.countries.count == 1 else { return nil }
+        return preset.countries.first
+    }
 }
 
 struct HolidayInspirationSection: Identifiable, Equatable, Sendable {
@@ -56,6 +147,18 @@ enum HolidayInspirationBuilder: Sendable {
         return (0...urgentWindowDays).contains(days)
     }
 
+    static func allSections(
+        from offers: [HolidayOffer],
+        todayIso: String,
+        region: Region = .fallback
+    ) -> [HolidayInspirationSection] {
+        [
+            travelStylesSection(from: offers, region: region),
+            summer2027Section(from: offers, region: region),
+            urgentLastMinuteSection(from: offers, todayIso: todayIso, region: region),
+        ].compactMap { $0 }
+    }
+
     static func travelStylesSection(
         from offers: [HolidayOffer],
         region: Region = .fallback
@@ -74,7 +177,8 @@ enum HolidayInspirationBuilder: Sendable {
                 id: "style-last-minute",
                 title: "Wakacje Last Minute",
                 matching: offers.filter { $0.tagFlags.contains(.lastMinute) || $0.signalFlags.contains(.lastMinute) },
-                preset: HolidayInspirationPreset(countries: [], dateWindow: nil, tripTypes: [.lastMinute], boards: [])
+                preset: HolidayInspirationPreset(countries: [], dateWindow: nil, tripTypes: [.lastMinute], boards: []),
+                locksLastMinute: true
             ),
             makeStyleTile(
                 id: "style-exotic",
@@ -134,7 +238,7 @@ enum HolidayInspirationBuilder: Sendable {
         return HolidayInspirationSection(
             id: "summer-2027-inspirations",
             title: "Inspiracje na Lato 2027",
-            trailingLabel: nil,
+            trailingLabel: HolidayFormatters.destinationsCountText(tiles.count),
             tiles: tiles
         )
     }
@@ -167,7 +271,8 @@ enum HolidayInspirationBuilder: Sendable {
                 country: country,
                 offers: grouped[country] ?? [],
                 window: urgentWindow,
-                region: region
+                region: region,
+                locksLastMinute: true
             )
         }
         guard !tiles.isEmpty else { return nil }
@@ -183,7 +288,8 @@ enum HolidayInspirationBuilder: Sendable {
         id: String,
         title: String,
         matching offers: [HolidayOffer],
-        preset: HolidayInspirationPreset
+        preset: HolidayInspirationPreset,
+        locksLastMinute: Bool = false
     ) -> HolidayInspirationTile? {
         guard !offers.isEmpty,
               let minPrice = offers.map(\.pricePerPerson).min()
@@ -199,7 +305,8 @@ enum HolidayInspirationBuilder: Sendable {
             offerCount: offers.count,
             minPricePLN: minPrice,
             coverCandidates: candidates,
-            preset: preset
+            preset: preset,
+            locksLastMinute: locksLastMinute
         )
     }
 
@@ -209,7 +316,8 @@ enum HolidayInspirationBuilder: Sendable {
         country: String,
         offers: [HolidayOffer],
         window: HolidayDateWindow,
-        region: Region
+        region: Region,
+        locksLastMinute: Bool = false
     ) -> HolidayInspirationTile? {
         guard !offers.isEmpty,
               let minPrice = offers.map(\.pricePerPerson).min()
@@ -231,7 +339,8 @@ enum HolidayInspirationBuilder: Sendable {
             offerCount: offers.count,
             minPricePLN: minPrice,
             coverCandidates: candidates,
-            preset: preset
+            preset: preset,
+            locksLastMinute: locksLastMinute
         )
     }
 

@@ -76,8 +76,8 @@ test('Wakacje slice matrix matches exact 255 POST allocation including 17 round-
   }
   for (const slice of roundTripSlices) {
     assert.equal(slice.label, 'round-trip');
-    assert.equal(slice.sort, 1);
-    assert.equal(slice.order, 0);
+    assert.equal(slice.sort, 13);
+    assert.equal(slice.order, 1);
   }
 });
 

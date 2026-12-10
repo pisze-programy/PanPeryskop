@@ -6,6 +6,7 @@ struct HolidayFilterBar: View {
     let datePillTitle: String
     let destinationPillTitle: String
     let filter: HolidayFilterState
+    let availableQuickChips: [HolidayQuickChip]
     let showsDealsChip: Bool
     let isSearchPresented: Bool
     @Binding var searchQuery: String
@@ -14,13 +15,12 @@ struct HolidayFilterBar: View {
     let onDateTap: () -> Void
     let onDestinationTap: () -> Void
     let onFilterSheetTap: () -> Void
+    let onInspirationsTap: () -> Void
     let onOpenSearch: () -> Void
     let onCancelSearch: () -> Void
     let onSelectSort: (HolidaySortOption) -> Void
     let onToggleTripType: (HolidayTripTypeFilter) -> Void
-    let onToggleQuickAllInclusive: () -> Void
-    let onToggleQuickFourStars: () -> Void
-    let onToggleQuickWeekStay: () -> Void
+    let onToggleQuickChip: (HolidayQuickChip) -> Void
     let onClearDate: () -> Void
     let onClearCountries: () -> Void
     let onRemoveBoard: (HolidayBoardFilter) -> Void
@@ -306,6 +306,7 @@ struct HolidayFilterBar: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: Theme.Spacing.s) {
                 sortMenuChip
+                inspirationsPill
                 activeDismissibleChips
                 inactiveQuickChips
             }
@@ -315,6 +316,29 @@ struct HolidayFilterBar: View {
         }
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var inspirationsPill: some View {
+        Button {
+            Haptics.selection()
+            onInspirationsTap()
+        } label: {
+            HStack(spacing: 4) {
+                Text("Inspiracje")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+            }
+            .foregroundStyle(Color.primary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+            .overlay(Capsule().stroke(Color.primary.opacity(Self.borderOpacity), lineWidth: 0.75))
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Inspiracje")
     }
 
     private var visibleSortOptions: [HolidaySortOption] {
@@ -400,41 +424,10 @@ struct HolidayFilterBar: View {
         }
     }
 
-    @ViewBuilder
     private var inactiveQuickChips: some View {
-        if showsDealsChip && !filter.tripTypes.contains(.deals) {
-            HolidayFilterChip(title: HolidayTripTypeFilter.deals.label, isSelected: false) {
-                onToggleTripType(.deals)
-            }
-        }
-        if !filter.boards.contains(.allInclusive) {
-            HolidayFilterChip(title: HolidayBoardFilter.allInclusive.label, isSelected: false) {
-                onToggleQuickAllInclusive()
-            }
-        }
-        if filter.minStars != .fourPlus {
-            HolidayFilterChip(title: "Min. 4★", isSelected: false) {
-                onToggleQuickFourStars()
-            }
-        }
-        if !filter.nightsBuckets.contains(.week) {
-            HolidayFilterChip(title: HolidayNightsBucket.week.label, isSelected: false) {
-                onToggleQuickWeekStay()
-            }
-        }
-        if !filter.tripTypes.contains(.lastMinute) {
-            HolidayFilterChip(title: HolidayTripTypeFilter.lastMinute.label, isSelected: false) {
-                onToggleTripType(.lastMinute)
-            }
-        }
-        if !filter.tripTypes.contains(.exotic) {
-            HolidayFilterChip(title: HolidayTripTypeFilter.exotic.label, isSelected: false) {
-                onToggleTripType(.exotic)
-            }
-        }
-        if !filter.tripTypes.contains(.roundTrip) {
-            HolidayFilterChip(title: HolidayTripTypeFilter.roundTrip.label, isSelected: false) {
-                onToggleTripType(.roundTrip)
+        ForEach(availableQuickChips) { chip in
+            HolidayFilterChip(title: chip.label, isSelected: false) {
+                onToggleQuickChip(chip)
             }
         }
     }

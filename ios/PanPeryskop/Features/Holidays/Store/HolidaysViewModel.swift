@@ -43,7 +43,8 @@ final class HolidaysViewModel {
     var isPlanning = false
     var isRefreshing = false
     var errorMessage: String? = nil
-    var scrollToTopToken: Int = 0
+    private(set) var offersVersion: Int = 0
+    private(set) var inspirationSections: [HolidayInspirationSection] = []
     private var isCustomOriginSelection = false
 
     var isSearchPresented = false
@@ -365,27 +366,21 @@ final class HolidaysViewModel {
         resetPaginationAndRebuild()
     }
 
-    func toggleQuickAllInclusive() {
-        if filter.boards.contains(.allInclusive) {
-            filter.boards.remove(.allInclusive)
-        } else {
-            filter.boards.insert(.allInclusive)
-        }
+    func toggleQuickChip(_ chip: HolidayQuickChip) {
+        chip.toggle(in: &filter)
         resetPaginationAndRebuild()
+    }
+
+    func toggleQuickAllInclusive() {
+        toggleQuickChip(.allInclusive)
     }
 
     func toggleQuickFourStars() {
-        filter.minStars = filter.minStars == .fourPlus ? nil : .fourPlus
-        resetPaginationAndRebuild()
+        toggleQuickChip(.fourStars)
     }
 
     func toggleQuickWeekStay() {
-        if filter.nightsBuckets.contains(.week) {
-            filter.nightsBuckets.remove(.week)
-        } else {
-            filter.nightsBuckets.insert(.week)
-        }
-        resetPaginationAndRebuild()
+        toggleQuickChip(.weekStay)
     }
 
     func updateSort(_ option: HolidaySortOption) {
@@ -463,25 +458,18 @@ final class HolidaysViewModel {
         resetPaginationAndRebuild()
     }
 
-    func applyInspirationPreset(_ preset: HolidayInspirationPreset) {
-        var next = HolidayFilterState()
-        next.sort = filter.sort
-        next.countries = preset.countries
-        next.dateWindow = preset.dateWindow
-        next.tripTypes = preset.tripTypes
-        next.boards = preset.boards
-        filter = next
-        dismissSearch()
-        resetPaginationAndRebuild()
-        scrollToTopToken += 1
-    }
-
     func setLoadedOffersForTesting(_ offers: [HolidayOffer], originCode: String) {
         let upper = originCode.uppercased()
         offersByOrigin[upper] = offers
         selectedOriginCodes = upper == HolidayCatalog.allOriginCode ? [] : [upper]
         mergedCurrentOffers = offers
+        offersVersion += 1
         isInitialLoading = false
+        inspirationSections = HolidayInspirationBuilder.allSections(
+            from: offers,
+            todayIso: todayIso,
+            region: activeRegion
+        )
         preparedSearchDocuments = HolidayFuzzyMatcher.prepareDocuments(from: offers, languageCode: activeRegion.languageCode)
         rebuildPlanSynchronously()
     }
@@ -551,7 +539,9 @@ final class HolidaysViewModel {
         hubTask?.cancel()
         hubTask = nil
         mergedCurrentOffers = []
+        offersVersion += 1
         feedPlan = .empty
+        inspirationSections = []
         hasCompletedInitialPlan = false
         searchDiscoveryHub = .empty
         searchResultRows = []
@@ -825,6 +815,7 @@ final class HolidaysViewModel {
         }
         guard codes == effectiveFetchOriginCodes else { return }
         mergedCurrentOffers = merged
+        offersVersion += 1
         if !preservePagination {
             resetLoadMorePagination()
         }
@@ -937,6 +928,11 @@ final class HolidaysViewModel {
             await MainActor.run { [weak self] in
                 guard let self, self.hubGeneration == generation else { return }
                 self.searchDiscoveryHub = hub
+                self.inspirationSections = [
+                    hub.travelStylesSection,
+                    hub.summer2027Section,
+                    hub.urgentLastMinuteSection,
+                ].compactMap { $0 }
                 self.preparedSearchDocuments = docs
                 self.searchDocumentsGeneration = generation
                 if self.isSearchPresented && self.trimmedSearchQuery.count >= HolidayFuzzyMatcher.minimumQueryLength {

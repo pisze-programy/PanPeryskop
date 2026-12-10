@@ -235,7 +235,7 @@ function buildMicroSlices(airport: HolidayAirportSpec, todayIso: string): Wakacj
 }
 
 function buildRoundTripSlice(airport: HolidayAirportSpec, todayIso: string): WakacjeSliceSpec {
-  return makeSlice(airport, addDaysIso(todayIso, 1), addDaysIso(todayIso, 365), 1, {
+  return makeSlice(airport, addDaysIso(todayIso, 1), addDaysIso(todayIso, 365), 13, {
     attributes: ['R'],
     isRoundTrip: true,
     label: 'round-trip',

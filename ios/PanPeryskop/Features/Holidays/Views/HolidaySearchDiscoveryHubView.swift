@@ -5,7 +5,7 @@ struct HolidaySearchDiscoveryHubView: View {
     let bottomContentInset: CGFloat
     let onSelectOffer: (HolidayOffer) -> Void
     let onSelectQuery: (String) -> Void
-    let onSelectInspiration: (HolidayInspirationPreset) -> Void
+    let onSelectInspiration: (HolidayInspiration) -> Void
 
     var body: some View {
         ScrollView {
@@ -31,7 +31,7 @@ struct HolidaySearchDiscoveryHubView: View {
             HolidayInspirationsShelfView(
                 section: section,
                 layout: .twoColumnGrid,
-                onSelectPreset: onSelectInspiration
+                onSelectInspiration: onSelectInspiration
             )
             .equatable()
         }
@@ -43,7 +43,7 @@ struct HolidaySearchDiscoveryHubView: View {
             HolidayInspirationsShelfView(
                 section: section,
                 layout: .horizontalShelf,
-                onSelectPreset: onSelectInspiration
+                onSelectInspiration: onSelectInspiration
             )
             .equatable()
         }
@@ -55,7 +55,7 @@ struct HolidaySearchDiscoveryHubView: View {
             HolidayInspirationsShelfView(
                 section: section,
                 layout: .horizontalShelf,
-                onSelectPreset: onSelectInspiration
+                onSelectInspiration: onSelectInspiration
             )
             .equatable()
         }

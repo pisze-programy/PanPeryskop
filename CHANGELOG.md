@@ -4,6 +4,36 @@ All notable changes to PanPeryskop. Format based on
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/); versions follow
 [SemVer](https://semver.org/).
 
+## [2.0.0] — build 128, 2026-12-10
+
+### Added
+
+- Added the dedicated push `HolidayCollectionScreen` (`‹ Wróć · <Collection> · Filtry`)
+  and single-select `HolidayInspirationsSheet` for browsing curated collections.
+- Added zero-dead-end dynamic quick chips, filter sheet pruning, and
+  `HolidayBoardFilter.program` (`Wg programu`) support.
+- Added native `Wycieczki objazdowe` support (`TG_ROUND_TRIP = 1024`) with
+  1-segment `wakacje.pl` URLs, `sort: 13`, and `0` extra D1 chunks.
+- Added aggregated hotel cards with horizontal date-price pills
+  (`1 noc / 2–4 noce / 5+ nocy`), cutting POZ duplicate rows by `51.4%`.
+- Added circular vector country flags and inline `14×10` flags on hotel cards.
+
+### Changed
+
+- Redesigned `Kierunki` as a 2-column photo grid with luxury 5-star top-rated
+  `coverCandidates[0..4]` auto-fallback.
+- Built exact client-side `wakacje.pl` deep links
+  (`?od-YYYY-MM-DD,N-dni,<board>,<airport>`) across all 17 airports and 6 board
+  types with `0 B` D1 overhead.
+
+### Fixed
+
+- Fixed wrong departure city and unavailable configuration pages when opening
+  `wakacje.pl` offer links.
+- Fixed loading skeletons across Frame-1 cold and warm launches, origin switches
+  without empty-state flashes, inner-only pulse animation, and progressive image
+  shimmer.
+
 ## [2.0.0] — build 127, 2026-12-09
 
 ### Added

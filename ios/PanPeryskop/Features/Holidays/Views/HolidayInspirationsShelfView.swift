@@ -8,7 +8,7 @@ struct HolidayInspirationsShelfView: View, Equatable {
 
     let section: HolidayInspirationSection
     let layout: Layout
-    let onSelectPreset: (HolidayInspirationPreset) -> Void
+    let onSelectInspiration: (HolidayInspiration) -> Void
 
     private static let cardSpacing: CGFloat = 10
     private static let gridColumns: [GridItem] = [
@@ -67,7 +67,7 @@ struct HolidayInspirationsShelfView: View, Equatable {
             LazyHStack(spacing: Self.cardSpacing) {
                 ForEach(section.tiles) { tile in
                     HolidayInspirationTileView(tile: tile, style: .shelf) {
-                        onSelectPreset(tile.preset)
+                        onSelectInspiration(tile.inspiration)
                     }
                     .equatable()
                 }
@@ -84,7 +84,7 @@ struct HolidayInspirationsShelfView: View, Equatable {
         LazyVGrid(columns: Self.gridColumns, spacing: Self.cardSpacing) {
             ForEach(section.tiles) { tile in
                 HolidayInspirationTileView(tile: tile, style: .grid) {
-                    onSelectPreset(tile.preset)
+                    onSelectInspiration(tile.inspiration)
                 }
                 .equatable()
             }

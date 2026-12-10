@@ -79,6 +79,7 @@ struct HolidayFeedPlan: Equatable, Sendable {
     let verticalEntries: [HolidayFeedEntry]
     let emptyFallbackShelves: [HolidayOfferShelf]
     let countryFacets: [HolidayCountryFacet]
+    let availableQuickChips: [HolidayQuickChip]
     let dealsOfferCount: Int
     let totalMatchingCount: Int
 
@@ -88,6 +89,7 @@ struct HolidayFeedPlan: Equatable, Sendable {
         verticalEntries: [],
         emptyFallbackShelves: [],
         countryFacets: [],
+        availableQuickChips: [],
         dealsOfferCount: 0,
         totalMatchingCount: 0
     )
@@ -155,6 +157,13 @@ enum HolidayDiscoveryPlanner: Sendable {
         let filtered = HolidayFiltering.filterAndSort(originOffers, state: filter, todayIso: todayIso)
         let groupedHotels = HolidayHotelGroup.group(filtered)
         let dealsCount = HolidayFiltering.dealsCount(in: originOffers)
+        let availableQuickChips = HolidayQuickChip.visibleInactiveChips(
+            candidates: HolidayQuickChip.mainFeedOrder,
+            offers: originOffers,
+            filter: filter,
+            todayIso: todayIso,
+            showsDealsChip: dealsCount >= HolidayFiltering.minimumDealsForChip
+        )
         let countryScopeOffers = offersForCountryFacets(
             originOffers: originOffers,
             filter: filter,
@@ -184,6 +193,7 @@ enum HolidayDiscoveryPlanner: Sendable {
                 verticalEntries: [],
                 emptyFallbackShelves: fallbacks,
                 countryFacets: countryFacets,
+                availableQuickChips: availableQuickChips,
                 dealsOfferCount: dealsCount,
                 totalMatchingCount: 0
             )
@@ -214,6 +224,7 @@ enum HolidayDiscoveryPlanner: Sendable {
             verticalEntries: verticalEntries,
             emptyFallbackShelves: [],
             countryFacets: countryFacets,
+            availableQuickChips: availableQuickChips,
             dealsOfferCount: dealsCount,
             totalMatchingCount: filtered.count
         )

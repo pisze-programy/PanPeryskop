@@ -5,7 +5,12 @@ struct HolidayFilterSheet: View {
     let initialFilter: HolidayFilterState
     let todayIso: String
     let showsDealsChip: Bool
+    let excludedTripTypes: Set<HolidayTripTypeFilter>
+    let excludedBoards: Set<HolidayBoardFilter>
     let onApply: (HolidayFilterState) -> Void
+
+    private let availableTripTypes: Set<HolidayTripTypeFilter>
+    private let availableBoards: Set<HolidayBoardFilter>
 
     @Environment(\.region) private var region
     @Environment(\.dismiss) private var dismiss
@@ -17,13 +22,19 @@ struct HolidayFilterSheet: View {
         initialFilter: HolidayFilterState,
         todayIso: String,
         showsDealsChip: Bool,
+        excludedTripTypes: Set<HolidayTripTypeFilter> = [],
+        excludedBoards: Set<HolidayBoardFilter> = [],
         onApply: @escaping (HolidayFilterState) -> Void
     ) {
         self.offers = offers
         self.initialFilter = initialFilter
         self.todayIso = todayIso
         self.showsDealsChip = showsDealsChip
+        self.excludedTripTypes = excludedTripTypes
+        self.excludedBoards = excludedBoards
         self.onApply = onApply
+        self.availableTripTypes = Self.collectAvailableTripTypes(from: offers)
+        self.availableBoards = Self.collectAvailableBoards(from: offers)
         _draft = State(initialValue: initialFilter)
     }
 
@@ -32,8 +43,61 @@ struct HolidayFilterSheet: View {
     }
 
     private var visibleTripTypes: [HolidayTripTypeFilter] {
+        Self.visibleTripTypes(
+            available: availableTripTypes,
+            selected: draft.tripTypes,
+            showsDealsChip: showsDealsChip,
+            excluded: excludedTripTypes
+        )
+    }
+
+    private var visibleBoards: [HolidayBoardFilter] {
+        Self.visibleBoards(
+            available: availableBoards,
+            selected: draft.boards,
+            excluded: excludedBoards
+        )
+    }
+
+    static func collectAvailableTripTypes(from offers: [HolidayOffer]) -> Set<HolidayTripTypeFilter> {
+        var found: Set<HolidayTripTypeFilter> = []
+        for type in HolidayTripTypeFilter.allCases where offers.contains(where: { HolidayFiltering.matchesTripType($0, type: type) }) {
+            found.insert(type)
+        }
+        return found
+    }
+
+    static func collectAvailableBoards(from offers: [HolidayOffer]) -> Set<HolidayBoardFilter> {
+        var found: Set<HolidayBoardFilter> = []
+        for board in HolidayBoardFilter.allCases where offers.contains(where: { board.matches($0) }) {
+            found.insert(board)
+        }
+        return found
+    }
+
+    static func visibleTripTypes(
+        available: Set<HolidayTripTypeFilter>,
+        selected: Set<HolidayTripTypeFilter>,
+        showsDealsChip: Bool,
+        excluded: Set<HolidayTripTypeFilter> = []
+    ) -> [HolidayTripTypeFilter] {
         HolidayTripTypeFilter.allCases.filter { type in
-            type != .deals || showsDealsChip || draft.tripTypes.contains(.deals)
+            if selected.contains(type) { return true }
+            if excluded.contains(type) { return false }
+            if type == .deals && !showsDealsChip { return false }
+            return available.contains(type)
+        }
+    }
+
+    static func visibleBoards(
+        available: Set<HolidayBoardFilter>,
+        selected: Set<HolidayBoardFilter>,
+        excluded: Set<HolidayBoardFilter> = []
+    ) -> [HolidayBoardFilter] {
+        HolidayBoardFilter.allCases.filter { board in
+            if selected.contains(board) { return true }
+            if excluded.contains(board) { return false }
+            return available.contains(board)
         }
     }
 
@@ -79,36 +143,42 @@ struct HolidayFilterSheet: View {
         }
     }
 
+    @ViewBuilder
     private var tripTypeSection: some View {
-        chipStripSection(
-            title: "Typ wyjazdu",
-            scrollTargetId: visibleTripTypes.first(where: { draft.tripTypes.contains($0) })?.id
-        ) {
-            ForEach(visibleTripTypes) { type in
-                HolidayFilterChip(
-                    title: type.label,
-                    isSelected: draft.tripTypes.contains(type)
-                ) {
-                    toggleTripType(type)
+        if !visibleTripTypes.isEmpty {
+            chipStripSection(
+                title: "Typ wyjazdu",
+                scrollTargetId: visibleTripTypes.first(where: { draft.tripTypes.contains($0) })?.id
+            ) {
+                ForEach(visibleTripTypes) { type in
+                    HolidayFilterChip(
+                        title: type.label,
+                        isSelected: draft.tripTypes.contains(type)
+                    ) {
+                        toggleTripType(type)
+                    }
+                    .id(type.id)
                 }
-                .id(type.id)
             }
         }
     }
 
+    @ViewBuilder
     private var boardSection: some View {
-        chipStripSection(
-            title: "Wyżywienie",
-            scrollTargetId: HolidayBoardFilter.allCases.first(where: { draft.boards.contains($0) })?.id
-        ) {
-            ForEach(HolidayBoardFilter.allCases) { board in
-                HolidayFilterChip(
-                    title: board.label,
-                    isSelected: draft.boards.contains(board)
-                ) {
-                    toggleBoard(board)
+        if !visibleBoards.isEmpty {
+            chipStripSection(
+                title: "Wyżywienie",
+                scrollTargetId: visibleBoards.first(where: { draft.boards.contains($0) })?.id
+            ) {
+                ForEach(visibleBoards) { board in
+                    HolidayFilterChip(
+                        title: board.label,
+                        isSelected: draft.boards.contains(board)
+                    ) {
+                        toggleBoard(board)
+                    }
+                    .id(board.id)
                 }
-                .id(board.id)
             }
         }
     }
@@ -213,6 +283,7 @@ struct HolidayFilterSheet: View {
             CapsuleButton(
                 title: HolidayFormatters.offersCountCTA(matchingCount),
                 fullWidth: true,
+                isEnabled: matchingCount > 0,
                 cornerRadius: 12
             ) {
                 Haptics.selection()

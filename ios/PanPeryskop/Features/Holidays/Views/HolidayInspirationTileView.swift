@@ -12,9 +12,10 @@ struct HolidayInspirationTileView: View, Equatable {
 
     static let shelfWidth: CGFloat = 132
     static let shelfHeight: CGFloat = 104
-    static let gridHeight: CGFloat = 108
+    static let gridHeight: CGFloat = 104
     private static let artworkMaxPixelSize = 450
     private static let contentPadding: CGFloat = 10
+    private static let badgePadding: CGFloat = 8
     private static let borderOpacity: Double = 0.08
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
@@ -62,9 +63,21 @@ struct HolidayInspirationTileView: View, Equatable {
             bottomScrim
             textOverlay
         }
+        .overlay(alignment: .topTrailing) {
+            flagOverlay
+        }
         .clipShape(shape)
         .overlay(shape.stroke(Color.primary.opacity(Self.borderOpacity), lineWidth: 0.5))
         .contentShape(shape)
+    }
+
+    @ViewBuilder
+    private var flagOverlay: some View {
+        if let country = tile.flagCountry {
+            HolidayCountryFlagView(country: country, style: .circle)
+                .equatable()
+                .padding(Self.badgePadding)
+        }
     }
 
     private var bottomScrim: some View {

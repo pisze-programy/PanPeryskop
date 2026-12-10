@@ -1,0 +1,215 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { FLIGHT_AIRPORT_LINKS } from '../../../config/seo';
+import type { GeneratedPage, LiveSiteData } from '../../domain/types';
+import { sha256Short } from '../../infra/hash';
+import {
+  buildMetaFiles,
+  diffManifestUrls,
+  renderAtomFeed,
+  renderCoverageJson,
+  renderLlmsFullTxt,
+  renderLlmsTxt,
+  renderPagesHeaders,
+  renderPagesRedirects,
+  renderRobotsTxt,
+  resolvePageManifest,
+} from './index';
+
+function sampleData(): LiveSiteData {
+  return {
+    generatedAt: '2026-12-10T06:00:00Z',
+    mode: 'offline',
+    holidaysManifest: null,
+    holidaysByOrigin: {},
+    travelCities: [],
+    travelEvents: [],
+    localHighlightsByCity: {},
+    localSearchByCity: {},
+    fetchWarnings: [],
+  };
+}
+
+function samplePages(): GeneratedPage[] {
+  return [
+    {
+      path: '/',
+      filePath: 'index.html',
+      html: '<html><body>Home</body></html>',
+      sitemapGroup: 'core',
+      lastmod: '2026-12-10',
+      changefreq: 'daily',
+      priority: 1.0,
+      title: 'Pan Peryskop',
+      summary: 'Strona główna.',
+      section: 'home',
+    },
+    {
+      path: '/wakacje',
+      html: '<html><body>Wakacje</body></html>',
+      sitemapGroup: 'wakacje',
+      lastmod: '2026-12-10',
+      changefreq: 'daily',
+      priority: 0.9,
+      title: 'Wakacje all inclusive',
+      summary: 'Oferty wakacyjne z 17 lotnisk.',
+      section: 'wakacje-hub',
+      feedItem: {
+        title: 'Wakacje od 1 499 zł',
+        path: '/wakacje',
+        summary: 'Nowe oferty all inclusive.',
+        updated: '2026-12-10T05:30:00Z',
+        category: 'wakacje',
+      },
+    },
+    {
+      path: '/wakacje.md',
+      text: '# Wakacje\n',
+      sitemapGroup: 'wakacje',
+      lastmod: '2026-12-10',
+      changefreq: 'daily',
+      priority: 0.5,
+      title: 'Wakacje Markdown',
+      summary: 'Dokument Markdown dla sekcji Wakacje.',
+      section: 'wakacje-md',
+    },
+    {
+      path: '/wakacje/hidden',
+      html: '<html><body>Hidden</body></html>',
+      sitemapGroup: 'wakacje',
+      lastmod: '2026-12-10',
+      changefreq: 'weekly',
+      priority: 0.1,
+      title: 'Hidden',
+      summary: 'Noindex page.',
+      section: 'wakacje-hidden',
+      noindex: true,
+    },
+  ];
+}
+
+test('robots.txt allows all required 2026 AI crawlers and disallows private paths', () => {
+  const robots = renderRobotsTxt();
+  for (const bot of [
+    'Googlebot',
+    'Google-Extended',
+    'Bingbot',
+    'OAI-SearchBot',
+    'ChatGPT-User',
+    'GPTBot',
+    'PerplexityBot',
+    'Perplexity-User',
+    'ClaudeBot',
+    'Claude-SearchBot',
+    'Claude-User',
+    'Applebot',
+    'Applebot-Extended',
+  ]) {
+    assert.ok(robots.includes(`User-agent: ${bot}\n`), `missing ${bot}`);
+  }
+  for (const blocked of ['/r/', '/admin/', '/auth/', '/media/', '/plan/json/']) {
+    assert.ok(robots.includes(`Disallow: ${blocked}`), `missing disallow ${blocked}`);
+  }
+  assert.ok(robots.includes('Sitemap: https://panperyskop.app/sitemap.xml'));
+});
+
+test('manifest preserves lastmod for unchanged pages and flags only changed or added URLs', () => {
+  const pages = samplePages();
+  const first = resolvePageManifest(pages, null, '2026-12-01T06:00:00Z', sha256Short);
+  assert.equal(first.addedUrls.length, 2);
+  assert.equal(first.changedUrls.length, 0);
+  assert.equal(first.manifest.entries['https://panperyskop.app/wakacje/hidden'], undefined);
+  assert.equal(first.manifest.entries['https://panperyskop.app/wakacje.md'], undefined);
+
+  const firstWithOlderDate = {
+    ...first.manifest,
+    entries: {
+      'https://panperyskop.app/': { ...first.manifest.entries['https://panperyskop.app/'], lastmod: '2026-11-20' },
+      'https://panperyskop.app/wakacje': { ...first.manifest.entries['https://panperyskop.app/wakacje'], lastmod: '2026-11-20' },
+    },
+  };
+
+  const modifiedPages = pages.map((page) =>
+    page.path === '/wakacje' ? { ...page, html: '<html><body>Wakacje v2</body></html>', lastmod: '2026-12-10' } : page,
+  );
+  const second = resolvePageManifest(modifiedPages, firstWithOlderDate, '2026-12-10T06:00:00Z', sha256Short);
+  assert.equal(second.lastmodByUrl['https://panperyskop.app/'], '2026-11-20');
+  assert.equal(second.lastmodByUrl['https://panperyskop.app/wakacje'], '2026-12-10');
+  assert.deepEqual(second.changedUrls, ['https://panperyskop.app/wakacje']);
+  assert.deepEqual(diffManifestUrls(second.manifest, firstWithOlderDate), ['https://panperyskop.app/wakacje']);
+});
+
+test('buildMetaFiles emits split sitemaps only for non-empty groups and valid discovery files', () => {
+  const bundle = buildMetaFiles(samplePages(), sampleData(), null, sha256Short);
+  const byFile = new Map(bundle.files.map((f) => [f.filePath, f.content]));
+
+  assert.ok(byFile.has('sitemap.xml'));
+  assert.ok(byFile.has('sitemap-core.xml'));
+  assert.ok(byFile.has('sitemap-wakacje.xml'));
+  assert.ok(!byFile.has('sitemap-loty.xml'));
+  assert.ok(!byFile.has('sitemap-citybreak.xml'));
+  assert.ok(!byFile.has('sitemap-wydarzenia.xml'));
+
+  const indexXml = byFile.get('sitemap.xml')!;
+  assert.ok(indexXml.includes('https://panperyskop.app/sitemap-core.xml'));
+  assert.ok(indexXml.includes('https://panperyskop.app/sitemap-wakacje.xml'));
+  assert.ok(!indexXml.includes('sitemap-loty.xml'));
+
+  const wakacjeXml = byFile.get('sitemap-wakacje.xml')!;
+  assert.ok(wakacjeXml.includes('<loc>https://panperyskop.app/wakacje</loc>'));
+  assert.ok(!wakacjeXml.includes('/wakacje/hidden'));
+  assert.ok(!wakacjeXml.includes('/wakacje.md'));
+
+  const llms = renderLlmsTxt(samplePages(), sampleData());
+  assert.ok(llms.includes('/wakacje.md'));
+  assert.ok(llms.includes('17 lotnisk'));
+  assert.ok(llms.includes('14 polskich lotnisk'));
+
+  const llmsFull = renderLlmsFullTxt(samplePages(), sampleData());
+  assert.ok(llmsFull.includes('Lotniska tanich lotów (14)'));
+  assert.ok(llmsFull.includes('Wakacje all inclusive'));
+
+  const liveData = {
+    ...sampleData(),
+    mode: 'live' as const,
+    holidaysByOrigin: {
+      ALL: {
+        v: 1,
+        origin: 'ALL',
+        gen: 'g1',
+        updatedAt: 1,
+        offers: Array.from({ length: 994 }, () => ({}) as never),
+      },
+    },
+  };
+  const liveLlms = renderLlmsTxt(samplePages(), liveData);
+  const liveLlmsFull = renderLlmsFullTxt(samplePages(), liveData);
+  assert.ok(liveLlms.includes('994 oferty w aktywnym przeglądzie'));
+  assert.ok(liveLlmsFull.includes('1 lotnisko, 994 oferty w głównym widoku'));
+
+  const feed = renderAtomFeed(samplePages(), '2026-12-10T06:00:00Z');
+  assert.ok(feed.includes('xmlns="http://www.w3.org/2005/Atom"'));
+  assert.ok(feed.includes('<title>Wakacje od 1 499 zł</title>'));
+
+  const coverage = JSON.parse(renderCoverageJson(samplePages(), sampleData())) as Record<string, unknown>;
+  assert.equal(coverage.indexedPages, 2);
+  assert.equal(coverage.markdownDocs, 1);
+});
+
+test('_redirects and _headers include all 14 airports and required MIME/security headers', () => {
+  const redirects = renderPagesRedirects();
+  assert.ok(redirects.includes('/pl / 301'));
+  assert.ok(redirects.includes('/index.en /en 301'));
+  assert.ok(redirects.includes('/en/index.html /en 301'));
+  assert.ok(redirects.includes('/plan /tanie-loty 301'));
+  assert.equal(FLIGHT_AIRPORT_LINKS.length, 14);
+  for (const airport of FLIGHT_AIRPORT_LINKS) {
+    assert.ok(redirects.includes(`/plan/${airport.id} /${airport.slug} 301`));
+  }
+
+  const headers = renderPagesHeaders();
+  assert.ok(headers.includes('Content-Type: text/markdown; charset=utf-8'));
+  assert.ok(headers.includes('Content-Type: application/atom+xml; charset=utf-8'));
+  assert.ok(headers.includes('X-Content-Type-Options: nosniff'));
+  assert.ok(headers.includes('Referrer-Policy: strict-origin-when-cross-origin'));
+});

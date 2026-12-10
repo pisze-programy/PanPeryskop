@@ -73,3 +73,9 @@ test('a quote and a bracket in a text value are escaped', () => {
     text.schemaDescription = originalSchema;
   }
 });
+
+test('completed roadmap plans render with strikethrough', () => {
+  assert.ok(renderSite('pl').includes('<p><s><strong>Wakacje</strong> — wycieczki all inclusive</s></p>'));
+  assert.ok(renderSite('en').includes('<p><s><strong>Holidays</strong> — all inclusive trips</s></p>'));
+  assert.ok(!renderSite('pl').includes('<s><strong>AI</strong>'));
+});

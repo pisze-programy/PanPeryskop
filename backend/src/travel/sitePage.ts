@@ -56,7 +56,7 @@ export interface SiteText {
   cardConcert: string;
   cardMatch: string;
   cardRace: string;
-  plans: { year: string; body: string }[];
+  plans: { year: string; body: string; done?: boolean }[];
   slides: { label: string; author: string; photoUrl: string }[];
   prev: string;
   next: string;
@@ -246,9 +246,12 @@ export function renderSite(lang: SiteLang, attributionQuery = ''): string {
     .map((line) => `<span class="lead-line">${strong(line)}</span>`)
     .join(' ');
 
+  const planBody = (item: { body: string; done?: boolean }) =>
+    item.done ? `<s>${strong(item.body)}</s>` : strong(item.body);
+
   const plansList = t.plans.map((item, index) => `          <li class="reveal" style="--i:${index}">
             <span class="plans-year">${escapeHtml(item.year)}</span>
-            <p>${strong(item.body)}</p>
+            <p>${planBody(item)}</p>
           </li>`).join('\n');
 
   const faq = t.faq.map((item) => `        <details>

@@ -108,7 +108,8 @@
     "plans": [
       {
         "year": "2026",
-        "body": "**Wakacje** — wycieczki all inclusive"
+        "body": "**Wakacje** — wycieczki all inclusive",
+        "done": true
       },
       {
         "year": "2026",
@@ -259,7 +260,8 @@
     "plans": [
       {
         "year": "2026",
-        "body": "**Holidays** — all inclusive trips"
+        "body": "**Holidays** — all inclusive trips",
+        "done": true
       },
       {
         "year": "2026",

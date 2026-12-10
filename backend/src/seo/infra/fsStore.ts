@@ -1,14 +1,13 @@
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { GeneratedPage, SeoManifest } from '../domain/types';
+import type { LegalPageSpec, SiteStore } from '../usecases/ports';
 
-export interface LegalPageSpec {
-  path: string;
-  fileName: string;
-  title: string;
-  summary: string;
-  priority: number;
-}
+const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
+export const REPO_ROOT = resolve(MODULE_DIR, '../../../..');
+export const DEFAULT_SITE_DIR = join(REPO_ROOT, 'site');
+export const DEFAULT_OUT_DIR = join(REPO_ROOT, 'dist-site');
 
 function shouldSkipAsset(name: string): boolean {
   if (name === '.DS_Store') return true;
@@ -111,4 +110,17 @@ export function countOutputDir(dir: string): { files: number; bytes: number } {
     bytes += measured.bytes;
   }
   return { files, bytes };
+}
+
+export function createFsSiteStore(): SiteStore {
+  return {
+    resolvePath: (rawPath) => resolve(rawPath),
+    joinPath: (...segments) => join(...segments),
+    resetOutputDir,
+    copySiteAssets,
+    writeUtf8File,
+    readLegalPage,
+    readPreviousManifest,
+    countOutputDir,
+  };
 }

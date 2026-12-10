@@ -16,6 +16,7 @@ import {
 import type { HolidayOfferWire } from '../../../holidays/types';
 import { canonicalPath, resolveOutputFilePath } from '../../domain/paths';
 import type { GeneratedPage, LiveSiteData } from '../../domain/types';
+import { createDefaultBuildDeps } from '../../infra/defaultDeps';
 import { buildSite } from '../../usecases/buildSite';
 import { MAX_AIRPORT_COUNTRY_PAGES, MAX_REGION_PAGES, safeOfferLaunchUrl } from './data';
 import {
@@ -701,11 +702,14 @@ test('FAQ factual accuracy and Polish declensions for cheapest country, non-AI c
 test('integrates cleanly with buildSite to emit flat HTML, wakacje.md, sitemap-wakacje.xml, and Atom feed', async () => {
   const outDir = mkdtempSync(join(tmpdir(), 'panperyskop-wakacje-build-'));
   try {
-    const report = await buildSite({
-      outDir,
-      data: buildRealisticLiveSiteData(),
-      generators: [generateWakacjePages],
-    });
+    const report = await buildSite(
+      {
+        outDir,
+        data: buildRealisticLiveSiteData(),
+        generators: [generateWakacjePages],
+      },
+      createDefaultBuildDeps(),
+    );
     assert.ok(report.pagesByGroup.wakacje > 25);
     assert.ok(existsSync(join(outDir, 'wakacje.html')));
     assert.ok(existsSync(join(outDir, 'wakacje.md')));

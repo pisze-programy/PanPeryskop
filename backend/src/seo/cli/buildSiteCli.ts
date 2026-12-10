@@ -1,10 +1,12 @@
 import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import type { BuildReport } from '../domain/types';
 import { DEFAULT_API_BASE } from '../infra/apiClient';
-import { buildSite, DEFAULT_OUT_DIR } from '../usecases/buildSite';
+import { createDefaultBuildDeps } from '../infra/defaultDeps';
+import { DEFAULT_OUT_DIR } from '../infra/fsStore';
+import { buildSite } from '../usecases/buildSite';
+import { isDirectRun, requireFlagValue } from './args';
 
-interface CliBuildArgs {
+export interface CliBuildArgs {
   outDir: string;
   offline: boolean;
   apiBase: string;
@@ -13,27 +15,26 @@ interface CliBuildArgs {
 
 function applyBuildArg(argv: readonly string[], index: number, parsed: CliBuildArgs): number {
   const arg = argv[index];
-  const next = argv[index + 1];
   if (arg === '--offline') {
     parsed.offline = true;
     return index + 1;
   }
-  if (arg === '--out' && next) {
-    parsed.outDir = resolve(next);
+  if (arg === '--out') {
+    parsed.outDir = resolve(requireFlagValue(argv, index, arg));
     return index + 2;
   }
-  if (arg === '--api' && next) {
-    parsed.apiBase = next;
+  if (arg === '--api') {
+    parsed.apiBase = requireFlagValue(argv, index, arg);
     return index + 2;
   }
-  if (arg === '--prev-manifest' && next) {
-    parsed.prevManifestPath = resolve(next);
+  if (arg === '--prev-manifest') {
+    parsed.prevManifestPath = resolve(requireFlagValue(argv, index, arg));
     return index + 2;
   }
-  return index + 1;
+  throw new Error(`Unknown option: ${arg}`);
 }
 
-function parseBuildArgs(argv: readonly string[]): CliBuildArgs {
+export function parseBuildArgs(argv: readonly string[]): CliBuildArgs {
   const parsed: CliBuildArgs = {
     outDir: DEFAULT_OUT_DIR,
     offline: false,
@@ -63,24 +64,21 @@ function printBuildSummary(report: BuildReport): void {
   }
 }
 
-function isDirectRun(): boolean {
-  const entry = process.argv[1];
-  if (!entry) return false;
-  return resolve(entry) === fileURLToPath(import.meta.url);
-}
-
 async function main(): Promise<void> {
   const args = parseBuildArgs(process.argv.slice(2));
-  const report = await buildSite({
-    outDir: args.outDir,
-    offline: args.offline,
-    apiBase: args.apiBase,
-    prevManifestPath: args.prevManifestPath,
-  });
+  const report = await buildSite(
+    {
+      outDir: args.outDir,
+      offline: args.offline,
+      apiBase: args.apiBase,
+      prevManifestPath: args.prevManifestPath,
+    },
+    createDefaultBuildDeps(),
+  );
   printBuildSummary(report);
 }
 
-if (isDirectRun()) {
+if (isDirectRun(import.meta.url)) {
   main().catch((error) => {
     console.error('[seo:build] fatal:', error);
     process.exit(1);

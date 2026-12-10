@@ -1,3 +1,4 @@
+import { API_HOSTNAME } from '../../config/seo';
 import type { HolidayManifestResponse } from '../../holidays/types';
 import { addDaysWarsaw, todayWarsaw } from '../../seed/core/dates';
 import { buildCatalogue } from '../../travel/catalogue';
@@ -10,7 +11,7 @@ import type {
   LocalSearchSnapshot,
 } from '../domain/types';
 
-export const DEFAULT_API_BASE = 'https://api.panperyskop.app';
+export const DEFAULT_API_BASE = `https://${API_HOSTNAME}`;
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_CONCURRENCY = 4;
 const EVENTS_PAGE_LIMIT = 500;
@@ -125,8 +126,8 @@ function indexOriginSnapshots(
   snapshots: ReadonlyArray<{ code: string; snap: HolidayOriginSnapshot | null }>,
 ): Record<string, HolidayOriginSnapshot> {
   const byOrigin: Record<string, HolidayOriginSnapshot> = {};
-  for (const item of snapshots.filter((entry) => entry.snap && Array.isArray(entry.snap.offers))) {
-    byOrigin[item.code] = item.snap!;
+  for (const { code, snap } of snapshots) {
+    if (snap && Array.isArray(snap.offers)) byOrigin[code] = snap;
   }
   return byOrigin;
 }
@@ -178,6 +179,10 @@ async function collectTravelEventPages(
   if (!payload || !Array.isArray(payload.events)) return acc;
   acc.push(...payload.events);
   if (!payload.has_more || !payload.next_cursor) return acc;
+  if (remainingPages === 1) {
+    ctx.warnings.push(`GET /travel/events hit pagination cap (${MAX_EVENT_PAGES} pages)`);
+    return acc;
+  }
   return collectTravelEventPages(ctx, fromDay, toDay, payload.next_cursor, remainingPages - 1, acc);
 }
 

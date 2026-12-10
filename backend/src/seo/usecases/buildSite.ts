@@ -1,19 +1,5 @@
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { renderSite, siteText } from '../../travel/sitePage';
 import { canonicalPath, resolveOutputFilePath } from '../domain/paths';
 import type { BuildOptions, BuildReport, GeneratedPage, LiveSiteData, VerticalGenerator } from '../domain/types';
-import { loadSiteData } from '../infra/apiClient';
-import { sha256Short } from '../infra/hash';
-import {
-  copySiteAssets,
-  countOutputDir,
-  readLegalPage,
-  readPreviousManifest,
-  resetOutputDir,
-  writeUtf8File,
-  type LegalPageSpec,
-} from '../infra/fsStore';
 import { buildMetaFiles, countByGroup, countBySection } from '../render/meta';
 import { generateCityBreakPages } from '../verticals/citybreak';
 import { generateLotyPages } from '../verticals/loty';
@@ -21,11 +7,7 @@ import { generateMichelinPages } from '../verticals/michelin';
 import { generateSportPages } from '../verticals/sport';
 import { generateWakacjePages } from '../verticals/wakacje';
 import { generateWydarzeniaPages } from '../verticals/wydarzenia';
-
-const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
-export const REPO_ROOT = resolve(MODULE_DIR, '../../../..');
-export const DEFAULT_SITE_DIR = join(REPO_ROOT, 'site');
-export const DEFAULT_OUT_DIR = join(REPO_ROOT, 'dist-site');
+import type { BuildSiteDeps, CoreSiteRenderer, LegalPageSpec, SiteStore } from './ports';
 
 export const verticalGenerators: VerticalGenerator[] = [
   generateWakacjePages,
@@ -60,37 +42,38 @@ const LEGAL_PAGE_SPECS: readonly LegalPageSpec[] = [
   },
 ];
 
-export function buildCorePages(siteDir: string, generatedAt: string): GeneratedPage[] {
+function buildHomePage(
+  lang: 'pl' | 'en',
+  day: string,
+  coreRenderer: CoreSiteRenderer,
+): GeneratedPage {
+  const meta = coreRenderer.homeMeta(lang);
+  return {
+    path: lang === 'pl' ? '/' : '/en',
+    filePath: lang === 'pl' ? 'index.html' : 'en.html',
+    html: coreRenderer.renderHome(lang),
+    sitemapGroup: 'core',
+    lastmod: day,
+    changefreq: 'daily',
+    priority: lang === 'pl' ? 1.0 : 0.9,
+    title: meta.title,
+    summary: meta.description,
+    section: 'home',
+  };
+}
+
+export function buildCorePages(
+  siteDir: string,
+  generatedAt: string,
+  store: SiteStore,
+  coreRenderer: CoreSiteRenderer,
+): GeneratedPage[] {
   const day = generatedAt.slice(0, 10);
-  const pl = siteText('pl');
-  const en = siteText('en');
   const homePages: GeneratedPage[] = [
-    {
-      path: '/',
-      filePath: 'index.html',
-      html: renderSite('pl'),
-      sitemapGroup: 'core',
-      lastmod: day,
-      changefreq: 'daily',
-      priority: 1.0,
-      title: pl.title,
-      summary: pl.description,
-      section: 'home',
-    },
-    {
-      path: '/en',
-      filePath: 'en.html',
-      html: renderSite('en'),
-      sitemapGroup: 'core',
-      lastmod: day,
-      changefreq: 'daily',
-      priority: 0.9,
-      title: en.title,
-      summary: en.description,
-      section: 'home',
-    },
+    buildHomePage('pl', day, coreRenderer),
+    buildHomePage('en', day, coreRenderer),
   ];
-  const legalPages = LEGAL_PAGE_SPECS.map((spec) => readLegalPage(siteDir, spec, day)).filter(
+  const legalPages = LEGAL_PAGE_SPECS.map((spec) => store.readLegalPage(siteDir, spec, day)).filter(
     (page): page is GeneratedPage => page !== null,
   );
   return [...homePages, ...legalPages];
@@ -113,41 +96,46 @@ function assertUniqueOutputPaths(pages: readonly GeneratedPage[]): void {
   }
 }
 
-function collectAllPages(siteDir: string, data: LiveSiteData, generators: readonly VerticalGenerator[]): GeneratedPage[] {
-  const core = buildCorePages(siteDir, data.generatedAt);
+function collectAllPages(
+  siteDir: string,
+  data: LiveSiteData,
+  generators: readonly VerticalGenerator[],
+  deps: BuildSiteDeps,
+): GeneratedPage[] {
+  const core = buildCorePages(siteDir, data.generatedAt, deps.store, deps.coreRenderer);
   const vertical = generators.flatMap((generator) => generator(data));
   const pages = [...core, ...vertical];
   assertUniqueOutputPaths(pages);
   return pages;
 }
 
-function writeGeneratedPages(outDir: string, pages: readonly GeneratedPage[]): void {
+function writeGeneratedPages(outDir: string, pages: readonly GeneratedPage[], store: SiteStore): void {
   for (const page of pages) {
     const relPath = resolveOutputFilePath(page);
-    writeUtf8File(outDir, relPath, page.html ?? page.text ?? '');
+    store.writeUtf8File(outDir, relPath, page.html ?? page.text ?? '');
   }
 }
 
-export async function buildSite(options: BuildOptions): Promise<BuildReport> {
-  const outDir = resolve(options.outDir);
-  const siteDir = resolve(options.siteDir ?? DEFAULT_SITE_DIR);
-  const data = options.data ?? (await loadSiteData({ apiBase: options.apiBase, offline: options.offline }));
+export async function buildSite(options: BuildOptions, deps: BuildSiteDeps): Promise<BuildReport> {
+  const outDir = deps.store.resolvePath(options.outDir);
+  const siteDir = deps.store.resolvePath(options.siteDir ?? deps.defaultSiteDir);
+  const data = options.data ?? (await deps.loadData({ apiBase: options.apiBase, offline: options.offline }));
   const warnings = [...data.fetchWarnings];
-  const prevManifest = readPreviousManifest(options.prevManifestPath, warnings);
+  const prevManifest = deps.store.readPreviousManifest(options.prevManifestPath, warnings);
   const generators = options.generators ?? verticalGenerators;
 
-  resetOutputDir(outDir);
-  copySiteAssets(siteDir, outDir);
+  deps.store.resetOutputDir(outDir);
+  deps.store.copySiteAssets(siteDir, outDir);
 
-  const pages = collectAllPages(siteDir, data, generators);
-  writeGeneratedPages(outDir, pages);
+  const pages = collectAllPages(siteDir, data, generators, deps);
+  writeGeneratedPages(outDir, pages, deps.store);
 
-  const meta = buildMetaFiles(pages, data, prevManifest, sha256Short);
+  const meta = buildMetaFiles(pages, data, prevManifest, deps.hashContent);
   for (const file of meta.files) {
-    writeUtf8File(outDir, file.filePath, file.content);
+    deps.store.writeUtf8File(outDir, file.filePath, file.content);
   }
 
-  const totals = countOutputDir(outDir);
+  const totals = deps.store.countOutputDir(outDir);
   return {
     outDir,
     mode: data.mode,
@@ -157,6 +145,6 @@ export async function buildSite(options: BuildOptions): Promise<BuildReport> {
     pagesByGroup: countByGroup(pages),
     pagesBySection: countBySection(pages),
     warnings,
-    manifestPath: join(outDir, '.seo-manifest.json'),
+    manifestPath: deps.store.joinPath(outDir, '.seo-manifest.json'),
   };
 }

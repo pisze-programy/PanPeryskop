@@ -1,10 +1,9 @@
 import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { runIndexNow } from '../usecases/submitIndexNow';
+import { createDefaultIndexNowDeps } from '../infra/defaultDeps';
+import { DEFAULT_INDEXNOW_BATCH_SIZE, runIndexNow } from '../usecases/submitIndexNow';
+import { isDirectRun, parsePositiveIntFlag, requireFlagValue } from './args';
 
-const DEFAULT_BATCH_SIZE = 1000;
-
-interface CliIndexNowArgs {
+export interface CliIndexNowArgs {
   manifestPath: string;
   prevManifestPath?: string;
   dryRun: boolean;
@@ -21,13 +20,12 @@ interface RawIndexNowArgs {
 
 function applyIndexNowArg(argv: readonly string[], index: number, state: RawIndexNowArgs): number {
   const arg = argv[index];
-  const next = argv[index + 1];
-  if (arg === '--manifest' && next) {
-    state.manifestPath = resolve(next);
+  if (arg === '--manifest') {
+    state.manifestPath = resolve(requireFlagValue(argv, index, arg));
     return index + 2;
   }
-  if (arg === '--prev' && next) {
-    state.prevManifestPath = resolve(next);
+  if (arg === '--prev') {
+    state.prevManifestPath = resolve(requireFlagValue(argv, index, arg));
     return index + 2;
   }
   if (arg === '--submit') {
@@ -38,19 +36,19 @@ function applyIndexNowArg(argv: readonly string[], index: number, state: RawInde
     state.forceDryRun = true;
     return index + 1;
   }
-  if (arg === '--batch-size' && next) {
-    state.batchSize = Number(next) || DEFAULT_BATCH_SIZE;
+  if (arg === '--batch-size') {
+    state.batchSize = parsePositiveIntFlag(requireFlagValue(argv, index, arg), arg);
     return index + 2;
   }
-  return index + 1;
+  throw new Error(`Unknown option: ${arg}`);
 }
 
-function parseIndexNowArgs(argv: readonly string[]): CliIndexNowArgs {
+export function parseIndexNowArgs(argv: readonly string[]): CliIndexNowArgs {
   const state: RawIndexNowArgs = {
     manifestPath: '',
     wantsSubmit: false,
     forceDryRun: false,
-    batchSize: DEFAULT_BATCH_SIZE,
+    batchSize: DEFAULT_INDEXNOW_BATCH_SIZE,
   };
   let index = 0;
   while (index < argv.length) {
@@ -67,22 +65,16 @@ function parseIndexNowArgs(argv: readonly string[]): CliIndexNowArgs {
   };
 }
 
-function isDirectRun(): boolean {
-  const entry = process.argv[1];
-  if (!entry) return false;
-  return resolve(entry) === fileURLToPath(import.meta.url);
-}
-
 async function main(): Promise<void> {
   const args = parseIndexNowArgs(process.argv.slice(2));
-  const result = await runIndexNow(args);
+  const result = await runIndexNow(args, createDefaultIndexNowDeps());
   const mode = result.dryRun ? 'dry-run' : 'submit';
   console.log(
     `[seo:indexnow] mode=${mode} changed=${result.changedUrls.length} submitted=${result.submittedCount} batches=${result.batches}`,
   );
 }
 
-if (isDirectRun()) {
+if (isDirectRun(import.meta.url)) {
   main().catch((error) => {
     console.error('[seo:indexnow] fatal:', error);
     process.exit(1);

@@ -1,15 +1,96 @@
 import Foundation
 
+struct HolidayTermPillPresentation: Identifiable, Equatable, Hashable, Sendable {
+    let id: String
+    let offer: HolidayOffer
+    let label: String
+    let isPrimary: Bool
+    let accessibilityLabel: String
+
+    static func make(
+        for offer: HolidayOffer,
+        isPrimary: Bool,
+        includesBoard: Bool,
+        originLabel: String? = nil,
+        referenceYear: Int,
+        region: Region
+    ) -> HolidayTermPillPresentation {
+        let dateText = HolidayFormatters.cardDepartureDate(offer.departureDate, referenceYear: referenceYear)
+        let nightsText = HolidayFormatters.nightsLabel(offer.nights)
+        let priceText = region.localPrice(offer.pricePerPerson)
+        let boardText = HolidayFormatters.boardLabel(for: offer, languageCode: region.languageCode)
+        let label = makePillLabel(
+            dateText: dateText,
+            nightsText: nightsText,
+            originLabel: originLabel,
+            boardText: includesBoard ? boardText : nil,
+            priceText: priceText
+        )
+        let accessibility = makePillAccessibility(
+            hotelName: offer.hotelName,
+            dateText: dateText,
+            nightsText: nightsText,
+            originLabel: originLabel,
+            boardText: boardText,
+            priceText: priceText
+        )
+        return HolidayTermPillPresentation(
+            id: offer.id,
+            offer: offer,
+            label: label,
+            isPrimary: isPrimary,
+            accessibilityLabel: accessibility
+        )
+    }
+
+    private static func makePillLabel(
+        dateText: String,
+        nightsText: String,
+        originLabel: String?,
+        boardText: String?,
+        priceText: String
+    ) -> String {
+        var parts = [dateText, nightsText]
+        if let originLabel {
+            parts.append(originLabel)
+        }
+        if let boardText {
+            parts.append(boardText)
+        }
+        parts.append(priceText)
+        return parts.joined(separator: " · ")
+    }
+
+    private static func makePillAccessibility(
+        hotelName: String,
+        dateText: String,
+        nightsText: String,
+        originLabel: String?,
+        boardText: String,
+        priceText: String
+    ) -> String {
+        var parts = [hotelName, dateText, nightsText]
+        if let originLabel {
+            parts.append("Wylot: \(originLabel)")
+        }
+        parts.append(boardText)
+        parts.append("\(priceText) za osobę")
+        return parts.joined(separator: ", ")
+    }
+}
+
 struct HolidayRowPresentation: Equatable, Hashable, Sendable {
     let eyebrowText: String
     let starsText: String?
     let ratingText: String?
+    let isRoundTrip: Bool
     let savingsText: String?
     let tripSummaryText: String
     let priceText: String
     let originBadgeText: String?
     let cornerBadge: HolidayResolvedCornerBadge?
     let hasVerifiedDiscount: Bool
+    let termPills: [HolidayTermPillPresentation]
     let accessibilitySummary: String
 
     static func make(
@@ -20,18 +101,47 @@ struct HolidayRowPresentation: Equatable, Hashable, Sendable {
         originCityByCode: [String: String],
         region: Region
     ) -> HolidayRowPresentation {
+        let group = HolidayHotelGroup(id: offer.id, primaryOffer: offer, terms: [offer])
+        return make(
+            for: group,
+            todayIso: todayIso,
+            referenceYear: referenceYear,
+            showsOriginTag: showsOriginTag,
+            originCityByCode: originCityByCode,
+            region: region
+        )
+    }
+
+    static func make(
+        for group: HolidayHotelGroup,
+        todayIso: String,
+        referenceYear: Int,
+        showsOriginTag: Bool,
+        originCityByCode: [String: String],
+        region: Region
+    ) -> HolidayRowPresentation {
+        let offer = group.primaryOffer
         let cornerBadge = HolidayFiltering.resolveCornerBadge(for: offer, todayIso: todayIso)
         let eyebrow = makeEyebrow(for: offer)
         let starsText = offer.stars > 0 ? HolidayFormatters.starsText(offer.stars) : nil
         let ratingWord = offer.rating.map { region.hotelScoreLabel($0) }
         let ratingText = ratingWord.map { offer.stars > 0 ? "· \($0)" : $0 }
         let savingsText = HolidayFormatters.operatorSavingsText(for: offer, region: region)
-        let dateText = HolidayFormatters.cardDepartureDate(offer.departureDate, referenceYear: referenceYear)
-        let nightsText = HolidayFormatters.nightsLabel(offer.nights)
         let boardText = HolidayFormatters.boardLabel(for: offer, languageCode: region.languageCode)
-        let tripSummary = "\(dateText) · \(nightsText) · \(boardText)"
+        let tripSummary = makeTripSummary(
+            group: group,
+            boardText: boardText,
+            referenceYear: referenceYear
+        )
         let priceText = region.localPrice(offer.pricePerPerson)
         let originBadge = showsOriginTag ? resolvedOriginLabel(for: offer.originCode, map: originCityByCode) : nil
+        let termPills = makeTermPills(
+            for: group,
+            showsOriginTag: showsOriginTag,
+            originCityByCode: originCityByCode,
+            referenceYear: referenceYear,
+            region: region
+        )
         let summary = makeAccessibilitySummary(
             offer: offer,
             ratingWord: ratingWord,
@@ -45,21 +155,74 @@ struct HolidayRowPresentation: Equatable, Hashable, Sendable {
             eyebrowText: eyebrow,
             starsText: starsText,
             ratingText: ratingText,
+            isRoundTrip: offer.isRoundTrip,
             savingsText: savingsText,
             tripSummaryText: tripSummary,
             priceText: priceText,
             originBadgeText: originBadge,
             cornerBadge: cornerBadge,
             hasVerifiedDiscount: offer.hasVerifiedDiscount,
+            termPills: termPills,
             accessibilitySummary: summary
         )
     }
 
+    private static func makeTripSummary(
+        group: HolidayHotelGroup,
+        boardText: String,
+        referenceYear: Int
+    ) -> String {
+        if group.hasMultipleTerms {
+            let termsText = HolidayFormatters.termsCountText(group.terms.count)
+            return "\(boardText) · \(termsText)"
+        }
+        let offer = group.primaryOffer
+        let dateText = HolidayFormatters.cardDepartureDate(offer.departureDate, referenceYear: referenceYear)
+        let nightsText = HolidayFormatters.nightsLabel(offer.nights)
+        return "\(dateText) · \(nightsText) · \(boardText)"
+    }
+
+    private static func makeTermPills(
+        for group: HolidayHotelGroup,
+        showsOriginTag: Bool,
+        originCityByCode: [String: String],
+        referenceYear: Int,
+        region: Region
+    ) -> [HolidayTermPillPresentation] {
+        guard group.hasMultipleTerms else { return [] }
+        let includesBoard = group.hasDistinctBoards
+        let includesOrigin = showsOriginTag && group.hasDistinctOrigins
+        return group.terms.enumerated().map { index, term in
+            let originLabel = includesOrigin
+                ? resolvedOriginLabel(for: term.originCode, map: originCityByCode)
+                : nil
+            return HolidayTermPillPresentation.make(
+                for: term,
+                isPrimary: index == 0,
+                includesBoard: includesBoard,
+                originLabel: originLabel,
+                referenceYear: referenceYear,
+                region: region
+            )
+        }
+    }
+
     private static func makeEyebrow(for offer: HolidayOffer) -> String {
-        [offer.country, offer.region, offer.operatorName]
+        let regionText = eyebrowRegionText(for: offer)
+        return [offer.country, regionText, offer.operatorName]
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
             .joined(separator: " · ")
+    }
+
+    private static func eyebrowRegionText(for offer: HolidayOffer) -> String {
+        guard offer.isRoundTrip else { return offer.region }
+        let normalized = PolishFuzzyMatcher.normalize(offer.region)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if normalized == "wycieczka objazdowa" || normalized == "wyc objazdowe" || normalized == "wyc. objazdowe" {
+            return ""
+        }
+        return offer.region
     }
 
     private static func resolvedOriginLabel(for code: String, map: [String: String]) -> String {
@@ -85,6 +248,9 @@ struct HolidayRowPresentation: Equatable, Hashable, Sendable {
         }
         if let ratingWord {
             parts.append(ratingWord)
+        }
+        if offer.isRoundTrip {
+            parts.append("Wycieczka objazdowa")
         }
         if let cornerBadge {
             parts.append(cornerBadge.accessibilityLabel)

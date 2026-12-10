@@ -58,6 +58,11 @@ final class HolidayStore {
         return cached.manifest.enabled
     }
 
+    func hasCachedSnapshot(for originCode: String) -> Bool {
+        let url = directoryURL.appendingPathComponent(snapshotFileName(for: originCode))
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+
     func loadSnapshot(for originCode: String) -> CachedHolidaySnapshot? {
         readJSON(CachedHolidaySnapshot.self, fileName: snapshotFileName(for: originCode))
     }

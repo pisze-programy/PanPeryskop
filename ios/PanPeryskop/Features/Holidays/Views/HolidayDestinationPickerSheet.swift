@@ -5,11 +5,16 @@ struct HolidayDestinationPickerSheet: View {
     let selectedCountries: Set<String>
     let onApply: (Set<String>) -> Void
 
-    @Environment(\.region) private var region
     @Environment(\.dismiss) private var dismiss
     @State private var draft: Set<String>
     @State private var query = ""
     @State private var detent: PresentationDetent = .large
+
+    private static let gridSpacing: CGFloat = 10
+    private static let columns: [GridItem] = [
+        GridItem(.flexible(), spacing: gridSpacing),
+        GridItem(.flexible(), spacing: gridSpacing),
+    ]
 
     init(
         facets: [HolidayCountryFacet],
@@ -28,18 +33,35 @@ struct HolidayDestinationPickerSheet: View {
         return facets.filter { PolishFuzzyMatcher.normalize($0.country).contains(normalized) }
     }
 
+    private var visibleGroups: [(group: HolidayDestinationGroup, items: [HolidayCountryFacet])] {
+        HolidayDestinationGroup.allCases.compactMap { group in
+            let items = filteredFacets.filter { $0.group == group }
+            guard !items.isEmpty else { return nil }
+            return (group, items)
+        }
+    }
+
+    private var matchingOfferCount: Int {
+        if draft.isEmpty {
+            return facets.reduce(0) { $0 + $1.offerCount }
+        }
+        return facets
+            .filter { draft.contains($0.country) }
+            .reduce(0) { $0 + $1.offerCount }
+    }
+
     var body: some View {
         SheetShell(detent: $detent) {
             NavigationStack {
-                List {
-                    clearSelectionSection
-                    ForEach(HolidayDestinationGroup.allCases) { group in
-                        groupSection(group)
-                    }
+                VStack(spacing: 0) {
+                    searchBar
+                    gridScrollView
                 }
-                .listStyle(.insetGrouped)
-                .searchable(text: $query, prompt: "Szukaj kraju")
-                .navigationTitle("Kierunek")
+                .background(Color(.systemGroupedBackground))
+                .safeAreaInset(edge: .bottom) {
+                    stickyFooter
+                }
+                .navigationTitle("Kierunki")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
@@ -58,62 +80,124 @@ struct HolidayDestinationPickerSheet: View {
         }
     }
 
+    private var searchBar: some View {
+        HStack(spacing: Theme.Spacing.s) {
+            Image(systemName: "magnifyingglass")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.secondary)
+            TextField("Szukaj kraju…", text: $query)
+                .font(.subheadline)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            clearQueryButton
+        }
+        .padding(.horizontal, Theme.Spacing.m)
+        .frame(height: 38)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(.horizontal, Theme.Spacing.l)
+        .padding(.top, Theme.Spacing.s)
+        .padding(.bottom, Theme.Spacing.s)
+    }
+
     @ViewBuilder
-    private var clearSelectionSection: some View {
-        if !draft.isEmpty {
-            Section {
-                Button("Odznacz wszystkie") {
+    private var clearQueryButton: some View {
+        if !query.isEmpty {
+            Button {
+                Haptics.selection()
+                query = ""
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Wyczyść")
+        }
+    }
+
+    private var gridScrollView: some View {
+        ScrollView(.vertical, showsIndicators: true) {
+            gridBody
+                .padding(.horizontal, Theme.Spacing.l)
+                .padding(.top, Theme.Spacing.xs)
+                .padding(.bottom, Theme.Spacing.xl)
+        }
+        .scrollDismissesKeyboard(.interactively)
+    }
+
+    @ViewBuilder
+    private var gridBody: some View {
+        if visibleGroups.isEmpty {
+            Text("Brak pasujących kierunków")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.top, Theme.Spacing.xl)
+        } else {
+            LazyVStack(alignment: .leading, spacing: Theme.Spacing.l) {
+                ForEach(Array(visibleGroups.enumerated()), id: \.element.group.id) { index, section in
+                    groupSection(section.group, items: section.items, showsSelectionSummary: index == 0)
+                }
+            }
+        }
+    }
+
+    private func groupSection(
+        _ group: HolidayDestinationGroup,
+        items: [HolidayCountryFacet],
+        showsSelectionSummary: Bool
+    ) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.s) {
+            sectionHeader(group.title, showsSelectionSummary: showsSelectionSummary)
+            LazyVGrid(columns: Self.columns, spacing: Self.gridSpacing) {
+                ForEach(items) { facet in
+                    HolidayCountryCardView(
+                        facet: facet,
+                        isSelected: draft.contains(facet.country)
+                    ) {
+                        toggleCountry(facet.country)
+                    }
+                    .equatable()
+                }
+            }
+        }
+    }
+
+    private func sectionHeader(_ title: String, showsSelectionSummary: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(title.uppercased())
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: Theme.Spacing.s)
+            if showsSelectionSummary && !draft.isEmpty {
+                Button("Wybrano: \(draft.count) · Odznacz") {
                     Haptics.selection()
                     draft.removeAll()
                 }
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(Color.accentColor)
+                .buttonStyle(.plain)
             }
         }
     }
 
-    @ViewBuilder
-    private func groupSection(_ group: HolidayDestinationGroup) -> some View {
-        let items = filteredFacets.filter { $0.group == group }
-        if !items.isEmpty {
-            Section(group.title) {
-                ForEach(items) { facet in
-                    countryRow(facet)
-                }
+    private var stickyFooter: some View {
+        VStack(spacing: 0) {
+            Divider()
+            CapsuleButton(
+                title: HolidayFormatters.offersCountCTA(matchingOfferCount),
+                fullWidth: true,
+                cornerRadius: 12
+            ) {
+                Haptics.selection()
+                onApply(draft)
+                dismiss()
             }
+            .padding(.horizontal, Theme.Spacing.l)
+            .padding(.vertical, Theme.Spacing.m)
         }
-    }
-
-    private func countryRow(_ facet: HolidayCountryFacet) -> some View {
-        let selected = draft.contains(facet.country)
-        return Button {
-            Haptics.selection()
-            toggleCountry(facet.country)
-        } label: {
-            HStack(spacing: Theme.Spacing.m) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(facet.country)
-                        .font(.body)
-                        .foregroundStyle(.primary)
-                    Text("\(HolidayFormatters.offersCountText(facet.offerCount)) · od \(region.localPrice(facet.minPricePLN))")
-                        .font(.caption)
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 8)
-                selectionCheckmark(isSelected: selected)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    @ViewBuilder
-    private func selectionCheckmark(isSelected: Bool) -> some View {
-        if isSelected {
-            Image(systemName: "checkmark")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(Color.accentColor)
-        }
+        .background(.regularMaterial)
     }
 
     private func toggleCountry(_ country: String) {

@@ -79,6 +79,7 @@ struct HolidayShelfCardView: View, Equatable {
             }
         } else {
             Color(.tertiarySystemFill)
+                .skeletonPulse()
         }
     }
 

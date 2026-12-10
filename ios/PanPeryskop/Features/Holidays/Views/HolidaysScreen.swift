@@ -77,20 +77,21 @@ struct HolidaysScreen: View {
         }
         .sheet(item: $browserOffer) { offer in
             InAppBrowserView(
-                url: offer.offerURL,
+                url: HolidayURLValidator.launchURL(for: offer),
                 showsShareButton: true,
                 onClose: { browserOffer = nil }
             )
             .presentationDetents([.medium, .large])
         }
         .sheet(item: $shareOffer) { offer in
-            ActivityViewController(items: [offer.offerURL])
+            ActivityViewController(items: [HolidayURLValidator.launchURL(for: offer)])
         }
     }
 
     private var filterBar: some View {
         HolidayFilterBar(
             originCityLabel: viewModel.selectedOriginCityLabel,
+            isAirportActive: viewModel.isAirportFilterActive,
             datePillTitle: datePillTitle,
             destinationPillTitle: destinationPillTitle,
             filter: viewModel.filter,
@@ -145,6 +146,7 @@ struct HolidaysScreen: View {
             onOpenInSafari: openOfferInSafari,
             onShare: { shareOffer = $0 },
             onSelectQuery: selectSearchHubQuery,
+            onSelectInspiration: applyInspirationPreset,
             onShowAll: { viewModel.setIgnoreFiltersInSearch(true) },
             onRestoreFilter: { viewModel.setIgnoreFiltersInSearch(false) },
             onClearSearch: clearSearchAndFocus
@@ -171,16 +173,16 @@ struct HolidaysScreen: View {
                     proxy.scrollTo(Self.topAnchorID, anchor: .top)
                 }
             }
+            .onChange(of: viewModel.scrollToTopToken) { _, _ in
+                withAnimation(AppConstants.springStandard) {
+                    proxy.scrollTo(Self.topAnchorID, anchor: .top)
+                }
+            }
         }
     }
 
     private var shouldShowSkeleton: Bool {
-        if viewModel.isInitialLoading {
-            return true
-        }
-        return viewModel.isPlanning
-            && viewModel.feedPlan.filteredOffers.isEmpty
-            && !viewModel.currentOriginOffers.isEmpty
+        viewModel.shouldShowSkeleton
     }
 
     @ViewBuilder
@@ -212,7 +214,8 @@ struct HolidaysScreen: View {
             onSelectOffer: openOfferInBrowser,
             onOpenInSafari: openOfferInSafari,
             onShare: { shareOffer = $0 },
-            onSelectCountry: { viewModel.selectSingleCountry($0) }
+            onSelectCountry: { viewModel.selectSingleCountry($0) },
+            onSelectInspiration: applyInspirationPreset
         )
         HolidayPaginationFooter(state: viewModel.loadMoreState) {
             viewModel.loadNextPage()
@@ -222,6 +225,11 @@ struct HolidaysScreen: View {
     private func selectSearchHubQuery(_ query: String) {
         isSearchFocused = false
         viewModel.selectHubQuery(query)
+    }
+
+    private func applyInspirationPreset(_ preset: HolidayInspirationPreset) {
+        isSearchFocused = false
+        viewModel.applyInspirationPreset(preset)
     }
 
     private func clearSearchAndFocus() {
@@ -235,8 +243,9 @@ struct HolidaysScreen: View {
     }
 
     private func openOfferInSafari(_ offer: HolidayOffer) {
-        MetaSignals.outbound(url: offer.offerURL)
-        ProductAnalytics.outbound(url: offer.offerURL)
-        UIApplication.shared.open(offer.offerURL)
+        let launchURL = HolidayURLValidator.launchURL(for: offer)
+        MetaSignals.outbound(url: launchURL)
+        ProductAnalytics.outbound(url: launchURL)
+        UIApplication.shared.open(launchURL)
     }
 }

@@ -6,6 +6,7 @@ enum HolidayTripTypeFilter: String, CaseIterable, Identifiable, Hashable, Sendab
     case firstMinute = "first_minute"
     case cityBreak = "city_break"
     case exotic = "exotic"
+    case roundTrip = "round_trip"
 
     var id: String { rawValue }
 
@@ -16,6 +17,7 @@ enum HolidayTripTypeFilter: String, CaseIterable, Identifiable, Hashable, Sendab
         case .firstMinute: return "First Minute"
         case .cityBreak: return "City Break"
         case .exotic: return "Egzotyka"
+        case .roundTrip: return "Objazdowe"
         }
     }
 }

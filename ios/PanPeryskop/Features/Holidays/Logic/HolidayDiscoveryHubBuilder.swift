@@ -1,6 +1,9 @@
 import Foundation
 
 struct HolidaySearchDiscoveryHubData: Equatable, Sendable {
+    let travelStylesSection: HolidayInspirationSection?
+    let summer2027Section: HolidayInspirationSection?
+    let urgentLastMinuteSection: HolidayInspirationSection?
     let themes: [DiscoveryHubCategory]
     let recommendedShelf: HolidayOfferShelf?
     let popularCountries: [HolidayCountryFacet]
@@ -8,7 +11,10 @@ struct HolidaySearchDiscoveryHubData: Equatable, Sendable {
     let countryShelves: [HolidayOfferShelf]
 
     var isEmpty: Bool {
-        themes.isEmpty
+        travelStylesSection == nil
+            && summer2027Section == nil
+            && urgentLastMinuteSection == nil
+            && themes.isEmpty
             && recommendedShelf == nil
             && popularCountries.isEmpty
             && valueShelf == nil
@@ -16,6 +22,9 @@ struct HolidaySearchDiscoveryHubData: Equatable, Sendable {
     }
 
     static let empty = HolidaySearchDiscoveryHubData(
+        travelStylesSection: nil,
+        summer2027Section: nil,
+        urgentLastMinuteSection: nil,
         themes: [],
         recommendedShelf: nil,
         popularCountries: [],
@@ -38,6 +47,13 @@ enum HolidayDiscoveryHubBuilder: Sendable {
     ) -> HolidaySearchDiscoveryHubData {
         guard !offers.isEmpty else { return .empty }
         let referenceYear = HolidayFormatters.referenceYear(from: todayIso)
+        let travelStylesSection = HolidayInspirationBuilder.travelStylesSection(from: offers, region: region)
+        let summer2027Section = HolidayInspirationBuilder.summer2027Section(from: offers, region: region)
+        let urgentLastMinuteSection = HolidayInspirationBuilder.urgentLastMinuteSection(
+            from: offers,
+            todayIso: todayIso,
+            region: region
+        )
         let themes = buildThemes(from: offers)
         var usedIDs: Set<String> = []
 
@@ -92,6 +108,9 @@ enum HolidayDiscoveryHubBuilder: Sendable {
         )
 
         return HolidaySearchDiscoveryHubData(
+            travelStylesSection: travelStylesSection,
+            summer2027Section: summer2027Section,
+            urgentLastMinuteSection: urgentLastMinuteSection,
             themes: themes,
             recommendedShelf: recommendedShelf,
             popularCountries: popularCountries,

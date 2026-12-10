@@ -33,30 +33,23 @@ struct HolidayCountryTileView: View, Equatable {
     private var cardContent: some View {
         let shape = RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
         return ZStack(alignment: .bottomLeading) {
-            backgroundArtwork
+            HolidayCoverImageView(
+                candidates: facet.coverCandidates,
+                maxPixelSize: Self.artworkMaxPixelSize
+            )
+            .equatable()
             bottomScrim
             countryLabel
         }
         .overlay(alignment: .topTrailing) {
-            countCapsule
+            HolidayCountryFlagView(country: facet.country, style: .circle)
+                .equatable()
                 .padding(Self.badgePadding)
         }
         .frame(width: Self.cardWidth, height: Self.cardHeight)
         .clipShape(shape)
         .overlay(shape.stroke(Color.primary.opacity(Self.borderOpacity), lineWidth: 0.5))
         .contentShape(shape)
-    }
-
-    private var backgroundArtwork: some View {
-        RemoteImage(
-            url: facet.coverImageURL,
-            alignment: .center,
-            maxPixelSize: Self.artworkMaxPixelSize,
-            clipsToBounds: false
-        ) {
-            Color(.tertiarySystemFill)
-        }
-        .accessibilityHidden(true)
     }
 
     private var bottomScrim: some View {
@@ -70,18 +63,6 @@ struct HolidayCountryTileView: View, Equatable {
             endPoint: .bottom
         )
         .accessibilityHidden(true)
-    }
-
-    private var countCapsule: some View {
-        Text("\(facet.offerCount)")
-            .font(.caption2.weight(.bold))
-            .monospacedDigit()
-            .foregroundStyle(.white)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
-            .background(Color.black.opacity(0.55), in: Capsule())
-            .overlay(Capsule().stroke(Color.white.opacity(0.24), lineWidth: 0.5))
-            .accessibilityHidden(true)
     }
 
     private var countryLabel: some View {

@@ -5,20 +5,14 @@ struct HolidaySearchDiscoveryHubView: View {
     let bottomContentInset: CGFloat
     let onSelectOffer: (HolidayOffer) -> Void
     let onSelectQuery: (String) -> Void
-
-    private static let categorySpacing: CGFloat = 8
-    private static let categoryVerticalChrome: CGFloat = 20
-
-    @ScaledMetric(relativeTo: .subheadline) private var categoryLabelHeight: CGFloat = 22
-
-    private var categoryScrollerHeight: CGFloat {
-        categoryLabelHeight + Self.categoryVerticalChrome
-    }
+    let onSelectInspiration: (HolidayInspirationPreset) -> Void
 
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-                themesSection
+                travelStylesSection
+                summer2027Section
+                urgentLastMinuteSection
                 recommendedSection
                 popularCountriesSection
                 valueSection
@@ -32,23 +26,38 @@ struct HolidaySearchDiscoveryHubView: View {
     }
 
     @ViewBuilder
-    private var themesSection: some View {
-        if !hub.themes.isEmpty {
-            VStack(alignment: .leading, spacing: Theme.Spacing.s) {
-                sectionHeader("Tematy")
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: Self.categorySpacing) {
-                        ForEach(hub.themes) { theme in
-                            DiscoveryCategoryTileView(category: theme) {
-                                onSelectQuery(theme.query)
-                            }
-                        }
-                    }
-                }
-                .frame(height: categoryScrollerHeight)
-                .contentMargins(.horizontal, Theme.Spacing.l, for: .scrollContent)
-            }
-            .padding(.bottom, Theme.Spacing.l)
+    private var travelStylesSection: some View {
+        if let section = hub.travelStylesSection {
+            HolidayInspirationsShelfView(
+                section: section,
+                layout: .twoColumnGrid,
+                onSelectPreset: onSelectInspiration
+            )
+            .equatable()
+        }
+    }
+
+    @ViewBuilder
+    private var summer2027Section: some View {
+        if let section = hub.summer2027Section {
+            HolidayInspirationsShelfView(
+                section: section,
+                layout: .horizontalShelf,
+                onSelectPreset: onSelectInspiration
+            )
+            .equatable()
+        }
+    }
+
+    @ViewBuilder
+    private var urgentLastMinuteSection: some View {
+        if let section = hub.urgentLastMinuteSection {
+            HolidayInspirationsShelfView(
+                section: section,
+                layout: .horizontalShelf,
+                onSelectPreset: onSelectInspiration
+            )
+            .equatable()
         }
     }
 
@@ -86,13 +95,5 @@ struct HolidaySearchDiscoveryHubView: View {
             HolidayShelfView(shelf: shelf, onSelect: onSelectOffer)
                 .equatable()
         }
-    }
-
-    private func sectionHeader(_ title: String) -> some View {
-        Text(title)
-            .font(Theme.Typo.sectionTitle)
-            .foregroundStyle(.primary)
-            .padding(.horizontal, Theme.Spacing.l)
-            .accessibilityAddTraits(.isHeader)
     }
 }

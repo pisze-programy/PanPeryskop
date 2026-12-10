@@ -23,6 +23,7 @@ struct HolidayCountryFacet: Identifiable, Equatable, Hashable, Sendable {
     let offerCount: Int
     let minPricePLN: Int
     let coverImageURL: URL
+    let coverCandidates: [URL]
     let group: HolidayDestinationGroup
 
     var id: String { country }
@@ -42,12 +43,14 @@ struct HolidayHeroBanner: Identifiable, Equatable, Sendable {
 enum HolidayDiscoveryModule: Identifiable, Equatable, Sendable {
     case offerShelf(HolidayOfferShelf)
     case countryTiles(id: String, title: String, countries: [HolidayCountryFacet])
+    case inspirations(HolidayInspirationSection)
     case heroBanner(HolidayHeroBanner)
 
     var id: String {
         switch self {
         case .offerShelf(let shelf): return "shelf:\(shelf.id)"
         case .countryTiles(let id, _, _): return "countries:\(id)"
+        case .inspirations(let section): return "inspirations:\(section.id)"
         case .heroBanner(let banner): return "banner:\(banner.id)"
         }
     }
@@ -72,6 +75,7 @@ enum HolidayFeedEntry: Identifiable, Equatable, Sendable {
 
 struct HolidayFeedPlan: Equatable, Sendable {
     let filteredOffers: [HolidayOffer]
+    let groupedHotels: [HolidayHotelGroup]
     let verticalEntries: [HolidayFeedEntry]
     let emptyFallbackShelves: [HolidayOfferShelf]
     let countryFacets: [HolidayCountryFacet]
@@ -80,6 +84,7 @@ struct HolidayFeedPlan: Equatable, Sendable {
 
     static let empty = HolidayFeedPlan(
         filteredOffers: [],
+        groupedHotels: [],
         verticalEntries: [],
         emptyFallbackShelves: [],
         countryFacets: [],
@@ -148,8 +153,14 @@ enum HolidayDiscoveryPlanner: Sendable {
         region: Region = .fallback
     ) -> HolidayFeedPlan {
         let filtered = HolidayFiltering.filterAndSort(originOffers, state: filter, todayIso: todayIso)
+        let groupedHotels = HolidayHotelGroup.group(filtered)
         let dealsCount = HolidayFiltering.dealsCount(in: originOffers)
-        let countryFacets = buildCountryFacets(from: originOffers)
+        let countryScopeOffers = offersForCountryFacets(
+            originOffers: originOffers,
+            filter: filter,
+            todayIso: todayIso
+        )
+        let countryFacets = buildCountryFacets(from: countryScopeOffers)
         let referenceYear = HolidayFormatters.referenceYear(from: todayIso)
         let context = BuildContext(
             showsOriginTag: showsOriginTag,
@@ -169,6 +180,7 @@ enum HolidayDiscoveryPlanner: Sendable {
             )
             return HolidayFeedPlan(
                 filteredOffers: [],
+                groupedHotels: [],
                 verticalEntries: [],
                 emptyFallbackShelves: fallbacks,
                 countryFacets: countryFacets,
@@ -179,14 +191,18 @@ enum HolidayDiscoveryPlanner: Sendable {
 
         let inlineModules = buildInterleavedModules(
             filtered: filtered,
+            groupedCount: groupedHotels.count,
             countryFacets: countryFacets,
             filter: filter,
             context: context
         )
         let bannerOfferIDs = Set(inlineModules.compactMap(bannerOfferID))
-        let highlightedIDs = pickHighlightedOfferIDs(from: filtered, excluding: bannerOfferIDs)
+        let highlightedIDs = pickHighlightedOfferIDs(
+            from: groupedHotels.map(\.primaryOffer),
+            excluding: bannerOfferIDs
+        )
         let verticalEntries = interleave(
-            offers: filtered,
+            groups: groupedHotels,
             highlightedIDs: highlightedIDs,
             inlineModules: inlineModules,
             context: context
@@ -194,6 +210,7 @@ enum HolidayDiscoveryPlanner: Sendable {
 
         return HolidayFeedPlan(
             filteredOffers: filtered,
+            groupedHotels: groupedHotels,
             verticalEntries: verticalEntries,
             emptyFallbackShelves: [],
             countryFacets: countryFacets,
@@ -378,10 +395,40 @@ enum HolidayDiscoveryPlanner: Sendable {
         for offer in offers {
             grouped[offer.country, default: []].append(offer)
         }
-        return grouped.compactMap { country, items in
-            makeCountryFacet(country: country, offers: items)
+        let sortedEntries = grouped.sorted { lhs, rhs in
+            if lhs.value.count != rhs.value.count { return lhs.value.count > rhs.value.count }
+            return lhs.key < rhs.key
         }
-        .sorted(by: compareCountryFacets)
+        var popularAssigned = 0
+        return sortedEntries.compactMap { country, items in
+            buildCountryFacetEntry(country: country, items: items, popularAssigned: &popularAssigned)
+        }
+    }
+
+    private static func buildCountryFacetEntry(
+        country: String,
+        items: [HolidayOffer],
+        popularAssigned: inout Int
+    ) -> HolidayCountryFacet? {
+        let isExotic = HolidayCatalog.exoticCountries.contains(country)
+        let isTopPopular = !isExotic && popularAssigned < HolidayCatalog.popularCountryLimit
+        if isTopPopular {
+            popularAssigned += 1
+        }
+        return makeCountryFacet(country: country, offers: items, isTopPopular: isTopPopular)
+    }
+
+    private static func offersForCountryFacets(
+        originOffers: [HolidayOffer],
+        filter: HolidayFilterState,
+        todayIso: String
+    ) -> [HolidayOffer] {
+        var scopeFilter = filter
+        scopeFilter.countries = []
+        scopeFilter.searchQuery = ""
+        return originOffers.filter { offer in
+            HolidayFiltering.matchesWithoutSearch(offer, state: scopeFilter, todayIso: todayIso)
+        }
     }
 
     static func pickHighlightedOfferIDs(
@@ -508,11 +555,12 @@ enum HolidayDiscoveryPlanner: Sendable {
 
     private static func buildInterleavedModules(
         filtered: [HolidayOffer],
+        groupedCount: Int,
         countryFacets: [HolidayCountryFacet],
         filter: HolidayFilterState,
         context: BuildContext
     ) -> [HolidayDiscoveryModule] {
-        guard filtered.count >= firstInlineModuleAfterRow + minimumTrailingRows else {
+        guard groupedCount >= firstInlineModuleAfterRow + minimumTrailingRows else {
             return []
         }
         let allowsRichCatalog = !filter.isNarrowedBeyondTopBars
@@ -520,7 +568,7 @@ enum HolidayDiscoveryPlanner: Sendable {
         var usedIDs: Set<String> = []
         let banners = buildHeroBanners(
             from: filtered,
-            count: maxBanners(for: filtered.count),
+            count: maxBanners(for: groupedCount),
             context: context,
             usedIDs: &usedIDs
         )
@@ -645,10 +693,31 @@ enum HolidayDiscoveryPlanner: Sendable {
     ) -> [HolidayDiscoveryModule] {
         var shelves: [HolidayDiscoveryModule] = []
         if allowsRichCatalog {
+            appendInspirationModule(
+                HolidayInspirationBuilder.travelStylesSection(from: filtered, region: context.region),
+                minTiles: 2,
+                into: &shelves
+            )
             appendBalancedRecommendedShelf(filtered: filtered, context: context, usedIDs: &usedIDs, into: &shelves)
+            appendInspirationModule(
+                HolidayInspirationBuilder.summer2027Section(from: filtered, region: context.region),
+                minTiles: 2,
+                into: &shelves
+            )
         }
         appendValueShelf(filtered: filtered, context: context, usedIDs: &usedIDs, into: &shelves)
         appendDealsShelf(filtered: filtered, context: context, usedIDs: &usedIDs, into: &shelves)
+        if allowsRichCatalog {
+            appendInspirationModule(
+                HolidayInspirationBuilder.urgentLastMinuteSection(
+                    from: filtered,
+                    todayIso: context.todayIso,
+                    region: context.region
+                ),
+                minTiles: 2,
+                into: &shelves
+            )
+        }
         if allowsRichCatalog && !filter.hasActiveCountryFilter && countryFacets.count >= minimumShelfCards {
             shelves.append(.countryTiles(
                 id: "popular-countries",
@@ -661,6 +730,15 @@ enum HolidayDiscoveryPlanner: Sendable {
         }
         appendThemeShelves(filtered: filtered, filter: filter, context: context, usedIDs: &usedIDs, into: &shelves)
         return shelves
+    }
+
+    private static func appendInspirationModule(
+        _ section: HolidayInspirationSection?,
+        minTiles: Int,
+        into shelves: inout [HolidayDiscoveryModule]
+    ) {
+        guard let section, section.tiles.count >= minTiles else { return }
+        shelves.append(.inspirations(section))
     }
 
     private static func appendBalancedRecommendedShelf(
@@ -972,8 +1050,13 @@ enum HolidayDiscoveryPlanner: Sendable {
         return lhs.pricePerPerson < rhs.pricePerPerson
     }
 
-    private static func makeCountryFacet(country: String, offers: [HolidayOffer]) -> HolidayCountryFacet? {
-        guard let best = offers.max(by: { $0.score < $1.score }),
+    private static func makeCountryFacet(
+        country: String,
+        offers: [HolidayOffer],
+        isTopPopular: Bool
+    ) -> HolidayCountryFacet? {
+        let candidates = HolidayCoverRanker.rankCoverCandidates(from: offers)
+        guard let cover = candidates.first,
               let cheapest = offers.min(by: { $0.pricePerPerson < $1.pricePerPerson })
         else {
             return nil
@@ -982,14 +1065,10 @@ enum HolidayDiscoveryPlanner: Sendable {
             country: country,
             offerCount: offers.count,
             minPricePLN: cheapest.pricePerPerson,
-            coverImageURL: best.imageURL,
-            group: HolidayCatalog.destinationGroup(for: country)
+            coverImageURL: cover,
+            coverCandidates: candidates,
+            group: HolidayCatalog.destinationGroup(for: country, isTopPopular: isTopPopular)
         )
-    }
-
-    private static func compareCountryFacets(_ lhs: HolidayCountryFacet, _ rhs: HolidayCountryFacet) -> Bool {
-        if lhs.offerCount != rhs.offerCount { return lhs.offerCount > rhs.offerCount }
-        return lhs.country < rhs.country
     }
 
     private static func appendIfDiverse(
@@ -1016,28 +1095,29 @@ enum HolidayDiscoveryPlanner: Sendable {
     }
 
     private static func interleave(
-        offers: [HolidayOffer],
+        groups: [HolidayHotelGroup],
         highlightedIDs: Set<String>,
         inlineModules: [HolidayDiscoveryModule],
         context: BuildContext
     ) -> [HolidayFeedEntry] {
         var entries: [HolidayFeedEntry] = []
-        entries.reserveCapacity(offers.count + inlineModules.count)
+        entries.reserveCapacity(groups.count + inlineModules.count)
         var moduleIndex = 0
         var nextInsertionRow = firstInlineModuleAfterRow
-        for (index, offer) in offers.enumerated() {
+        for (index, group) in groups.enumerated() {
             let presentation = HolidayRowPresentation.make(
-                for: offer,
+                for: group,
                 todayIso: context.todayIso,
                 referenceYear: context.referenceYear,
                 showsOriginTag: context.showsOriginTag,
                 originCityByCode: context.originCityByCode,
                 region: context.region
             )
-            entries.append(.offer(offer, presentation: presentation, isHighlighted: highlightedIDs.contains(offer.id)))
+            let primary = group.primaryOffer
+            entries.append(.offer(primary, presentation: presentation, isHighlighted: highlightedIDs.contains(primary.id)))
             appendInlineModuleIfDue(
                 rowsPlaced: index + 1,
-                totalRows: offers.count,
+                totalRows: groups.count,
                 inlineModules: inlineModules,
                 moduleIndex: &moduleIndex,
                 nextInsertionRow: &nextInsertionRow,

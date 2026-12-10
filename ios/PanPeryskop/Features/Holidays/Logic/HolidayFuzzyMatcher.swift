@@ -77,7 +77,12 @@ struct PreparedHolidaySearchDocument: Sendable, Identifiable {
         if offer.tagFlags.contains(.firstMinute) {
             parts.append("First Minute")
         }
-        if offer.tagFlags.contains(.firstMinute) && offer.departureDate >= HolidayDiscoveryPlanner.summer2027StartIso {
+        if HolidayInspirationBuilder.isWinter2026_2027(offer) {
+            parts.append("Zima 2026 2027")
+        }
+        if HolidayInspirationBuilder.isSummer2027(offer)
+            || (offer.tagFlags.contains(.firstMinute) && offer.departureDate >= HolidayDiscoveryPlanner.summer2027StartIso)
+        {
             parts.append("Lato 2027")
         }
         if offer.tagFlags.contains(.cityBreak) {
@@ -85,6 +90,9 @@ struct PreparedHolidaySearchDocument: Sendable, Identifiable {
         }
         if offer.tagFlags.contains(.exotic) || HolidayCatalog.exoticCountries.contains(offer.country) {
             parts.append("Egzotyka")
+        }
+        if offer.isRoundTrip {
+            parts.append("Objazdowe wycieczki objazdowe")
         }
         if offer.stars >= 5 {
             parts.append("5 gwiazdek")

@@ -52,6 +52,7 @@ struct HolidayOfferTag: OptionSet, Sendable, Hashable {
     static let charterDirect = HolidayOfferTag(rawValue: 1 << 7)
     static let family = HolidayOfferTag(rawValue: 1 << 8)
     static let beachfront = HolidayOfferTag(rawValue: 1 << 9)
+    static let roundTrip = HolidayOfferTag(rawValue: 1 << 10)
 }
 
 struct HolidayOffer: Codable, Identifiable, Hashable, Sendable {
@@ -244,6 +245,10 @@ struct HolidayOffer: Codable, Identifiable, Hashable, Sendable {
 
     var isAllInclusive24h: Bool {
         boardGroup == .allInclusive && tagFlags.contains(.ultraOr24hAllInclusive)
+    }
+
+    var isRoundTrip: Bool {
+        tagFlags.contains(.roundTrip)
     }
 
     var operatorSpreadSavingsPLN: Int? {

@@ -126,6 +126,7 @@ struct HolidayHeroBannerView: View, Equatable {
                 .transition(.opacity)
         } else {
             loadingBackdrop
+                .skeletonPulse()
         }
     }
 

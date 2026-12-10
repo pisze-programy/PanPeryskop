@@ -8,6 +8,7 @@ struct HolidayFeedEntriesView: View {
     let onOpenInSafari: (HolidayOffer) -> Void
     let onShare: (HolidayOffer) -> Void
     let onSelectCountry: (String) -> Void
+    let onSelectInspiration: (HolidayInspirationPreset) -> Void
 
     var body: some View {
         let visibleCount = loadMoreState.visibleRowCount
@@ -50,6 +51,13 @@ struct HolidayFeedEntriesView: View {
         case .countryTiles(_, let title, let countries):
             HolidayCountryTilesShelf(title: title, countries: countries, onSelectCountry: onSelectCountry)
                 .equatable()
+        case .inspirations(let section):
+            HolidayInspirationsShelfView(
+                section: section,
+                layout: .horizontalShelf,
+                onSelectPreset: onSelectInspiration
+            )
+            .equatable()
         case .heroBanner(let banner):
             HolidayHeroBannerView(banner: banner) {
                 onSelectOffer(banner.offer)
@@ -60,8 +68,8 @@ struct HolidayFeedEntriesView: View {
 
     private func prefetchOfferIDs(visibleCount: Int) -> Set<String> {
         guard loadMoreState.hasMore else { return [] }
-        let visibleOffers = feedPlan.filteredOffers.prefix(visibleCount)
-        return Set(visibleOffers.suffix(HolidaysViewModel.prefetchThreshold).map(\.id))
+        let visibleGroups = feedPlan.groupedHotels.prefix(visibleCount)
+        return Set(visibleGroups.suffix(HolidaysViewModel.prefetchThreshold).map(\.primaryOffer.id))
     }
 
     private func prefetchNextPageIfNeeded(offerID: String, prefetchIDs: Set<String>) {

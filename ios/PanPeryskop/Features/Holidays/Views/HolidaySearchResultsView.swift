@@ -16,6 +16,7 @@ struct HolidaySearchResultsView: View {
     let onOpenInSafari: (HolidayOffer) -> Void
     let onShare: (HolidayOffer) -> Void
     let onSelectQuery: (String) -> Void
+    let onSelectInspiration: (HolidayInspirationPreset) -> Void
     let onShowAll: () -> Void
     let onRestoreFilter: () -> Void
     let onClearSearch: () -> Void
@@ -35,7 +36,8 @@ struct HolidaySearchResultsView: View {
                 hub: discoveryHub,
                 bottomContentInset: bottomContentInset,
                 onSelectOffer: onSelectOffer,
-                onSelectQuery: onSelectQuery
+                onSelectQuery: onSelectQuery,
+                onSelectInspiration: onSelectInspiration
             )
         } else {
             placeholderScrollView

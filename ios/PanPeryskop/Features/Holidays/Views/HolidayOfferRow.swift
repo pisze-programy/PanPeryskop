@@ -13,6 +13,7 @@ struct HolidayOfferRow: View, Equatable {
 
     private static let borderOpacity: Double = 0.06
     private static let accentWashRadius: CGFloat = 220
+    private static let pillsTopSpacing: CGFloat = 10
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.offer.id == rhs.offer.id
@@ -26,11 +27,32 @@ struct HolidayOfferRow: View, Equatable {
     }
 
     var body: some View {
+        cardContent
+    }
+
+    private var cardShape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
+    }
+
+    private var cardContent: some View {
+        VStack(alignment: .leading, spacing: Self.pillsTopSpacing) {
+            primaryCardButton
+            termPillsSection
+        }
+        .padding(Theme.Spacing.m)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background { cardBackground }
+        .overlay(cardBorder)
+        .padding(.vertical, isHighlighted ? Theme.Palette.Highlight.verticalMargin : 0)
+    }
+
+    private var primaryCardButton: some View {
         Button {
             Haptics.selection()
             onSelect(offer)
         } label: {
-            cardContent
+            rowBody
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .ignore)
@@ -44,18 +66,16 @@ struct HolidayOfferRow: View, Equatable {
         }
     }
 
-    private var cardShape: RoundedRectangle {
-        RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
-    }
-
-    private var cardContent: some View {
-        rowBody
-            .padding(Theme.Spacing.m)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background { cardBackground }
-            .overlay(cardBorder)
-            .padding(.vertical, isHighlighted ? Theme.Palette.Highlight.verticalMargin : 0)
-            .contentShape(cardShape)
+    @ViewBuilder
+    private var termPillsSection: some View {
+        if !presentation.termPills.isEmpty {
+            HolidayTermPillsStrip(
+                pills: presentation.termPills,
+                onInvertedSurface: isHighlighted,
+                onSelectOffer: onSelect
+            )
+            .equatable()
+        }
     }
 
     @ViewBuilder
@@ -104,7 +124,9 @@ struct HolidayOfferRow: View, Equatable {
     }
 
     private var eyebrowLine: some View {
-        HStack(alignment: .top, spacing: Theme.Spacing.s) {
+        HStack(alignment: .center, spacing: 6) {
+            HolidayCountryFlagView(country: offer.country, style: .roundedRect)
+                .equatable()
             Text(presentation.eyebrowText)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(secondaryStyle)
@@ -133,10 +155,11 @@ struct HolidayOfferRow: View, Equatable {
 
     @ViewBuilder
     private var starsAndRatingLine: some View {
-        if presentation.starsText != nil || presentation.ratingText != nil {
+        if presentation.starsText != nil || presentation.ratingText != nil || presentation.isRoundTrip {
             HStack(spacing: 5) {
                 starsView
                 ratingWordView
+                roundTripBadge
             }
             .lineLimit(1)
         }
@@ -157,6 +180,18 @@ struct HolidayOfferRow: View, Equatable {
             Text(ratingText)
                 .font(.caption)
                 .foregroundStyle(secondaryStyle)
+        }
+    }
+
+    @ViewBuilder
+    private var roundTripBadge: some View {
+        if presentation.isRoundTrip {
+            Text("Objazdowa")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(roundTripForeground)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(roundTripBackground, in: Capsule())
         }
     }
 
@@ -292,5 +327,17 @@ struct HolidayOfferRow: View, Equatable {
 
     private var savingsColor: Color {
         Theme.Palette.priceLow(isHighlighted ? .dark : colorScheme)
+    }
+
+    private var roundTripForeground: Color {
+        (isHighlighted || colorScheme == .dark)
+            ? Color(red: 1.0, green: 0.78, blue: 0.34)
+            : Color(red: 0.62, green: 0.34, blue: 0.02)
+    }
+
+    private var roundTripBackground: Color {
+        (isHighlighted || colorScheme == .dark)
+            ? Color(red: 1.0, green: 0.68, blue: 0.16).opacity(0.18)
+            : Color(red: 0.996, green: 0.941, blue: 0.855)
     }
 }

@@ -40,6 +40,7 @@ struct HolidayOfferThumbnail: View, Equatable {
             failedPlaceholder
         } else {
             Color(.tertiarySystemFill)
+                .skeletonPulse()
         }
     }
 

@@ -1049,4 +1049,465 @@ final class HolidaysTests: XCTestCase {
         }
         XCTAssertEqual(HolidaysViewModel.sliceVerticalEntries(entries, maxOfferRows: 2).count, 2)
     }
+
+    func testLaunchURLMapsAllAirportsAndBoardsAndPassesThroughTuiAndUnknown() {
+        let airportMap: [(String, String)] = [
+            ("WAW", "z-warszawy-chopin"),
+            ("WMI", "z-warszawy-modlin"),
+            ("RDO", "z-warszawy-radom"),
+            ("SZZ", "ze-szczecina"),
+            ("KTW", "z-katowic"),
+            ("GDN", "z-gdanska"),
+            ("KRK", "z-krakowa"),
+            ("WRO", "z-wroclawia"),
+            ("POZ", "z-poznania"),
+            ("BER", "z-berlina"),
+            ("RZE", "z-rzeszowa"),
+            ("LCJ", "z-lodzi"),
+            ("LUZ", "z-lublina"),
+            ("BZG", "z-bydgoszczy"),
+            ("PRG", "z-pragi"),
+            ("IEG", "z-zielonej-gory"),
+            ("SZY", "z-olsztyna"),
+        ]
+        XCTAssertEqual(airportMap.count, 17)
+
+        for (code, expectedToken) in airportMap {
+            let offer = makeOffer(
+                origin: code,
+                departureDate: "2027-01-14",
+                nights: 5,
+                boardGroup: .allInclusive
+            )
+            let url = HolidayURLValidator.launchURL(for: offer)
+            XCTAssertEqual(
+                url.query,
+                "od-2027-01-14,5-dni,all-inclusive,\(expectedToken)",
+                "Airport \(code) should map to \(expectedToken)"
+            )
+        }
+
+        let boardMap: [(HolidayBoardGroup, String)] = [
+            (.allInclusive, "all-inclusive"),
+            (.hb, "HB"),
+            (.bb, "BB"),
+            (.ro, "wlasne"),
+            (.prog, "ZO"),
+            (.fb, "FB"),
+        ]
+        for (board, expectedToken) in boardMap {
+            let offer = makeOffer(
+                origin: "POZ",
+                departureDate: "2027-06-10",
+                nights: 7,
+                boardGroup: board
+            )
+            let url = HolidayURLValidator.launchURL(for: offer)
+            XCTAssertEqual(url.query, "od-2027-06-10,7-dni,\(expectedToken),z-poznania")
+        }
+
+        let tuiOffer = makeOffer(
+            origin: "POZ",
+            offerURL: "https://www.tui.pl/wypoczynek/egipt/hurghada/sunrise/OfferCodeWS/POZHRG20270114",
+            sourceHost: "tui.pl"
+        )
+        XCTAssertEqual(HolidayURLValidator.launchURL(for: tuiOffer), tuiOffer.offerURL)
+
+        let unknownOriginOffer = makeOffer(origin: "XXX")
+        XCTAssertEqual(HolidayURLValidator.launchURL(for: unknownOriginOffer), unknownOriginOffer.offerURL)
+    }
+
+    func testHotelGroupingVariantAPreservesSortOrderAndPolishNightsGrammar() {
+        XCTAssertEqual(HolidayFormatters.nightsLabel(1), "1 noc")
+        XCTAssertEqual(HolidayFormatters.nightsLabel(2), "2 noce")
+        XCTAssertEqual(HolidayFormatters.nightsLabel(3), "3 noce")
+        XCTAssertEqual(HolidayFormatters.nightsLabel(4), "4 noce")
+        XCTAssertEqual(HolidayFormatters.nightsLabel(5), "5 nocy")
+        XCTAssertEqual(HolidayFormatters.nightsLabel(7), "7 nocy")
+        XCTAssertEqual(HolidayFormatters.nightsLabel(12), "12 nocy")
+        XCTAssertEqual(HolidayFormatters.termsCountText(2), "2 terminy")
+        XCTAssertEqual(HolidayFormatters.termsCountText(5), "5 terminów")
+
+        let offers = [
+            makeOffer(id: "r1", hotel: "Riu Palace Maldives", country: "Malediwy", region: "Atol Nilandhe", departureDate: "2027-01-14", nights: 5, boardGroup: .allInclusive, price: 14042),
+            makeOffer(id: "r2", hotel: "Riu Palace Maldives", country: "Malediwy", region: "Atol Nilandhe", departureDate: "2027-03-30", nights: 3, boardGroup: .allInclusive, price: 15132),
+            makeOffer(id: "s1", hotel: "Single Resort", country: "Egipt", region: "Hurghada", departureDate: "2026-12-15", nights: 1, boardGroup: .hb, price: 1834),
+            makeOffer(id: "m1", hotel: "Mixed Board Hotel", country: "Grecja", region: "Kreta", departureDate: "2027-05-10", nights: 7, boardGroup: .bb, boardDescription: "Bed & Breakfast", price: 2100),
+            makeOffer(id: "m2", hotel: "Mixed Board Hotel", country: "Grecja", region: "Kreta", departureDate: "2027-05-17", nights: 7, boardGroup: .hb, boardDescription: "Half Board", price: 2500),
+        ]
+
+        let sorted = HolidayFiltering.filterAndSort(offers, state: HolidayFilterState(), todayIso: "2026-12-09")
+        let groups = HolidayHotelGroup.group(sorted)
+        XCTAssertEqual(groups.count, 3)
+        XCTAssertEqual(groups.map(\.primaryOffer.id), ["s1", "m1", "r1"])
+
+        let singlePresentation = HolidayRowPresentation.make(
+            for: groups[0],
+            todayIso: "2026-12-09",
+            referenceYear: 2026,
+            showsOriginTag: false,
+            originCityByCode: [:],
+            region: .europePoland
+        )
+        XCTAssertTrue(singlePresentation.termPills.isEmpty)
+        XCTAssertTrue(singlePresentation.tripSummaryText.contains("1 noc"))
+
+        let mixedPresentation = HolidayRowPresentation.make(
+            for: groups[1],
+            todayIso: "2026-12-09",
+            referenceYear: 2026,
+            showsOriginTag: false,
+            originCityByCode: [:],
+            region: .europePoland
+        )
+        XCTAssertEqual(mixedPresentation.termPills.count, 2)
+        XCTAssertTrue(mixedPresentation.termPills[0].label.contains("7 nocy"))
+        XCTAssertTrue(mixedPresentation.termPills[0].label.contains("Śniadania"))
+        XCTAssertTrue(mixedPresentation.termPills[1].label.contains("Dwa posiłki"))
+        XCTAssertFalse(mixedPresentation.termPills[0].label.contains("7n"))
+        XCTAssertFalse(mixedPresentation.termPills[0].label.contains("BB"))
+
+        let riuPresentation = HolidayRowPresentation.make(
+            for: groups[2],
+            todayIso: "2026-12-09",
+            referenceYear: 2026,
+            showsOriginTag: false,
+            originCityByCode: [:],
+            region: .europePoland
+        )
+        XCTAssertEqual(riuPresentation.termPills.count, 2)
+        XCTAssertTrue(riuPresentation.termPills[0].isPrimary)
+        XCTAssertFalse(riuPresentation.termPills[1].isPrimary)
+        XCTAssertTrue(riuPresentation.termPills[0].label.contains("14.01.27 · 5 nocy"))
+        XCTAssertTrue(riuPresentation.termPills[1].label.contains("30.03.27 · 3 noce"))
+        XCTAssertFalse(riuPresentation.termPills[0].label.contains("All Inclusive"))
+        XCTAssertEqual(riuPresentation.tripSummaryText, "All Inclusive · 2 terminy")
+    }
+
+    func testCoverCandidatesRanksLuxuryExteriorFiveStarAndScopesCountryFacets() {
+        XCTAssertTrue(HolidayCatalog.exoticCountries.contains("Indonezja"))
+        XCTAssertTrue(HolidayCatalog.exoticCountries.contains("Gambia"))
+
+        let offers = [
+            makeOffer(
+                id: "budget3",
+                hotel: "Budget Inn",
+                country: "Grecja",
+                stars: 3,
+                price: 1200,
+                imageURL: "https://i.wakacje.pl/no-index/hotel/budget-570-428.jpg",
+                rating: 3.5,
+                reviewsCount: 10
+            ),
+            makeOffer(
+                id: "lobby5",
+                hotel: "Lobby Palace",
+                country: "Grecja",
+                stars: 5,
+                price: 9000,
+                imageURL: "https://i.wakacje.pl/no-index/hotel/lobby-recepcja-570-428.jpg",
+                rating: 4.8,
+                reviewsCount: 200
+            ),
+            makeOffer(
+                id: "tui5",
+                hotel: "TUI Resort",
+                country: "Grecja",
+                stars: 5,
+                price: 8500,
+                imageURL: "https://r.cdn.redgalaxy.com/scale/o2/TUI/hotels/a.jpg?dstw=360&dsth=270",
+                rating: 4.7,
+                reviewsCount: 150
+            ),
+            makeOffer(
+                id: "flagship5",
+                hotel: "Stella Island Luxury",
+                country: "Grecja",
+                stars: 5,
+                price: 7800,
+                imageURL: "https://i.wakacje.pl/no-index/hotel/stella-exterior-570-428.jpg",
+                rating: 4.85,
+                reviewsCount: 320
+            ),
+            makeOffer(
+                id: "second5",
+                hotel: "Creta Maris",
+                country: "Grecja",
+                stars: 5,
+                price: 5400,
+                imageURL: "https://i.wakacje.pl/no-index/hotel/creta-maris-570-428.jpg",
+                rating: 4.7,
+                reviewsCount: 280
+            ),
+            makeOffer(
+                id: "bali",
+                hotel: "Bali Resort",
+                country: "Indonezja",
+                stars: 5,
+                boardGroup: .bb,
+                price: 6900,
+                imageURL: "https://i.wakacje.pl/no-index/hotel/bali-570-428.jpg",
+                rating: 4.8,
+                reviewsCount: 90
+            ),
+        ]
+
+        let greeceOffers = offers.filter { $0.country == "Grecja" }
+        let candidates = HolidayCoverRanker.rankCoverCandidates(from: greeceOffers)
+        XCTAssertEqual(candidates.count, 5)
+        XCTAssertEqual(candidates.first?.absoluteString, "https://i.wakacje.pl/no-index/hotel/stella-exterior-570-428.jpg")
+        XCTAssertEqual(candidates[1].absoluteString, "https://i.wakacje.pl/no-index/hotel/creta-maris-570-428.jpg")
+
+        var boardOnlyFilter = HolidayFilterState()
+        boardOnlyFilter.boards = [.allInclusive]
+        boardOnlyFilter.countries = ["Grecja"]
+        let plan = HolidayDiscoveryPlanner.buildPlan(
+            originOffers: offers,
+            allCountryFallbackOffers: [],
+            showsOriginTag: false,
+            originCityLabel: "Poznań",
+            filter: boardOnlyFilter,
+            todayIso: "2026-12-09"
+        )
+        XCTAssertEqual(plan.countryFacets.map(\.country), ["Grecja"])
+        XCTAssertEqual(plan.countryFacets.first?.coverCandidates.count, 5)
+        XCTAssertEqual(plan.countryFacets.first?.group, .popular)
+    }
+
+    func testRoundTripTagAndApplyInspirationPresetPreservesSavedDateWindow() async {
+        XCTAssertEqual(HolidayOfferTag.roundTrip.rawValue, 1024)
+
+        let store = makeStore()
+        let savedWindow = HolidayDateWindow(fromIso: "2026-12-20", toIso: "2026-12-28")
+        store.saveDateWindow(savedWindow)
+
+        let offers = [
+            makeOffer(
+                id: "rt1",
+                hotel: "Cesarskie Miasta",
+                country: "Maroko",
+                region: "Wycieczka objazdowa",
+                operatorName: "Rainbow",
+                departureDate: "2026-12-18",
+                boardGroup: .hb,
+                price: 2877,
+                tagFlags: [.roundTrip]
+            ),
+            makeOffer(
+                id: "sum1",
+                hotel: "Maxx Royal",
+                country: "Turcja",
+                region: "Antalya",
+                departureDate: "2027-07-10",
+                boardGroup: .allInclusive,
+                price: 4999
+            ),
+            makeOffer(
+                id: "lm1",
+                hotel: "Rewaya Resort",
+                country: "Egipt",
+                region: "Hurghada",
+                departureDate: "2026-12-15",
+                boardGroup: .allInclusive,
+                price: 1899,
+                tagFlags: [.lastMinute]
+            ),
+        ]
+
+        var roundTripFilter = HolidayFilterState()
+        roundTripFilter.tripTypes = [.roundTrip]
+        let filtered = HolidayFiltering.filterAndSort(offers, state: roundTripFilter, todayIso: "2026-12-09")
+        XCTAssertEqual(filtered.map(\.id), ["rt1"])
+
+        let rtPresentation = HolidayRowPresentation.make(
+            for: offers[0],
+            todayIso: "2026-12-09",
+            referenceYear: 2026,
+            showsOriginTag: false,
+            originCityByCode: [:],
+            region: .europePoland
+        )
+        XCTAssertEqual(rtPresentation.eyebrowText, "Maroko · Rainbow")
+        XCTAssertTrue(rtPresentation.isRoundTrip)
+
+        let docs = HolidayFuzzyMatcher.prepareDocuments(from: offers)
+        XCTAssertEqual(HolidayFuzzyMatcher.search(query: "objazdowe", in: docs).map(\.offer.id), ["rt1"])
+
+        let styles = HolidayInspirationBuilder.travelStylesSection(from: offers, region: .europePoland)
+        XCTAssertTrue(styles?.tiles.contains { $0.title == "Wycieczki objazdowe" } == true)
+        XCTAssertTrue(styles?.tiles.contains { $0.title == "Lato 2027" } == true)
+        XCTAssertTrue(styles?.tiles.contains { $0.title == "Zima 2026/2027" } == true)
+
+        let summerSection = HolidayInspirationBuilder.summer2027Section(from: offers, region: .europePoland)
+        XCTAssertEqual(summerSection?.tiles.first?.title, "Turcja 2027")
+
+        let urgentSection = HolidayInspirationBuilder.urgentLastMinuteSection(
+            from: offers,
+            todayIso: "2026-12-09",
+            region: .europePoland
+        )
+        XCTAssertFalse(urgentSection?.tiles.isEmpty ?? true)
+
+        let vm = makeViewModel(store: store, defaultCityId: "poznan")
+        vm.setLoadedOffersForTesting(offers, originCode: "POZ")
+        vm.openSearch()
+        XCTAssertTrue(vm.isSearchPresented)
+
+        let preset = HolidayInspirationPreset(
+            countries: ["Turcja"],
+            dateWindow: HolidayDateWindow(fromIso: "2027-05-01", toIso: "2027-09-30"),
+            tripTypes: [],
+            boards: []
+        )
+        vm.applyInspirationPreset(preset)
+        await vm.waitForPlanForTesting()
+
+        XCTAssertFalse(vm.isSearchPresented)
+        XCTAssertEqual(vm.filter.countries, ["Turcja"])
+        XCTAssertEqual(vm.filter.dateWindow, preset.dateWindow)
+        XCTAssertEqual(vm.scrollToTopToken, 1)
+        XCTAssertEqual(vm.feedPlan.filteredOffers.map(\.id), ["sum1"])
+        XCTAssertEqual(store.loadDateWindow(todayIso: "2026-12-09"), savedWindow)
+    }
+
+    func testSkeletonInitialLoadingAndOriginSwitchClearsMergedOffersForOfflineErrors() async {
+        let coldVM = makeViewModel(defaultCityId: "poznan")
+        XCTAssertTrue(coldVM.isInitialLoading)
+
+        let cachedStore = makeStore()
+        let snapshot = HolidayOriginSnapshot(
+            origin: "POZ",
+            gen: "g1",
+            updatedAt: 1_700_000_000_000,
+            offers: [makeOffer(id: "cached:1", origin: "POZ")]
+        )
+        cachedStore.saveSnapshot(snapshot, originCode: "POZ", etag: "\"e1\"")
+        let warmVM = makeViewModel(store: cachedStore, defaultCityId: "poznan")
+        XCTAssertFalse(warmVM.isInitialLoading)
+
+        StubURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path == "/holidays/manifest" {
+                let body = """
+                {"v":1,"enabled":true,"disabledMessage":null,"updatedAt":1700000000000,"origins":[
+                  {"code":"POZ","city":"Poznań","name":"Poznań","country":"PL","tier":1,"gen":"g1","etag":"\\"e1\\"","offerCount":1,"updatedAt":1700000000000},
+                  {"code":"GDN","city":"Gdańsk","name":"Gdańsk","country":"PL","tier":1,"gen":"g2","etag":"\\"e2\\"","offerCount":1,"updatedAt":1700000000000}
+                ]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            return (HTTPURLResponse(url: request.url!, statusCode: 503, httpVersion: nil, headerFields: nil)!, Data())
+        }
+
+        let switchVM = makeViewModel(defaultCityId: "poznan")
+        await switchVM.refreshManifestIfNeeded(region: .europePoland, preferredCityId: "poznan", force: true)
+        switchVM.setLoadedOffersForTesting([makeOffer(id: "poz:1", origin: "POZ")], originCode: "POZ")
+        XCTAssertFalse(switchVM.currentOriginOffers.isEmpty)
+
+        switchVM.selectOrigin("GDN")
+        XCTAssertTrue(switchVM.currentOriginOffers.isEmpty)
+        XCTAssertTrue(switchVM.isInitialLoading)
+        XCTAssertTrue(switchVM.isAirportFilterActive)
+
+        await switchVM.waitForOriginFetchForTesting()
+        XCTAssertFalse(switchVM.isInitialLoading)
+        XCTAssertNotNil(switchVM.errorMessage)
+        XCTAssertFalse(switchVM.shouldShowSkeleton)
+    }
+
+    func testFrameOneSkeletonHoldsAcrossColdRegionUpdateAndWarmDiskCacheUntilPlanCommits() async {
+        StubURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path == "/holidays/manifest" {
+                let body = """
+                {"v":1,"enabled":true,"disabledMessage":null,"updatedAt":1700000000000,"origins":[
+                  {"code":"POZ","city":"Poznań","name":"Poznań","country":"PL","tier":1,"gen":"g1","etag":"\\"e1\\"","offerCount":1,"updatedAt":1700000000000}
+                ]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            let body = """
+            {"v":1,"origin":"POZ","gen":"g1","updatedAt":1700000000000,"offers":[
+              {"id":"poz:1","h":"Hotel One","c":"Egipt","r":"Hurghada","o":"Itaka","s":5,"or":"POZ","d":"2026-12-20","n":7,"b":"all_inclusive","bd":"All Inclusive","z":2100,"im":"https://i.wakacje.pl/no-index/hotel/a-570-428.jpg","u":"https://www.wakacje.pl/oferty/egipt/hurghada/hurghada/hotel-1.html","sh":"wakacje.pl","sc":75.0}
+            ]}
+            """.data(using: .utf8)!
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+        }
+
+        let coldVM = makeViewModel(defaultCityId: "poznan")
+        coldVM.updateRegion(.europePoland)
+        XCTAssertTrue(coldVM.shouldShowSkeleton)
+        await coldVM.refreshManifestIfNeeded(region: .europePoland, preferredCityId: "poznan", force: true)
+        XCTAssertTrue(coldVM.isHolidaysTabEnabled)
+        XCTAssertTrue(coldVM.isInitialLoading)
+        XCTAssertTrue(coldVM.shouldShowSkeleton)
+
+        await coldVM.loadCurrentOriginIfNeeded()
+        await coldVM.waitForPlanForTesting()
+        XCTAssertTrue(coldVM.hasCompletedInitialPlan)
+        XCTAssertFalse(coldVM.shouldShowSkeleton)
+
+        let warmStore = makeStore()
+        let snapshot = HolidayOriginSnapshot(
+            origin: "POZ",
+            gen: "g1",
+            updatedAt: 1_700_000_000_000,
+            offers: [makeOffer(id: "warm:1", origin: "POZ")]
+        )
+        warmStore.saveSnapshot(snapshot, originCode: "POZ", etag: "\"e1\"")
+        let warmVM = makeViewModel(store: warmStore, defaultCityId: "poznan")
+        XCTAssertFalse(warmVM.isInitialLoading)
+        XCTAssertFalse(warmVM.hasCompletedInitialPlan)
+        XCTAssertTrue(warmVM.shouldShowSkeleton)
+
+        await warmVM.refreshManifestIfNeeded(region: .europePoland, preferredCityId: "poznan", force: true)
+        XCTAssertTrue(warmVM.shouldShowSkeleton)
+        await warmVM.loadCurrentOriginIfNeeded()
+        await warmVM.waitForPlanForTesting()
+        XCTAssertTrue(warmVM.hasCompletedInitialPlan)
+        XCTAssertFalse(warmVM.shouldShowSkeleton)
+        XCTAssertEqual(warmVM.feedPlan.filteredOffers.map(\.id), ["warm:1"])
+    }
+
+    func testMultiOriginDistinctAirportTermPillsAndPolishOfferCountGrammar() {
+        XCTAssertEqual(HolidayFormatters.offersCountText(1), "1 oferta")
+        XCTAssertEqual(HolidayFormatters.offersCountText(2), "2 oferty")
+        XCTAssertEqual(HolidayFormatters.offersCountText(5), "5 ofert")
+        XCTAssertEqual(HolidayFormatters.offersCountCTA(1), "Pokaż 1 ofertę")
+        XCTAssertEqual(HolidayFormatters.offersCountCTA(3), "Pokaż 3 oferty")
+        XCTAssertEqual(HolidayFormatters.offersCountCTA(12), "Pokaż 12 ofert")
+
+        let berlinTerm = makeOffer(id: "ber:1", hotel: "Royal Bay", origin: "BER", departureDate: "2027-01-14", nights: 5, price: 2100)
+        let poznanTerm = makeOffer(id: "poz:1", hotel: "Royal Bay", origin: "POZ", departureDate: "2027-01-21", nights: 7, price: 2450)
+        let group = HolidayHotelGroup.group([berlinTerm, poznanTerm]).first!
+        XCTAssertTrue(group.hasDistinctOrigins)
+
+        let multiOriginPresentation = HolidayRowPresentation.make(
+            for: group,
+            todayIso: "2026-12-09",
+            referenceYear: 2026,
+            showsOriginTag: true,
+            originCityByCode: ["BER": "Berlin", "POZ": "Poznań"],
+            region: .europePoland
+        )
+        XCTAssertEqual(multiOriginPresentation.termPills.count, 2)
+        XCTAssertTrue(multiOriginPresentation.termPills[0].label.contains("Berlin"))
+        XCTAssertTrue(multiOriginPresentation.termPills[1].label.contains("Poznań"))
+        XCTAssertTrue(multiOriginPresentation.termPills[1].accessibilityLabel.contains("Wylot: Poznań"))
+
+        let sameOriginGroup = HolidayHotelGroup.group([
+            poznanTerm,
+            makeOffer(id: "poz:2", hotel: "Royal Bay", origin: "POZ", departureDate: "2027-02-01", nights: 7, price: 2600),
+        ]).first!
+        XCTAssertFalse(sameOriginGroup.hasDistinctOrigins)
+        let sameOriginPresentation = HolidayRowPresentation.make(
+            for: sameOriginGroup,
+            todayIso: "2026-12-09",
+            referenceYear: 2026,
+            showsOriginTag: true,
+            originCityByCode: ["POZ": "Poznań"],
+            region: .europePoland
+        )
+        XCTAssertFalse(sameOriginPresentation.termPills[0].label.contains("Poznań"))
+    }
 }

@@ -14,9 +14,9 @@ struct HolidayAirportOption: Identifiable, Hashable, Sendable {
 }
 
 enum HolidayDestinationGroup: String, CaseIterable, Identifiable, Sendable {
-    case top5 = "TOP5"
-    case topExotic = "TOP Egzotyka"
     case popular = "Popularne"
+    case exotic = "Egzotyka"
+    case other = "Pozostałe"
 
     var id: String { rawValue }
     var title: String { rawValue }
@@ -27,18 +27,15 @@ enum HolidayCatalog: Sendable {
     static let maxHorizonOffset = 365
     static let budgetStepsPLN: [Int] = Array(stride(from: 1_000, through: 12_000, by: 1_000))
 
-    static let top5Countries: [String] = [
-        "Egipt",
-        "Grecja",
-        "Hiszpania",
-        "Portugalia",
-        "Turcja",
-    ]
+    static let popularCountryLimit = 6
 
     static let exoticCountries: Set<String> = [
         "Dominikana",
         "Emiraty Arabskie",
+        "Gambia",
+        "Indonezja",
         "Jamajka",
+        "Katar",
         "Kenia",
         "Kuba",
         "Madagaskar",
@@ -54,6 +51,7 @@ enum HolidayCatalog: Sendable {
         "Wyspy Zielonego Przylądka",
         "Zanzibar",
         "Ziel. Przylądek",
+        "Zjednoczone Emiraty Arabskie",
     ]
 
     static let defaultAirports: [HolidayAirportOption] = [
@@ -222,9 +220,8 @@ enum HolidayCatalog: Sendable {
             ?? upper
     }
 
-    static func destinationGroup(for country: String) -> HolidayDestinationGroup {
-        if top5Countries.contains(country) { return .top5 }
-        if exoticCountries.contains(country) { return .topExotic }
-        return .popular
+    static func destinationGroup(for country: String, isTopPopular: Bool = false) -> HolidayDestinationGroup {
+        if exoticCountries.contains(country) { return .exotic }
+        return isTopPopular ? .popular : .other
     }
 }

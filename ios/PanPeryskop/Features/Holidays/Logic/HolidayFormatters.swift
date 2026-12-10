@@ -157,12 +157,23 @@ enum HolidayFormatters: Sendable {
         return "\(nights) nocy"
     }
 
+    static func termsCountText(_ count: Int) -> String {
+        if count == 1 { return "1 termin" }
+        let mod100 = abs(count) % 100
+        let mod10 = abs(count) % 10
+        if (2...4).contains(mod10) && !(12...14).contains(mod100) {
+            return "\(count) terminy"
+        }
+        return "\(count) terminów"
+    }
+
     static func offersCountCTA(_ count: Int) -> String {
-        "Pokaż \(offersCountText(count))"
+        if count == 1 { return "Pokaż 1 ofertę" }
+        return "Pokaż \(offersCountText(count))"
     }
 
     static func offersCountText(_ count: Int) -> String {
-        if count == 1 { return "1 ofertę" }
+        if count == 1 { return "1 oferta" }
         let mod100 = abs(count) % 100
         let mod10 = abs(count) % 10
         if (2...4).contains(mod10) && !(12...14).contains(mod100) {

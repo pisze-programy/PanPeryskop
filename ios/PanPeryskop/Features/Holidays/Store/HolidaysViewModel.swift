@@ -39,9 +39,12 @@ final class HolidaysViewModel {
     var filter: HolidayFilterState
     var feedPlan: HolidayFeedPlan = .empty
     var isInitialLoading = false
+    private(set) var hasCompletedInitialPlan = false
     var isPlanning = false
     var isRefreshing = false
     var errorMessage: String? = nil
+    var scrollToTopToken: Int = 0
+    private var isCustomOriginSelection = false
 
     var isSearchPresented = false
     var searchQuery: String = ""
@@ -94,10 +97,12 @@ final class HolidaysViewModel {
         if let savedOrigins = store.loadSavedOriginCodes() {
             self.selectedOriginCodes = savedOrigins
             self.didSeedOriginFromCity = true
+            self.isCustomOriginSelection = !savedOrigins.isEmpty
         } else {
             let initialCode = Self.resolveInitialOriginCode(from: defaultCityIdProvider())
             self.selectedOriginCodes = initialCode == HolidayCatalog.allOriginCode ? [] : [initialCode]
             self.didSeedOriginFromCity = initialCode != HolidayCatalog.allOriginCode
+            self.isCustomOriginSelection = false
         }
 
         var initialFilter = HolidayFilterState()
@@ -110,6 +115,11 @@ final class HolidaysViewModel {
             self.airportOptions = HolidayCatalog.airportOptions(from: cachedManifest.manifest.origins)
             self.isHolidaysTabEnabled = store.loadLastKnownManifestEnabled()
         }
+
+        let initialOrdered = HolidayCatalog.orderedOriginCodes(self.selectedOriginCodes, in: self.airportOptions)
+        let initialCodes = initialOrdered.isEmpty ? [HolidayCatalog.allOriginCode] : initialOrdered
+        let hasDiskCache = initialCodes.contains { store.hasCachedSnapshot(for: $0) }
+        self.isInitialLoading = !hasDiskCache
     }
 
     static func defaultSavedCityId() -> String? {
@@ -132,6 +142,20 @@ final class HolidaysViewModel {
         selectedOriginCodes.isEmpty || selectedOriginCodes.count > 1
     }
 
+    var isAirportFilterActive: Bool {
+        selectedOriginCodes.count > 1 || (!selectedOriginCodes.isEmpty && isCustomOriginSelection)
+    }
+
+    var shouldShowSkeleton: Bool {
+        if isInitialLoading {
+            return true
+        }
+        if !hasCompletedInitialPlan && errorMessage == nil {
+            return true
+        }
+        return isPlanning && feedPlan.filteredOffers.isEmpty
+    }
+
     var currentOriginOffers: [HolidayOffer] {
         mergedCurrentOffers
     }
@@ -152,7 +176,7 @@ final class HolidaysViewModel {
         get { loadMoreState.visibleRowCount }
         set {
             loadMoreState.visibleRowCount = newValue
-            loadMoreState.hasMore = newValue < feedPlan.filteredOffers.count
+            loadMoreState.hasMore = newValue < feedPlan.groupedHotels.count
         }
     }
 
@@ -187,6 +211,7 @@ final class HolidaysViewModel {
         let target: Set<String> = mapped == HolidayCatalog.allOriginCode ? [] : [mapped]
         store.clearSavedOriginCodes()
         didSeedOriginFromCity = true
+        isCustomOriginSelection = false
         guard target != selectedOriginCodes else { return }
         applyOriginSelection(target, persist: false)
     }
@@ -202,6 +227,7 @@ final class HolidaysViewModel {
             return
         }
         selectedOriginCodes = target
+        syncInitialLoadingForPendingLoad()
     }
 
     func refreshManifestIfNeeded(
@@ -295,9 +321,10 @@ final class HolidaysViewModel {
 
     func loadNextPage() {
         guard loadMoreState.hasMore else { return }
-        let nextCount = min(feedPlan.filteredOffers.count, loadMoreState.visibleRowCount + Self.pageSize)
+        let totalRows = feedPlan.groupedHotels.count
+        let nextCount = min(totalRows, loadMoreState.visibleRowCount + Self.pageSize)
         loadMoreState.visibleRowCount = nextCount
-        loadMoreState.hasMore = nextCount < feedPlan.filteredOffers.count
+        loadMoreState.hasMore = nextCount < totalRows
     }
 
     func updateDateRange(_ range: DayRange) {
@@ -436,11 +463,25 @@ final class HolidaysViewModel {
         resetPaginationAndRebuild()
     }
 
+    func applyInspirationPreset(_ preset: HolidayInspirationPreset) {
+        var next = HolidayFilterState()
+        next.sort = filter.sort
+        next.countries = preset.countries
+        next.dateWindow = preset.dateWindow
+        next.tripTypes = preset.tripTypes
+        next.boards = preset.boards
+        filter = next
+        dismissSearch()
+        resetPaginationAndRebuild()
+        scrollToTopToken += 1
+    }
+
     func setLoadedOffersForTesting(_ offers: [HolidayOffer], originCode: String) {
         let upper = originCode.uppercased()
         offersByOrigin[upper] = offers
         selectedOriginCodes = upper == HolidayCatalog.allOriginCode ? [] : [upper]
         mergedCurrentOffers = offers
+        isInitialLoading = false
         preparedSearchDocuments = HolidayFuzzyMatcher.prepareDocuments(from: offers, languageCode: activeRegion.languageCode)
         rebuildPlanSynchronously()
     }
@@ -461,6 +502,7 @@ final class HolidaysViewModel {
             region: activeRegion
         )
         feedPlan = plan
+        hasCompletedInitialPlan = true
         syncLoadMoreState(resetPage: false)
     }
 
@@ -496,6 +538,7 @@ final class HolidaysViewModel {
         selectedOriginCodes = target
         didSeedOriginFromCity = true
         if persist {
+            isCustomOriginSelection = !target.isEmpty
             store.saveOriginCodes(target)
         }
         resetLoadMorePagination()
@@ -507,7 +550,9 @@ final class HolidaysViewModel {
         searchTask = nil
         hubTask?.cancel()
         hubTask = nil
+        mergedCurrentOffers = []
         feedPlan = .empty
+        hasCompletedInitialPlan = false
         searchDiscoveryHub = .empty
         searchResultRows = []
         inFilterSearchCount = 0
@@ -568,7 +613,10 @@ final class HolidaysViewModel {
 
     private func applyEnabledState(_ enabled: Bool) {
         isHolidaysTabEnabled = enabled
-        guard !enabled else { return }
+        if enabled {
+            syncInitialLoadingForPendingLoad()
+            return
+        }
         originFetchGeneration += 1
         originFetchTask?.cancel()
         originFetchTask = nil
@@ -581,9 +629,16 @@ final class HolidaysViewModel {
         searchTask = nil
         hubTask?.cancel()
         hubTask = nil
+        hasCompletedInitialPlan = false
         isInitialLoading = false
         isPlanning = false
         isRefreshing = false
+    }
+
+    private func syncInitialLoadingForPendingLoad() {
+        guard !hasCompletedInitialPlan, mergedCurrentOffers.isEmpty else { return }
+        let hasDiskCache = effectiveFetchOriginCodes.contains { store.hasCachedSnapshot(for: $0) }
+        isInitialLoading = !hasDiskCache
     }
 
     private func hydrateOriginFromDiskIfNeeded(_ code: String) {
@@ -752,6 +807,7 @@ final class HolidaysViewModel {
         let allCancelled = !outcomes.isEmpty && outcomes.allSatisfy(\.isCancelled)
         guard !allCancelled else { return }
         isInitialLoading = false
+        hasCompletedInitialPlan = true
         guard !hasExisting else { return }
         errorMessage = "Nie udało się pobrać ofert wycieczek."
     }
@@ -807,7 +863,7 @@ final class HolidaysViewModel {
         if resetPage {
             loadMoreState.visibleRowCount = Self.pageSize
         }
-        loadMoreState.hasMore = loadMoreState.visibleRowCount < feedPlan.filteredOffers.count
+        loadMoreState.hasMore = loadMoreState.visibleRowCount < feedPlan.groupedHotels.count
     }
 
     private func resetPaginationAndRebuild() {
@@ -846,6 +902,7 @@ final class HolidaysViewModel {
             await MainActor.run { [weak self] in
                 guard let self, self.planGeneration == generation else { return }
                 self.feedPlan = plan
+                self.hasCompletedInitialPlan = true
                 self.isPlanning = false
                 self.syncLoadMoreState(resetPage: false)
                 self.fetchAllFallbackIfNeeded(for: plan)
@@ -933,11 +990,12 @@ final class HolidaysViewModel {
             let displayedMatches = ignoreFilters
                 ? (result.inFilter + result.outsideFilter)
                 : result.inFilter
-            let rows = displayedMatches.map { match in
+            let groupedMatches = HolidayHotelGroup.group(displayedMatches.map(\.offer))
+            let rows = groupedMatches.map { group in
                 HolidaySearchResultRow(
-                    offer: match.offer,
+                    offer: group.primaryOffer,
                     presentation: HolidayRowPresentation.make(
-                        for: match.offer,
+                        for: group,
                         todayIso: currentTodayIso,
                         referenceYear: currentRefYear,
                         showsOriginTag: showOrigin,

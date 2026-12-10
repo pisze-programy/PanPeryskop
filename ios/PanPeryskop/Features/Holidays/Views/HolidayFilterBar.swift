@@ -2,6 +2,7 @@ import SwiftUI
 
 struct HolidayFilterBar: View {
     let originCityLabel: String
+    let isAirportActive: Bool
     let datePillTitle: String
     let destinationPillTitle: String
     let filter: HolidayFilterState
@@ -178,7 +179,7 @@ struct HolidayFilterBar: View {
         pickerPill(
             systemImage: "airplane",
             title: originCityLabel,
-            isActive: false,
+            isActive: isAirportActive,
             action: onAirportTap
         )
         .accessibilityLabel("Lotnisko wylotu: \(originCityLabel)")
@@ -251,7 +252,7 @@ struct HolidayFilterBar: View {
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
-            TextField("Szukaj hoteli, krajów, biur…", text: $searchQuery)
+            TextField("Szukaj hotelu, kraju, objazdówki…", text: $searchQuery)
                 .focused($isSearchFocused)
                 .font(.subheadline)
                 .submitLabel(.search)
@@ -305,13 +306,8 @@ struct HolidayFilterBar: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: Theme.Spacing.s) {
                 sortMenuChip
-                dealsQuickChip
-                quickAllInclusiveChip
-                quickFourStarsChip
-                quickWeekChip
-                quickLastMinuteChip
-                quickExoticChip
-                removableExtraChips
+                activeDismissibleChips
+                inactiveQuickChips
             }
             .padding(.horizontal, Theme.Spacing.l)
             .padding(.top, Theme.Spacing.xs)
@@ -365,99 +361,31 @@ struct HolidayFilterBar: View {
     }
 
     @ViewBuilder
-    private var dealsQuickChip: some View {
-        if showsDealsChip || filter.tripTypes.contains(.deals) {
-            let active = filter.tripTypes.contains(.deals)
-            HolidayFilterChip(
-                title: HolidayTripTypeFilter.deals.label,
-                isSelected: active,
-                showsDismissCross: active
-            ) {
-                onToggleTripType(.deals)
-            }
-        }
-    }
-
-    private var quickAllInclusiveChip: some View {
-        let active = filter.boards.contains(.allInclusive)
-        return HolidayFilterChip(
-            title: HolidayBoardFilter.allInclusive.label,
-            isSelected: active,
-            showsDismissCross: active
-        ) {
-            onToggleQuickAllInclusive()
-        }
-    }
-
-    private var quickFourStarsChip: some View {
-        let active = filter.minStars == .fourPlus
-        return HolidayFilterChip(
-            title: "Min. 4★",
-            isSelected: active,
-            showsDismissCross: active
-        ) {
-            onToggleQuickFourStars()
-        }
-    }
-
-    private var quickWeekChip: some View {
-        let active = filter.nightsBuckets.contains(.week)
-        return HolidayFilterChip(
-            title: HolidayNightsBucket.week.label,
-            isSelected: active,
-            showsDismissCross: active
-        ) {
-            onToggleQuickWeekStay()
-        }
-    }
-
-    private var quickLastMinuteChip: some View {
-        let active = filter.tripTypes.contains(.lastMinute)
-        return HolidayFilterChip(
-            title: HolidayTripTypeFilter.lastMinute.label,
-            isSelected: active,
-            showsDismissCross: active
-        ) {
-            onToggleTripType(.lastMinute)
-        }
-    }
-
-    private var quickExoticChip: some View {
-        let active = filter.tripTypes.contains(.exotic)
-        return HolidayFilterChip(
-            title: HolidayTripTypeFilter.exotic.label,
-            isSelected: active,
-            showsDismissCross: active
-        ) {
-            onToggleTripType(.exotic)
-        }
-    }
-
-    @ViewBuilder
-    private var removableExtraChips: some View {
+    private var activeDismissibleChips: some View {
         if filter.hasActiveDateFilter {
             HolidayFilterChip(title: datePillTitle, isSelected: true, showsDismissCross: true, action: onClearDate)
         }
         if filter.hasActiveCountryFilter {
             HolidayFilterChip(title: destinationPillTitle, isSelected: true, showsDismissCross: true, action: onClearCountries)
         }
-        ForEach(extraSelectedBoards) { board in
-            HolidayFilterChip(title: board.label, isSelected: true, showsDismissCross: true) {
-                onRemoveBoard(board)
-            }
-        }
-        ForEach(extraSelectedTripTypes) { tripType in
+        ForEach(selectedTripTypes) { tripType in
             HolidayFilterChip(title: tripType.label, isSelected: true, showsDismissCross: true) {
                 onToggleTripType(tripType)
             }
         }
-        if let stars = filter.minStars, stars != .fourPlus {
-            HolidayFilterChip(title: stars.label, isSelected: true, showsDismissCross: true, action: onClearStars)
+        ForEach(selectedBoards) { board in
+            HolidayFilterChip(title: board.label, isSelected: true, showsDismissCross: true) {
+                onRemoveBoard(board)
+            }
+        }
+        if let stars = filter.minStars {
+            let label = stars == .fourPlus ? "Min. 4★" : stars.label
+            HolidayFilterChip(title: label, isSelected: true, showsDismissCross: true, action: onClearStars)
         }
         if let rating = filter.minRating {
             HolidayFilterChip(title: rating.label(for: region), isSelected: true, showsDismissCross: true, action: onClearRating)
         }
-        ForEach(extraSelectedNights) { bucket in
+        ForEach(selectedNights) { bucket in
             HolidayFilterChip(title: bucket.label, isSelected: true, showsDismissCross: true) {
                 onRemoveNights(bucket)
             }
@@ -472,16 +400,55 @@ struct HolidayFilterBar: View {
         }
     }
 
-    private var extraSelectedBoards: [HolidayBoardFilter] {
-        HolidayBoardFilter.allCases.filter { $0 != .allInclusive && filter.boards.contains($0) }
+    @ViewBuilder
+    private var inactiveQuickChips: some View {
+        if showsDealsChip && !filter.tripTypes.contains(.deals) {
+            HolidayFilterChip(title: HolidayTripTypeFilter.deals.label, isSelected: false) {
+                onToggleTripType(.deals)
+            }
+        }
+        if !filter.boards.contains(.allInclusive) {
+            HolidayFilterChip(title: HolidayBoardFilter.allInclusive.label, isSelected: false) {
+                onToggleQuickAllInclusive()
+            }
+        }
+        if filter.minStars != .fourPlus {
+            HolidayFilterChip(title: "Min. 4★", isSelected: false) {
+                onToggleQuickFourStars()
+            }
+        }
+        if !filter.nightsBuckets.contains(.week) {
+            HolidayFilterChip(title: HolidayNightsBucket.week.label, isSelected: false) {
+                onToggleQuickWeekStay()
+            }
+        }
+        if !filter.tripTypes.contains(.lastMinute) {
+            HolidayFilterChip(title: HolidayTripTypeFilter.lastMinute.label, isSelected: false) {
+                onToggleTripType(.lastMinute)
+            }
+        }
+        if !filter.tripTypes.contains(.exotic) {
+            HolidayFilterChip(title: HolidayTripTypeFilter.exotic.label, isSelected: false) {
+                onToggleTripType(.exotic)
+            }
+        }
+        if !filter.tripTypes.contains(.roundTrip) {
+            HolidayFilterChip(title: HolidayTripTypeFilter.roundTrip.label, isSelected: false) {
+                onToggleTripType(.roundTrip)
+            }
+        }
     }
 
-    private var extraSelectedTripTypes: [HolidayTripTypeFilter] {
-        [HolidayTripTypeFilter.firstMinute, .cityBreak].filter { filter.tripTypes.contains($0) }
+    private var selectedTripTypes: [HolidayTripTypeFilter] {
+        HolidayTripTypeFilter.allCases.filter { filter.tripTypes.contains($0) }
     }
 
-    private var extraSelectedNights: [HolidayNightsBucket] {
-        HolidayNightsBucket.allCases.filter { $0 != .week && filter.nightsBuckets.contains($0) }
+    private var selectedBoards: [HolidayBoardFilter] {
+        HolidayBoardFilter.allCases.filter { filter.boards.contains($0) }
+    }
+
+    private var selectedNights: [HolidayNightsBucket] {
+        HolidayNightsBucket.allCases.filter { filter.nightsBuckets.contains($0) }
     }
 
     private var leadingFadeOverlay: some View {

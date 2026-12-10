@@ -15,6 +15,8 @@ import {
   type LegalPageSpec,
 } from '../infra/fsStore';
 import { buildMetaFiles, countByGroup, countBySection } from '../render/meta';
+import { generateCityBreakPages } from '../verticals/citybreak';
+import { generateLotyPages } from '../verticals/loty';
 import { generateWakacjePages } from '../verticals/wakacje';
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
@@ -22,7 +24,11 @@ export const REPO_ROOT = resolve(MODULE_DIR, '../../../..');
 export const DEFAULT_SITE_DIR = join(REPO_ROOT, 'site');
 export const DEFAULT_OUT_DIR = join(REPO_ROOT, 'dist-site');
 
-export const verticalGenerators: VerticalGenerator[] = [generateWakacjePages];
+export const verticalGenerators: VerticalGenerator[] = [
+  generateWakacjePages,
+  generateLotyPages,
+  generateCityBreakPages,
+];
 
 const LEGAL_PAGE_SPECS: readonly LegalPageSpec[] = [
   {

@@ -4,6 +4,30 @@ All notable changes to PanPeryskop. Format based on
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/); versions follow
 [SemVer](https://semver.org/).
 
+## [2.0.0] — build 129, 2026-12-10
+
+### Added
+
+- Bundled 30 AI-generated editorial travel cover assets (`6` Inspiracje themes
+  and `24` top countries, `2.35 MB` in `Assets.car`) for instant `0 ms` local
+  rendering with stronger multi-stop caption scrims.
+- Added native per-swipe snapping
+  (`.scrollTargetBehavior(.viewAligned(limitBehavior: .always))`) and
+  edge-to-edge margins to `HolidayTermPillsStrip`.
+
+### Changed
+
+- Omitted `"Własne"` (room-only) from offer cards and term pills, and removed
+  redundant `"X terminów"` counts.
+- Updated holiday dates to short Polish month names (`"9 sty"`, `"16 gru"`) for
+  the current and next year, keeping `"dd.MM.yy"` (`"09.01.28"`) for
+  `>= referenceYear + 2`.
+
+### Fixed
+
+- Scoped `HolidayFilterSheet` available trip types and boards to active
+  countries and the date window, and hid the `Inspiracje` pill when empty.
+
 ## [2.0.0] — build 128, 2026-12-10
 
 ### Added

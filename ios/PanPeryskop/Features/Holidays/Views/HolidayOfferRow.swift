@@ -37,9 +37,10 @@ struct HolidayOfferRow: View, Equatable {
     private var cardContent: some View {
         VStack(alignment: .leading, spacing: Self.pillsTopSpacing) {
             primaryCardButton
+                .padding(.horizontal, Theme.Spacing.m)
             termPillsSection
         }
-        .padding(Theme.Spacing.m)
+        .padding(.vertical, Theme.Spacing.m)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background { cardBackground }
         .overlay(cardBorder)
@@ -213,9 +214,19 @@ struct HolidayOfferRow: View, Equatable {
         }
     }
 
+    @ViewBuilder
     private var footerMetaText: some View {
-        HStack(spacing: 4) {
-            originMicroTag
+        if presentation.originBadgeText != nil || !presentation.tripSummaryText.isEmpty {
+            HStack(spacing: 4) {
+                originMicroTag
+                tripSummaryLabel
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var tripSummaryLabel: some View {
+        if !presentation.tripSummaryText.isEmpty {
             Text(presentation.tripSummaryText)
                 .font(.caption)
                 .monospacedDigit()

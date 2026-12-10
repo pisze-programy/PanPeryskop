@@ -141,8 +141,8 @@ enum HolidayFormatters: Sendable {
 
     static func cardDepartureDate(_ iso: String, referenceYear: Int) -> String {
         guard let parsed = HolidayISODate.parse(iso) else { return iso }
-        if parsed.year == referenceYear {
-            return String(format: "%02d.%02d", parsed.day, parsed.month)
+        if parsed.year <= referenceYear + 1 {
+            return "\(parsed.day) \(polishShortMonths[parsed.month])"
         }
         return String(format: "%02d.%02d.%02d", parsed.day, parsed.month, parsed.year % 100)
     }
@@ -155,16 +155,6 @@ enum HolidayFormatters: Sendable {
             return "\(nights) noce"
         }
         return "\(nights) nocy"
-    }
-
-    static func termsCountText(_ count: Int) -> String {
-        if count == 1 { return "1 termin" }
-        let mod100 = abs(count) % 100
-        let mod10 = abs(count) % 10
-        if (2...4).contains(mod10) && !(12...14).contains(mod100) {
-            return "\(count) terminy"
-        }
-        return "\(count) terminów"
     }
 
     static func offersCountCTA(_ count: Int) -> String {
@@ -190,6 +180,12 @@ enum HolidayFormatters: Sendable {
             return "\(count) kierunki"
         }
         return "\(count) kierunków"
+    }
+
+    static func displayBoardLabel(for offer: HolidayOffer, languageCode: String) -> String? {
+        guard offer.boardGroup != .ro else { return nil }
+        let label = boardLabel(for: offer, languageCode: languageCode)
+        return label == HolidayBoardGroup.ro.polishLabel ? nil : label
     }
 
     static func boardLabel(for offer: HolidayOffer, languageCode: String) -> String {

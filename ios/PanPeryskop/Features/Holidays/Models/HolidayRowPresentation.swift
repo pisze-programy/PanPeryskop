@@ -18,7 +18,7 @@ struct HolidayTermPillPresentation: Identifiable, Equatable, Hashable, Sendable 
         let dateText = HolidayFormatters.cardDepartureDate(offer.departureDate, referenceYear: referenceYear)
         let nightsText = HolidayFormatters.nightsLabel(offer.nights)
         let priceText = region.localPrice(offer.pricePerPerson)
-        let boardText = HolidayFormatters.boardLabel(for: offer, languageCode: region.languageCode)
+        let boardText = HolidayFormatters.displayBoardLabel(for: offer, languageCode: region.languageCode)
         let label = makePillLabel(
             dateText: dateText,
             nightsText: nightsText,
@@ -66,14 +66,16 @@ struct HolidayTermPillPresentation: Identifiable, Equatable, Hashable, Sendable 
         dateText: String,
         nightsText: String,
         originLabel: String?,
-        boardText: String,
+        boardText: String?,
         priceText: String
     ) -> String {
         var parts = [hotelName, dateText, nightsText]
         if let originLabel {
             parts.append("Wylot: \(originLabel)")
         }
-        parts.append(boardText)
+        if let boardText {
+            parts.append(boardText)
+        }
         parts.append("\(priceText) za osobę")
         return parts.joined(separator: ", ")
     }
@@ -127,7 +129,7 @@ struct HolidayRowPresentation: Equatable, Hashable, Sendable {
         let ratingWord = offer.rating.map { region.hotelScoreLabel($0) }
         let ratingText = ratingWord.map { offer.stars > 0 ? "· \($0)" : $0 }
         let savingsText = HolidayFormatters.operatorSavingsText(for: offer, region: region)
-        let boardText = HolidayFormatters.boardLabel(for: offer, languageCode: region.languageCode)
+        let boardText = HolidayFormatters.displayBoardLabel(for: offer, languageCode: region.languageCode)
         let tripSummary = makeTripSummary(
             group: group,
             boardText: boardText,
@@ -169,16 +171,18 @@ struct HolidayRowPresentation: Equatable, Hashable, Sendable {
 
     private static func makeTripSummary(
         group: HolidayHotelGroup,
-        boardText: String,
+        boardText: String?,
         referenceYear: Int
     ) -> String {
         if group.hasMultipleTerms {
-            let termsText = HolidayFormatters.termsCountText(group.terms.count)
-            return "\(boardText) · \(termsText)"
+            return boardText ?? ""
         }
         let offer = group.primaryOffer
         let dateText = HolidayFormatters.cardDepartureDate(offer.departureDate, referenceYear: referenceYear)
         let nightsText = HolidayFormatters.nightsLabel(offer.nights)
+        guard let boardText else {
+            return "\(dateText) · \(nightsText)"
+        }
         return "\(dateText) · \(nightsText) · \(boardText)"
     }
 
@@ -258,7 +262,9 @@ struct HolidayRowPresentation: Equatable, Hashable, Sendable {
         if let savingsText {
             parts.append(savingsText)
         }
-        parts.append(tripSummary)
+        if !tripSummary.isEmpty {
+            parts.append(tripSummary)
+        }
         parts.append("\(priceText) za osobę")
         return parts.joined(separator: ", ")
     }

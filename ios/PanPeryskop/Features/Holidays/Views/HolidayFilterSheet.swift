@@ -33,8 +33,9 @@ struct HolidayFilterSheet: View {
         self.excludedTripTypes = excludedTripTypes
         self.excludedBoards = excludedBoards
         self.onApply = onApply
-        self.availableTripTypes = Self.collectAvailableTripTypes(from: offers)
-        self.availableBoards = Self.collectAvailableBoards(from: offers)
+        let scopedOffers = Self.topBarScopedOffers(from: offers, filter: initialFilter)
+        self.availableTripTypes = Self.collectAvailableTripTypes(from: scopedOffers)
+        self.availableBoards = Self.collectAvailableBoards(from: scopedOffers)
         _draft = State(initialValue: initialFilter)
     }
 
@@ -57,6 +58,26 @@ struct HolidayFilterSheet: View {
             selected: draft.boards,
             excluded: excludedBoards
         )
+    }
+
+    static func topBarScopedOffers(
+        from offers: [HolidayOffer],
+        filter: HolidayFilterState
+    ) -> [HolidayOffer] {
+        guard filter.hasActiveCountryFilter || filter.hasActiveDateFilter else {
+            return offers
+        }
+        return offers.filter { matchesTopBarScope($0, filter: filter) }
+    }
+
+    private static func matchesTopBarScope(_ offer: HolidayOffer, filter: HolidayFilterState) -> Bool {
+        if let window = filter.dateWindow, !window.matches(offer.departureDate) {
+            return false
+        }
+        if !filter.countries.isEmpty && !filter.countries.contains(offer.country) {
+            return false
+        }
+        return true
     }
 
     static func collectAvailableTripTypes(from offers: [HolidayOffer]) -> Set<HolidayTripTypeFilter> {

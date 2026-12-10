@@ -124,6 +124,7 @@ struct HolidaysScreen: View {
             filter: viewModel.filter,
             availableQuickChips: viewModel.feedPlan.availableQuickChips,
             showsDealsChip: viewModel.showsDealsChip,
+            showsInspirationsPill: !viewModel.inspirationSections.isEmpty,
             isSearchPresented: viewModel.isSearchPresented,
             searchQuery: searchQueryBinding,
             isSearchFocused: $isSearchFocused,

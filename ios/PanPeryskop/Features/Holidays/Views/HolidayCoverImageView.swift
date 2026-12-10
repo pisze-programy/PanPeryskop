@@ -2,6 +2,7 @@ import SwiftUI
 
 struct HolidayCoverImageView: View, Equatable {
     let candidates: [URL]
+    var bundledAssetName: String? = nil
     var maxPixelSize: Int = 450
     var cornerRadius: CGFloat = 0
 
@@ -10,8 +11,13 @@ struct HolidayCoverImageView: View, Equatable {
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.candidates == rhs.candidates
+            && lhs.bundledAssetName == rhs.bundledAssetName
             && lhs.maxPixelSize == rhs.maxPixelSize
             && lhs.cornerRadius == rhs.cornerRadius
+    }
+
+    private var bundledImage: UIImage? {
+        HolidayArtworkCatalog.bundledImage(forAssetName: bundledAssetName)
     }
 
     private var currentURL: URL? {
@@ -38,7 +44,26 @@ struct HolidayCoverImageView: View, Equatable {
         }
     }
 
+    @ViewBuilder
     private var imageLayer: some View {
+        if let bundledImage {
+            bundledImageLayer(bundledImage)
+        } else {
+            remoteImageLayer
+        }
+    }
+
+    private func bundledImageLayer(_ image: UIImage) -> some View {
+        Rectangle()
+            .fill(.clear)
+            .overlay(alignment: .center) {
+                Image(uiImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+            }
+    }
+
+    private var remoteImageLayer: some View {
         RemoteImage(
             url: currentURL,
             alignment: .center,

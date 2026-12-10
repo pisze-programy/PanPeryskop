@@ -8,6 +8,7 @@ struct HolidayFilterBar: View {
     let filter: HolidayFilterState
     let availableQuickChips: [HolidayQuickChip]
     let showsDealsChip: Bool
+    let showsInspirationsPill: Bool
     let isSearchPresented: Bool
     @Binding var searchQuery: String
     @FocusState.Binding var isSearchFocused: Bool
@@ -306,7 +307,7 @@ struct HolidayFilterBar: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: Theme.Spacing.s) {
                 sortMenuChip
-                inspirationsPill
+                inspirationsSlot
                 activeDismissibleChips
                 inactiveQuickChips
             }
@@ -316,6 +317,13 @@ struct HolidayFilterBar: View {
         }
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private var inspirationsSlot: some View {
+        if showsInspirationsPill {
+            inspirationsPill
+        }
     }
 
     private var inspirationsPill: some View {

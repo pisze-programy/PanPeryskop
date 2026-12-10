@@ -35,6 +35,7 @@ struct HolidayCountryTileView: View, Equatable {
         return ZStack(alignment: .bottomLeading) {
             HolidayCoverImageView(
                 candidates: facet.coverCandidates,
+                bundledAssetName: HolidayArtworkCatalog.countryAssetName(for: facet.country),
                 maxPixelSize: Self.artworkMaxPixelSize
             )
             .equatable()
@@ -55,9 +56,11 @@ struct HolidayCountryTileView: View, Equatable {
     private var bottomScrim: some View {
         LinearGradient(
             stops: [
-                .init(color: .black.opacity(0.05), location: 0.0),
-                .init(color: .black.opacity(0.28), location: 0.45),
-                .init(color: .black.opacity(0.84), location: 1.0),
+                .init(color: .black.opacity(0.0), location: 0.0),
+                .init(color: .black.opacity(0.0), location: 0.35),
+                .init(color: .black.opacity(0.38), location: 0.58),
+                .init(color: .black.opacity(0.78), location: 0.82),
+                .init(color: .black.opacity(0.90), location: 1.0),
             ],
             startPoint: .top,
             endPoint: .bottom
@@ -74,9 +77,10 @@ struct HolidayCountryTileView: View, Equatable {
             Text("od \(region.localPrice(facet.minPricePLN))")
                 .font(.caption2.weight(.medium))
                 .monospacedDigit()
-                .foregroundStyle(Color.white.opacity(0.82))
+                .foregroundStyle(Color.white.opacity(0.90))
                 .lineLimit(1)
         }
+        .shadow(color: .black.opacity(0.55), radius: 2, x: 0, y: 1)
         .padding(Self.innerPadding)
     }
 }

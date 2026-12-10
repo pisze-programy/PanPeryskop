@@ -393,8 +393,12 @@ final class HolidaysTests: XCTestCase {
 
         XCTAssertEqual(HolidayFormatters.dateRangePill(nil, referenceYear: 2026), "Wybierz daty")
         XCTAssertEqual(HolidayFormatters.dateRangePill(window, referenceYear: 2026), "15 gru – 10 sty 2027")
-        XCTAssertEqual(HolidayFormatters.cardDepartureDate("2026-12-15", referenceYear: 2026), "15.12")
-        XCTAssertEqual(HolidayFormatters.cardDepartureDate("2027-01-20", referenceYear: 2026), "20.01.27")
+        XCTAssertEqual(HolidayFormatters.cardDepartureDate("2026-12-16", referenceYear: 2026), "16 gru")
+        XCTAssertEqual(HolidayFormatters.cardDepartureDate("2027-01-09", referenceYear: 2026), "9 sty")
+        XCTAssertEqual(HolidayFormatters.cardDepartureDate("2027-02-03", referenceYear: 2026), "3 lut")
+        XCTAssertEqual(HolidayFormatters.cardDepartureDate("2027-04-17", referenceYear: 2026), "17 kwi")
+        XCTAssertEqual(HolidayFormatters.cardDepartureDate("2027-10-18", referenceYear: 2026), "18 paź")
+        XCTAssertEqual(HolidayFormatters.cardDepartureDate("2028-01-09", referenceYear: 2026), "09.01.28")
         XCTAssertEqual(HolidayRatingTier.good.label(for: .europePoland), "Min. Dobry")
         XCTAssertEqual(HolidayRatingTier.exceptional.label(for: .europePoland), "Min. Wyjątkowy")
 
@@ -1125,8 +1129,6 @@ final class HolidaysTests: XCTestCase {
         XCTAssertEqual(HolidayFormatters.nightsLabel(5), "5 nocy")
         XCTAssertEqual(HolidayFormatters.nightsLabel(7), "7 nocy")
         XCTAssertEqual(HolidayFormatters.nightsLabel(12), "12 nocy")
-        XCTAssertEqual(HolidayFormatters.termsCountText(2), "2 terminy")
-        XCTAssertEqual(HolidayFormatters.termsCountText(5), "5 terminów")
 
         let offers = [
             makeOffer(id: "r1", hotel: "Riu Palace Maldives", country: "Malediwy", region: "Atol Nilandhe", departureDate: "2027-01-14", nights: 5, boardGroup: .allInclusive, price: 14042),
@@ -1150,7 +1152,7 @@ final class HolidaysTests: XCTestCase {
             region: .europePoland
         )
         XCTAssertTrue(singlePresentation.termPills.isEmpty)
-        XCTAssertTrue(singlePresentation.tripSummaryText.contains("1 noc"))
+        XCTAssertEqual(singlePresentation.tripSummaryText, "15 gru · 1 noc · Dwa posiłki")
 
         let mixedPresentation = HolidayRowPresentation.make(
             for: groups[1],
@@ -1178,10 +1180,10 @@ final class HolidaysTests: XCTestCase {
         XCTAssertEqual(riuPresentation.termPills.count, 2)
         XCTAssertTrue(riuPresentation.termPills[0].isPrimary)
         XCTAssertFalse(riuPresentation.termPills[1].isPrimary)
-        XCTAssertTrue(riuPresentation.termPills[0].label.contains("14.01.27 · 5 nocy"))
-        XCTAssertTrue(riuPresentation.termPills[1].label.contains("30.03.27 · 3 noce"))
+        XCTAssertTrue(riuPresentation.termPills[0].label.contains("14 sty · 5 nocy"))
+        XCTAssertTrue(riuPresentation.termPills[1].label.contains("30 mar · 3 noce"))
         XCTAssertFalse(riuPresentation.termPills[0].label.contains("All Inclusive"))
-        XCTAssertEqual(riuPresentation.tripSummaryText, "All Inclusive · 2 terminy")
+        XCTAssertEqual(riuPresentation.tripSummaryText, "All Inclusive")
     }
 
     func testCoverCandidatesRanksLuxuryExteriorFiveStarAndScopesCountryFacets() {
@@ -1663,5 +1665,144 @@ final class HolidaysTests: XCTestCase {
             selected: [.program]
         )
         XCTAssertTrue(visibleBoardsWithSelectedProg.contains(.program))
+    }
+
+    func testRoomOnlyBoardIsOmittedFromCardsAndTermPillsAndTermsCountIsRemoved() {
+        let singleRoomOnly = makeOffer(
+            id: "ro-single",
+            hotel: "City Stay",
+            country: "Malta",
+            region: "Sliema",
+            departureDate: "2026-12-16",
+            nights: 3,
+            boardGroup: .ro,
+            boardDescription: "Własne",
+            price: 571
+        )
+        let singlePresentation = HolidayRowPresentation.make(
+            for: singleRoomOnly,
+            todayIso: "2026-12-09",
+            referenceYear: 2026,
+            showsOriginTag: false,
+            originCityByCode: [:],
+            region: .europePoland
+        )
+        XCTAssertEqual(singlePresentation.tripSummaryText, "16 gru · 3 noce")
+        XCTAssertFalse(singlePresentation.tripSummaryText.contains("Własne"))
+        XCTAssertFalse(singlePresentation.accessibilitySummary.contains("Własne"))
+
+        let mixedRoomOnly = makeOffer(
+            id: "ro-term",
+            hotel: "Harbor Suites",
+            country: "Malta",
+            region: "Valletta",
+            departureDate: "2026-12-16",
+            nights: 3,
+            boardGroup: .ro,
+            boardDescription: "Room Only",
+            price: 571
+        )
+        let mixedBreakfast = makeOffer(
+            id: "bb-term",
+            hotel: "Harbor Suites",
+            country: "Malta",
+            region: "Valletta",
+            departureDate: "2026-12-16",
+            nights: 2,
+            boardGroup: .bb,
+            boardDescription: "Bed & Breakfast",
+            price: 614
+        )
+        let group = HolidayHotelGroup.group([mixedRoomOnly, mixedBreakfast]).first!
+        let mixedPresentation = HolidayRowPresentation.make(
+            for: group,
+            todayIso: "2026-12-09",
+            referenceYear: 2026,
+            showsOriginTag: false,
+            originCityByCode: [:],
+            region: .europePoland
+        )
+        let expectedRoomOnlyPrice = Region.europePoland.localPrice(571)
+        let expectedBreakfastPrice = Region.europePoland.localPrice(614)
+        XCTAssertEqual(mixedPresentation.tripSummaryText, "")
+        XCTAssertEqual(mixedPresentation.termPills.count, 2)
+        XCTAssertEqual(mixedPresentation.termPills[0].label, "16 gru · 3 noce · \(expectedRoomOnlyPrice)")
+        XCTAssertEqual(mixedPresentation.termPills[1].label, "16 gru · 2 noce · Śniadania · \(expectedBreakfastPrice)")
+        XCTAssertFalse(mixedPresentation.termPills[0].label.contains("Własne"))
+        XCTAssertFalse(mixedPresentation.termPills[0].accessibilityLabel.contains("Własne"))
+    }
+
+    func testArtworkCatalogMapsThemesAndNormalizedCountriesAndScopesFilterSheet() {
+        XCTAssertEqual(HolidayArtworkCatalog.inspirationAssetName(for: "style-all-inclusive"), "holiday_insp_all_inclusive")
+        XCTAssertEqual(HolidayArtworkCatalog.inspirationAssetName(for: "style-last-minute"), "holiday_insp_last_minute")
+        XCTAssertEqual(HolidayArtworkCatalog.inspirationAssetName(for: "style-exotic"), "holiday_insp_exotic")
+        XCTAssertEqual(HolidayArtworkCatalog.inspirationAssetName(for: "style-round-trip"), "holiday_insp_round_trip")
+        XCTAssertEqual(HolidayArtworkCatalog.inspirationAssetName(for: "style-winter-2026-2027"), "holiday_insp_winter")
+        XCTAssertEqual(HolidayArtworkCatalog.inspirationAssetName(for: "style-summer-2027"), "holiday_insp_summer")
+
+        XCTAssertEqual(HolidayArtworkCatalog.countryAssetName(for: "Turcja"), "holiday_country_turcja")
+        XCTAssertEqual(HolidayArtworkCatalog.countryAssetName(for: "Włochy"), "holiday_country_wlochy")
+        XCTAssertEqual(HolidayArtworkCatalog.countryAssetName(for: "Zjednoczone Emiraty Arabskie"), "holiday_country_emiraty")
+        XCTAssertEqual(HolidayArtworkCatalog.countryAssetName(for: "Wyspy Zielonego Przylądka"), "holiday_country_zielony_przyladek")
+        XCTAssertEqual(HolidayArtworkCatalog.countryAssetName(for: "Ziel. Przylądek"), "holiday_country_zielony_przyladek")
+        XCTAssertEqual(HolidayArtworkCatalog.countryAssetName(for: "Zanzibar"), "holiday_country_tanzania")
+        XCTAssertEqual(HolidayArtworkCatalog.countryAssetName(for: "Mauritius"), "holiday_country_mauritius")
+        XCTAssertNil(HolidayArtworkCatalog.countryAssetName(for: "Czarnogóra"))
+        XCTAssertNil(HolidayArtworkCatalog.countryAssetName(for: "Jordania"))
+        XCTAssertNil(HolidayArtworkCatalog.countryAssetName(for: "Nieznany Kraj"))
+        XCTAssertNil(HolidayArtworkCatalog.bundledImage(forAssetName: "nonexistent_holiday_asset"))
+
+        let countryTile = HolidayInspirationTile(
+            id: "summer-2027-turcja",
+            title: "Turcja 2027",
+            subtitle: "od 1 999",
+            offerCount: 10,
+            minPricePLN: 1999,
+            coverCandidates: [],
+            preset: HolidayInspirationPreset(countries: ["Turcja"], dateWindow: nil, tripTypes: [], boards: [])
+        )
+        XCTAssertEqual(HolidayArtworkCatalog.assetName(for: countryTile), "holiday_country_turcja")
+
+        let egyptBeach = makeOffer(
+            id: "eg-beach",
+            hotel: "Red Sea Resort",
+            country: "Egipt",
+            region: "Hurghada",
+            departureDate: "2027-01-15",
+            boardGroup: .allInclusive,
+            price: 2200
+        )
+        let moroccoRoundTrip = makeOffer(
+            id: "ma-rt",
+            hotel: "Imperial Tour",
+            country: "Maroko",
+            region: "Wycieczka objazdowa",
+            departureDate: "2027-01-15",
+            boardGroup: .prog,
+            price: 2900,
+            tagFlags: [.roundTrip]
+        )
+        let egyptSummer = makeOffer(
+            id: "eg-summer",
+            hotel: "Summer Palace",
+            country: "Egipt",
+            region: "Marsa Alam",
+            departureDate: "2027-07-10",
+            boardGroup: .hb,
+            price: 2600,
+            tagFlags: [.firstMinute]
+        )
+
+        var scopedFilter = HolidayFilterState()
+        scopedFilter.countries = ["Egipt"]
+        scopedFilter.dateWindow = HolidayDateWindow(fromIso: "2027-01-01", toIso: "2027-02-01")
+        let scoped = HolidayFilterSheet.topBarScopedOffers(
+            from: [egyptBeach, moroccoRoundTrip, egyptSummer],
+            filter: scopedFilter
+        )
+        XCTAssertEqual(scoped.map(\.id), ["eg-beach"])
+        XCTAssertFalse(HolidayFilterSheet.collectAvailableTripTypes(from: scoped).contains(.roundTrip))
+        XCTAssertFalse(HolidayFilterSheet.collectAvailableTripTypes(from: scoped).contains(.firstMinute))
+        XCTAssertEqual(HolidayFilterSheet.collectAvailableBoards(from: scoped), [.allInclusive])
     }
 }

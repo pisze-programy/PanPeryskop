@@ -57,6 +57,7 @@ struct HolidayInspirationTileView: View, Equatable {
         return ZStack(alignment: .bottomLeading) {
             HolidayCoverImageView(
                 candidates: tile.coverCandidates,
+                bundledAssetName: HolidayArtworkCatalog.assetName(for: tile),
                 maxPixelSize: Self.artworkMaxPixelSize
             )
             .equatable()
@@ -84,8 +85,10 @@ struct HolidayInspirationTileView: View, Equatable {
         LinearGradient(
             stops: [
                 .init(color: .black.opacity(0.0), location: 0.0),
-                .init(color: .black.opacity(0.20), location: 0.40),
-                .init(color: .black.opacity(0.84), location: 1.0),
+                .init(color: .black.opacity(0.0), location: 0.35),
+                .init(color: .black.opacity(0.38), location: 0.58),
+                .init(color: .black.opacity(0.78), location: 0.82),
+                .init(color: .black.opacity(0.90), location: 1.0),
             ],
             startPoint: .top,
             endPoint: .bottom
@@ -103,9 +106,10 @@ struct HolidayInspirationTileView: View, Equatable {
             Text(tile.subtitle)
                 .font(.caption2.weight(.medium))
                 .monospacedDigit()
-                .foregroundStyle(Color.white.opacity(0.84))
+                .foregroundStyle(Color.white.opacity(0.90))
                 .lineLimit(1)
         }
+        .shadow(color: .black.opacity(0.55), radius: 2, x: 0, y: 1)
         .padding(Self.contentPadding)
     }
 }

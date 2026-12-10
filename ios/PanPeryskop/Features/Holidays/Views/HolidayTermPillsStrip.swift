@@ -7,10 +7,11 @@ struct HolidayTermPillsStrip: View, Equatable {
 
     @Environment(\.colorScheme) private var colorScheme
 
-    private static let pillSpacing: CGFloat = 6
+    private static let pillSpacing: CGFloat = 8
     private static let pillCornerRadius: CGFloat = 8
-    private static let horizontalPadding: CGFloat = 9
-    private static let verticalPadding: CGFloat = 5
+    private static let horizontalPadding: CGFloat = 12
+    private static let verticalPadding: CGFloat = 8
+    private static let scrollHorizontalMargin: CGFloat = Theme.Spacing.m
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.pills == rhs.pills && lhs.onInvertedSurface == rhs.onInvertedSurface
@@ -23,7 +24,10 @@ struct HolidayTermPillsStrip: View, Equatable {
                     pillButton(pill)
                 }
             }
+            .scrollTargetLayout()
         }
+        .scrollTargetBehavior(.viewAligned(limitBehavior: .always))
+        .contentMargins(.horizontal, Self.scrollHorizontalMargin, for: .scrollContent)
         .fixedSize(horizontal: false, vertical: true)
     }
 

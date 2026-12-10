@@ -7,11 +7,12 @@ import {
   selectStratifiedSnapshot,
   toWireOffer,
 } from '../src/holidays/scoring';
-import { HOLIDAY_ALL_ORIGIN } from '../src/holidays/airports';
+import { HOLIDAY_ALL_ORIGIN, quotaForTier } from '../src/holidays/airports';
 import {
   resolveCornerBadge,
   TG_EXOTIC,
   TG_LAST_MINUTE,
+  TG_ROUND_TRIP,
   TG_TOP_10,
 } from '../src/holidays/signals';
 import type { HolidayScoredOffer } from '../src/holidays/types';
@@ -161,7 +162,6 @@ test('resolveCornerBadge emits drop or hot only and omits badge for regular All 
       priceDiffPln: 400,
       tagsMask: 0,
       daysUntilDeparture: 40,
-      boardGroup: 'all_inclusive',
     }),
     'drop',
   );
@@ -172,7 +172,6 @@ test('resolveCornerBadge emits drop or hot only and omits badge for regular All 
       priceDiffPln: 0,
       tagsMask: TG_TOP_10,
       daysUntilDeparture: 60,
-      boardGroup: 'hb',
     }),
     'hot',
   );
@@ -183,7 +182,6 @@ test('resolveCornerBadge emits drop or hot only and omits badge for regular All 
       priceDiffPln: 0,
       tagsMask: TG_LAST_MINUTE,
       daysUntilDeparture: 14,
-      boardGroup: 'bb',
     }),
     'hot',
   );
@@ -194,7 +192,6 @@ test('resolveCornerBadge emits drop or hot only and omits badge for regular All 
       priceDiffPln: 0,
       tagsMask: TG_LAST_MINUTE,
       daysUntilDeparture: 15,
-      boardGroup: 'all_inclusive',
     }),
     null,
   );
@@ -205,7 +202,6 @@ test('resolveCornerBadge emits drop or hot only and omits badge for regular All 
       priceDiffPln: 0,
       tagsMask: 0,
       daysUntilDeparture: 45,
-      boardGroup: 'all_inclusive',
     }),
     null,
   );
@@ -294,4 +290,88 @@ test('selectAllOriginSnapshot caps at 1200, deduplicates hotel-month across airp
   assert.ok(allSelected.filter((offer) => offer.nights >= 9 && offer.nights <= 15).length >= 40);
   assert.ok(allSelected.filter((offer) => offer.nights >= 16).length >= 20);
   assert.ok(allSelected.filter((offer) => (offer.tagsMask & TG_EXOTIC) !== 0).length >= 30);
+});
+
+function buildWindowOffersForDate(date: string, startSeq: number): HolidayScoredOffer[] {
+  return Array.from({ length: 40 }, (_, i) =>
+    makeOffer(startSeq + i, { departureDate: date, nights: 7, score: 92 - i * 0.01 }),
+  );
+}
+
+function buildSaturatedPoolWithRoundTrips(
+  roundTripCount: number,
+  windowDates: readonly string[],
+): HolidayScoredOffer[] {
+  const windowPool = windowDates.flatMap((date, idx) =>
+    buildWindowOffersForDate(date, 1 + idx * 40),
+  );
+  const shortPool = Array.from({ length: 20 }, (_, i) =>
+    makeOffer(300 + i, { departureDate: windowDates[1], nights: 4, score: 80 - i * 0.01 }),
+  );
+  const mediumLongPool = Array.from({ length: 45 }, (_, i) =>
+    makeOffer(400 + i, { departureDate: windowDates[2], nights: 12, score: 78 - i * 0.01 }),
+  );
+  const longPool = Array.from({ length: 25 }, (_, i) =>
+    makeOffer(500 + i, { departureDate: windowDates[3], nights: 18, score: 76 - i * 0.01 }),
+  );
+  const exoticPool = Array.from({ length: 35 }, (_, i) =>
+    makeOffer(600 + i, {
+      departureDate: windowDates[4],
+      country: 'Dominikana',
+      tagsMask: TG_EXOTIC,
+      score: 74 - i * 0.01,
+    }),
+  );
+  const roundTripPool = Array.from({ length: roundTripCount }, (_, i) =>
+    makeOffer(700 + i, {
+      departureDate: windowDates[i % windowDates.length],
+      country: i % 2 === 0 ? 'Maroko' : 'Włochy',
+      region: 'Wycieczka objazdowa',
+      offerUrl: `https://www.wakacje.pl/oferty/maroko/cesarskie-miasta-${190000 + i}.html`,
+      tagsMask: TG_ROUND_TRIP,
+      score: 25 - i * 0.01,
+    }),
+  );
+  return [...windowPool, ...shortPool, ...mediumLongPool, ...longPool, ...exoticPool, ...roundTripPool];
+}
+
+test('roundTripMin quotas are enforced for T1, T1.5, T2, Micro, ALL, and per-origin ALL sampling', () => {
+  assert.equal(quotaForTier('t1').roundTripMin, 20);
+  assert.equal(quotaForTier('t1_5').roundTripMin, 10);
+  assert.equal(quotaForTier('t2').roundTripMin, 10);
+  assert.equal(quotaForTier('micro').roundTripMin, 3);
+  assert.equal(quotaForTier('all').roundTripMin, 40);
+  assert.equal(quotaForTier('all_sample').roundTripMin, 10);
+
+  const todayIso = '2026-12-09';
+  const windowDates = [
+    '2027-01-10',
+    '2027-03-10',
+    '2027-05-10',
+    '2027-07-10',
+    '2027-09-10',
+    '2027-11-10',
+  ];
+  const pool = buildSaturatedPoolWithRoundTrips(50, windowDates);
+  const countRoundTrips = (offers: readonly HolidayScoredOffer[]): number =>
+    offers.filter((offer) => (offer.tagsMask & TG_ROUND_TRIP) !== 0).length;
+
+  const t1Selected = selectStratifiedSnapshot(pool, 400, 't1', todayIso);
+  assert.ok(countRoundTrips(t1Selected) >= 20);
+
+  const t15Selected = selectStratifiedSnapshot(pool, 300, 't1_5', todayIso);
+  assert.ok(countRoundTrips(t15Selected) >= 10);
+
+  const t2Selected = selectStratifiedSnapshot(pool, 300, 't2', todayIso);
+  assert.ok(countRoundTrips(t2Selected) >= 10);
+
+  const microSelected = selectStratifiedSnapshot(pool, 100, 'micro', todayIso);
+  assert.ok(countRoundTrips(microSelected) >= 3);
+
+  const sampled = sampleOriginCandidatesForAll(pool, todayIso);
+  assert.equal(sampled.length, 140);
+  assert.ok(countRoundTrips(sampled) >= 10);
+
+  const allSelected = selectAllOriginSnapshot(pool, todayIso);
+  assert.ok(countRoundTrips(allSelected) >= 40);
 });

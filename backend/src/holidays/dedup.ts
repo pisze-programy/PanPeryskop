@@ -1,5 +1,5 @@
 import { stripDiacriticsLower } from './airports';
-import { HOLIDAY_SIGNAL_MULTI_SOURCE } from './signals';
+import { HOLIDAY_SIGNAL_MULTI_SOURCE, TG_ROUND_TRIP } from './signals';
 import type { HolidayRawOffer, HolidayScoredOffer } from './types';
 
 // Keep hotel sub-brand tokens (aqua, park, beach, club, suites, palace, royal, blu, vista).
@@ -60,8 +60,10 @@ function hotelTokensMatch(tokensA: ReadonlySet<string>, tokensB: ReadonlySet<str
 }
 
 function pickCheaperRaw(existing: HolidayRawOffer, incoming: HolidayRawOffer): HolidayRawOffer {
-  if (incoming.pricePln < existing.pricePln) return incoming;
-  return existing;
+  const winner = incoming.pricePln < existing.pricePln ? incoming : existing;
+  const mergedTags = existing.tagsMask | incoming.tagsMask;
+  if (winner.tagsMask === mergedTags) return winner;
+  return { ...winner, tagsMask: mergedTags };
 }
 
 export function dedupStage1ExactSource(offers: readonly HolidayRawOffer[]): HolidayRawOffer[] {
@@ -117,8 +119,11 @@ function collapseOperatorGroup(group: readonly HolidayScoredOffer[]): HolidaySco
   if (group.length === 1) return group[0];
   const winner = pickWinnerInGroup(group);
   const arbitrage = computeSameTierArbitrage(winner, group);
+  const hasRoundTrip = group.some((item) => (item.tagsMask & TG_ROUND_TRIP) !== 0);
+  const tagsMask = hasRoundTrip ? winner.tagsMask | TG_ROUND_TRIP : winner.tagsMask;
   return {
     ...winner,
+    tagsMask,
     operatorCount: arbitrage.operatorCount,
     maxOperatorPricePln: arbitrage.maxOperatorPricePln,
   };

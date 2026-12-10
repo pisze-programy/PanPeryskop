@@ -457,7 +457,7 @@ export function sampleOriginCandidatesForAll(
   selected: readonly HolidayScoredOffer[],
   todayIso: string,
 ): HolidayScoredOffer[] {
-  return selectStratifiedSnapshot(selected, ALL_CANDIDATES_PER_ORIGIN, 't2', todayIso);
+  return selectStratifiedSnapshot(selected, ALL_CANDIDATES_PER_ORIGIN, 'all_sample', todayIso);
 }
 
 export function selectAllOriginSnapshot(
@@ -467,7 +467,7 @@ export function selectAllOriginSnapshot(
   return selectStratifiedSnapshot(
     allCandidates,
     HOLIDAY_ALL_ORIGIN.snapshotCap,
-    't1',
+    'all',
     todayIso,
     {
       maxPerCountry: ALL_MAX_PER_COUNTRY,

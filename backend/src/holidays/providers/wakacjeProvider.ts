@@ -14,6 +14,7 @@ import {
   TG_EXOTIC,
   TG_FIRST_MINUTE,
   TG_LAST_MINUTE,
+  TG_ROUND_TRIP,
   TG_TOP_10,
   TG_ULTRA_OR_24H_ALL_INCLUSIVE,
 } from '../signals';
@@ -45,6 +46,8 @@ export interface WakacjeSliceSpec {
   order: 0 | 1;
   pageNumber: number;
   countryIds: readonly number[];
+  attributes: readonly string[];
+  isRoundTrip: boolean;
   durationMin: number;
   durationMax: number;
   label: string;
@@ -129,7 +132,15 @@ function makeSlice(
   from: string,
   to: string,
   sort: 1 | 11 | 13,
-  opts: { pageNumber?: number; countryIds?: readonly number[]; durationMin?: number; durationMax?: number; label: string },
+  opts: {
+    pageNumber?: number;
+    countryIds?: readonly number[];
+    attributes?: readonly string[];
+    isRoundTrip?: boolean;
+    durationMin?: number;
+    durationMax?: number;
+    label: string;
+  },
 ): WakacjeSliceSpec {
   return {
     originIata: airport.code,
@@ -140,6 +151,8 @@ function makeSlice(
     order: sortOrderFor(sort),
     pageNumber: Math.min(WAKACJE_MAX_PAGE_NUMBER, opts.pageNumber ?? 1),
     countryIds: opts.countryIds ?? [],
+    attributes: opts.attributes ?? [],
+    isRoundTrip: opts.isRoundTrip ?? false,
     durationMin: opts.durationMin ?? 2,
     durationMax: opts.durationMax ?? 30,
     label: opts.label,
@@ -221,11 +234,23 @@ function buildMicroSlices(airport: HolidayAirportSpec, todayIso: string): Wakacj
   return slices;
 }
 
-function slicesForAirport(airport: HolidayAirportSpec, todayIso: string): WakacjeSliceSpec[] {
+function buildRoundTripSlice(airport: HolidayAirportSpec, todayIso: string): WakacjeSliceSpec {
+  return makeSlice(airport, addDaysIso(todayIso, 1), addDaysIso(todayIso, 365), 1, {
+    attributes: ['R'],
+    isRoundTrip: true,
+    label: 'round-trip',
+  });
+}
+
+function baseSlicesForAirport(airport: HolidayAirportSpec, todayIso: string): WakacjeSliceSpec[] {
   if (airport.fetchTier === 't1') return buildTier1Slices(airport, todayIso);
   if (airport.fetchTier === 't1_5') return buildTier15Slices(airport, todayIso);
   if (airport.fetchTier === 't2') return buildTier2Slices(airport, todayIso);
   return buildMicroSlices(airport, todayIso);
+}
+
+function slicesForAirport(airport: HolidayAirportSpec, todayIso: string): WakacjeSliceSpec[] {
+  return [...baseSlicesForAirport(airport, todayIso), buildRoundTripSlice(airport, todayIso)];
 }
 
 export function buildWakacjeSliceMatrix(todayIso: string): WakacjeSliceSpec[] {
@@ -265,7 +290,7 @@ export function buildWakacjeRequestBody(slice: WakacjeSliceSpec): string {
         withPromotionsInfo: false,
         query: {
           arrivalDate: slice.arrivalDate,
-          attribute: [],
+          attribute: [...slice.attributes],
           campTypes: [],
           candy: false,
           catalog: null,
@@ -337,11 +362,29 @@ function firstWakacjePhoto(photos: Record<string, string[]> | undefined): string
   );
 }
 
+const ROUND_TRIP_REGION_LABEL = 'Wycieczka objazdowa';
+const ROUND_TRIP_RAW_REGION_RE = /^(?:wyc\.?|wycieczk[ai])\s*objazdow[ae]$/i;
+
+function isWakacjeRoundTrip(raw: WakacjeRawApiOffer, isRoundTripSlice: boolean): boolean {
+  if (isRoundTripSlice) return true;
+  if (raw.offerType?.trim().toLowerCase() === 'objazdowe') return true;
+  if (raw.objType?.trim().toUpperCase() === 'R') return true;
+  return ROUND_TRIP_RAW_REGION_RE.test(raw.place?.region?.name?.trim() ?? '');
+}
+
+function resolveWakacjeRegion(rawRegionName: string | undefined, isRoundTrip: boolean): string {
+  const trimmed = rawRegionName?.trim() ?? '';
+  if (!isRoundTrip) return trimmed;
+  if (!trimmed || ROUND_TRIP_RAW_REGION_RE.test(trimmed)) return ROUND_TRIP_REGION_LABEL;
+  return trimmed;
+}
+
 function buildWakacjeTags(
   raw: WakacjeRawApiOffer,
   boardGroup: BoardGroup,
   boardDesc: string,
   country: string,
+  isRoundTrip: boolean,
 ): number {
   let mask = 0;
   if (raw.promoLastMinute === true) mask |= TG_LAST_MINUTE;
@@ -351,6 +394,7 @@ function buildWakacjeTags(
   if (isUltraOr24hAllInclusive(boardGroup, boardDesc)) mask |= TG_ULTRA_OR_24H_ALL_INCLUSIVE;
   if (isExoticCountry(country)) mask |= TG_EXOTIC;
   if ((raw.employeeRatingCount ?? 0) > 0) mask |= TG_AGENT_REVIEWED;
+  if (isRoundTrip) mask |= TG_ROUND_TRIP;
   return mask;
 }
 
@@ -378,6 +422,7 @@ export function mapWakacjeOffer(
   raw: WakacjeRawApiOffer,
   fallbackOrigin: string,
   todayIso: string,
+  isRoundTripSlice = false,
 ): HolidayRawOffer | null {
   if (raw.departureType !== undefined && raw.departureType !== 1) return null;
   const numericOfferId = extractNumericOfferId(raw);
@@ -386,7 +431,15 @@ export function mapWakacjeOffer(
   const departureDate = (raw.departureDate ?? '').trim();
   if (!numericOfferId || price <= 0 || nights < 1 || nights > 60) return null;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(departureDate) || departureDate <= todayIso) return null;
-  return buildMappedWakacjeOffer(raw, numericOfferId, price, nights, departureDate, fallbackOrigin);
+  return buildMappedWakacjeOffer(
+    raw,
+    numericOfferId,
+    price,
+    nights,
+    departureDate,
+    fallbackOrigin,
+    isRoundTripSlice,
+  );
 }
 
 function buildMappedWakacjeOffer(
@@ -396,10 +449,12 @@ function buildMappedWakacjeOffer(
   nights: number,
   departureDate: string,
   fallbackOrigin: string,
+  isRoundTripSlice: boolean,
 ): HolidayRawOffer | null {
   const originIata = normalizeOriginCode(raw.departurePlaceCode) ?? normalizeOriginCode(fallbackOrigin);
+  const isRoundTrip = isWakacjeRoundTrip(raw, isRoundTripSlice);
   const country = raw.place?.country?.name?.trim() ?? '';
-  const region = raw.place?.region?.name?.trim() ?? '';
+  const region = resolveWakacjeRegion(raw.place?.region?.name, isRoundTrip);
   const hotelName = raw.name?.trim() ?? '';
   if (!originIata || !country || !region || !hotelName) return null;
   const sourceOfferId = buildWakacjeSourceOfferId(
@@ -452,7 +507,7 @@ function buildMappedWakacjeOffer(
     operatorRefPln,
     imageUrl,
     offerUrl,
-    tagsMask: buildWakacjeTags(raw, boardGroup, boardDesc, country),
+    tagsMask: buildWakacjeTags(raw, boardGroup, boardDesc, country, isRoundTrip),
     flagsMask: 0,
     giataCode: null,
     regionCluster,
@@ -633,7 +688,7 @@ export class WakacjeProvider implements HolidayProvider {
       }
       if (res.error) return { emitted: 0, wafBlocked: false, error: res.error };
       const mapped = res.offers
-        .map((raw) => mapWakacjeOffer(raw, slice.originIata, ctx.todayIso))
+        .map((raw) => mapWakacjeOffer(raw, slice.originIata, ctx.todayIso, slice.isRoundTrip))
         .filter((offer): offer is HolidayRawOffer => offer !== null);
       if (mapped.length > 0) ctx.onOfferBatch(mapped);
       return { emitted: mapped.length, wafBlocked: false, error: null };

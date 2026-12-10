@@ -17,8 +17,9 @@ export const TG_AGENT_REVIEWED = 64;
 export const TG_CHARTER_DIRECT = 128;
 export const TG_FAMILY = 256;
 export const TG_BEACHFRONT = 512;
+export const TG_ROUND_TRIP = 1024;
 
-export const TG_MAX_MASK = 1023;
+export const TG_MAX_MASK = 4095;
 export const FL_MAX_MASK = 63;
 
 const ULTRA_OR_24H_RE = /24\s*h|ultra|luxury|maxx|plus|dine\s+around/i;
@@ -34,7 +35,6 @@ export interface CornerBadgeInput {
   priceDiffPln: number;
   tagsMask: number;
   daysUntilDeparture: number;
-  boardGroup?: BoardGroup;
 }
 
 export function isVerifiedDropBadge(

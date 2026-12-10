@@ -1,4 +1,4 @@
-import { quotaForTier, stripDiacriticsLower, type HolidayFetchTier } from './airports';
+import { quotaForTier, stripDiacriticsLower, type HolidayQuotaTier } from './airports';
 import {
   computeDaysUntilDeparture,
   HOLIDAY_SIGNAL_LAST_MINUTE,
@@ -9,6 +9,7 @@ import {
   TG_AGENT_REVIEWED,
   TG_EXOTIC,
   TG_LAST_MINUTE,
+  TG_ROUND_TRIP,
   TG_TOP_10,
 } from './signals';
 import type { HolidayOfferWire, HolidayScoredOffer } from './types';
@@ -186,7 +187,6 @@ function scoreSingleOffer(
     priceDiffPln: priceDiff,
     tagsMask: offer.tagsMask,
     daysUntilDeparture: days,
-    boardGroup: offer.boardGroup,
   });
   return {
     ...offer,
@@ -295,7 +295,7 @@ function pickQuotaSlice(
 export function selectStratifiedSnapshot(
   offers: readonly HolidayScoredOffer[],
   cap: number,
-  fetchTier: HolidayFetchTier,
+  fetchTier: HolidayQuotaTier,
   todayIso: string,
   limits?: SnapshotDiversityLimits,
 ): HolidayScoredOffer[] {
@@ -342,6 +342,12 @@ export function selectStratifiedSnapshot(
     state,
     (offer) => (offer.tagsMask & TG_EXOTIC) !== 0,
     quota.exoticMin,
+  );
+  pickQuotaSlice(
+    sorted,
+    state,
+    (offer) => (offer.tagsMask & TG_ROUND_TRIP) !== 0,
+    quota.roundTripMin,
   );
   pickQuotaSlice(sorted, state, () => true, cap);
   return state.selected.sort(compareByScoreDesc);

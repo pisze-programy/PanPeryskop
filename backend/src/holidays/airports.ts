@@ -1,4 +1,5 @@
 export type HolidayFetchTier = 't1' | 't1_5' | 't2' | 'micro';
+export type HolidayQuotaTier = HolidayFetchTier | 'all' | 'all_sample';
 
 export interface HolidayAirportSpec {
   code: string;
@@ -17,6 +18,7 @@ export interface HolidayQuotaSpec {
   nights9To15Min: number;
   nights16PlusMin: number;
   exoticMin: number;
+  roundTripMin: number;
 }
 
 export const HOLIDAY_ALL_ORIGIN = {
@@ -130,14 +132,55 @@ export function normalizeSnapshotOrigin(raw: string | null | undefined): string 
   return trimmed;
 }
 
-export function quotaForTier(fetchTier: HolidayFetchTier): HolidayQuotaSpec {
+export function quotaForTier(fetchTier: HolidayQuotaTier): HolidayQuotaSpec {
+  if (fetchTier === 'all') {
+    return {
+      perWindowMin: 30,
+      nights1To5Min: 15,
+      nights9To15Min: 40,
+      nights16PlusMin: 20,
+      exoticMin: 30,
+      roundTripMin: 40,
+    };
+  }
   if (fetchTier === 't1') {
-    return { perWindowMin: 30, nights1To5Min: 15, nights9To15Min: 40, nights16PlusMin: 20, exoticMin: 30 };
+    return {
+      perWindowMin: 30,
+      nights1To5Min: 15,
+      nights9To15Min: 40,
+      nights16PlusMin: 20,
+      exoticMin: 30,
+      roundTripMin: 20,
+    };
+  }
+  if (fetchTier === 'all_sample') {
+    return {
+      perWindowMin: 12,
+      nights1To5Min: 10,
+      nights9To15Min: 15,
+      nights16PlusMin: 10,
+      exoticMin: 15,
+      roundTripMin: 10,
+    };
   }
   if (fetchTier === 't1_5' || fetchTier === 't2') {
-    return { perWindowMin: 15, nights1To5Min: 10, nights9To15Min: 15, nights16PlusMin: 10, exoticMin: 15 };
+    return {
+      perWindowMin: 15,
+      nights1To5Min: 10,
+      nights9To15Min: 15,
+      nights16PlusMin: 10,
+      exoticMin: 15,
+      roundTripMin: 10,
+    };
   }
-  return { perWindowMin: 5, nights1To5Min: 3, nights9To15Min: 5, nights16PlusMin: 3, exoticMin: 5 };
+  return {
+    perWindowMin: 5,
+    nights1To5Min: 3,
+    nights9To15Min: 5,
+    nights16PlusMin: 3,
+    exoticMin: 5,
+    roundTripMin: 3,
+  };
 }
 
 export function stripDiacriticsLower(value: string): string {

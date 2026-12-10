@@ -9,7 +9,12 @@ import {
 } from '../src/holidays/dedup';
 import { mapTuiOffer } from '../src/holidays/providers/tuiSsrProvider';
 import { mapWakacjeOffer } from '../src/holidays/providers/wakacjeProvider';
-import { HOLIDAY_SIGNAL_MULTI_SOURCE, TG_CHARTER_DIRECT, TG_TOP_10 } from '../src/holidays/signals';
+import {
+  HOLIDAY_SIGNAL_MULTI_SOURCE,
+  TG_CHARTER_DIRECT,
+  TG_ROUND_TRIP,
+  TG_TOP_10,
+} from '../src/holidays/signals';
 import type { HolidayScoredOffer } from '../src/holidays/types';
 
 function makeOffer(overrides: Partial<HolidayScoredOffer> = {}): HolidayScoredOffer {
@@ -53,13 +58,14 @@ function makeOffer(overrides: Partial<HolidayScoredOffer> = {}): HolidayScoredOf
   };
 }
 
-test('Stage 1 deduplicates exact (sourceHost, sourceOfferId) keeping cheapest', () => {
+test('Stage 1 deduplicates exact (sourceHost, sourceOfferId) keeping cheapest and merging tags', () => {
   const out = dedupStage1ExactSource([
-    makeOffer({ sourceOfferId: '100', pricePln: 720 }),
-    makeOffer({ sourceOfferId: '100', pricePln: 679 }),
+    makeOffer({ sourceOfferId: '100', pricePln: 720, tagsMask: TG_TOP_10 }),
+    makeOffer({ sourceOfferId: '100', pricePln: 679, tagsMask: TG_ROUND_TRIP }),
   ]);
   assert.equal(out.length, 1);
   assert.equal(out[0].pricePln, 679);
+  assert.equal((out[0].tagsMask & (TG_TOP_10 | TG_ROUND_TRIP)) === (TG_TOP_10 | TG_ROUND_TRIP), true);
 });
 
 test('Stage 2 preserves exact winner stars (Cardor 2★ vs 3★) and never emits fake drop from arbitrage', () => {
@@ -81,6 +87,13 @@ test('Stage 2 preserves exact winner stars (Cardor 2★ vs 3★) and never emits
   assert.equal(sameOut[0].operatorCount, 3);
   assert.equal(sameOut[0].maxOperatorPricePln, 1807);
   assert.equal(sameOut[0].discountPercent, null);
+
+  const rtCheaperUntagged = makeOffer({ sourceOfferId: '10', hotelKey: 'rt-1', operatorCode: 'OP1', pricePln: 2500, tagsMask: 0 });
+  const rtTagged = makeOffer({ sourceOfferId: '11', hotelKey: 'rt-1', operatorCode: 'OP2', pricePln: 2700, tagsMask: TG_ROUND_TRIP });
+  const rtOut = dedupStage2MultiOperator([rtCheaperUntagged, rtTagged]);
+  assert.equal(rtOut.length, 1);
+  assert.equal(rtOut[0].pricePln, 2500);
+  assert.equal((rtOut[0].tagsMask & TG_ROUND_TRIP) !== 0, true);
 });
 
 test('Stage 3 keeps distinguishing tokens (Aqua Park vs Aqua Blu) and requires region cluster match', () => {

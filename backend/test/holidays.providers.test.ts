@@ -31,28 +31,188 @@ import {
 } from '../src/holidays/providers/tuiSsrProvider';
 import { selectStratifiedSnapshot, toWireOffer } from '../src/holidays/scoring';
 import { validateOfferWire } from '../src/holidays/urlSanitizer';
-import { TG_CHARTER_DIRECT, TG_EXOTIC, TG_ULTRA_OR_24H_ALL_INCLUSIVE } from '../src/holidays/signals';
+import {
+  TG_CHARTER_DIRECT,
+  TG_EXOTIC,
+  TG_ROUND_TRIP,
+  TG_ULTRA_OR_24H_ALL_INCLUSIVE,
+} from '../src/holidays/signals';
 import type { HolidayScoredOffer } from '../src/holidays/types';
 
-test('Wakacje slice matrix matches exact 238 POST allocation and verified 17 departure IDs', () => {
+test('Wakacje slice matrix matches exact 255 POST allocation including 17 round-trip slices', () => {
   const matrix = buildWakacjeSliceMatrix('2026-12-09');
   assert.equal(HOLIDAY_AIRPORTS.length, 17);
   assert.equal(AIRPORT_BY_CODE.get('RDO')?.wakacjeDepartureId, 11688);
   assert.equal(AIRPORT_BY_CODE.get('WAW')?.wakacjeDepartureId, 10119);
   assert.equal(AIRPORT_BY_CODE.get('POZ')?.wakacjeDepartureId, 2632);
-  assert.equal(matrix.length, 238);
+  assert.equal(matrix.length, 255);
   assert.equal(TUI_SSR_PATHS.length, 50);
+
+  const roundTripSlices = matrix.filter((slice) => slice.isRoundTrip);
+  assert.equal(roundTripSlices.length, 17);
+  assert.equal(new Set(roundTripSlices.map((slice) => slice.originIata)).size, 17);
 
   for (const slice of matrix) {
     assert.ok(slice.pageNumber >= 1 && slice.pageNumber <= WAKACJE_MAX_PAGE_NUMBER);
     const body = JSON.parse(buildWakacjeRequestBody(slice)) as Array<{
-      params: { limit: number; query: { pricePerPerson: boolean; totalPrice: boolean; type: number[] } };
+      params: {
+        limit: number;
+        searchType: string;
+        query: {
+          attribute: string[];
+          pricePerPerson: boolean;
+          totalPrice: boolean;
+          sort: number;
+          type: number[];
+        };
+      };
     }>;
     assert.equal(body[0].params.limit, WAKACJE_PAGE_LIMIT);
+    assert.equal(body[0].params.searchType, 'wczasy');
     assert.equal(body[0].params.query.pricePerPerson, true);
     assert.equal(body[0].params.query.totalPrice, false);
     assert.deepEqual(body[0].params.query.type, [1]);
+    assert.deepEqual(body[0].params.query.attribute, slice.isRoundTrip ? ['R'] : []);
   }
+  for (const slice of roundTripSlices) {
+    assert.equal(slice.label, 'round-trip');
+    assert.equal(slice.sort, 1);
+    assert.equal(slice.order, 0);
+  }
+});
+
+test('mapWakacjeOffer maps round-trip offers with TG_ROUND_TRIP, normalized region, and 1-segment URL', () => {
+  const baseRoundTrip = {
+    id: 193125,
+    hotelId: 193125,
+    name: 'Cesarskie Miasta',
+    urlName: 'cesarskie-miasta',
+    tourOperatorName: 'Rainbow',
+    tourOpCode: 'RAIN',
+    price: 3499,
+    durationNights: 7,
+    departureDate: '2027-03-15',
+    departureType: 1,
+    departurePlaceCode: 'POZ',
+    service: 2,
+    serviceDesc: 'Dwa posiłki',
+    category: 4,
+    place: {
+      country: { name: 'Maroko', urlName: 'maroko' },
+      region: { name: 'Wyc. objazdowe', urlName: '' },
+    },
+    photos: { '570,428': ['/no-index/wycieczki-objazdowe/cesarskie-miasta-193125-570-428.jpg'] },
+  };
+
+  const fromOfferType = mapWakacjeOffer(
+    { ...baseRoundTrip, offerType: 'objazdowe' },
+    'POZ',
+    '2026-12-09',
+  );
+  assert.ok(fromOfferType);
+  assert.equal((fromOfferType.tagsMask & TG_ROUND_TRIP) !== 0, true);
+  assert.equal(fromOfferType.region, 'Wycieczka objazdowa');
+  assert.equal(
+    fromOfferType.offerUrl,
+    'https://www.wakacje.pl/oferty/maroko/cesarskie-miasta-193125.html',
+  );
+  assert.equal(
+    fromOfferType.imageUrl,
+    'https://i.wakacje.pl/no-index/wycieczki-objazdowe/cesarskie-miasta-193125-570-428.jpg',
+  );
+
+  const fromObjType = mapWakacjeOffer(
+    {
+      ...baseRoundTrip,
+      objType: 'R',
+      place: { country: { name: 'Maroko', urlName: 'maroko' } },
+    },
+    'POZ',
+    '2026-12-09',
+  );
+  assert.ok(fromObjType);
+  assert.equal((fromObjType.tagsMask & TG_ROUND_TRIP) !== 0, true);
+  assert.equal(fromObjType.region, 'Wycieczka objazdowa');
+
+  const fromBaseSliceRegion = mapWakacjeOffer(baseRoundTrip, 'POZ', '2026-12-09', false);
+  assert.ok(fromBaseSliceRegion);
+  assert.equal((fromBaseSliceRegion.tagsMask & TG_ROUND_TRIP) !== 0, true);
+  assert.equal(fromBaseSliceRegion.region, 'Wycieczka objazdowa');
+
+  const fromSliceFlag = mapWakacjeOffer(baseRoundTrip, 'POZ', '2026-12-09', true);
+  assert.ok(fromSliceFlag);
+  assert.equal((fromSliceFlag.tagsMask & TG_ROUND_TRIP) !== 0, true);
+  assert.equal(fromSliceFlag.region, 'Wycieczka objazdowa');
+
+  const wire = toWireOffer({
+    ...fromSliceFlag,
+    offerKey: 'k-rt',
+    routeMonthKey: 'rm-rt',
+    firstSeenAt: 1,
+    discountPercent: null,
+    previousPricePln: null,
+    discountSource: null,
+    cornerBadge: null,
+    operatorCount: 1,
+    maxOperatorPricePln: null,
+    score: 64,
+  });
+  assert.equal(wire.tg, TG_ROUND_TRIP);
+  assert.equal(validateOfferWire(wire), null);
+});
+
+test('WakacjeProvider tags round-trip slice offers with TG_ROUND_TRIP when raw offer omits objType', async () => {
+  const emitted: Array<{ tagsMask: number; region: string; offerUrl: string }> = [];
+  const provider = new WakacjeProvider({ delayMs: 0, throttleBackoffMs: 0 });
+  const sampleRawRoundTrip = {
+    id: 193125,
+    hotelId: 193125,
+    name: 'Cesarskie Miasta',
+    urlName: 'cesarskie-miasta',
+    tourOperatorName: 'Rainbow',
+    tourOpCode: 'RAIN',
+    price: 3499,
+    durationNights: 7,
+    departureDate: '2027-03-15',
+    departureType: 1,
+    departurePlaceCode: 'WAW',
+    service: 2,
+    serviceDesc: 'Dwa posiłki',
+    category: 4,
+    place: {
+      country: { name: 'Maroko', urlName: 'maroko' },
+      region: { name: 'Wyc. objazdowe', urlName: '' },
+    },
+    photos: { '570,428': ['/no-index/wycieczki-objazdowe/cesarskie-miasta-193125-570-428.jpg'] },
+  };
+  let calls = 0;
+  const res = await provider.fetchOffers({
+    todayIso: '2026-12-09',
+    fetchImpl: async (_url, init) => {
+      calls++;
+      const parsed = JSON.parse(String(init?.body ?? '[]')) as Array<{
+        params: { query: { attribute: string[]; departure: number[] } };
+      }>;
+      const isWawRoundTrip =
+        parsed[0]?.params.query.attribute[0] === 'R' &&
+        parsed[0]?.params.query.departure[0] === 10119;
+      const offers = isWawRoundTrip ? [sampleRawRoundTrip] : [];
+      return new Response(JSON.stringify({ success: true, data: { offers } }), { status: 200 });
+    },
+    onOfferBatch: (batch) => {
+      emitted.push(...batch);
+    },
+    sleepMs: async () => {},
+  });
+  assert.equal(calls, 255);
+  assert.equal(res.wafBlocked, false);
+  assert.equal(emitted.length, 1);
+  assert.equal((emitted[0].tagsMask & TG_ROUND_TRIP) !== 0, true);
+  assert.equal(emitted[0].region, 'Wycieczka objazdowa');
+  assert.equal(
+    emitted[0].offerUrl,
+    'https://www.wakacje.pl/oferty/maroko/cesarskie-miasta-193125.html',
+  );
 });
 
 test('mapWakacjeOffer enforces all_inclusive guard on TG_ULTRA_OR_24H_ALL_INCLUSIVE and trims RDO', () => {
@@ -381,10 +541,10 @@ test('WakacjeProvider backs off once on pure 403 throttle and tracks completedOr
     todayIso: '2026-12-09',
     fetchImpl: async () => {
       calls++;
-      if (calls === 23) {
+      if (calls === 24) {
         return new Response('throttled', { status: 403 });
       }
-      if (calls === 24) {
+      if (calls === 25) {
         return new Response('still throttled', { status: 403 });
       }
       return new Response(JSON.stringify({ success: true, data: { offers: [] } }), { status: 200 });
@@ -394,7 +554,7 @@ test('WakacjeProvider backs off once on pure 403 throttle and tracks completedOr
       slept.push(ms);
     },
   });
-  assert.equal(calls, 24);
+  assert.equal(calls, 25);
   assert.deepEqual(slept, [1234]);
   assert.equal(res.wafBlocked, true);
   assert.deepEqual(res.completedOrigins, ['WAW']);
@@ -418,7 +578,7 @@ test('WakacjeProvider recovers after single polite backoff on transient 403 thro
       slept.push(ms);
     },
   });
-  assert.equal(calls, 239);
+  assert.equal(calls, 256);
   assert.deepEqual(slept, [500]);
   assert.equal(res.wafBlocked, false);
   assert.equal(res.completedOrigins?.length, 17);

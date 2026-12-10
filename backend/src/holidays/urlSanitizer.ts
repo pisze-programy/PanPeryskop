@@ -18,7 +18,7 @@ export const GENERATION_RE = /^[a-f0-9]{8,32}$/;
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const WAKACJE_OFFER_URL_RE =
-  /^https:\/\/www\.wakacje\.pl\/oferty\/[a-z0-9-]+\/[a-z0-9-]+(?:\/[a-z0-9-]+)?\/[a-z0-9-]+-\d+\.html$/;
+  /^https:\/\/www\.wakacje\.pl\/oferty\/[a-z0-9-]+(?:\/[a-z0-9-]+){0,2}\/[a-z0-9-]+-\d+\.html$/;
 const TUI_OFFER_URL_RE =
   /^https:\/\/www\.tui\.pl\/(?:wypoczynek|city-break)\/[a-z0-9-]+(?:\/[a-z0-9-]+){0,3}\/[a-z0-9-]+\/OfferCodeWS\/[A-Za-z0-9]{16,128}$/;
 const WAKACJE_IMAGE_URL_RE =
@@ -30,15 +30,16 @@ const TUI_SCALE_CDN_RE = /^https?:\/\/r\.cdn\.redgalaxy\.com\/scale\/o2\/TUI\/ho
 
 export function buildWakacjeOfferUrl(
   countrySlug: string,
-  regionSlug: string,
+  regionSlug: string | null | undefined,
   citySlug: string | null | undefined,
   hotelSlug: string,
   offerId: number | string,
 ): string | null {
-  const segments = [countrySlug, regionSlug, citySlug]
+  const cleanCountry = countrySlug.trim().toLowerCase();
+  if (!cleanCountry) return null;
+  const segments = [cleanCountry, regionSlug, citySlug]
     .map((part) => (part ?? '').trim().toLowerCase())
     .filter((part) => part.length > 0);
-  if (segments.length < 2 || segments.length > 3) return null;
   const cleanHotel = hotelSlug.trim().toLowerCase();
   const idText = String(offerId).trim();
   if (!cleanHotel || !/^\d+$/.test(idText)) return null;

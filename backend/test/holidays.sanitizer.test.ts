@@ -4,12 +4,15 @@ import {
   buildWakacjeOfferUrl,
   canonicalizeTuiOfferUrl,
   canonicalizeWakacjeImageUrl,
+  isAllowedImageUrl,
+  isAllowedOfferUrl,
   MAX_CHUNK_BYTES,
   MAX_CHUNK_OFFERS,
   rewriteTuiImageUrl,
   validateAndStripChunk,
   validateOfferWire,
 } from '../src/holidays/urlSanitizer';
+import { TG_MAX_MASK, TG_ROUND_TRIP } from '../src/holidays/signals';
 import type { HolidayOfferWire } from '../src/holidays/types';
 
 function sampleOffer(overrides: Partial<HolidayOfferWire> = {}): HolidayOfferWire {
@@ -39,7 +42,26 @@ function sampleOffer(overrides: Partial<HolidayOfferWire> = {}): HolidayOfferWir
   };
 }
 
-test('buildWakacjeOfferUrl accepts both 2-segment island and 3-segment mainland URLs', () => {
+test('buildWakacjeOfferUrl accepts 1-segment round-trip, 2-segment island, and 3-segment mainland URLs', () => {
+  const roundTripUrl = buildWakacjeOfferUrl('maroko', '', null, 'cesarskie-miasta', 193125);
+  assert.equal(
+    roundTripUrl,
+    'https://www.wakacje.pl/oferty/maroko/cesarskie-miasta-193125.html',
+  );
+  assert.equal(
+    buildWakacjeOfferUrl('maroko', undefined, undefined, 'cesarskie-miasta', 193125),
+    'https://www.wakacje.pl/oferty/maroko/cesarskie-miasta-193125.html',
+  );
+  assert.equal(buildWakacjeOfferUrl('', 'hurghada', null, 'hotel', 100), null);
+  assert.equal(
+    isAllowedOfferUrl('https://www.wakacje.pl/oferty/cesarskie-miasta-193125.html', 'wakacje.pl'),
+    false,
+  );
+  assert.equal(
+    isAllowedOfferUrl('https://www.wakacje.pl/oferty/a/b/c/d/hotel-1.html', 'wakacje.pl'),
+    false,
+  );
+
   const islandUrl = buildWakacjeOfferUrl('malediwy', 'atol-ari', null, 'sun-island-resort', 90123);
   assert.equal(
     islandUrl,
@@ -55,6 +77,25 @@ test('buildWakacjeOfferUrl accepts both 2-segment island and 3-segment mainland 
   assert.equal(
     mainlandUrl,
     'https://www.wakacje.pl/oferty/egipt/marsa-el-alam/madinat-coraya/jaz-grand-marsa-256221.html',
+  );
+  const roundTripImg = canonicalizeWakacjeImageUrl(
+    '/no-index/wycieczki-objazdowe/cesarskie-miasta-193125-570-428.jpg',
+  );
+  assert.equal(
+    roundTripImg,
+    'https://i.wakacje.pl/no-index/wycieczki-objazdowe/cesarskie-miasta-193125-570-428.jpg',
+  );
+  assert.equal(isAllowedImageUrl(roundTripImg!), true);
+  assert.equal(
+    validateOfferWire(
+      sampleOffer({
+        u: roundTripUrl!,
+        im: roundTripImg!,
+        r: 'Wycieczka objazdowa',
+        tg: TG_ROUND_TRIP,
+      }),
+    ),
+    null,
   );
   assert.equal(validateOfferWire(sampleOffer({ u: islandUrl! })), null);
 });
@@ -82,11 +123,15 @@ test('canonicalizeTuiOfferUrl accepts 0..3 region segments and city-break paths 
   );
 });
 
-test('validateOfferWire rejects query strings, non-HTTPS images, bad tg, and legacy ai wire tokens', () => {
+test('validateOfferWire enforces TG_ROUND_TRIP, TG_MAX_MASK, HTTPS images, and rejects bad tokens', () => {
+  assert.equal(TG_ROUND_TRIP, 1024);
+  assert.equal(TG_MAX_MASK, 4095);
   assert.ok(validateOfferWire(sampleOffer({ u: 'https://www.wakacje.pl/oferty/egipt/hurghada/hotel-1.html?ref=1' })));
   assert.ok(validateOfferWire(sampleOffer({ im: 'http://i.wakacje.pl/no-index/hotel/a.jpg' })));
   assert.ok(validateOfferWire(sampleOffer({ im: 'https://evil.example.com/photo.jpg' })));
-  assert.ok(validateOfferWire(sampleOffer({ tg: 1024 })));
+  assert.equal(validateOfferWire(sampleOffer({ tg: TG_ROUND_TRIP })), null);
+  assert.equal(validateOfferWire(sampleOffer({ tg: TG_MAX_MASK })), null);
+  assert.ok(validateOfferWire(sampleOffer({ tg: TG_MAX_MASK + 1 })));
   assert.ok(validateOfferWire(sampleOffer({ bg: 'drop' })));
   assert.ok(validateOfferWire({ ...sampleOffer(), b: 'ai' }));
   assert.ok(validateOfferWire({ ...sampleOffer(), bg: 'ai' }));

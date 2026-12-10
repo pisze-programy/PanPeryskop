@@ -81,8 +81,10 @@ test('40,000-offer table without ANALYZE uses index SEARCH (zero SCAN) and meets
     const coldWrites = (richChunks + richMetaRows) * 2;
     const stagedWrites = (richChunks * 2 + richMetaRows) * 2;
     assert.equal(richChunks, 75);
+    assert.ok(richChunks <= 75);
     assert.equal(coldWrites, 188);
     assert.equal(stagedWrites, 338);
+    assert.ok(stagedWrites <= 338);
     assert.ok(stagedWrites <= 80_000 * 0.005);
     assert.ok(stagedWrites <= 1000);
 

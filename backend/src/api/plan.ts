@@ -17,11 +17,11 @@ const METADATA_CACHE_CONTROL = 'public, max-age=3600';
 const LANDING_CACHE_CONTROL = 'public, max-age=300, s-maxage=3600';
 
 const STATIC_URLS = [
-  'https://panperyskop.app/',
-  'https://panperyskop.app/en',
-  'https://panperyskop.app/privacy',
-  'https://panperyskop.app/terms',
-  'https://panperyskop.app/support',
+  `${PUBLIC_BASE}/`,
+  `${PUBLIC_BASE}/en`,
+  `${PUBLIC_BASE}/privacy`,
+  `${PUBLIC_BASE}/terms`,
+  `${PUBLIC_BASE}/support`,
 ];
 
 interface CacheSlot<T> {

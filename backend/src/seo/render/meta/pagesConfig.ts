@@ -1,7 +1,7 @@
 import { FLIGHT_AIRPORT_LINKS, renderPublicRobotsTxt } from '../../../config/seo';
 import { PUBLIC_BASE } from '../../../travel/webpage';
 import type { GeneratedPage, LiveSiteData } from '../../domain/types';
-import { countLiveHolidayOffers } from './llms';
+import { countLiveHolidayOffers, countLiveHolidayOrigins } from './llms';
 import { countByGroup, countBySection, isIndexableHtmlPage, isMarkdownDoc } from './manifest';
 
 interface HeaderRule {
@@ -21,7 +21,18 @@ const PAGES_HEADER_RULES: readonly HeaderRule[] = [
   { path: '/sitemap.xml', headers: ['Content-Type: application/xml; charset=utf-8', SHORT_CACHE] },
   { path: '/sitemap-*.xml', headers: ['Content-Type: application/xml; charset=utf-8', SHORT_CACHE] },
   { path: '/feed.xml', headers: ['Content-Type: application/atom+xml; charset=utf-8', SHORT_CACHE] },
-  { path: '/coverage.json', headers: ['Content-Type: application/json; charset=utf-8', SHORT_CACHE] },
+  {
+    path: '/coverage.json',
+    headers: ['Content-Type: application/json; charset=utf-8', 'X-Robots-Tag: noindex, nofollow', SHORT_CACHE],
+  },
+  {
+    path: '/.seo-manifest.json',
+    headers: [
+      'Content-Type: application/json; charset=utf-8',
+      'X-Robots-Tag: noindex, nofollow',
+      'Cache-Control: public, max-age=0, must-revalidate',
+    ],
+  },
   { path: '/assets/*', headers: [STATIC_ASSET_CACHE] },
   { path: '/css/*', headers: [STATIC_ASSET_CACHE] },
   { path: '/js/*', headers: [STATIC_ASSET_CACHE] },
@@ -43,7 +54,7 @@ export function renderCoverageJson(pages: readonly GeneratedPage[], data: LiveSi
     byGroup: countByGroup(pages),
     bySection: countBySection(pages),
     liveCounts: {
-      holidaysOrigins: Object.keys(data.holidaysByOrigin).length,
+      holidaysOrigins: countLiveHolidayOrigins(data),
       holidaysOffers: countLiveHolidayOffers(data),
       travelCities: data.travelCities.length,
       travelEvents: data.travelEvents.length,
@@ -68,6 +79,7 @@ export function renderPagesRedirects(): string {
   const airportRules = FLIGHT_AIRPORT_LINKS.flatMap((airport) => [
     `/plan/${airport.id} /${airport.slug} 301`,
     `/plan/${airport.iata.toLowerCase()} /${airport.slug} 301`,
+    `/plan/${airport.iata} /${airport.slug} 301`,
   ]);
   return `${[...staticRules, ...airportRules].join('\n')}\n`;
 }

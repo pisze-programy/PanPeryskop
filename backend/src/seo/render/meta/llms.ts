@@ -18,6 +18,10 @@ const GROUP_LABELS: Record<SitemapGroup, string> = {
   wydarzenia: 'Wydarzenia lokalne, mecze, biegi i Michelin',
 };
 
+export function countLiveHolidayOrigins(data: LiveSiteData): number {
+  return Object.keys(data.holidaysByOrigin).filter((code) => code !== 'ALL').length;
+}
+
 export function countLiveHolidayOffers(data: LiveSiteData): number {
   const allSnap = data.holidaysByOrigin.ALL;
   if (allSnap) return allSnap.offers.length;
@@ -132,7 +136,7 @@ export function renderLlmsFullTxt(pages: readonly GeneratedPage[], data: LiveSit
     '## Zakres danych',
     `- Lotniska wakacyjne (${HOLIDAY_AIRPORTS.length}): ${holidayAirports}.`,
     `- Miasta wydarzeń lokalnych (${catalogue.cities.length}): ${cityNames}.`,
-    `- Migawki wakacji w buildzie: ${formatPlCount(Object.keys(data.holidaysByOrigin).length, 'lotnisko', 'lotniska', 'lotnisk')}, ${formatPlCount(countLiveHolidayOffers(data), 'oferta', 'oferty', 'ofert')} w głównym widoku.`,
+    `- Migawki wakacji w buildzie: ${formatPlCount(countLiveHolidayOrigins(data), 'lotnisko', 'lotniska', 'lotnisk')}, ${formatPlCount(countLiveHolidayOffers(data), 'oferta', 'oferty', 'ofert')} w głównym widoku.`,
     `- Miasta city-break z danymi live: ${data.travelCities.length}.`,
     `- Wydarzenia sportowe i biegowe w Europie: ${data.travelEvents.length}.`,
     `- Migawki wydarzeń lokalnych: ${Object.keys(data.localSearchByCity).length} miast.`,

@@ -430,7 +430,6 @@ export function buildWakacjeJsonLd(opts: WakacjeJsonLdOptions): unknown[] {
       name: opts.name,
       description: opts.description,
       dateModified: opts.lastmod,
-      itemCount: opts.offerCount > 0 ? opts.offerCount : opts.listItems?.length,
     }),
   ];
   if (opts.listName && opts.listItems && opts.listItems.length > 0) {

@@ -105,7 +105,6 @@ function buildConnectionsJsonLd(origin: OriginSummary, snapshot: LotySnapshot, t
       name: title,
       description,
       dateModified: snapshot.day,
-      itemCount: origin.totalRoutes,
     }),
     itemListSchema({
       name: `Lista wszystkich bezpośrednich połączeń ${origin.fromPhrase} (${origin.airport.iata})`,

@@ -157,7 +157,6 @@ function buildHubJsonLd(snapshot: LotySnapshot, path: string, title: string, des
       name: title,
       description,
       dateModified: snapshot.day,
-      itemCount: snapshot.originsCanonical.length,
     }),
     itemListSchema({
       name: 'Polskie lotniska z bezpośrednimi tanimi lotami',
@@ -368,7 +367,6 @@ function buildOriginJsonLd(origin: OriginSummary, snapshot: LotySnapshot, title:
       name: title,
       description,
       dateModified: snapshot.day,
-      itemCount: origin.totalRoutes,
     }),
     itemListSchema({
       name: `Bezpośrednie kierunki lotów ${origin.fromPhrase} (${origin.airport.iata})`,

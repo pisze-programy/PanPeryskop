@@ -18,8 +18,24 @@ export function isMarkdownDoc(page: GeneratedPage): boolean {
   return typeof page.text === 'string' && canonicalPath(page.path).endsWith('.md');
 }
 
+const PL_DATE_TOKEN = '\\d{1,2}\\s+[a-ząćęłńóśźż]+\\s+\\d{4}';
+const DATE_MODIFIED_RE = /"dateModified":"\d{4}-\d{2}-\d{2}"/g;
+const UPDATED_LABEL_RE = new RegExp(`Aktualizacja:?\\s+${PL_DATE_TOKEN}`, 'g');
+const UPDATED_DAY_RE = new RegExp(`aktualizowan(?:e|ych)\\s+na\\s+dzień\\s+${PL_DATE_TOKEN}`, 'g');
+const UPDATED_WITH_RE = new RegExp(`z\\s+aktualizacją\\s+na\\s+${PL_DATE_TOKEN}`, 'g');
+const STAT_HINT_DATE_RE = new RegExp(`(<span class="seo-stat-hint">(?:Od|Aktualizacja)\\s+)${PL_DATE_TOKEN}(<\\/span>)`, 'g');
+
+export function semanticPageContent(raw: string): string {
+  return raw
+    .replace(DATE_MODIFIED_RE, '"dateModified":"__BUILD_DAY__"')
+    .replace(UPDATED_LABEL_RE, 'Aktualizacja: __BUILD_DAY__')
+    .replace(UPDATED_DAY_RE, 'aktualizowane na dzień __BUILD_DAY__')
+    .replace(UPDATED_WITH_RE, 'z aktualizacją na __BUILD_DAY__')
+    .replace(STAT_HINT_DATE_RE, '$1__BUILD_DAY__$2');
+}
+
 function pageContentForHash(page: GeneratedPage): string {
-  return page.html ?? page.text ?? '';
+  return semanticPageContent(page.html ?? page.text ?? '');
 }
 
 function normalizeIsoDay(value: string, fallbackDay: string): string {

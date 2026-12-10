@@ -13,7 +13,6 @@ export interface CollectionPageSchemaOptions {
   description: string;
   dateModified?: string;
   inLanguage?: string;
-  itemCount?: number;
 }
 
 export interface ItemListEntry {
@@ -164,7 +163,6 @@ export function collectionPageSchema(opts: CollectionPageSchemaOptions): JsonLdO
     publisher: { '@id': ORG_ID },
   };
   if (opts.dateModified) schema.dateModified = opts.dateModified;
-  if (opts.itemCount !== undefined) schema.numberOfItems = opts.itemCount;
   return schema;
 }
 

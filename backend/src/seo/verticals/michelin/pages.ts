@@ -157,7 +157,6 @@ function buildHubJsonLd(dataset: MichelinDataset, path: string, description: str
       name: 'Restauracje Michelin w Polsce',
       description,
       dateModified: dataset.buildDay,
-      itemCount: dataset.restaurants.length,
     }),
     itemListSchema({
       name: 'Wyróżnione restauracje w Polsce',
@@ -279,7 +278,6 @@ function buildCityJsonLd(group: MichelinCityGroup, dataset: MichelinDataset, pat
       name: `Restauracje Michelin ${loc}`,
       description,
       dateModified: dataset.buildDay,
-      itemCount: group.restaurants.length,
     }),
     itemListSchema({
       name: `Wyróżnione restauracje ${loc}`,

@@ -135,7 +135,6 @@ function buildRunsHubJsonLd(dataset: SportDataset, path: string, description: st
       name: 'Biegi w Europie i Polsce',
       description,
       dateModified: dataset.buildDay,
-      itemCount: dataset.runs.length || EVERGREEN_RUN_CATEGORIES.length,
     }),
     ...dataset.runs.slice(0, MAX_SPORT_SCHEMA_EVENTS).map((run) => runSchemaNode(run, path)),
   ];
@@ -314,7 +313,6 @@ export function renderRunCountrySubpage(group: RunCountryGroup, dataset: SportDa
         name: `Biegi i maratony ${group.locativePl}`,
         description,
         dateModified: dataset.buildDay,
-        itemCount: group.runs.length,
       }),
       ...group.runs.slice(0, MAX_SPORT_SCHEMA_EVENTS).map((run) => runSchemaNode(run, path)),
     ],

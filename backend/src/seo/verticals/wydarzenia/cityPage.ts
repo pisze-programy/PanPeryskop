@@ -220,7 +220,6 @@ export function renderWydarzeniaCityPage(
         name: `Wydarzenia ${loc}`,
         description,
         dateModified: dataset.buildDay,
-        itemCount: summary.totalCount || undefined,
       }),
       ...buildEventSchemas(summary.events, path),
     ],

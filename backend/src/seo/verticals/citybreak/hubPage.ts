@@ -251,7 +251,6 @@ function buildHubJsonLd(snapshot: CityBreakSnapshot, path: string, title: string
       name: title,
       description,
       dateModified: snapshot.day,
-      itemCount: snapshot.cities.length,
     }),
     itemListSchema({
       name: 'Najpopularniejsze miasta na city-break z Polski',

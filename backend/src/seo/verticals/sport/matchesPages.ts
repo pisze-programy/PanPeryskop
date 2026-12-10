@@ -125,7 +125,6 @@ function buildMatchesHubJsonLd(dataset: SportDataset, path: string, description:
       name: 'Mecze wyjazdowe w Europie',
       description,
       dateModified: dataset.buildDay,
-      itemCount: dataset.matches.length || EVERGREEN_LEAGUES.length,
     }),
     ...dataset.matches.slice(0, MAX_SPORT_SCHEMA_EVENTS).map((match) => matchSchemaNode(match, path)),
   ];
@@ -290,7 +289,6 @@ export function renderLeagueSubpage(group: LeagueGroup, dataset: SportDataset): 
         name: `${group.name} — mecze wyjazdowe`,
         description,
         dateModified: dataset.buildDay,
-        itemCount: group.matches.length,
       }),
       ...group.matches.slice(0, MAX_SPORT_SCHEMA_EVENTS).map((match) => matchSchemaNode(match, path)),
     ],

@@ -180,12 +180,23 @@ test('buildMetaFiles emits split sitemaps only for non-empty groups and valid di
         updatedAt: 1,
         offers: Array.from({ length: 994 }, () => ({}) as never),
       },
+      WAW: {
+        v: 1,
+        origin: 'WAW',
+        gen: 'g1',
+        updatedAt: 1,
+        offers: [],
+      },
     },
   };
   const liveLlms = renderLlmsTxt(samplePages(), liveData);
   const liveLlmsFull = renderLlmsFullTxt(samplePages(), liveData);
   assert.ok(liveLlms.includes('994 oferty w aktywnym przeglądzie'));
   assert.ok(liveLlmsFull.includes('1 lotnisko, 994 oferty w głównym widoku'));
+  const liveCoverage = JSON.parse(renderCoverageJson(samplePages(), liveData)) as {
+    liveCounts: { holidaysOrigins: number };
+  };
+  assert.equal(liveCoverage.liveCounts.holidaysOrigins, 1);
 
   const feed = renderAtomFeed(samplePages(), '2026-12-10T06:00:00Z');
   assert.ok(feed.includes('xmlns="http://www.w3.org/2005/Atom"'));
@@ -205,6 +216,8 @@ test('_redirects and _headers include all 14 airports and required MIME/security
   assert.equal(FLIGHT_AIRPORT_LINKS.length, 14);
   for (const airport of FLIGHT_AIRPORT_LINKS) {
     assert.ok(redirects.includes(`/plan/${airport.id} /${airport.slug} 301`));
+    assert.ok(redirects.includes(`/plan/${airport.iata.toLowerCase()} /${airport.slug} 301`));
+    assert.ok(redirects.includes(`/plan/${airport.iata} /${airport.slug} 301`));
   }
 
   const headers = renderPagesHeaders();
@@ -212,4 +225,48 @@ test('_redirects and _headers include all 14 airports and required MIME/security
   assert.ok(headers.includes('Content-Type: application/atom+xml; charset=utf-8'));
   assert.ok(headers.includes('X-Content-Type-Options: nosniff'));
   assert.ok(headers.includes('Referrer-Policy: strict-origin-when-cross-origin'));
+  assert.ok(headers.includes('/.seo-manifest.json\n  Content-Type: application/json; charset=utf-8\n  X-Robots-Tag: noindex, nofollow'));
+  assert.ok(headers.includes('/coverage.json\n  Content-Type: application/json; charset=utf-8\n  X-Robots-Tag: noindex, nofollow'));
+});
+
+test('resolvePageManifest ignores daily build date stamps when semantic content is unchanged', () => {
+  const day1Html =
+    '<html><head><script type="application/ld+json">{"@type":"CollectionPage","dateModified":"2026-12-10"}</script></head>' +
+    '<body><div class="seo-answer-meta"><span>Aktualizacja: 10 grudnia 2026</span></div>' +
+    '<span class="seo-stat-hint">Od 10 gru 2026</span><p>Egipt od 1 499 zł</p></body></html>';
+  const day2SameHtml = day1Html
+    .replace('2026-12-10', '2026-12-11')
+    .replace('10 grudnia 2026', '11 grudnia 2026')
+    .replace('10 gru 2026', '11 gru 2026');
+  const day2ChangedHtml = day2SameHtml.replace('1 499 zł', '1 399 zł');
+  const page = (html: string, lastmod: string): GeneratedPage => ({
+    path: '/wakacje',
+    html,
+    sitemapGroup: 'wakacje',
+    lastmod,
+    changefreq: 'daily',
+    priority: 0.9,
+    title: 'Wakacje',
+    summary: 'Wakacje',
+    section: 'wakacje-hub',
+  });
+
+  const run1 = resolvePageManifest([page(day1Html, '2026-12-10')], null, '2026-12-10T05:30:00Z', sha256Short);
+  const run2Same = resolvePageManifest(
+    [page(day2SameHtml, '2026-12-11')],
+    run1.manifest,
+    '2026-12-11T05:30:00Z',
+    sha256Short,
+  );
+  assert.deepEqual(run2Same.changedUrls, []);
+  assert.equal(run2Same.lastmodByUrl['https://panperyskop.app/wakacje'], '2026-12-10');
+
+  const run2Changed = resolvePageManifest(
+    [page(day2ChangedHtml, '2026-12-11')],
+    run1.manifest,
+    '2026-12-11T05:30:00Z',
+    sha256Short,
+  );
+  assert.deepEqual(run2Changed.changedUrls, ['https://panperyskop.app/wakacje']);
+  assert.equal(run2Changed.lastmodByUrl['https://panperyskop.app/wakacje'], '2026-12-11');
 });

@@ -45,11 +45,10 @@ test('organization, breadcrumb, faq, collectionPage, and itemList builders retur
     name: 'Wakacje all inclusive',
     description: 'Zestawienie ofert wakacyjnych.',
     dateModified: '2026-12-10',
-    itemCount: 42,
   });
   assert.equal(col['@type'], 'CollectionPage');
   assert.equal(col.url, 'https://panperyskop.app/wakacje');
-  assert.equal(col.numberOfItems, 42);
+  assert.equal('numberOfItems' in col, false);
 
   const list = itemListSchema({
     name: 'Top kierunki',

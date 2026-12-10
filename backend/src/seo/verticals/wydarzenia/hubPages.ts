@@ -184,7 +184,6 @@ function buildHubJsonLd(dataset: WydarzeniaDataset, path: string, description: s
       name: 'Wydarzenia w Polsce',
       description,
       dateModified: dataset.buildDay,
-      itemCount: dataset.totalLiveEvents || dataset.cities.length,
     }),
     itemListSchema({
       name: 'Miasta wydarzeń w Pan Peryskop',
@@ -363,7 +362,6 @@ export function renderWydarzeniaCategoryPage(spec: WydarzeniaCategorySpec, datas
         name: spec.h1,
         description,
         dateModified: dataset.buildDay,
-        itemCount: events.length || undefined,
       }),
       ...buildEventSchemas(events, path),
     ],

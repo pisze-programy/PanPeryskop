@@ -22,6 +22,8 @@ xcuserdata/
 node_modules/
 backend/.wrangler/
 backend/dist/
+dist-site/
+backend/dist-site/
 
 # Env
 .env

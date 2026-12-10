@@ -1,0 +1,74 @@
+name: SEO Static Pages
+
+on:
+  schedule:
+    - cron: '30 5 * * *'
+  workflow_dispatch:
+    inputs:
+      submit_indexnow:
+        description: Submit changed and new URLs to IndexNow after deploy
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: seo-pages
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci
+
+      - name: Fetch previous SEO manifest
+        run: |
+          curl -fsSL --max-time 20 https://panperyskop.app/.seo-manifest.json -o /tmp/prev-manifest.json \
+            && node -e "const m = JSON.parse(require('fs').readFileSync('/tmp/prev-manifest.json', 'utf8')); if (m.version !== 1 || !m.entries) process.exit(1)" \
+            || rm -f /tmp/prev-manifest.json
+
+      - name: Build static site
+        run: cd backend && npm run build:site -- --out ../dist-site --prev-manifest /tmp/prev-manifest.json
+
+      - name: Sanity-check generated output
+        run: |
+          for f in \
+            dist-site/index.html \
+            dist-site/wakacje.html \
+            dist-site/tanie-loty.html \
+            dist-site/sitemap.xml \
+            dist-site/robots.txt \
+            dist-site/llms.txt; do
+            test -s "$f" || { echo "Missing or empty required file: $f" >&2; exit 1; }
+          done
+          count=$(find dist-site -type f | wc -l | tr -d ' ')
+          echo "Generated static files: $count"
+          test "$count" -lt 19000 || { echo "File count $count reaches Cloudflare Pages 20,000-file cap" >&2; exit 1; }
+
+      - name: Deploy to Cloudflare Pages
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx --yes wrangler@4 pages deploy dist-site --project-name=panperyskop-site --branch=main --commit-dirty=true
+
+      - name: Submit changed URLs to IndexNow
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.submit_indexnow }}
+        continue-on-error: true
+        run: cd backend && npm run indexnow:site -- --manifest ../dist-site/.seo-manifest.json --prev /tmp/prev-manifest.json --submit

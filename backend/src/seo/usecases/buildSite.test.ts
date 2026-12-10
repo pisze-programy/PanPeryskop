@@ -187,6 +187,9 @@ test('buildSite offline builds a complete Cloudflare Pages dist directory and su
     assert.equal(report1.pagesByGroup.wakacje, 2);
     assert.ok(existsSync(join(out1, 'index.html')));
     assert.ok(existsSync(join(out1, 'en.html')));
+    assert.ok(existsSync(join(out1, '404.html')));
+    assert.match(readFileSync(join(out1, '404.html'), 'utf8'), /noindex, follow/);
+    assert.doesNotMatch(readFileSync(join(out1, 'sitemap-core.xml'), 'utf8'), /\/404/);
     assert.ok(existsSync(join(out1, 'wakacje.html')));
     assert.ok(existsSync(join(out1, 'wakacje', 'egipt.html')));
     assert.ok(!existsSync(join(out1, 'wakacje', 'index.html')));

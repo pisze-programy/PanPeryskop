@@ -51,6 +51,7 @@ jobs:
         run: |
           for f in \
             dist-site/index.html \
+            dist-site/404.html \
             dist-site/wakacje.html \
             dist-site/tanie-loty.html \
             dist-site/sitemap.xml \

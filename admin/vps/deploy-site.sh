@@ -112,6 +112,7 @@ check_required_file() {
 
 check_deploy_ready() {
   check_required_file "index.html"
+  check_required_file "404.html"
   check_required_file "wakacje.html"
   check_required_file "tanie-loty.html"
   check_required_file "sitemap.xml"

@@ -27,6 +27,7 @@ import { sentryOptions } from './analytics/sentry';
 import { drainCleanupTask, isCleanupTaskName } from './seed/pipeline/cleanupRunner';
 import { configureNominatimPace } from './seed/core/geo';
 import { hasBearerSecret } from './core/bearerAuth';
+import { isApiHostname } from './config/seo';
 
 // OSM policy caps shared datacenter IP geocoding at 4 req/min.
 configureNominatimPace(15_000);
@@ -43,6 +44,17 @@ app.use(
     maxAge: 86_400,
   }),
 );
+
+function withNoIndexHeader(res: Response): Response {
+  const headers = new Headers(res.headers);
+  headers.set('X-Robots-Tag', 'noindex, nofollow');
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+}
+
+app.use('*', async (c, next) => {
+  await next();
+  if (isApiHostname(c.req.url)) c.res = withNoIndexHeader(c.res);
+});
 
 app.use('*', usageObserver());
 

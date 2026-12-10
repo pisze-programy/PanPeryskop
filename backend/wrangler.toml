@@ -68,10 +68,9 @@ HOLIDAYS_ENABLED = "true"
 pattern = "api.panperyskop.app"
 custom_domain = true
 
-# Wildcard matches query strings (?utm_*, ?fbclid=) on root and language paths;
-# unhandled static assets and legal pages pass through to Cloudflare Pages.
+# Scope apex route to redirect links so Cloudflare Pages serves static HTML and assets directly.
 [[routes]]
-pattern = "panperyskop.app/*"
+pattern = "panperyskop.app/r/*"
 zone_name = "panperyskop.app"
 
 [assets]

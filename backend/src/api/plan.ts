@@ -1,13 +1,20 @@
 import { Hono, type Context } from 'hono';
+import {
+  FLIGHT_AIRPORT_LINKS,
+  isApiHostname,
+  renderApiRobotsTxt,
+  renderPublicRobotsTxt,
+} from '../config/seo';
 import { ORIGIN_PAGES, PUBLIC_BASE, originById, originBySlug } from '../travel/webpage';
 import { coverageReport, docEntries, llmsTxt, originJsonKey, readStoredPageMeta } from '../travel/content';
-import { extractAttributionQuery, renderSite } from '../travel/sitePage';
+import { extractAttributionQuery, renderSite, type SiteLang } from '../travel/sitePage';
 
 export const planRoutes = new Hono<{ Bindings: Env }>();
 export const contentRoutes = new Hono<{ Bindings: Env }>();
 
 const METADATA_CACHE_TTL_MS = 3_600_000;
 const METADATA_CACHE_CONTROL = 'public, max-age=3600';
+const LANDING_CACHE_CONTROL = 'public, max-age=300, s-maxage=3600';
 
 const STATIC_URLS = [
   'https://panperyskop.app/',
@@ -90,8 +97,8 @@ async function serveCoverage(c: Context<{ Bindings: Env }>): Promise<Response> {
   return c.json(await cachedCoverage(c.env));
 }
 
-function robotsTxt(): string {
-  return `User-agent: *\nDisallow: /r/\nAllow: /\n\nUser-agent: Googlebot\nDisallow: /r/\nAllow: /\n\nUser-agent: Bingbot\nDisallow: /r/\nAllow: /\n\nUser-agent: OAI-SearchBot\nDisallow: /r/\nAllow: /\n\nUser-agent: PerplexityBot\nDisallow: /r/\nAllow: /\n\nSitemap: ${PUBLIC_BASE}/sitemap.xml\n`;
+function robotsTxtForUrl(url: string): string {
+  return isApiHostname(url) ? renderApiRobotsTxt() : renderPublicRobotsTxt(PUBLIC_BASE);
 }
 
 function redirectWithAttribution(path: string, query: Record<string, string | undefined>): string {
@@ -99,11 +106,16 @@ function redirectWithAttribution(path: string, query: Record<string, string | un
   return kept ? `${path}?${kept}` : path;
 }
 
-contentRoutes.get('/', (c) => c.html(renderSite('pl', extractAttributionQuery(c.req.query()))));
-contentRoutes.get('/pl', (c) => c.html(renderSite('pl', extractAttributionQuery(c.req.query()))));
-contentRoutes.get('/pl/*', (c) => c.html(renderSite('pl', extractAttributionQuery(c.req.query()))));
-contentRoutes.get('/en', (c) => c.html(renderSite('en', extractAttributionQuery(c.req.query()))));
-contentRoutes.get('/en/*', (c) => c.html(renderSite('en', extractAttributionQuery(c.req.query()))));
+function serveLanding(c: Context<{ Bindings: Env }>, lang: SiteLang): Response {
+  c.header('Cache-Control', LANDING_CACHE_CONTROL);
+  return c.html(renderSite(lang, extractAttributionQuery(c.req.query())));
+}
+
+contentRoutes.get('/', (c) => serveLanding(c, 'pl'));
+contentRoutes.get('/pl', (c) => serveLanding(c, 'pl'));
+contentRoutes.get('/pl/', (c) => serveLanding(c, 'pl'));
+contentRoutes.get('/en', (c) => serveLanding(c, 'en'));
+contentRoutes.get('/en/', (c) => serveLanding(c, 'en'));
 contentRoutes.get('/index.html', (c) => c.redirect(redirectWithAttribution('/', c.req.query()), 301));
 contentRoutes.get('/index.en', (c) => c.redirect(redirectWithAttribution('/en', c.req.query()), 301));
 contentRoutes.get('/index.en.html', (c) => c.redirect(redirectWithAttribution('/en', c.req.query()), 301));
@@ -113,7 +125,7 @@ contentRoutes.get('/sitemap.xml', serveSitemap);
 contentRoutes.get('/robots.txt', (c) => {
   c.header('Content-Type', 'text/plain; charset=utf-8');
   c.header('Cache-Control', METADATA_CACHE_CONTROL);
-  return c.body(robotsTxt());
+  return c.body(robotsTxtForUrl(c.req.url));
 });
 
 contentRoutes.get('/coverage.json', serveCoverage);
@@ -181,8 +193,18 @@ planRoutes.get('/json/:originId', async (c) => {
 
 planRoutes.get('/', (c) => c.redirect('/tanie-loty', 301));
 
+function originSlugForParam(raw: string): string | null {
+  const legacy = originById(raw) ?? originBySlug(raw);
+  if (legacy) return legacy.slug;
+  const lower = raw.toLowerCase();
+  const matched = FLIGHT_AIRPORT_LINKS.find(
+    (airport) => airport.id === lower || airport.slug === lower || airport.iata.toLowerCase() === lower,
+  );
+  return matched ? matched.slug : null;
+}
+
 planRoutes.get('/:originId', (c) => {
-  const origin = originById(c.req.param('originId')) ?? originBySlug(c.req.param('originId'));
-  if (!origin) return c.notFound();
-  return c.redirect(`/${origin.slug}`, 301);
+  const slug = originSlugForParam(c.req.param('originId'));
+  if (!slug) return c.notFound();
+  return c.redirect(`/${slug}`, 301);
 });

@@ -129,6 +129,11 @@ test('generateMichelinPages produces 1 hub, 6 multi-restaurant city pages, and 1
   assert.ok(krakow.html.includes('/tanie-loty-z-krakowa'));
   assert.equal(extractJsonLdBlocks(krakow.html).filter((node) => node['@type'] === 'Restaurant').length, 6);
 
+  const bialystok = pages.find((page) => page.path === '/restauracje-michelin/bialystok');
+  assert.ok(bialystok?.html);
+  assert.ok(bialystok.html.includes('obejmuje 2 lokale'));
+  assert.ok(!bialystok.html.includes('2 lokali'));
+
   const md = pages.find((page) => page.path === '/restauracje-michelin.md');
   assert.equal(md?.filePath, 'restauracje-michelin.md');
   assert.ok(md?.text?.includes('Bottiglieria 1881'));

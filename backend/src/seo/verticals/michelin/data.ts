@@ -26,6 +26,7 @@ export interface MichelinCityGroup {
   citySlug: string;
   grammar: CityGrammar;
   restaurants: FactualRestaurant[];
+  threeStarCount: number;
   twoStarCount: number;
   oneStarCount: number;
   bibCount: number;
@@ -39,6 +40,7 @@ export interface MichelinDataset {
   allCityGroups: MichelinCityGroup[];
   multiCityGroups: MichelinCityGroup[];
   singleCityGroups: MichelinCityGroup[];
+  threeStarCount: number;
   twoStarCount: number;
   oneStarCount: number;
   bibCount: number;
@@ -144,6 +146,7 @@ function buildCityGroup(
     citySlug,
     grammar: grammarForCity(citySlug, city),
     restaurants: sorted,
+    threeStarCount: sorted.filter((r) => r.awardCode === '3*').length,
     twoStarCount: sorted.filter((r) => r.awardCode === '2*').length,
     oneStarCount: sorted.filter((r) => r.awardCode === '1*').length,
     bibCount: sorted.filter((r) => r.awardCode === 'bib').length,
@@ -179,6 +182,7 @@ export function buildMichelinDataset(
     singleCityGroups: allCityGroups
       .filter((group) => group.restaurants.length === 1)
       .sort((a, b) => a.city.localeCompare(b.city, 'pl')),
+    threeStarCount: restaurants.filter((r) => r.awardCode === '3*').length,
     twoStarCount: restaurants.filter((r) => r.awardCode === '2*').length,
     oneStarCount: restaurants.filter((r) => r.awardCode === '1*').length,
     bibCount: restaurants.filter((r) => r.awardCode === 'bib').length,

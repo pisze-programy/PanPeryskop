@@ -327,7 +327,7 @@ function buildOriginFaq(origin: OriginSummary): SeoFaqItem[] {
   return [
     {
       q: `Ile bezpośrednich tanich lotów odlatuje ${origin.fromPhrase} (${origin.airport.iata})?`,
-      a: `Z lotniska ${origin.airport.name} (${origin.airport.iata}) dostępnych jest ${origin.totalRoutes} ${routeWord} do ${origin.countryGroups.length} ${countryWord}. ${carrierSplitSentence(origin)}`,
+      a: `Siatka z lotniska ${origin.airport.name} (${origin.airport.iata}) obejmuje ${origin.totalRoutes} ${routeWord} do ${origin.countryGroups.length} ${countryWord}. ${carrierSplitSentence(origin)}`,
     },
     {
       q: `Do jakich krajów jest najwięcej lotów ${origin.fromPhrase}?`,

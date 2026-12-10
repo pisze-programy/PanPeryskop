@@ -1,6 +1,6 @@
 import { HOLIDAY_SIGNAL_LOWEST_30D } from '../../../holidays/signals';
 import type { HolidayOfferWire } from '../../../holidays/types';
-import { formatPlDateShort, formatPln, formatPlNumber, slugifyPl } from '../../domain/polish';
+import { formatPlDateShort, formatPln, formatPlNumber, pluralPl, slugifyPl } from '../../domain/polish';
 import type { SeoCtaConfig, SeoLinkCard, SeoTable, SeoTableCell } from '../../domain/types';
 import { esc } from '../../render/escape';
 import {
@@ -107,7 +107,10 @@ function renderDealSignalCell(offer: HolidayOfferWire): string {
     return `<span class="seo-pill">-${offer.dp}%</span>${prev}`;
   }
   const saving = offerArbitrageSaving(offer);
-  if (saving > 0 && offer.oc) return `<span class="seo-pill">-${esc(formatPln(saving))} (${offer.oc} biura)</span>`;
+  if (saving > 0 && offer.oc) {
+    const agencyWord = pluralPl(offer.oc, 'biuro', 'biura', 'biur');
+    return `<span class="seo-pill">-${esc(formatPln(saving))} (${offer.oc} ${agencyWord})</span>`;
+  }
   if (((offer.fl ?? 0) & HOLIDAY_SIGNAL_LOWEST_30D) !== 0) return '<span class="seo-pill">Najniżej od 30 dni</span>';
   if (offer.bg === 'hot') return '<span class="seo-pill">Hit</span>';
   return '<span class="muted">—</span>';

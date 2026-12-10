@@ -143,7 +143,7 @@ function buildCityFaq(summary: CityEventSummary): SeoFaqItem[] {
       q: `Co dzieje się ${loc} w najbliższy weekend?`,
       a:
         summary.weekendCount > 0
-          ? `W bieżącym przeglądzie na najbliższy weekend ${loc} znajduje się ${formatPlNumber(summary.weekendCount)} wydarzeń. Pełna lista z filtrami daty i kategorii dostępna jest powyżej oraz na mapie w aplikacji Pan Peryskop.`
+          ? `Bieżący przegląd na najbliższy weekend ${loc} obejmuje ${formatPlNumber(summary.weekendCount)} ${pluralPl(summary.weekendCount, 'wydarzenie', 'wydarzenia', 'wydarzeń')}. Pełna lista z filtrami daty i kategorii dostępna jest powyżej oraz na mapie w aplikacji Pan Peryskop.`
           : `Weekendowy harmonogram ${loc} obejmuje koncerty, repertuar kin, spektakle teatralne, stand-up, biegi i meetupy z ${AGGREGATED_SOURCES.length} źródeł. Najszybciej sprawdzisz bieżący dzień na mapie w aplikacji Pan Peryskop na iOS.`,
     },
     {

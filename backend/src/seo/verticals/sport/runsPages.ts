@@ -280,7 +280,7 @@ export function renderRunCountrySubpage(group: RunCountryGroup, dataset: SportDa
     description,
     kicker: `Kalendarz biegowy · ${group.namePl}`,
     h1: `Biegi i maratony ${group.locativePl}`,
-    answerBox: `W aktualnym kalendarzu ${group.locativePl} znajduje się ${formatPlNumber(group.runs.length)} ${pluralPl(group.runs.length, 'nadchodzący bieg', 'nadchodzące biegi', 'nadchodzących biegów')} w ${group.citiesCount} miastach. Zestawienie obejmuje maratony, półmaratony, biegi na 10 km oraz trail (${sources}) z aktualizacją na ${formatPlDate(dataset.buildDay)}.`,
+    answerBox: `Aktualny kalendarz ${group.locativePl} obejmuje ${formatPlNumber(group.runs.length)} ${pluralPl(group.runs.length, 'nadchodzący bieg', 'nadchodzące biegi', 'nadchodzących biegów')} w ${group.citiesCount} miastach. Zestawienie obejmuje maratony, półmaratony, biegi na 10 km oraz trail (${sources}) z aktualizacją na ${formatPlDate(dataset.buildDay)}.`,
     updatedLabel: `Aktualizacja: ${formatPlDate(dataset.buildDay)}`,
     mdHref: '/sport.md',
     breadcrumbs: [

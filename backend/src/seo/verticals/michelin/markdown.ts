@@ -13,7 +13,7 @@ function buildMichelinMdSections(dataset: MichelinDataset): MarkdownSection[] {
       heading: 'Strony miejskie (co najmniej 2 restauracje)',
       bullets: dataset.multiCityGroups.map(
         (group) =>
-          `${group.city} (${group.restaurants.length}: ${formatAwardBreakdown(group.twoStarCount, group.oneStarCount, group.bibCount)}): ${canonicalUrl(`/restauracje-michelin/${group.citySlug}`)}`,
+          `${group.city} (${group.restaurants.length}: ${formatAwardBreakdown(group.twoStarCount, group.oneStarCount, group.bibCount, group.threeStarCount)}): ${canonicalUrl(`/restauracje-michelin/${group.citySlug}`)}`,
       ),
     },
     {
@@ -34,11 +34,12 @@ function buildMichelinMdSections(dataset: MichelinDataset): MarkdownSection[] {
 }
 
 export function renderMichelinMarkdownDoc(dataset: MichelinDataset): GeneratedPage {
+  const breakdown = formatAwardBreakdown(dataset.twoStarCount, dataset.oneStarCount, dataset.bibCount, dataset.threeStarCount);
   const text = renderMarkdownDoc({
     title: 'Restauracje Michelin w Polsce — lista faktograficzna | Pan Peryskop',
     canonicalPath: '/restauracje-michelin',
     updatedAt: dataset.buildDay,
-    summary: `Faktograficzny spis ${dataset.restaurants.length} restauracji w ${dataset.allCityGroups.length} miastach Polski (${dataset.twoStarCount}× 2 gwiazdki, ${dataset.oneStarCount}× 1 gwiazdka, ${dataset.bibCount}× Bib Gourmand).`,
+    summary: `Faktograficzny spis ${dataset.restaurants.length} restauracji w ${dataset.allCityGroups.length} miastach Polski (${breakdown}).`,
     campaign: `${CTA_CAMPAIGN}_md`,
     sections: buildMichelinMdSections(dataset),
   });
@@ -51,7 +52,7 @@ export function renderMichelinMarkdownDoc(dataset: MichelinDataset): GeneratedPa
     changefreq: 'monthly',
     priority: 0.5,
     title: 'Restauracje Michelin w Polsce (Markdown)',
-    summary: 'Faktograficzny spis 49 wyróżnionych restauracji w Polsce w formacie Markdown.',
+    summary: `Faktograficzny spis ${dataset.restaurants.length} wyróżnionych restauracji w Polsce w formacie Markdown.`,
     section: 'michelin-md',
   };
 }

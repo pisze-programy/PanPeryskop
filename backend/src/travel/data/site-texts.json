@@ -3,59 +3,100 @@
     "lang": "pl",
     "locale": "pl_PL",
     "path": "/",
-    "title": "Pan Peryskop: wydarzenia w 11 miastach Polski i loty z 12 lotnisk",
-    "description": "Wydarzenia w 11 miastach Polski, loty z 12 lotnisk do 304 kierunków w Europie. Aplikacja darmowa, po polsku.",
-    "ogTitle": "Pan Peryskop: wydarzenia w 11 miastach Polski i loty z 12 lotnisk",
-    "ogDescription": "Wydarzenia w 11 miastach Polski. Loty z 12 lotnisk i hotele na wyjazd na mecz albo bieg. Aplikacja darmowa, bez reklam.",
-    "schemaDescription": "Wydarzenia w 11 miastach Polski na mapie: koncerty, kino, teatr, stand-up i sport. Loty z 12 lotnisk do 304 kierunków w Europie. Lot, hotel i bilet na mecz albo bieg w jednej aplikacji.",
+    "title": "Pan Peryskop: wakacje all inclusive, tanie loty i wydarzenia",
+    "description": "Wakacje all inclusive i last minute z 17 lotnisk, tanie loty z 14 lotnisk, 322 miasta city-break i wydarzenia w 13 miastach Polski. Darmowa aplikacja iOS.",
+    "ogTitle": "Pan Peryskop: wakacje all inclusive, tanie loty, city-break i wydarzenia",
+    "ogDescription": "Wakacje z 17 lotnisk, tanie loty z 14 lotnisk do 322 miast, mecze, biegi, restauracje Michelin i wydarzenia w 13 miastach Polski. Darmowa aplikacja na iOS bez reklam.",
+    "schemaDescription": "Wakacje all inclusive, last minute i egzotyka z 17 lotnisk, tanie loty z 14 polskich lotnisk, 322 miasta city-break w Europie, wyjazdy na mecze i biegi, 49 restauracji Michelin oraz mapa wydarzeń w 13 miastach Polski. Darmowa aplikacja na iOS bez reklam.",
+    "appFeatures": [
+      "Wakacje all inclusive, last minute, egzotyka i wycieczki objazdowe z 17 lotnisk",
+      "Bezpośrednie tanie loty Ryanair i Wizz Air z 14 polskich lotnisk",
+      "Przewodniki city-break po 322 miastach w Europie z sezonowością i noclegami",
+      "Mapa lokalnych wydarzeń w 13 miastach Polski: koncerty, kino, teatr, stand-up i sport",
+      "Wyjazdy na europejskie mecze piłkarskie i biegi wraz z lotem i hotelem",
+      "49 restauracji z przewodnika Michelin w Polsce (gwiazdki i Bib Gourmand)"
+    ],
     "official": "Oficjalna strona aplikacji Pan Peryskop",
     "download": "Pobierz z App Store",
     "menu": "Menu",
     "close": "Zamknij",
     "languageLabel": "Język",
+    "navLabel": "Główna nawigacja",
     "heroTitle": "Cześć, Polsko",
     "heroLead": "Jedna mapa. Wiele powodów na wyjście lub wyjazd.",
     "heroAlt": "Wieczorne miasto z lotu ptaka",
     "faqTitle": "Pytania i odpowiedzi",
     "faq": [
       {
-        "q": "Czy aplikacja jest darmowa",
-        "a": "Tak. Aplikacja jest darmowa. Nie ma reklam ani dodatkowych opłat."
+        "q": "Jak działają Wakacje w Panu Peryskopie?",
+        "a": "W sekcji Wakacje porównujesz oferty all inclusive, last minute, egzotykę i wycieczki objazdowe z 17 lotnisk wylotu (15 w Polsce oraz Berlin i Praga). Widzisz ocenę hotelu, wyżywienie, spadki cen i przechodzisz bezpośrednio do oferty biura podróży."
       },
       {
-        "q": "Czy potrzebuję konta",
-        "a": "Tak. Logowanie przez Sign in with Apple jest wymagane. Nie przechowujemy Twojego adresu e-mail. Lokalizacja działa tylko wtedy, gdy korzystasz z aplikacji. Szczegóły są w polityce prywatności na stronie /privacy."
+        "q": "Z jakich lotnisk mogę szukać tanich lotów i city-breaków?",
+        "a": "Wyszukujesz bezpośrednie tanie loty Ryanair i Wizz Air z 14 polskich lotnisk (Warszawa, Modlin, Kraków, Katowice, Gdańsk, Wrocław, Poznań, Rzeszów, Szczecin, Łódź, Lublin, Bydgoszcz, Radom i Olsztyn) oraz przewodniki po 322 miastach na city-break w Europie."
       },
       {
-        "q": "W których miastach działają wydarzenia",
-        "a": "W 11 największych miastach Polski: Warszawie, Poznaniu, Gdańsku, Krakowie, Łodzi, Wrocławiu, Szczecinie, Bydgoszczy, Lublinie, Katowicach i Białymstoku. Kolejne miasta dodajemy stopniowo."
+        "q": "W których miastach działają lokalne wydarzenia?",
+        "a": "Lokalne wydarzenia — koncerty, kino, teatr, stand-up, sport i wydarzenia darmowe — działają w 13 miastach Polski: Warszawie, Poznaniu, Gdańsku, Krakowie, Łodzi, Wrocławiu, Szczecinie, Bydgoszczy, Lublinie, Katowicach, Białymstoku, Koszalinie i Kołobrzegu."
       },
       {
-        "q": "Skąd pochodzą wydarzenia",
-        "a": "Z repertuarów kin i teatrów, list koncertów, terminarzy meczów i kalendarzy biegów. Ten sam wpis z kilku źródeł pokazujemy raz."
+        "q": "Czy mogę zaplanować wyjazd na mecz albo bieg za granicą?",
+        "a": "Tak. Aplikacja łączy kalendarze meczów europejskich lig oraz biegów i maratonów z dostępnymi lotami z Polski, noclegami w pobliżu obiektu oraz linkami do biletów i rejestracji."
       },
       {
-        "q": "Czy ceny lotów są ostateczne",
-        "a": "Nie. Ceny są orientacyjne i pochodzą od przewoźników. Mogą się zmienić. Bilet kupujesz u przewoźnika. Aplikacja prowadzi do jego strony."
+        "q": "Jakie restauracje Michelin znajdę w aplikacji?",
+        "a": "Na mapie znajduje się lista 49 restauracji w Polsce wyróżnionych gwiazdkami Michelin oraz Bib Gourmand — z adresem, typem kuchni, wyróżnieniem i linkiem do strony restauracji. Zestawienie ma charakter informacyjny."
       },
       {
-        "q": "Czy kupię bilet w aplikacji",
-        "a": "Nie. Przy każdym wydarzeniu i locie jest link do organizatora albo przewoźnika. Zakup kończysz na jego stronie."
+        "q": "Czy aplikacja jest darmowa i na czym działa?",
+        "a": "Tak. Pan Peryskop jest w pełni darmową aplikacją bez reklam i ukrytych opłat. Działa na iPhonie i iPadzie z systemem iOS 18.0 lub nowszym, w języku polskim."
       },
       {
-        "q": "Co zrobić, gdy wydarzenie jest błędne albo go brakuje",
+        "q": "Czy potrzebuję konta?",
+        "a": "Tak. Logowanie przez Sign in with Apple jest wymagane. Nie przechowujemy Twojego adresu e-mail. Lokalizacja działa tylko wtedy, gdy korzystasz z aplikacji. Szczegóły znajdziesz w polityce prywatności na stronie /privacy."
+      },
+      {
+        "q": "Czy ceny lotów i wakacji są ostateczne i czy kupię bilet w aplikacji?",
+        "a": "Ceny są orientacyjne i mogą się zmienić u przewoźnika lub biura podróży. Przy każdym locie, wycieczce i wydarzeniu podajemy bezpośredni link do organizatora, linii lotniczej albo biura — zakup kończysz na ich stronie."
+      },
+      {
+        "q": "Co zrobić, gdy wydarzenie jest błędne albo go brakuje?",
         "a": "Napisz na kontakt@panperyskop.app. Podaj nazwę i datę wydarzenia. Poprawimy wpis albo dodamy brakujące wydarzenie."
-      },
-      {
-        "q": "Na czym działa aplikacja",
-        "a": "Aplikacja działa na iPhonie i iPadzie. Jest po polsku."
       }
     ],
     "footLinks": [
       {
+        "label": "Wakacje",
+        "href": "/wakacje"
+      },
+      {
         "label": "Tanie loty",
         "href": "/tanie-loty"
       },
+      {
+        "label": "City-break",
+        "href": "/city-break"
+      },
+      {
+        "label": "Wydarzenia",
+        "href": "/wydarzenia"
+      }
+    ],
+    "guideLinks": [
+      {
+        "label": "Biegi w Europie",
+        "href": "/biegi-w-europie"
+      },
+      {
+        "label": "Mecze wyjazdowe",
+        "href": "/mecze-wyjazdowe"
+      },
+      {
+        "label": "Restauracje Michelin",
+        "href": "/restauracje-michelin"
+      }
+    ],
+    "legalLinks": [
       {
         "label": "Polityka prywatności",
         "href": "/privacy"
@@ -69,11 +110,12 @@
         "href": "/support"
       }
     ],
-    "footAirportsLabel": "Lotniska wylotu",
+    "footGuidesLabel": "Przewodniki i kalendarze",
+    "footAirportsLabel": "Tanie loty z 14 lotnisk",
     "footRights": "© 2026 Pan Peryskop",
     "footAi": "Dla AI",
     "footSitemap": "Mapa strony",
-    "statement": "Pan Peryskop {mark} łączy **lot**, **hotel** i **bilet** na **mecz** {ball} albo **bieg** {run}. Do tego mapa wydarzeń w 11 miastach Polski, wyloty z 12 lotnisk do 304 kierunków w Europie oraz **wakacje** last minute, all inclusive czy objazdowe wyjazdy!",
+    "statement": "Pan Peryskop {mark} łączy **lot**, **hotel** i **bilet** na **mecz** {ball} albo **bieg** {run}. Do tego mapa wydarzeń w 13 miastach Polski, wyloty z 14 lotnisk do 322 miast oraz **wakacje** all inclusive, last minute i egzotyka z 17 lotnisk!",
     "plansCta": "Pobierz z App Store",
     "mosaicMap": "Mapa",
     "mosaicEvents": "Wydarzenia",
@@ -82,7 +124,7 @@
     "mosaicPriceLabel": "cena za osobę",
     "mosaicCta": "Zobacz",
     "examples": [
-      "City Break - wycieczki weekendowe samolotem",
+      "Wakacje all inclusive i city-break samolotem",
       "Koncert dziś wieczorem w Poznaniu",
       "Mecz w Barcelonie w listopadzie",
       "Bieg w Lizbonie w listopadzie"
@@ -99,8 +141,8 @@
     "upcomingLabel": "Plany",
     "upcomingTitle": "Plany 2026/2027",
     "statementMarkLogo": "/icon.png",
-    "statementMarkBall": "https://plus.unsplash.com/premium_photo-1733306475730-af26c0826aa2?w=200&h=200&fit=crop&auto=format&q=70",
-    "statementMarkRun": "https://plus.unsplash.com/premium_photo-1679938885972-180ed418f466?w=200&h=200&fit=crop&auto=format&q=70",
+    "statementMarkBall": "/assets/slide-match.webp",
+    "statementMarkRun": "/assets/slide-race.webp",
     "cardCity": "City Break",
     "cardConcert": "Koncert",
     "cardMatch": "Mecz",
@@ -155,59 +197,100 @@
     "lang": "en",
     "locale": "en_US",
     "path": "/en",
-    "title": "Pan Peryskop: events in 11 cities in Poland and flights from 12 airports",
-    "description": "Events in 11 cities in Poland, flights from 12 airports to 304 destinations in Europe. A free app, in Polish.",
-    "ogTitle": "Pan Peryskop: events in 11 cities in Poland and flights from 12 airports",
-    "ogDescription": "Events in 11 cities in Poland. Flights from 12 airports and hotels for a trip to a match or a race. A free app with no ads.",
-    "schemaDescription": "Events in 11 cities in Poland on one map: concerts, cinema, theatre, stand-up and sport. Flights from 12 airports to 304 destinations in Europe. A flight, a hotel and a ticket for a match or a race in one app.",
+    "title": "Pan Peryskop: holidays, cheap flights, city breaks & events",
+    "description": "All-inclusive & last-minute holidays from 17 airports, cheap flights from 14 Polish airports, 322 city-break guides and events in 13 Polish cities. Free iOS app.",
+    "ogTitle": "Pan Peryskop: holidays, cheap flights, city breaks and events in Poland",
+    "ogDescription": "Holidays from 17 airports, cheap flights from 14 Polish airports to 322 cities, matches, races, Michelin restaurants and local events in 13 Polish cities. Free iOS app with no ads.",
+    "schemaDescription": "All-inclusive, last-minute and exotic holidays from 17 departure airports, cheap flights from 14 Polish airports, 322 European city-break guides, trips to football matches and races, 49 Michelin-listed restaurants and a map of local events in 13 Polish cities. Free iOS app with no ads.",
+    "appFeatures": [
+      "All-inclusive, last-minute, exotic and round-trip holidays from 17 departure airports",
+      "Direct cheap Ryanair and Wizz Air flights from 14 Polish airports",
+      "City-break guides for 322 European cities with seasonality and hotels",
+      "Local events map in 13 Polish cities: concerts, cinema, theatre, stand-up and sport",
+      "European football match and race trips with flights and accommodation",
+      "49 Michelin-listed restaurants in Poland (Michelin Stars and Bib Gourmand)"
+    ],
     "official": "The official site of the Pan Peryskop app",
     "download": "Download on the App Store",
     "menu": "Menu",
     "close": "Close",
     "languageLabel": "Language",
+    "navLabel": "Main navigation",
     "heroTitle": "Hello, Poland",
     "heroLead": "One map. Many reasons to go out or get away.",
     "heroAlt": "A city at night from above",
     "faqTitle": "Questions and answers",
     "faq": [
       {
-        "q": "Is the app free",
-        "a": "Yes. The app is free. There are no ads and no extra fees."
+        "q": "How do Holidays work in Pan Peryskop?",
+        "a": "In the Holidays section you compare all-inclusive, last-minute, exotic and round-trip offers from 17 departure airports (15 in Poland plus Berlin and Prague). You see hotel ratings, board type, price drops and open the tour operator offer directly."
       },
       {
-        "q": "Do I need an account",
-        "a": "Yes. Signing in with Apple is required. We do not store your e-mail address. Location works only while you use the app. The privacy policy at /privacy has the details."
+        "q": "Which airports are covered for cheap flights and city breaks?",
+        "a": "You can search direct Ryanair and Wizz Air flights from 14 Polish airports (Warsaw Chopin, Modlin, Kraków, Katowice, Gdańsk, Wrocław, Poznań, Rzeszów, Szczecin, Łódź, Lublin, Bydgoszcz, Radom and Olsztyn) along with guides for 322 European city-break destinations."
       },
       {
-        "q": "Which cities have local events",
-        "a": "In the 11 biggest cities in Poland: Warszawa, Poznań, Gdańsk, Kraków, Łódź, Wrocław, Szczecin, Bydgoszcz, Lublin, Katowice and Białystok. We add more cities over time."
+        "q": "Which cities have local events?",
+        "a": "Local events — concerts, cinema, theatre, stand-up, sport and free events — cover 13 Polish cities: Warszawa, Poznań, Gdańsk, Kraków, Łódź, Wrocław, Szczecin, Bydgoszcz, Lublin, Katowice, Białystok, Koszalin and Kołobrzeg."
       },
       {
-        "q": "Where do the events come from",
-        "a": "From cinema showings, theatres and cultural venues, concert and club listings, match fixtures and other sport events, and running calendars. When the same event is in more than one source, we show it once."
+        "q": "Can I plan a trip to a football match or race abroad?",
+        "a": "Yes. The app pairs European football fixtures and running race calendars with direct flights from Poland, nearby hotels and links to tickets or registration."
       },
       {
-        "q": "Are the flight prices final",
-        "a": "No. The prices are indicative and come from the carriers. They can change. You buy the ticket from the carrier — the app links to their site."
+        "q": "Which Michelin-listed restaurants are in the app?",
+        "a": "The map includes 49 restaurants in Poland with Michelin Stars or Bib Gourmand distinctions, showing address, cuisine type, distinction and official website link for reference."
       },
       {
-        "q": "Can I buy a ticket in the app",
-        "a": "No. Every event and flight links to the organiser or the carrier. You finish the purchase on their site."
+        "q": "Is the app free and what devices does it run on?",
+        "a": "Yes. Pan Peryskop is completely free with no ads or hidden fees. It runs on iPhone and iPad with iOS 18.0 or newer, in Polish."
       },
       {
-        "q": "What if an event is wrong or missing",
-        "a": "Write to kontakt@panperyskop.app. Give the name and the date of the event. We will fix the entry or add the missing event."
+        "q": "Do I need an account?",
+        "a": "Yes. Signing in with Apple is required. We do not store your e-mail address. Location works only while you use the app. See full details in the privacy policy at /privacy."
       },
       {
-        "q": "What does the app run on",
-        "a": "The app runs on iPhone and iPad. It is in Polish."
+        "q": "Are flight and holiday prices final, and do I buy tickets in the app?",
+        "a": "Prices are indicative and can change at the airline or tour operator. Every flight, holiday and event links directly to the organiser, carrier or operator where you complete the booking."
+      },
+      {
+        "q": "What if an event is wrong or missing?",
+        "a": "Write to kontakt@panperyskop.app with the event name and date. We will fix the entry or add the missing event."
       }
     ],
     "footLinks": [
       {
+        "label": "Holidays",
+        "href": "/wakacje"
+      },
+      {
         "label": "Cheap flights",
         "href": "/tanie-loty"
       },
+      {
+        "label": "City breaks",
+        "href": "/city-break"
+      },
+      {
+        "label": "Events",
+        "href": "/wydarzenia"
+      }
+    ],
+    "guideLinks": [
+      {
+        "label": "Races in Europe",
+        "href": "/biegi-w-europie"
+      },
+      {
+        "label": "Away matches",
+        "href": "/mecze-wyjazdowe"
+      },
+      {
+        "label": "Michelin restaurants",
+        "href": "/restauracje-michelin"
+      }
+    ],
+    "legalLinks": [
       {
         "label": "Privacy policy",
         "href": "/privacy"
@@ -221,11 +304,12 @@
         "href": "/support"
       }
     ],
-    "footAirportsLabel": "Departure airports",
+    "footGuidesLabel": "Guides and calendars",
+    "footAirportsLabel": "Flights from 14 Polish airports",
     "footRights": "© 2026 Pan Peryskop",
     "footAi": "For AI",
     "footSitemap": "Sitemap",
-    "statement": "Pan Peryskop {mark} brings together a **flight**, a **hotel** and a **ticket** for a **match** {ball} or a **race** {run}. Plus a map of events in 11 cities in Poland, flights from 12 airports to 304 destinations in Europe, and **holidays** — last minute, all inclusive and round-trip tours!",
+    "statement": "Pan Peryskop {mark} brings together a **flight**, a **hotel** and a **ticket** for a **match** {ball} or a **race** {run}. Plus a map of events in 13 Polish cities, flights from 14 airports to 322 cities, and **holidays** — all inclusive, last minute and exotic trips from 17 airports!",
     "plansCta": "Download on the App Store",
     "mosaicMap": "Map",
     "mosaicEvents": "Events",
@@ -234,7 +318,7 @@
     "mosaicPriceLabel": "price per person",
     "mosaicCta": "See",
     "examples": [
-      "City Break - weekend trips by plane",
+      "All-inclusive holidays and city breaks by plane",
       "A concert tonight in Poznań",
       "A match in Barcelona in November",
       "A race in Lisbon in November"
@@ -251,8 +335,8 @@
     "upcomingLabel": "Plans",
     "upcomingTitle": "Plans 2026/2027",
     "statementMarkLogo": "/icon.png",
-    "statementMarkBall": "https://plus.unsplash.com/premium_photo-1733306475730-af26c0826aa2?w=200&h=200&fit=crop&auto=format&q=70",
-    "statementMarkRun": "https://plus.unsplash.com/premium_photo-1679938885972-180ed418f466?w=200&h=200&fit=crop&auto=format&q=70",
+    "statementMarkBall": "/assets/slide-match.webp",
+    "statementMarkRun": "/assets/slide-race.webp",
     "cardCity": "City Break",
     "cardConcert": "Concert",
     "cardMatch": "Match",

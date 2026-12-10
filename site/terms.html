@@ -10,9 +10,50 @@
 <link rel="icon" type="image/png" href="/icon.png" />
 <meta name="theme-color" content="#eff1f4" />
 <meta property="og:type" content="article" />
+<meta property="og:locale" content="pl_PL" />
 <meta property="og:title" content="Regulamin — Pan Peryskop" />
 <meta property="og:description" content="Regulamin aplikacji Pan Peryskop — zasady korzystania, treści publikowane przez użytkowników, prawa autorskie i odpowiedzialność." />
 <meta property="og:url" content="https://panperyskop.app/terms" />
+<meta property="og:image" content="https://panperyskop.app/assets/og-image.png" />
+<meta name="twitter:card" content="summary_large_image" />
+<meta name="twitter:title" content="Regulamin — Pan Peryskop" />
+<meta name="twitter:description" content="Regulamin aplikacji Pan Peryskop — zasady korzystania, treści publikowane przez użytkowników, prawa autorskie i odpowiedzialność." />
+<meta name="twitter:image" content="https://panperyskop.app/assets/og-image.png" />
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "WebPage",
+      "@id": "https://panperyskop.app/terms#webpage",
+      "url": "https://panperyskop.app/terms",
+      "name": "Regulamin — Pan Peryskop",
+      "description": "Regulamin aplikacji Pan Peryskop — zasady korzystania, prawa autorskie i odpowiedzialność.",
+      "inLanguage": "pl-PL",
+      "isPartOf": {
+        "@id": "https://panperyskop.app/#website"
+      }
+    },
+    {
+      "@type": "BreadcrumbList",
+      "itemListElement": [
+        {
+          "@type": "ListItem",
+          "position": 1,
+          "name": "Pan Peryskop",
+          "item": "https://panperyskop.app/"
+        },
+        {
+          "@type": "ListItem",
+          "position": 2,
+          "name": "Regulamin",
+          "item": "https://panperyskop.app/terms"
+        }
+      ]
+    }
+  ]
+}
+</script>
 <link rel="preload" href="/css/app.css" as="style" />
 <link rel="preload" href="/assets/fonts/inter-latin.woff2" as="font" type="font/woff2" crossorigin />
 <link rel="preload" href="/assets/fonts/instrument-serif.woff2" as="font" type="font/woff2" crossorigin />
@@ -27,6 +68,12 @@
       <img src="/icon.png" alt="" width="26" height="26" />
       <span>Pan Peryskop</span>
     </a>
+    <nav class="nav-links" aria-label="Główna nawigacja">
+      <a href="/wakacje">Wakacje</a>
+      <a href="/tanie-loty">Tanie loty</a>
+      <a href="/city-break">City-break</a>
+      <a href="/wydarzenia">Wydarzenia</a>
+    </nav>
     <div class="nav-actions">
       <a class="btn btn-primary" href="https://apps.apple.com/pl/app/pan-peryskop/id6803138750?ct=web_site&amp;mt=8" rel="noopener">Pobierz z App Store</a>
     </div>
@@ -79,17 +126,23 @@
 
   <footer class="foot">
     <nav class="foot-links">
+      <a href="/wakacje">Wakacje</a>
       <a href="/tanie-loty">Tanie loty</a>
-      <a href="/privacy">Polityka prywatności</a>
-      <a href="/terms">Regulamin</a>
-      <a href="/support">Wsparcie</a>
+      <a href="/city-break">City-break</a>
+      <a href="/wydarzenia">Wydarzenia</a>
+    </nav>
+    <nav class="foot-airports" aria-label="Przewodniki i kalendarze" style="margin-top:24px">
+      <a href="/biegi-w-europie">Biegi w Europie</a>
+      <a href="/mecze-wyjazdowe">Mecze wyjazdowe</a>
+      <a href="/restauracje-michelin">Restauracje Michelin</a>
     </nav>
     <p class="foot-wordmark">Pan Peryskop</p>
     <div class="foot-meta">
       <span>© 2026 Pan Peryskop</span>
-      <span><a href="/sitemap.xml">Mapa strony</a></span>
+      <span><a href="/sitemap.xml">Mapa strony</a> · <a href="/llms.txt">Dla AI</a> · <a href="/privacy">Polityka prywatności</a> · <a href="/terms">Regulamin</a> · <a href="/support">Wsparcie</a></span>
     </div>
   </footer>
 </div>
+<script defer src="/js/ui.js"></script>
 </body>
 </html>

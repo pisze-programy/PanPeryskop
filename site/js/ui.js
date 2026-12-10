@@ -233,17 +233,37 @@ if (artwork && rowsRoot && window.matchMedia('(prefers-reduced-motion: no-prefer
   setRowShift();
 }
 
+const APP_STORE_HOST = 'apps.apple.com';
+const APP_STORE_ID = 'id6803138750';
+const DEFAULT_CAMPAIGN = 'web_site';
+const MAX_ATTRIBUTION_LENGTH = 128;
+const MAX_CAMPAIGN_LENGTH = 40;
+
 function isAttributionKey(key) {
   const lower = key.toLowerCase();
-  return lower.startsWith('utm_') || lower === 'fbclid';
+  return lower.startsWith('utm_') || lower === 'fbclid' || lower === 'ct';
+}
+
+function appendAttributionParam(target, key, value) {
+  if (!value || !isAttributionKey(key)) return;
+  target.set(key, value.slice(0, MAX_ATTRIBUTION_LENGTH));
 }
 
 function collectAttributionParams() {
   const kept = new URLSearchParams();
   for (const [key, value] of new URLSearchParams(window.location.search)) {
-    if (value && isAttributionKey(key)) kept.set(key, value);
+    appendAttributionParam(kept, key, value);
   }
   return kept;
+}
+
+function sanitizeCampaignToken(raw) {
+  return raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, MAX_CAMPAIGN_LENGTH);
+}
+
+function campaignTokenFromParams(params) {
+  const raw = params.get('utm_campaign') || params.get('ct') || '';
+  return sanitizeCampaignToken(raw);
 }
 
 function applyAttributionToLink(link, params) {
@@ -252,10 +272,44 @@ function applyAttributionToLink(link, params) {
   link.setAttribute('href', `${url.pathname}${url.search}`);
 }
 
-function preserveAttributionOnLangLinks() {
-  const params = collectAttributionParams();
+function preserveAttributionOnLangLinks(params) {
   if (!params.toString()) return;
   document.querySelectorAll('a[data-lang]').forEach((link) => applyAttributionToLink(link, params));
 }
 
-preserveAttributionOnLangLinks();
+function parseAppStoreUrl(href) {
+  if (!href) return null;
+  try {
+    const url = new URL(href, window.location.origin);
+    const matchesStore = url.hostname === APP_STORE_HOST && url.pathname.includes(APP_STORE_ID);
+    return matchesStore ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+function applyCampaignToStoreLink(link, campaign) {
+  const url = parseAppStoreUrl(link.getAttribute('href'));
+  if (!url) return;
+  const resolved = campaign || url.searchParams.get('ct') || DEFAULT_CAMPAIGN;
+  url.searchParams.set('ct', resolved);
+  url.searchParams.set('mt', '8');
+  link.setAttribute('href', url.toString());
+}
+
+function applyAttributionToStoreLinks(params) {
+  const campaign = campaignTokenFromParams(params);
+  document.querySelectorAll('a[href*="apps.apple.com"]').forEach((link) => applyCampaignToStoreLink(link, campaign));
+}
+
+function applyAttribution() {
+  const params = collectAttributionParams();
+  preserveAttributionOnLangLinks(params);
+  applyAttributionToStoreLinks(params);
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', applyAttribution, { once: true });
+} else {
+  applyAttribution();
+}

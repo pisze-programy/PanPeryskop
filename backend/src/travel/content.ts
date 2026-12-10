@@ -6,6 +6,7 @@ import {
 } from './webpage';
 import { foldCity } from './airports';
 import { submitIndexNow } from './indexnow';
+import { APP_STORE_URL, CONTACT_EMAIL, FLIGHT_AIRPORT_LINKS } from '../config/seo';
 
 const PAGE_TTL_MS = 24 * 3_600_000;
 const R2_PUT_CONCURRENCY = 6;
@@ -384,49 +385,76 @@ export async function readStoredPageMeta(env: Env, slug: string): Promise<{ html
   };
 }
 
+function destinationSampleSection(rows: ContentDoc[]): string {
+  const sample = rows.filter((row) => row.kind === 'destination').slice(0, 60);
+  if (sample.length === 0) return '';
+  const items = sample.map((row) => `- ${PUBLIC_BASE}/${row.slug}`).join('\n');
+  return `\n## Kierunki i terminy (przykład)\n\n${items}\n`;
+}
+
+function llmsCoreSections(): string[] {
+  return [
+    '# Pan Peryskop',
+    '',
+    '> Wakacje (all inclusive, last minute, egzotyka i wycieczki objazdowe z 17 lotnisk), tanie loty z 14 polskich lotnisk, przewodniki po 322 miastach city-break, wyjazdy na mecze i biegi w Europie, 49 restauracji Michelin w Polsce oraz mapa lokalnych wydarzeń w 13 miastach Polski. Darmowa aplikacja na iOS bez reklam.',
+    '',
+    '## Zakres oferty i funkcji',
+    '',
+    '- Wakacje: oferty all inclusive, last minute, egzotyka i wycieczki objazdowe z 17 lotnisk wylotu (15 w Polsce oraz Berlin i Praga).',
+    '- Tanie loty i city-break: bezpośrednie połączenia Ryanair i Wizz Air z 14 polskich lotnisk oraz przewodniki po 322 miastach w Europie.',
+    '- Wyjazd na wydarzenie w Europie: mecze piłkarskie i biegi (maratony, półmaratony) połączone z lotem, hotelem i linkiem do biletu.',
+    '- Lokalne wydarzenia w 13 miastach Polski: koncerty, kino, teatr, stand-up, sport i wydarzenia darmowe na jednej mapie (Warszawa, Poznań, Gdańsk, Kraków, Łódź, Wrocław, Szczecin, Bydgoszcz, Lublin, Katowice, Białystok, Koszalin, Kołobrzeg).',
+    '- Restauracje Michelin w Polsce: zestawienie 49 restauracji wyróżnionych gwiazdkami Michelin i Bib Gourmand.',
+    '',
+    '## Aplikacja',
+    '',
+    '- iOS/iPadOS 18.0+, kategoria Podróże / Rozrywka, po polsku, bez reklam i bez opłat.',
+    '- Logowanie przez Sign in with Apple jest wymagane. Adres e-mail nie jest przechowywany; lokalizacja działa tylko podczas korzystania z aplikacji.',
+    `- App Store: ${APP_STORE_URL}`,
+    `- Kontakt: ${CONTACT_EMAIL}`,
+  ];
+}
+
+function llmsMainPagesSection(): string[] {
+  return [
+    '## Główne strony',
+    '',
+    `- Strona główna: ${PUBLIC_BASE}/`,
+    `- Strona główna (EN): ${PUBLIC_BASE}/en`,
+    `- Wakacje (all inclusive, last minute, egzotyka): ${PUBLIC_BASE}/wakacje`,
+    `- Tanie loty z Polski: ${PUBLIC_BASE}/tanie-loty`,
+    `- City-break w Europie (322 miasta): ${PUBLIC_BASE}/city-break`,
+    `- Lokalne wydarzenia w 13 miastach Polski: ${PUBLIC_BASE}/wydarzenia`,
+    `- Biegi w Europie: ${PUBLIC_BASE}/biegi-w-europie`,
+    `- Mecze wyjazdowe w Europie: ${PUBLIC_BASE}/mecze-wyjazdowe`,
+    `- Restauracje Michelin w Polsce: ${PUBLIC_BASE}/restauracje-michelin`,
+    `- Polityka prywatności: ${PUBLIC_BASE}/privacy`,
+    `- Regulamin: ${PUBLIC_BASE}/terms`,
+    `- Wsparcie: ${PUBLIC_BASE}/support`,
+  ];
+}
+
 export async function llmsTxt(env: Env): Promise<string> {
   const rows = await docs(env);
-  const origins = rows.filter((row) => row.kind === 'origin').map((row) => `- ${PUBLIC_BASE}/${row.slug}`);
-  const sample = rows.filter((row) => row.kind === 'destination').slice(0, 60).map((row) => `- ${PUBLIC_BASE}/${row.slug}`);
-  return `# Pan Peryskop
-
-> Mapa lokalnych wydarzeń w Polsce oraz planer wyjazdów: lot, hotel i wydarzenie w jednym miejscu. Aplikacja na iOS; treść dostępna także na stronie, po polsku i po angielsku.
-
-## Trzy rzeczy, które robi
-
-- Lokalne wydarzenia: koncerty, kino, teatr, stand-up, sport i wydarzenia darmowe — na mapie, w Twojej okolicy.
-- Wyjazd na wydarzenie w Europie: mecz albo bieg, do tego lot, hotel i bilet.
-- City-break bez wydarzeń: sam lot i hotel, gdy chcesz odpocząć.
-
-## Aplikacja
-
-- iOS/iPadOS 18.0+, kategoria Rozrywka, po polsku, bez reklam i bez opłat.
-- Logowanie przez Sign in with Apple jest wymagane. Adres e-mail nie jest przechowywany; lokalizacja tylko podczas korzystania z aplikacji.
-- 11 miast w Polsce z lokalnymi wydarzeniami.
-- Kontakt: kontakt@panperyskop.app
-
-## Strony
-
-- Strona główna: ${PUBLIC_BASE}/
-- Strona główna (EN): ${PUBLIC_BASE}/en
-- Polityka prywatności: ${PUBLIC_BASE}/privacy
-- Regulamin: ${PUBLIC_BASE}/terms
-- Wsparcie: ${PUBLIC_BASE}/support
-- App Store: https://apps.apple.com/pl/app/pan-peryskop/id6803138750
-
-## Tanie loty z polskich lotnisk
-
-12 lotnisk wylotu: Poznań, Warszawa, Wrocław, Gdańsk, Kraków, Katowice, Rzeszów, Bydgoszcz, Łódź, Szczecin, Lublin, Olsztyn. Ceny są orientacyjne i zmieniają się u przewoźnika.
-
-${origins.join('\n')}
-
-## Kierunki i terminy (przykład)
-
-${sample.join('\n')}
-
-## Dane maszynowe
-
-- Sitemap: ${PUBLIC_BASE}/sitemap.xml
-- Zasięg i liczniki: ${PUBLIC_BASE}/coverage.json
-`;
+  const airportLinks = FLIGHT_AIRPORT_LINKS
+    .map((airport) => `- ${airport.name} (${airport.iata}): ${PUBLIC_BASE}/${airport.slug}`)
+    .join('\n');
+  const airportNames = FLIGHT_AIRPORT_LINKS.map((airport) => airport.name).join(', ');
+  const sampleSection = destinationSampleSection(rows);
+  return [
+    ...llmsCoreSections(),
+    '',
+    ...llmsMainPagesSection(),
+    '',
+    '## Tanie loty z 14 polskich lotnisk',
+    '',
+    `14 lotnisk wylotu: ${airportNames}. Ceny są orientacyjne i zmieniają się u przewoźnika.`,
+    '',
+    airportLinks,
+    `${sampleSection}## Dane maszynowe`,
+    '',
+    `- Sitemap: ${PUBLIC_BASE}/sitemap.xml`,
+    `- Zasięg i liczniki: ${PUBLIC_BASE}/coverage.json`,
+    '',
+  ].join('\n');
 }

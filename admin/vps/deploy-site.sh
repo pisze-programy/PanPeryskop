@@ -125,9 +125,25 @@ check_deploy_ready() {
   fi
 }
 
+resolve_account_id() {
+  if [ -n "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then return 0; fi
+  toml="$ROOT/backend/wrangler.toml"
+  if [ ! -f "$toml" ]; then return 0; fi
+  acct="$(sed -n 's/^[[:space:]]*account_id[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$toml" | head -n 1)"
+  if [ -n "$acct" ]; then
+    CLOUDFLARE_ACCOUNT_ID="$acct"
+    export CLOUDFLARE_ACCOUNT_ID
+  fi
+}
+
 run_wrangler() {
   if [ -n "${WRANGLER_BIN:-}" ]; then
     "$WRANGLER_BIN" "$@"
+    return 0
+  fi
+  local_wrangler="$ROOT/backend/node_modules/.bin/wrangler"
+  if [ -x "$local_wrangler" ]; then
+    "$local_wrangler" "$@"
     return 0
   fi
   npx --yes wrangler@4 "$@"
@@ -135,6 +151,7 @@ run_wrangler() {
 
 deploy_pages() {
   check_deploy_ready
+  resolve_account_id
   run_wrangler pages deploy "$OUT_DIR" \
     --project-name="$PAGES_PROJECT" \
     --branch="$PAGES_BRANCH" \

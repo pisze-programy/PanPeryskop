@@ -4,6 +4,42 @@ All notable changes to PanPeryskop. Format based on
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/); versions follow
 [SemVer](https://semver.org/).
 
+## [2.0.0] — build 130, 2026-12-11
+
+### Changed
+
+- Rebuilt `Najwyżej oceniane` with shared Bayesian confidence scoring
+  (`mu0 = 3.8`, `m = 50`) across backend and iOS so hotels with one review no
+  longer outrank well-reviewed hotels.
+- Rebuilt `Polecane` backend scoring (`v2`) with quality-gated peer value,
+  overprice penalties, verified 30-day Omnibus discount priority over operator
+  strikethroughs, confidence-weighted trust signals, and lower urgency bias.
+- Applied Bayesian confidence rating to `HolidayRatingTier` filters,
+  `HolidayRowPresentation` score labels, and quality discovery modules.
+- Rebuilt Holidays Search empty state to show live destination tiles and
+  real offer shelves only, with an updated search placeholder.
+
+### Removed
+
+- Removed `Inspiracje` pill, modal sheet, pushed `HolidayCollectionScreen`,
+  artificial style/season collections (`Podróżuj tak, jak lubisz`,
+  `Inspiracje na Lato 2027`, `Wakacje na już`, `Zima 2026/2027`, `Lato 2027`),
+  and all 6 bundled `holiday_insp_*.imageset` artwork assets.
+
+### Fixed
+
+- Preserved two-decimal hotel ratings (`round2`) in Wakacje.pl and TUI
+  providers and atomic `(rating5, reviewsCount)` fallback during cross-source
+  deduplication.
+- Added one-tap `Wyczyść filtry` recovery and origin-specific empty-state copy
+  in `HolidayEmptyStateView`.
+- Enabled filter-clearing actions in `HolidayFilterSheet` and
+  `HolidayDestinationPickerSheet` even when zero offers match, and pruned stale
+  unavailable countries on destination toggle.
+- Aligned Holidays Search result counts and conflict banner totals with grouped
+  hotel cards, and hid redundant inline feed shelves for active sorts and
+  filters.
+
 ## [2.0.0] — build 129, 2026-12-10
 
 ### Added

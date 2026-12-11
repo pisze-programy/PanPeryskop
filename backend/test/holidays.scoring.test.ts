@@ -1,20 +1,37 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  BAYES_PRIOR_MEAN,
+  BAYES_PRIOR_WEIGHT,
+  bayesianRating,
+  compareByScoreDesc,
+  compareHighestRated,
+  qualityGateFor,
   scoreBayesianRatingComponent,
+  scoreDiscountComponent,
   scoreHolidayOffers,
+  scorePeerValueComponent,
+  scoreTrustComponent,
+  scoreUrgencyComponent,
   selectDiverse,
   selectStratifiedSnapshot,
   toWireOffer,
 } from '../src/holidays/scoring';
 import { HOLIDAY_ALL_ORIGIN, quotaForTier } from '../src/holidays/airports';
 import {
+  HOLIDAY_SIGNAL_HIST_DROP,
+  HOLIDAY_SIGNAL_LOWEST_30D,
+  HOLIDAY_SIGNAL_MULTI_SOURCE,
+  HOLIDAY_SIGNAL_NEW_OFFER,
+  HOLIDAY_SIGNAL_OP_PROMO,
   resolveCornerBadge,
+  TG_AGENT_REVIEWED,
   TG_EXOTIC,
   TG_LAST_MINUTE,
   TG_ROUND_TRIP,
   TG_TOP_10,
 } from '../src/holidays/signals';
+import { validateOfferWire } from '../src/holidays/urlSanitizer';
 import type { HolidayScoredOffer } from '../src/holidays/types';
 import {
   sampleOriginCandidatesForAll,
@@ -62,14 +79,398 @@ function makeOffer(idx: number, overrides: Partial<HolidayScoredOffer> = {}): Ho
   };
 }
 
-test('Bayesian guest rating shrinks low-review 5.0 below high-review 4.5 and keeps missing neutral', () => {
+test('bayesianRating and scoreBayesianRatingComponent shrink low-review ratings using mu0=3.8, m=50', () => {
+  assert.equal(BAYES_PRIOR_MEAN, 3.8);
+  assert.equal(BAYES_PRIOR_WEIGHT, 50);
+
+  const delphinBayes = bayesianRating(4.6, 500);
+  const libertyBayes = bayesianRating(5.0, 1);
+  const fiveRevBayes = bayesianRating(4.9, 5);
+  const zeroRevBayes = bayesianRating(4.8, null);
+  const negRevBayes = bayesianRating(4.8, -10);
+  assert.ok(delphinBayes !== null && libertyBayes !== null && fiveRevBayes !== null);
+  assert.ok(Math.abs(delphinBayes - 4.5272727) < 0.001);
+  assert.ok(Math.abs(libertyBayes - 3.8235294) < 0.001);
+  assert.ok(Math.abs(fiveRevBayes - 3.9) < 0.001);
+  assert.equal(zeroRevBayes, 3.8);
+  assert.equal(negRevBayes, 3.8);
+  assert.equal(bayesianRating(null, 500), null);
+  assert.equal(bayesianRating(0, 500), null);
+  assert.equal(bayesianRating(-1, 500), null);
+  assert.equal(bayesianRating(Number.NaN, 100), null);
+
   const highReviews = scoreBayesianRatingComponent(4.5, 400);
   const singleReview = scoreBayesianRatingComponent(5.0, 1);
   const missingRating = scoreBayesianRatingComponent(null, null);
+  const badRating = scoreBayesianRatingComponent(3.0, 200);
   assert.ok(highReviews > singleReview);
-  assert.equal(Math.round(highReviews * 10) / 10, 15.5);
-  assert.equal(Math.round(singleReview * 10) / 10, 10.6);
-  assert.equal(missingRating, 6.0);
+  assert.ok(singleReview > missingRating);
+  assert.ok(missingRating > badRating);
+  assert.equal(Math.round(highReviews * 10) / 10, 30.8);
+  assert.equal(Math.round(singleReview * 10) / 10, 17.8);
+  assert.equal(missingRating, 10.0);
+});
+
+test('compareHighestRated ranks iconic well-reviewed hotels above 1-review 10/10 and obeys strict weak ordering', () => {
+  const maxxRoyal = makeOffer(1, { hotelName: 'Maxx Royal', rating5: 4.85, reviewsCount: 800, pricePln: 12500 });
+  const rixos = makeOffer(2, { hotelName: 'Rixos', rating5: 4.7, reviewsCount: 600, pricePln: 3400 });
+  const delphinBotanik = makeOffer(3, { hotelName: 'Delphin Botanik', rating5: 4.65, reviewsCount: 420, pricePln: 3732 });
+  const delphinDeluxe = makeOffer(4, { hotelName: 'Delphin Deluxe', rating5: 4.6, reviewsCount: 500, pricePln: 3668 });
+  const solidClassic = makeOffer(5, { hotelName: 'Solid Classic', rating5: 4.75, reviewsCount: 120, pricePln: 4100 });
+  const boutiqueNew = makeOffer(6, { hotelName: 'Boutique New', rating5: 4.9, reviewsCount: 5, pricePln: 5500 });
+  const libertyFabay = makeOffer(7, { hotelName: 'Liberty Fabay', rating5: 5.0, reviewsCount: 1, pricePln: 7349 });
+  const ratedNoCount = makeOffer(8, { hotelName: 'Rated No Count', rating5: 4.8, reviewsCount: null, pricePln: 4000 });
+  const cheapBad = makeOffer(9, { hotelName: 'Cheap Bad', rating5: 3.0, reviewsCount: 200, pricePln: 1400 });
+  const unrated = makeOffer(10, { hotelName: 'Unrated', rating5: null, reviewsCount: null, pricePln: 1300 });
+
+  const sorted = [
+    unrated,
+    libertyFabay,
+    cheapBad,
+    boutiqueNew,
+    delphinDeluxe,
+    ratedNoCount,
+    maxxRoyal,
+    delphinBotanik,
+    solidClassic,
+    rixos,
+  ].sort(compareHighestRated);
+
+  assert.deepEqual(
+    sorted.map((o) => o.hotelName),
+    [
+      'Maxx Royal',
+      'Rixos',
+      'Delphin Botanik',
+      'Delphin Deluxe',
+      'Solid Classic',
+      'Boutique New',
+      'Liberty Fabay',
+      'Rated No Count',
+      'Cheap Bad',
+      'Unrated',
+    ],
+  );
+
+  const sameHotelExpensive = makeOffer(20, { hotelKey: 'delphin', rating5: 4.6, reviewsCount: 500, pricePln: 4200, score: 50 });
+  const sameHotelCheap = makeOffer(21, { hotelKey: 'delphin', rating5: 4.6, reviewsCount: 500, pricePln: 3668, score: 50 });
+  const samePriceHigherScore = makeOffer(22, { hotelKey: 'delphin', rating5: 4.6, reviewsCount: 500, pricePln: 3668, score: 62 });
+  const sameAllLowerId = makeOffer(19, { sourceHost: 'tui.pl', hotelKey: 'delphin', rating5: 4.6, reviewsCount: 500, pricePln: 3668, score: 62 });
+  const tieSorted = [sameHotelExpensive, sameHotelCheap, samePriceHigherScore, sameAllLowerId].sort(compareHighestRated);
+  assert.deepEqual(
+    tieSorted.map((o) => `${o.sourceHost}:${o.sourceOfferId}`),
+    ['tui.pl:19', 'wakacje.pl:22', 'wakacje.pl:21', 'wakacje.pl:20'],
+  );
+
+  const all = [...sorted, sameHotelExpensive, sameHotelCheap, samePriceHigherScore, sameAllLowerId];
+  assertStrictWeakOrdering(all, compareHighestRated);
+  assertStrictWeakOrdering(all, compareByScoreDesc);
+});
+
+function assertPairwiseOrder(
+  a: HolidayScoredOffer,
+  others: readonly HolidayScoredOffer[],
+  cmp: (x: HolidayScoredOffer, y: HolidayScoredOffer) => number,
+): void {
+  assert.equal(cmp(a, a), 0);
+  for (const b of others) {
+    assert.equal(Math.sign(cmp(a, b)) + Math.sign(cmp(b, a)), 0);
+  }
+}
+
+function assertTransitiveForPair(
+  a: HolidayScoredOffer,
+  b: HolidayScoredOffer,
+  all: readonly HolidayScoredOffer[],
+  cmp: (x: HolidayScoredOffer, y: HolidayScoredOffer) => number,
+): void {
+  if (cmp(a, b) >= 0) return;
+  for (const c of all) {
+    assert.ok(cmp(b, c) >= 0 || cmp(a, c) < 0);
+  }
+}
+
+function assertStrictWeakOrdering(
+  items: readonly HolidayScoredOffer[],
+  cmp: (x: HolidayScoredOffer, y: HolidayScoredOffer) => number,
+): void {
+  for (const a of items) {
+    assertPairwiseOrder(a, items, cmp);
+  }
+  for (const a of items) {
+    items.forEach((b) => assertTransitiveForPair(a, b, items, cmp));
+  }
+}
+
+test('Polecane v2 ranks proven quality and verified deals above unrated, bad, and 1-review overpriced promos', () => {
+  const todayIso = '2026-12-09';
+  const turkey5Peers = Array.from({ length: 8 }, (_, i) =>
+    makeOffer(900 + i, {
+      country: 'Turcja',
+      region: 'Riwiera Turecka',
+      stars: 5,
+      departureDate: '2027-01-23',
+      nights: 7,
+      boardGroup: 'all_inclusive',
+      pricePln: 3850,
+      rating5: 4.2,
+      reviewsCount: 150,
+    }),
+  );
+  const cheap3Peers = Array.from({ length: 8 }, (_, i) =>
+    makeOffer(950 + i, {
+      country: 'Turcja',
+      region: 'Riwiera Turecka',
+      stars: 3,
+      departureDate: '2026-12-14',
+      nights: 7,
+      boardGroup: 'all_inclusive',
+      pricePln: 2100,
+      rating5: 3.6,
+      reviewsCount: 80,
+    }),
+  );
+
+  const rixosDeal = makeOffer(101, {
+    hotelName: 'Rixos Deal',
+    country: 'Turcja',
+    stars: 5,
+    rating5: 4.7,
+    reviewsCount: 600,
+    departureDate: '2027-01-08',
+    nights: 7,
+    pricePln: 3400,
+    discountPercent: 20,
+    previousPricePln: 4250,
+    discountSource: 'hist',
+    flagsMask: HOLIDAY_SIGNAL_HIST_DROP | HOLIDAY_SIGNAL_LOWEST_30D,
+    tagsMask: TG_TOP_10,
+    operatorCount: 2,
+    maxOperatorPricePln: 3900,
+  });
+  const delphinBotanik = makeOffer(102, {
+    hotelName: 'Delphin Botanik',
+    country: 'Turcja',
+    stars: 5,
+    rating5: 4.65,
+    reviewsCount: 420,
+    departureDate: '2027-01-23',
+    nights: 7,
+    pricePln: 3732,
+    tagsMask: TG_TOP_10,
+    operatorCount: 2,
+    maxOperatorPricePln: 4050,
+  });
+  const delphinDeluxe = makeOffer(103, {
+    hotelName: 'Delphin Deluxe',
+    country: 'Turcja',
+    stars: 5,
+    rating5: 4.6,
+    reviewsCount: 500,
+    departureDate: '2027-01-23',
+    nights: 7,
+    pricePln: 3668,
+    operatorCount: 3,
+    maxOperatorPricePln: 4100,
+  });
+  const maxxRoyal = makeOffer(104, {
+    hotelName: 'Maxx Royal',
+    country: 'Turcja',
+    stars: 5,
+    rating5: 4.85,
+    reviewsCount: 800,
+    departureDate: '2027-02-07',
+    nights: 7,
+    pricePln: 12500,
+  });
+  const libertyPlain = makeOffer(105, {
+    hotelName: 'Liberty Fabay',
+    country: 'Turcja',
+    stars: 5,
+    rating5: 5.0,
+    reviewsCount: 1,
+    departureDate: '2027-01-23',
+    nights: 7,
+    pricePln: 7349,
+  });
+  const libertyOpLm = makeOffer(106, {
+    hotelName: 'Liberty Fabay Promo',
+    country: 'Turcja',
+    stars: 5,
+    rating5: 5.0,
+    reviewsCount: 1,
+    departureDate: '2026-12-19',
+    nights: 7,
+    pricePln: 7349,
+    discountPercent: 30,
+    previousPricePln: 10500,
+    discountSource: 'op',
+    flagsMask: HOLIDAY_SIGNAL_OP_PROMO,
+    tagsMask: TG_LAST_MINUTE,
+  });
+  const cheapBad5 = makeOffer(107, {
+    hotelName: 'Cheap Bad 5*',
+    country: 'Turcja',
+    stars: 5,
+    rating5: 3.3,
+    reviewsCount: 180,
+    departureDate: '2026-12-19',
+    nights: 7,
+    pricePln: 2100,
+    discountPercent: 20,
+    previousPricePln: 2625,
+    discountSource: 'op',
+    flagsMask: HOLIDAY_SIGNAL_OP_PROMO,
+    tagsMask: TG_LAST_MINUTE,
+  });
+  const cheapBadLm = makeOffer(108, {
+    hotelName: 'Cheap Bad LM',
+    country: 'Turcja',
+    stars: 3,
+    rating5: 3.0,
+    reviewsCount: 200,
+    departureDate: '2026-12-14',
+    nights: 7,
+    pricePln: 1400,
+    discountPercent: 25,
+    previousPricePln: 1867,
+    discountSource: 'op',
+    flagsMask: HOLIDAY_SIGNAL_OP_PROMO,
+    tagsMask: TG_LAST_MINUTE,
+  });
+  const unratedCheapLm = makeOffer(109, {
+    hotelName: 'Unrated Cheap LM',
+    country: 'Turcja',
+    stars: 3,
+    rating5: null,
+    reviewsCount: null,
+    departureDate: '2026-12-15',
+    nights: 7,
+    pricePln: 1300,
+    discountPercent: 25,
+    previousPricePln: 1733,
+    discountSource: 'op',
+    flagsMask: HOLIDAY_SIGNAL_OP_PROMO,
+    tagsMask: TG_LAST_MINUTE,
+  });
+
+  const scored = scoreHolidayOffers(
+    [
+      ...turkey5Peers,
+      ...cheap3Peers,
+      rixosDeal,
+      delphinBotanik,
+      delphinDeluxe,
+      maxxRoyal,
+      libertyPlain,
+      libertyOpLm,
+      cheapBad5,
+      cheapBadLm,
+      unratedCheapLm,
+    ],
+    todayIso,
+  );
+  const byName = new Map(scored.map((o) => [o.hotelName, o.score]));
+
+  assert.ok(byName.get('Rixos Deal')! > byName.get('Delphin Botanik')!);
+  assert.ok(byName.get('Delphin Botanik')! > byName.get('Delphin Deluxe')!);
+  assert.ok(byName.get('Delphin Deluxe')! > byName.get('Maxx Royal')!);
+  assert.ok(byName.get('Delphin Deluxe')! > byName.get('Unrated Cheap LM')!);
+  assert.ok(byName.get('Delphin Deluxe')! > byName.get('Cheap Bad 5*')!);
+  assert.ok(byName.get('Delphin Deluxe')! > byName.get('Liberty Fabay Promo')!);
+  assert.ok(byName.get('Delphin Deluxe')! > byName.get('Cheap Bad LM')!);
+  assert.ok(byName.get('Delphin Deluxe')! > byName.get('Liberty Fabay')!);
+  assert.ok(byName.get('Rixos Deal')! >= 65);
+  assert.ok(byName.get('Liberty Fabay')! < 20);
+  assert.ok(byName.get('Cheap Bad LM')! < 25);
+});
+
+test('Polecane v2 components enforce quality gating, overprice penalty, hist > op, trust confidence, and bounds', () => {
+  assert.equal(qualityGateFor(null), 0.55);
+  assert.equal(qualityGateFor(3.0), 0.25);
+  assert.equal(qualityGateFor(4.5), 1);
+
+  const cheapGoodPeer = scorePeerValueComponent(2800, 7, 550, 1);
+  const cheapBadPeer = scorePeerValueComponent(2800, 7, 550, 0.25);
+  const overpricedPeer = scorePeerValueComponent(7349, 7, 550, 1);
+  const missingPeer = scorePeerValueComponent(3000, 7, null, 1);
+  const zeroNightsPeer = scorePeerValueComponent(550, 0, 550, 1);
+  assert.ok(cheapGoodPeer > cheapBadPeer * 3);
+  assert.equal(overpricedPeer, -8);
+  assert.equal(missingPeer, 6);
+  assert.ok(Number.isFinite(zeroNightsPeer));
+  assert.equal(scorePeerValueComponent(0, 7, 550, 1), 0);
+
+  const histDeal = scoreDiscountComponent(
+    {
+      discountPercent: 25,
+      discountSource: 'hist',
+      flagsMask: HOLIDAY_SIGNAL_LOWEST_30D,
+      pricePln: 3000,
+      operatorCount: 3,
+      maxOperatorPricePln: 3600,
+    },
+    1,
+  );
+  const opDeal = scoreDiscountComponent(
+    {
+      discountPercent: 25,
+      discountSource: 'op',
+      flagsMask: 0,
+      pricePln: 3000,
+      operatorCount: 1,
+      maxOperatorPricePln: null,
+    },
+    1,
+  );
+  const badHotelHistDeal = scoreDiscountComponent(
+    {
+      discountPercent: 25,
+      discountSource: 'hist',
+      flagsMask: HOLIDAY_SIGNAL_LOWEST_30D,
+      pricePln: 3000,
+      operatorCount: 1,
+      maxOperatorPricePln: null,
+    },
+    0.25,
+  );
+  assert.ok(histDeal > opDeal * 2);
+  assert.ok(histDeal > badHotelHistDeal);
+  assert.ok(histDeal <= 20);
+
+  const oneReviewTrust = scoreTrustComponent(
+    makeOffer(301, { stars: 5, rating5: 5.0, reviewsCount: 1 }),
+    bayesianRating(5.0, 1),
+  );
+  const iconicTrust = scoreTrustComponent(
+    makeOffer(302, {
+      stars: 5,
+      rating5: 4.6,
+      reviewsCount: 500,
+      flagsMask: HOLIDAY_SIGNAL_MULTI_SOURCE | HOLIDAY_SIGNAL_NEW_OFFER,
+      tagsMask: TG_TOP_10 | TG_AGENT_REVIEWED,
+    }),
+    bayesianRating(4.6, 500),
+  );
+  assert.equal(oneReviewTrust, 0);
+  assert.equal(iconicTrust, 10);
+
+  assert.equal(scoreUrgencyComponent(0), 0);
+  assert.equal(scoreUrgencyComponent(7), 6);
+  assert.equal(scoreUrgencyComponent(14), 6);
+  assert.equal(scoreUrgencyComponent(30), 4);
+  assert.equal(scoreUrgencyComponent(60), 2);
+  assert.equal(scoreUrgencyComponent(61), 0);
+
+  const [extremeLow] = scoreHolidayOffers(
+    [makeOffer(303, { stars: 0, rating5: 1.0, reviewsCount: 500, pricePln: 20000, nights: 1, departureDate: '2027-08-01' })],
+    '2026-12-09',
+  );
+  assert.ok(extremeLow.score >= 0 && extremeLow.score <= 100);
+
+  const wire2Dec = toWireOffer(makeOffer(304, { rating5: 4.95, reviewsCount: 250 }));
+  assert.equal(wire2Dec.rt, 4.95);
+  assert.equal(validateOfferWire(wire2Dec), null);
 });
 
 test('selectStratifiedSnapshot reserves T1 window, duration, and exotic quotas before global cutoff', () => {

@@ -199,3 +199,17 @@ test('validateAndStripChunk strips unknown keys and rejects duplicate offer ids'
     assert.match(duplicated.error, /duplicate offer id/i);
   }
 });
+
+test('validateOfferWire accepts 2-decimal ratings and score bounds [0, 100] while rejecting out-of-range values', () => {
+  assert.equal(validateOfferWire(sampleOffer({ rt: 4.75, sc: 0 })), null);
+  assert.equal(validateOfferWire(sampleOffer({ rt: 4.95, sc: 100 })), null);
+  assert.ok(validateOfferWire(sampleOffer({ rt: 5.01 })));
+  assert.ok(validateOfferWire(sampleOffer({ sc: -0.1 })));
+  assert.ok(validateOfferWire(sampleOffer({ sc: 100.1 })));
+  const chunk = validateAndStripChunk([sampleOffer({ id: 'wk:201', rt: 4.95, rc: 320, sc: 71.6 })]);
+  assert.equal(chunk.ok, true);
+  if (chunk.ok) {
+    assert.equal(chunk.value.offers[0].rt, 4.95);
+    assert.equal(chunk.value.offers[0].sc, 71.6);
+  }
+});

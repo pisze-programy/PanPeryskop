@@ -12,11 +12,14 @@ import {
   TG_ROUND_TRIP,
   TG_TOP_10,
 } from './signals';
-import type { HolidayOfferWire, HolidayScoredOffer } from './types';
+import type { HolidayDiscountSource, HolidayOfferWire, HolidayScoredOffer } from './types';
 
-const BAYES_PRIOR_MEAN = 3.8;
-const BAYES_PRIOR_WEIGHT = 40;
-const NEUTRAL_RATING_PTS = 6.0;
+export const BAYES_PRIOR_MEAN = 3.8;
+export const BAYES_PRIOR_WEIGHT = 50;
+
+const NEUTRAL_RATING_PTS = 10.0;
+const NEUTRAL_QUALITY_GATE = 0.55;
+const NEUTRAL_PEER_VALUE_PTS = 6.0;
 const MIN_PEER_BUCKET_SIZE = 8;
 
 function clamp(value: number, min: number, max: number): number {
@@ -27,6 +30,29 @@ function clamp(value: number, min: number, max: number): number {
 
 function round1(value: number): number {
   return Math.round(value * 10) / 10;
+}
+
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+function normalizedReviewCount(reviewsCount: number | null): number {
+  if (reviewsCount === null || !Number.isFinite(reviewsCount) || reviewsCount <= 0) return 0;
+  return reviewsCount;
+}
+
+export function bayesianRating(
+  rating5: number | null,
+  reviewsCount: number | null,
+): number | null {
+  if (rating5 === null || !Number.isFinite(rating5) || rating5 <= 0) return null;
+  const n = normalizedReviewCount(reviewsCount);
+  return (n * rating5 + BAYES_PRIOR_WEIGHT * BAYES_PRIOR_MEAN) / (n + BAYES_PRIOR_WEIGHT);
+}
+
+export function qualityGateFor(bayes: number | null): number {
+  if (bayes === null) return NEUTRAL_QUALITY_GATE;
+  return clamp((bayes - 3.0) / 1.2, 0.25, 1);
 }
 
 function medianOf(values: readonly number[]): number {
@@ -101,57 +127,89 @@ function lookupPeerPpn(offer: HolidayScoredOffer, index: PeerMedianIndex): numbe
   );
 }
 
-export function scoreDiscountComponent(
+export interface DealScoreInput {
+  discountPercent: number | null;
+  discountSource: HolidayDiscountSource | null;
+  flagsMask: number;
+  pricePln: number;
+  operatorCount: number;
+  maxOperatorPricePln: number | null;
+}
+
+function discountSourcePoints(
   discountPercent: number | null,
-  flagsMask: number,
+  discountSource: HolidayDiscountSource | null,
 ): number {
-  const base = discountPercent === null ? 0 : Math.min(30, (discountPercent / 40) * 30);
-  const lowestBonus = (flagsMask & HOLIDAY_SIGNAL_LOWEST_30D) !== 0 ? 5 : 0;
-  return base + lowestBonus;
+  if (discountPercent === null || !Number.isFinite(discountPercent) || discountPercent <= 0) return 0;
+  if (discountSource === 'hist') return Math.min(14, (discountPercent / 35) * 14);
+  if (discountSource === 'op') return Math.min(7, (discountPercent / 40) * 7);
+  return 0;
+}
+
+function arbitragePoints(
+  pricePln: number,
+  operatorCount: number,
+  maxOperatorPricePln: number | null,
+): number {
+  if (operatorCount < 2 || maxOperatorPricePln === null || maxOperatorPricePln <= pricePln) return 0;
+  return Math.min(3, ((maxOperatorPricePln - pricePln) / maxOperatorPricePln) * 20);
+}
+
+export function scoreDiscountComponent(input: DealScoreInput, qualityGate = 1): number {
+  const discountPts = discountSourcePoints(input.discountPercent, input.discountSource);
+  const lowestBonus = (input.flagsMask & HOLIDAY_SIGNAL_LOWEST_30D) !== 0 ? 4 : 0;
+  const arbBonus = arbitragePoints(input.pricePln, input.operatorCount, input.maxOperatorPricePln);
+  const rawDeals = Math.min(20, discountPts + lowestBonus + arbBonus);
+  const dealGate = 0.4 + 0.6 * qualityGate;
+  return rawDeals * dealGate;
 }
 
 export function scorePeerValueComponent(
   pricePln: number,
   nights: number,
   peerPpn: number | null,
+  qualityGate = 1,
 ): number {
-  if (peerPpn === null || peerPpn <= 0) return 5;
-  const ppn = pricePln / Math.max(1, nights);
+  if (!Number.isFinite(pricePln) || pricePln <= 0) return 0;
+  if (peerPpn === null || !Number.isFinite(peerPpn) || peerPpn <= 0) {
+    return NEUTRAL_PEER_VALUE_PTS * qualityGate;
+  }
+  const safeNights = Number.isFinite(nights) && nights > 0 ? nights : 1;
+  const ppn = pricePln / safeNights;
   const ratio = (peerPpn - ppn) / peerPpn;
-  return clamp((ratio + 0.1) / 0.5, 0, 1) * 25;
+  if (ratio < -0.15) return -clamp((-ratio - 0.15) / 0.65, 0, 1) * 8;
+  return clamp((ratio + 0.15) / 0.55, 0, 1) * 24 * qualityGate;
 }
 
 export function scoreBayesianRatingComponent(
   rating5: number | null,
   reviewsCount: number | null,
 ): number {
-  if (rating5 === null || rating5 <= 0) return NEUTRAL_RATING_PTS;
-  const n = Math.max(0, reviewsCount ?? 0);
-  const bayes = (n * rating5 + BAYES_PRIOR_WEIGHT * BAYES_PRIOR_MEAN) / (n + BAYES_PRIOR_WEIGHT);
-  return clamp((bayes - 2.5) / 2.5, 0, 1) * 20;
+  const bayes = bayesianRating(rating5, reviewsCount);
+  if (bayes === null) return NEUTRAL_RATING_PTS;
+  return clamp((bayes - 3.0) / 1.85, 0, 1) * 40;
 }
 
 export function scoreUrgencyComponent(daysUntilDeparture: number): number {
   if (daysUntilDeparture <= 0) return 0;
-  if (daysUntilDeparture <= 7) return 15;
-  if (daysUntilDeparture <= 14) return 11;
-  if (daysUntilDeparture <= 21) return 6;
-  if (daysUntilDeparture <= 35) return 3;
+  if (daysUntilDeparture <= 14) return 6;
+  if (daysUntilDeparture <= 30) return 4;
+  if (daysUntilDeparture <= 60) return 2;
   return 0;
 }
 
 export function scoreTrustComponent(
   offer: HolidayScoredOffer,
-  coldStartNoHist: boolean,
+  bayes: number | null,
 ): number {
   let pts = 0;
   if ((offer.flagsMask & HOLIDAY_SIGNAL_MULTI_SOURCE) !== 0) pts += 2;
-  if (offer.stars >= 4 && (offer.rating5 ?? 0) >= 4.0) pts += 2;
+  if (offer.stars >= 4 && bayes !== null && bayes >= 4.2) pts += 2;
+  if (normalizedReviewCount(offer.reviewsCount) >= 100 && bayes !== null && bayes >= 4.3) pts += 2;
+  if ((offer.tagsMask & TG_TOP_10) !== 0) pts += 2;
+  if ((offer.tagsMask & TG_AGENT_REVIEWED) !== 0) pts += 1;
   if ((offer.flagsMask & HOLIDAY_SIGNAL_NEW_OFFER) !== 0) pts += 1;
-  if (!coldStartNoHist) return Math.min(5, pts);
-  if ((offer.tagsMask & TG_TOP_10) !== 0) pts += 4;
-  if ((offer.tagsMask & TG_AGENT_REVIEWED) !== 0) pts += 2;
-  return Math.min(8, pts);
+  return Math.min(10, pts);
 }
 
 export function scoreHolidayOffers(
@@ -159,26 +217,36 @@ export function scoreHolidayOffers(
   todayIso: string,
 ): HolidayScoredOffer[] {
   const peerIndex = buildPeerMedianIndex(offers);
-  const coldStartNoHist = !offers.some((offer) => offer.discountSource === 'hist');
-  return offers.map((offer) => scoreSingleOffer(offer, peerIndex, todayIso, coldStartNoHist));
+  return offers.map((offer) => scoreSingleOffer(offer, peerIndex, todayIso));
 }
 
 function scoreSingleOffer(
   offer: HolidayScoredOffer,
   peerIndex: PeerMedianIndex,
   todayIso: string,
-  coldStartNoHist: boolean,
 ): HolidayScoredOffer {
   const days = computeDaysUntilDeparture(offer.departureDate, todayIso);
   const lastMinuteFlag =
     (offer.tagsMask & TG_LAST_MINUTE) !== 0 || days <= 14 ? HOLIDAY_SIGNAL_LAST_MINUTE : 0;
   const flagsMask = offer.flagsMask | lastMinuteFlag;
+  const bayes = bayesianRating(offer.rating5, offer.reviewsCount);
+  const qualityGate = qualityGateFor(bayes);
   const sum =
-    scoreDiscountComponent(offer.discountPercent, flagsMask) +
-    scorePeerValueComponent(offer.pricePln, offer.nights, lookupPeerPpn(offer, peerIndex)) +
     scoreBayesianRatingComponent(offer.rating5, offer.reviewsCount) +
-    scoreUrgencyComponent(days) +
-    scoreTrustComponent(offer, coldStartNoHist);
+    scorePeerValueComponent(offer.pricePln, offer.nights, lookupPeerPpn(offer, peerIndex), qualityGate) +
+    scoreDiscountComponent(
+      {
+        discountPercent: offer.discountPercent,
+        discountSource: offer.discountSource,
+        flagsMask,
+        pricePln: offer.pricePln,
+        operatorCount: offer.operatorCount,
+        maxOperatorPricePln: offer.maxOperatorPricePln,
+      },
+      qualityGate,
+    ) +
+    scoreTrustComponent(offer, bayes) +
+    scoreUrgencyComponent(days);
   const priceDiff =
     offer.previousPricePln !== null ? offer.previousPricePln - offer.pricePln : 0;
   const cornerBadge = resolveCornerBadge({
@@ -196,10 +264,31 @@ function scoreSingleOffer(
   };
 }
 
-function compareByScoreDesc(a: HolidayScoredOffer, b: HolidayScoredOffer): number {
+function compareStringAsc(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
+export function compareByScoreDesc(a: HolidayScoredOffer, b: HolidayScoredOffer): number {
   if (b.score !== a.score) return b.score - a.score;
+  const aBayes = bayesianRating(a.rating5, a.reviewsCount) ?? -1;
+  const bBayes = bayesianRating(b.rating5, b.reviewsCount) ?? -1;
+  if (bBayes !== aBayes) return bBayes - aBayes;
   if (a.pricePln !== b.pricePln) return a.pricePln - b.pricePln;
-  return a.sourceOfferId.localeCompare(b.sourceOfferId);
+  return compareStringAsc(wireOfferId(a), wireOfferId(b));
+}
+
+export function compareHighestRated(a: HolidayScoredOffer, b: HolidayScoredOffer): number {
+  const aBayes = bayesianRating(a.rating5, a.reviewsCount) ?? -1;
+  const bBayes = bayesianRating(b.rating5, b.reviewsCount) ?? -1;
+  if (bBayes !== aBayes) return bBayes - aBayes;
+  const aRev = normalizedReviewCount(a.reviewsCount);
+  const bRev = normalizedReviewCount(b.reviewsCount);
+  if (bRev !== aRev) return bRev - aRev;
+  if (a.pricePln !== b.pricePln) return a.pricePln - b.pricePln;
+  if (b.score !== a.score) return b.score - a.score;
+  return compareStringAsc(wireOfferId(a), wireOfferId(b));
 }
 
 function windowIndexForOffer(offer: HolidayScoredOffer, todayIso: string): number {
@@ -417,7 +506,7 @@ export function toWireOffer(offer: HolidayScoredOffer): HolidayOfferWire {
 }
 
 function attachOptionalWireFields(wire: HolidayOfferWire, offer: HolidayScoredOffer): void {
-  if (offer.rating5 !== null && offer.rating5 > 0) wire.rt = round1(offer.rating5);
+  if (offer.rating5 !== null && offer.rating5 > 0) wire.rt = round2(offer.rating5);
   if (offer.reviewsCount !== null && offer.reviewsCount > 0) wire.rc = offer.reviewsCount;
   if (offer.flagsMask > 0) wire.fl = offer.flagsMask;
   if (offer.tagsMask > 0) wire.tg = offer.tagsMask;

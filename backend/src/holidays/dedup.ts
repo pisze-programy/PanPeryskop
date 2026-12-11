@@ -59,11 +59,44 @@ function hotelTokensMatch(tokensA: ReadonlySet<string>, tokensB: ReadonlySet<str
   return jaccard >= 0.85;
 }
 
+function hasReliableRating(offer: Pick<HolidayRawOffer, 'rating5' | 'reviewsCount'>): boolean {
+  return offer.rating5 !== null && offer.rating5 > 0 && (offer.reviewsCount ?? 0) > 0;
+}
+
+function hasAnyRating(offer: Pick<HolidayRawOffer, 'rating5'>): boolean {
+  return offer.rating5 !== null && offer.rating5 > 0;
+}
+
+function resolveAtomicRatingPair(
+  winner: Pick<HolidayRawOffer, 'rating5' | 'reviewsCount'>,
+  loser: Pick<HolidayRawOffer, 'rating5' | 'reviewsCount'>,
+): { rating5: number | null; reviewsCount: number | null } {
+  if (hasReliableRating(winner)) {
+    return { rating5: winner.rating5, reviewsCount: winner.reviewsCount };
+  }
+  if (hasReliableRating(loser)) {
+    return { rating5: loser.rating5, reviewsCount: loser.reviewsCount };
+  }
+  if (hasAnyRating(winner)) {
+    return { rating5: winner.rating5, reviewsCount: winner.reviewsCount };
+  }
+  if (hasAnyRating(loser)) {
+    return { rating5: loser.rating5, reviewsCount: loser.reviewsCount };
+  }
+  return { rating5: null, reviewsCount: null };
+}
+
 function pickCheaperRaw(existing: HolidayRawOffer, incoming: HolidayRawOffer): HolidayRawOffer {
   const winner = incoming.pricePln < existing.pricePln ? incoming : existing;
+  const loser = winner === incoming ? existing : incoming;
+  const rating = resolveAtomicRatingPair(winner, loser);
   const mergedTags = existing.tagsMask | incoming.tagsMask;
-  if (winner.tagsMask === mergedTags) return winner;
-  return { ...winner, tagsMask: mergedTags };
+  return {
+    ...winner,
+    rating5: rating.rating5,
+    reviewsCount: rating.reviewsCount,
+    tagsMask: mergedTags,
+  };
 }
 
 export function dedupStage1ExactSource(offers: readonly HolidayRawOffer[]): HolidayRawOffer[] {
@@ -173,8 +206,11 @@ function pickCrossSourceWinner(
 ): HolidayScoredOffer {
   const winner = tui.pricePln <= wk.pricePln ? tui : wk;
   const loser = winner === tui ? wk : tui;
+  const rating = resolveAtomicRatingPair(winner, loser);
   return {
     ...winner,
+    rating5: rating.rating5,
+    reviewsCount: rating.reviewsCount,
     tagsMask: winner.tagsMask | loser.tagsMask,
     flagsMask: winner.flagsMask | loser.flagsMask | HOLIDAY_SIGNAL_MULTI_SOURCE,
     firstSeenAt: Math.min(winner.firstSeenAt, loser.firstSeenAt),

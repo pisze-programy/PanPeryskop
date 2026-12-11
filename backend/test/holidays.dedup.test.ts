@@ -221,3 +221,61 @@ test('Stage 3 merges real mapped wakacje.pl and tui.pl offers via matching Polis
   assert.equal(merged[0].pricePln, 2290);
   assert.equal((merged[0].flagsMask & HOLIDAY_SIGNAL_MULTI_SOURCE) !== 0, true);
 });
+
+test('Stage 1 and Stage 3 fall back atomically to loser (rating5, reviewsCount) when cheaper winner lacks reliable rating', () => {
+  const stage1 = dedupStage1ExactSource([
+    makeOffer({ sourceOfferId: '200', pricePln: 1800, rating5: 4.7, reviewsCount: 310 }),
+    makeOffer({ sourceOfferId: '200', pricePln: 1650, rating5: null, reviewsCount: null }),
+  ]);
+  assert.equal(stage1.length, 1);
+  assert.equal(stage1[0].pricePln, 1650);
+  assert.equal(stage1[0].rating5, 4.7);
+  assert.equal(stage1[0].reviewsCount, 310);
+
+  const wkRated = makeOffer({
+    sourceHost: 'wakacje.pl',
+    hotelName: 'Delphin Deluxe Resort',
+    country: 'Turcja',
+    regionCluster: 'Riwiera Turecka',
+    stars: 5,
+    boardGroup: 'all_inclusive',
+    pricePln: 3750,
+    rating5: 4.65,
+    reviewsCount: 520,
+  });
+  const tuiUnratedCheaper = makeOffer({
+    sourceHost: 'tui.pl',
+    sourceOfferId: 'WAWAYT20270120',
+    hotelName: 'Delphin Deluxe Hotel',
+    country: 'Turcja',
+    regionCluster: 'Riwiera Turecka',
+    stars: 5,
+    boardGroup: 'all_inclusive',
+    pricePln: 3668,
+    rating5: null,
+    reviewsCount: null,
+  });
+  const mergedNullWinner = dedupStage3CrossSource([wkRated, tuiUnratedCheaper]);
+  assert.equal(mergedNullWinner.length, 1);
+  assert.equal(mergedNullWinner[0].sourceHost, 'tui.pl');
+  assert.equal(mergedNullWinner[0].rating5, 4.65);
+  assert.equal(mergedNullWinner[0].reviewsCount, 520);
+
+  const tuiNoCountWinner = makeOffer({
+    ...tuiUnratedCheaper,
+    rating5: 4.9,
+    reviewsCount: null,
+  });
+  const mergedNoCountWinner = dedupStage3CrossSource([wkRated, tuiNoCountWinner]);
+  assert.equal(mergedNoCountWinner[0].rating5, 4.65);
+  assert.equal(mergedNoCountWinner[0].reviewsCount, 520);
+
+  const tuiReliableWinner = makeOffer({
+    ...tuiUnratedCheaper,
+    rating5: 4.5,
+    reviewsCount: 1200,
+  });
+  const mergedReliableWinner = dedupStage3CrossSource([wkRated, tuiReliableWinner]);
+  assert.equal(mergedReliableWinner[0].rating5, 4.5);
+  assert.equal(mergedReliableWinner[0].reviewsCount, 1200);
+});

@@ -240,7 +240,7 @@ function buildMappedTuiOffer(
   const origPrice = parseIntPrice(raw.originalPerPersonPrice);
   const operatorRefPln = origPrice > pricePln ? origPrice : null;
   const ratingNum = Number(raw.tripAdvisorRating ?? 0);
-  const rating5 = ratingNum > 0 && ratingNum <= 5 ? Math.round(ratingNum * 10) / 10 : null;
+  const rating5 = ratingNum > 0 && ratingNum <= 5 ? Math.round(ratingNum * 100) / 100 : null;
   const reviewsNum = Math.round(Number(raw.tripAdvisorReviewsNo ?? 0));
   const reviewsCount = reviewsNum > 0 ? reviewsNum : null;
   const stars = Math.min(5, Math.max(0, Math.round(Number(raw.hotelStandard ?? 0))));

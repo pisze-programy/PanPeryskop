@@ -477,7 +477,7 @@ function buildMappedWakacjeOffer(
   const boardGroup = mapWakacjeBoardGroup(raw.service);
   const boardDesc = raw.serviceDesc?.trim() || boardGroup;
   const ratingRaw = Number(raw.ratingValue ?? 0);
-  const rating5 = ratingRaw > 0 && ratingRaw <= 10 ? Math.round((ratingRaw / 2) * 10) / 10 : null;
+  const rating5 = ratingRaw > 0 && ratingRaw <= 10 ? Math.round((ratingRaw / 2) * 100) / 100 : null;
   const reviewsCount = Number(raw.ratingReservationCount ?? 0) > 0 ? Math.round(Number(raw.ratingReservationCount)) : null;
   const priceOld = Math.round(Number(raw.priceOld ?? 0));
   const operatorRefPln = priceOld > price ? priceOld : null;

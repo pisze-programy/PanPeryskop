@@ -659,3 +659,62 @@ test('Stratified T1 selection guarantees >= 3 offers in every nights bucket (1-5
   assert.ok(selected.filter((o) => o.nights >= 9 && o.nights <= 15).length >= 3);
   assert.ok(selected.filter((o) => o.nights >= 16).length >= 3);
 });
+
+test('mapWakacjeOffer and mapTuiOffer preserve 2-decimal rating5 precision without inflating 9.9/10 to 5.0', () => {
+  const baseWakacje = {
+    id: 7001,
+    hotelId: 901,
+    name: 'Hotel Precision',
+    urlName: 'hotel-precision',
+    tourOperatorName: 'Itaka',
+    tourOpCode: 'ITAK',
+    price: 3500,
+    durationNights: 7,
+    departureDate: '2027-04-10',
+    departureType: 1,
+    departurePlaceCode: 'WAW',
+    service: 1,
+    serviceDesc: 'All Inclusive',
+    category: 5,
+    ratingReservationCount: 250,
+    place: {
+      country: { name: 'Turcja', urlName: 'turcja' },
+      region: { name: 'Riwiera Turecka', urlName: 'riwiera-turecka' },
+    },
+    photos: { '570,428': ['/no-index/hotel/precision-570-428.jpg'] },
+  };
+  const rating99 = mapWakacjeOffer({ ...baseWakacje, ratingValue: 9.9 }, 'WAW', '2026-12-09');
+  const rating95 = mapWakacjeOffer({ ...baseWakacje, ratingValue: 9.5 }, 'WAW', '2026-12-09');
+  const rating92 = mapWakacjeOffer({ ...baseWakacje, ratingValue: 9.2 }, 'WAW', '2026-12-09');
+  const rating100 = mapWakacjeOffer({ ...baseWakacje, ratingValue: 10 }, 'WAW', '2026-12-09');
+  assert.equal(rating99?.rating5, 4.95);
+  assert.equal(rating95?.rating5, 4.75);
+  assert.equal(rating92?.rating5, 4.6);
+  assert.equal(rating100?.rating5, 5);
+
+  const tuiPrecise = mapTuiOffer(
+    {
+      offerCode: 'WAWAYT202704101200L07AYT99999',
+      hotelCode: 'AYT99999',
+      hotelName: 'Hotel TUI Precision',
+      offerUrl: '/wypoczynek/turcja/riwiera-turecka/hotel-tui-precision-ayt99999/OfferCodeWS/WAWAYT202704101200L07AYT99999',
+      discountPerPersonPrice: '3600',
+      duration: 7,
+      departureDate: '10.04.2027',
+      departureFlight: { segments: [{ departureAirportCode: 'WAW', arrivalAirportCode: 'AYT' }] },
+      breadcrumbs: [
+        { label: 'Turcja', url: '/wypoczynek/turcja' },
+        { label: 'Riwiera Turecka', url: '/wypoczynek/turcja/riwiera-turecka' },
+      ],
+      boardCode: 'GT06-AI',
+      boardType: 'All Inclusive',
+      hotelStandard: 5,
+      tripAdvisorRating: 4.75,
+      tripAdvisorReviewsNo: 420,
+      imageUrl: 'https://r.dcs.redcdn.pl/http/o2/TUI/hotels/AYT99999/w2324/111.jpg',
+    },
+    '2026-12-09',
+  );
+  assert.equal(tuiPrecise?.rating5, 4.75);
+  assert.equal(tuiPrecise?.reviewsCount, 420);
+});

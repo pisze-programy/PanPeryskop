@@ -5,8 +5,6 @@ struct HolidayFilterSheet: View {
     let initialFilter: HolidayFilterState
     let todayIso: String
     let showsDealsChip: Bool
-    let excludedTripTypes: Set<HolidayTripTypeFilter>
-    let excludedBoards: Set<HolidayBoardFilter>
     let onApply: (HolidayFilterState) -> Void
 
     private let availableTripTypes: Set<HolidayTripTypeFilter>
@@ -22,16 +20,12 @@ struct HolidayFilterSheet: View {
         initialFilter: HolidayFilterState,
         todayIso: String,
         showsDealsChip: Bool,
-        excludedTripTypes: Set<HolidayTripTypeFilter> = [],
-        excludedBoards: Set<HolidayBoardFilter> = [],
         onApply: @escaping (HolidayFilterState) -> Void
     ) {
         self.offers = offers
         self.initialFilter = initialFilter
         self.todayIso = todayIso
         self.showsDealsChip = showsDealsChip
-        self.excludedTripTypes = excludedTripTypes
-        self.excludedBoards = excludedBoards
         self.onApply = onApply
         let scopedOffers = Self.topBarScopedOffers(from: offers, filter: initialFilter)
         self.availableTripTypes = Self.collectAvailableTripTypes(from: scopedOffers)
@@ -47,16 +41,14 @@ struct HolidayFilterSheet: View {
         Self.visibleTripTypes(
             available: availableTripTypes,
             selected: draft.tripTypes,
-            showsDealsChip: showsDealsChip,
-            excluded: excludedTripTypes
+            showsDealsChip: showsDealsChip
         )
     }
 
     private var visibleBoards: [HolidayBoardFilter] {
         Self.visibleBoards(
             available: availableBoards,
-            selected: draft.boards,
-            excluded: excludedBoards
+            selected: draft.boards
         )
     }
 
@@ -99,12 +91,10 @@ struct HolidayFilterSheet: View {
     static func visibleTripTypes(
         available: Set<HolidayTripTypeFilter>,
         selected: Set<HolidayTripTypeFilter>,
-        showsDealsChip: Bool,
-        excluded: Set<HolidayTripTypeFilter> = []
+        showsDealsChip: Bool
     ) -> [HolidayTripTypeFilter] {
         HolidayTripTypeFilter.allCases.filter { type in
             if selected.contains(type) { return true }
-            if excluded.contains(type) { return false }
             if type == .deals && !showsDealsChip { return false }
             return available.contains(type)
         }
@@ -112,14 +102,27 @@ struct HolidayFilterSheet: View {
 
     static func visibleBoards(
         available: Set<HolidayBoardFilter>,
-        selected: Set<HolidayBoardFilter>,
-        excluded: Set<HolidayBoardFilter> = []
+        selected: Set<HolidayBoardFilter>
     ) -> [HolidayBoardFilter] {
         HolidayBoardFilter.allCases.filter { board in
             if selected.contains(board) { return true }
-            if excluded.contains(board) { return false }
             return available.contains(board)
         }
+    }
+
+    static func footerCTA(
+        matchingCount: Int,
+        initial: HolidayFilterState,
+        draft: HolidayFilterState
+    ) -> (title: String, isEnabled: Bool) {
+        if matchingCount > 0 {
+            return (HolidayFormatters.offersCountCTA(matchingCount), true)
+        }
+        if draft != initial && draft.sheetFilterCount < initial.sheetFilterCount {
+            let title = draft.sheetFilterCount == 0 ? "Wyczyść filtry" : "Zastosuj"
+            return (title, true)
+        }
+        return (HolidayFormatters.offersCountCTA(0), false)
     }
 
     var body: some View {
@@ -299,12 +302,13 @@ struct HolidayFilterSheet: View {
     }
 
     private var stickyFooter: some View {
-        VStack(spacing: 0) {
+        let cta = Self.footerCTA(matchingCount: matchingCount, initial: initialFilter, draft: draft)
+        return VStack(spacing: 0) {
             Divider()
             CapsuleButton(
-                title: HolidayFormatters.offersCountCTA(matchingCount),
+                title: cta.title,
                 fullWidth: true,
-                isEnabled: matchingCount > 0,
+                isEnabled: cta.isEnabled,
                 cornerRadius: 12
             ) {
                 Haptics.selection()

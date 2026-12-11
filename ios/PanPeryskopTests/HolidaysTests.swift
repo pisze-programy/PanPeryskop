@@ -457,7 +457,8 @@ final class HolidaysTests: XCTestCase {
         XCTAssertEqual(HolidayFuzzyMatcher.search(query: "sunrize", in: docs).first?.offer.id, "1")
         XCTAssertEqual(HolidayFuzzyMatcher.search(query: "Coral", in: docs).first?.offer.id, "1")
         XCTAssertFalse(HolidayFuzzyMatcher.search(query: "hurgada", in: docs).isEmpty)
-        XCTAssertFalse(HolidayFuzzyMatcher.search(query: "Lato 2027", in: docs).isEmpty)
+        XCTAssertFalse(HolidayFuzzyMatcher.search(query: "First Minute", in: docs).isEmpty)
+        XCTAssertTrue(HolidayFuzzyMatcher.search(query: "Lato 2027", in: docs).isEmpty)
         XCTAssertEqual(HolidayFuzzyMatcher.search(query: "5 gwiazdek", in: docs).count, 5)
 
         let partitioned = HolidayFuzzyMatcher.search(
@@ -474,12 +475,19 @@ final class HolidaysTests: XCTestCase {
             showsOriginTag: false,
             todayIso: "2026-12-09"
         )
-        XCTAssertFalse(hub.themes.isEmpty)
-        XCTAssertFalse(hub.themes.contains { $0.id == "deals" })
+        XCTAssertFalse(hub.isEmpty)
         XCTAssertEqual(hub.recommendedShelf?.title, "Polecane · Poznań")
         XCTAssertEqual(hub.popularCountries.count, 4)
         XCTAssertEqual(hub.valueShelf?.title, "Świetna cena do jakości")
         XCTAssertTrue(hub.countryShelves.contains { $0.title == "Top hotele: Egipt" })
+
+        let tinyHub = HolidayDiscoveryHubBuilder.build(
+            offers: Array(offers.prefix(2)),
+            originLabel: "Poznań",
+            showsOriginTag: false,
+            todayIso: "2026-12-09"
+        )
+        XCTAssertTrue(tinyHub.isEmpty)
     }
 
     func testInAppBrowserAwsWafAndAllowedDomainsAndRemoteImageFailure() {
@@ -1276,12 +1284,8 @@ final class HolidaysTests: XCTestCase {
         XCTAssertEqual(plan.countryFacets.first?.group, .popular)
     }
 
-    func testRoundTripTagAndInspirationSectionsKeepMainFilterUntouched() async {
+    func testRoundTripTagFilteringPresentationAndFuzzySearch() {
         XCTAssertEqual(HolidayOfferTag.roundTrip.rawValue, 1024)
-
-        let store = makeStore()
-        let savedWindow = HolidayDateWindow(fromIso: "2026-12-20", toIso: "2026-12-28")
-        store.saveDateWindow(savedWindow)
 
         let offers = [
             makeOffer(
@@ -1334,41 +1338,6 @@ final class HolidaysTests: XCTestCase {
 
         let docs = HolidayFuzzyMatcher.prepareDocuments(from: offers)
         XCTAssertEqual(HolidayFuzzyMatcher.search(query: "objazdowe", in: docs).map(\.offer.id), ["rt1"])
-
-        let styles = HolidayInspirationBuilder.travelStylesSection(from: offers, region: .europePoland)
-        XCTAssertTrue(styles?.tiles.contains { $0.title == "Wycieczki objazdowe" } == true)
-        XCTAssertTrue(styles?.tiles.contains { $0.title == "Lato 2027" } == true)
-        XCTAssertTrue(styles?.tiles.contains { $0.title == "Zima 2026/2027" } == true)
-        XCTAssertNil(styles?.tiles.first?.flagCountry)
-
-        let summerSection = HolidayInspirationBuilder.summer2027Section(from: offers, region: .europePoland)
-        XCTAssertEqual(summerSection?.tiles.first?.title, "Turcja 2027")
-        XCTAssertEqual(summerSection?.tiles.first?.flagCountry, "Turcja")
-
-        let urgentSection = HolidayInspirationBuilder.urgentLastMinuteSection(
-            from: offers,
-            todayIso: "2026-12-09",
-            region: .europePoland
-        )
-        XCTAssertFalse(urgentSection?.tiles.isEmpty ?? true)
-        XCTAssertEqual(urgentSection?.tiles.first?.flagCountry, "Egipt")
-        XCTAssertTrue(urgentSection?.tiles.first?.locksLastMinute == true)
-
-        let vm = makeViewModel(store: store, defaultCityId: "poznan")
-        vm.setLoadedOffersForTesting(offers, originCode: "POZ")
-        vm.updateCountries(["Grecja"])
-        vm.toggleQuickChip(.allInclusive)
-        let snapshotFilter = vm.filter
-
-        let summerInspiration = summerSection!.tiles.first!.inspiration
-        let collectionVM = HolidayCollectionViewModel(inspiration: summerInspiration, todayIso: "2026-12-09")
-        collectionVM.setSourceOffersForTesting(offers, todayIso: "2026-12-09")
-        collectionVM.toggleQuickChip(.weekStay)
-        collectionVM.updateSort(.highestRated)
-
-        XCTAssertEqual(collectionVM.rows.map(\.offer.id), ["sum1"])
-        XCTAssertEqual(vm.filter, snapshotFilter)
-        XCTAssertEqual(store.loadDateWindow(todayIso: "2026-12-09"), savedWindow)
     }
 
     func testSkeletonInitialLoadingAndOriginSwitchClearsMergedOffersForOfflineErrors() async {
@@ -1512,92 +1481,6 @@ final class HolidaysTests: XCTestCase {
         XCTAssertFalse(sameOriginPresentation.termPills[0].label.contains("Poznań"))
     }
 
-    func testCollectionContextualChipPruningAndLockedChips() {
-        let roundTripHB = makeOffer(
-            id: "rt-hb",
-            hotel: "Cesarskie Miasta",
-            country: "Maroko",
-            region: "Wycieczka objazdowa",
-            stars: 3,
-            nights: 7,
-            boardGroup: .hb,
-            boardDescription: "Dwa posiłki",
-            price: 2877,
-            tagFlags: [.roundTrip]
-        )
-        let roundTripProg = makeOffer(
-            id: "rt-prog",
-            hotel: "Phu Quoc Objazd",
-            country: "Wietnam",
-            region: "Wycieczka objazdowa",
-            stars: 3,
-            nights: 7,
-            boardGroup: .prog,
-            boardDescription: "Zgodnie z programem",
-            price: 4249,
-            tagFlags: [.roundTrip]
-        )
-        let beachAllInclusive = makeOffer(
-            id: "beach-allinc",
-            hotel: "Sunrise Palace",
-            country: "Egipt",
-            region: "Hurghada",
-            stars: 5,
-            departureDate: "2026-12-15",
-            nights: 7,
-            boardGroup: .allInclusive,
-            boardDescription: "All Inclusive",
-            price: 2199,
-            tagFlags: [.lastMinute]
-        )
-        let allOffers = [roundTripHB, roundTripProg, beachAllInclusive]
-
-        let roundTripInspiration = HolidayInspiration(
-            id: "style-round-trip",
-            title: "Wycieczki objazdowe",
-            preset: HolidayInspirationPreset(countries: [], dateWindow: nil, tripTypes: [.roundTrip], boards: [])
-        )
-        let roundTripVM = HolidayCollectionViewModel(inspiration: roundTripInspiration, todayIso: "2026-12-09")
-        roundTripVM.setSourceOffersForTesting(allOffers, todayIso: "2026-12-09")
-
-        XCTAssertEqual(roundTripVM.availableQuickChips, [.weekStay, .halfBoard, .programBoard])
-        XCTAssertFalse(roundTripVM.availableQuickChips.contains(.allInclusive))
-        XCTAssertFalse(roundTripVM.availableQuickChips.contains(.fourStars))
-        XCTAssertFalse(roundTripVM.availableQuickChips.contains(.lastMinute))
-
-        roundTripVM.toggleQuickChip(.halfBoard)
-        roundTripVM.rebuildSynchronously()
-        XCTAssertEqual(roundTripVM.rows.map(\.offer.id), ["rt-hb"])
-        XCTAssertFalse(roundTripVM.availableQuickChips.contains(.allInclusive))
-        XCTAssertTrue(roundTripVM.availableQuickChips.contains(.programBoard))
-
-        let allInclusiveInspiration = HolidayInspiration(
-            id: "style-all-inclusive",
-            title: "All Inclusive",
-            preset: HolidayInspirationPreset(countries: [], dateWindow: nil, tripTypes: [], boards: [.allInclusive])
-        )
-        let allInclusiveVM = HolidayCollectionViewModel(inspiration: allInclusiveInspiration, todayIso: "2026-12-09")
-        allInclusiveVM.setSourceOffersForTesting(allOffers, todayIso: "2026-12-09")
-        XCTAssertFalse(allInclusiveVM.availableQuickChips.contains(.allInclusive))
-        XCTAssertTrue(allInclusiveVM.availableQuickChips.contains(.fourStars))
-
-        let urgentInspiration = HolidayInspiration(
-            id: "urgent-egipt",
-            title: "Egipt Last Minute",
-            preset: HolidayInspirationPreset(
-                countries: ["Egipt"],
-                dateWindow: HolidayDateWindow(fromIso: "2026-12-09", toIso: "2026-12-30"),
-                tripTypes: [],
-                boards: []
-            ),
-            locksLastMinute: true
-        )
-        let urgentVM = HolidayCollectionViewModel(inspiration: urgentInspiration, todayIso: "2026-12-09")
-        urgentVM.setSourceOffersForTesting(allOffers, todayIso: "2026-12-09")
-        XCTAssertFalse(urgentVM.availableQuickChips.contains(.lastMinute))
-        XCTAssertTrue(urgentVM.availableQuickChips.contains(.allInclusive))
-    }
-
     func testMainFeedDynamicQuickChipPruningAndProgramBoardFilter() {
         let cityBreakOffer = makeOffer(
             id: "cb1",
@@ -1732,14 +1615,7 @@ final class HolidaysTests: XCTestCase {
         XCTAssertFalse(mixedPresentation.termPills[0].accessibilityLabel.contains("Własne"))
     }
 
-    func testArtworkCatalogMapsThemesAndNormalizedCountriesAndScopesFilterSheet() {
-        XCTAssertEqual(HolidayArtworkCatalog.inspirationAssetName(for: "style-all-inclusive"), "holiday_insp_all_inclusive")
-        XCTAssertEqual(HolidayArtworkCatalog.inspirationAssetName(for: "style-last-minute"), "holiday_insp_last_minute")
-        XCTAssertEqual(HolidayArtworkCatalog.inspirationAssetName(for: "style-exotic"), "holiday_insp_exotic")
-        XCTAssertEqual(HolidayArtworkCatalog.inspirationAssetName(for: "style-round-trip"), "holiday_insp_round_trip")
-        XCTAssertEqual(HolidayArtworkCatalog.inspirationAssetName(for: "style-winter-2026-2027"), "holiday_insp_winter")
-        XCTAssertEqual(HolidayArtworkCatalog.inspirationAssetName(for: "style-summer-2027"), "holiday_insp_summer")
-
+    func testArtworkCatalogMapsNormalizedCountriesAndScopesFilterSheet() {
         XCTAssertEqual(HolidayArtworkCatalog.countryAssetName(for: "Turcja"), "holiday_country_turcja")
         XCTAssertEqual(HolidayArtworkCatalog.countryAssetName(for: "Włochy"), "holiday_country_wlochy")
         XCTAssertEqual(HolidayArtworkCatalog.countryAssetName(for: "Zjednoczone Emiraty Arabskie"), "holiday_country_emiraty")
@@ -1751,17 +1627,6 @@ final class HolidaysTests: XCTestCase {
         XCTAssertNil(HolidayArtworkCatalog.countryAssetName(for: "Jordania"))
         XCTAssertNil(HolidayArtworkCatalog.countryAssetName(for: "Nieznany Kraj"))
         XCTAssertNil(HolidayArtworkCatalog.bundledImage(forAssetName: "nonexistent_holiday_asset"))
-
-        let countryTile = HolidayInspirationTile(
-            id: "summer-2027-turcja",
-            title: "Turcja 2027",
-            subtitle: "od 1 999",
-            offerCount: 10,
-            minPricePLN: 1999,
-            coverCandidates: [],
-            preset: HolidayInspirationPreset(countries: ["Turcja"], dateWindow: nil, tripTypes: [], boards: [])
-        )
-        XCTAssertEqual(HolidayArtworkCatalog.assetName(for: countryTile), "holiday_country_turcja")
 
         let egyptBeach = makeOffer(
             id: "eg-beach",
@@ -1804,5 +1669,224 @@ final class HolidaysTests: XCTestCase {
         XCTAssertFalse(HolidayFilterSheet.collectAvailableTripTypes(from: scoped).contains(.roundTrip))
         XCTAssertFalse(HolidayFilterSheet.collectAvailableTripTypes(from: scoped).contains(.firstMinute))
         XCTAssertEqual(HolidayFilterSheet.collectAvailableBoards(from: scoped), [.allInclusive])
+    }
+
+    func testHighestRatedBayesianScoringBenchmarksAndHotelGroupOrdering() {
+        XCTAssertEqual(HolidayScoring.bayesianRating(rating: 5.0, reviewsCount: 1) ?? 0, 3.8235, accuracy: 0.001)
+        XCTAssertEqual(HolidayScoring.bayesianRating(rating: 4.9, reviewsCount: 5) ?? 0, 3.9000, accuracy: 0.001)
+        XCTAssertEqual(HolidayScoring.bayesianRating(rating: 4.6, reviewsCount: 500) ?? 0, 4.5273, accuracy: 0.001)
+        XCTAssertEqual(HolidayScoring.bayesianRating(rating: 4.65, reviewsCount: 420) ?? 0, 4.5596, accuracy: 0.001)
+        XCTAssertEqual(HolidayScoring.bayesianRating(rating: 4.70, reviewsCount: 600) ?? 0, 4.6308, accuracy: 0.001)
+        XCTAssertEqual(HolidayScoring.bayesianRating(rating: 4.85, reviewsCount: 800) ?? 0, 4.7882, accuracy: 0.001)
+        XCTAssertEqual(HolidayScoring.bayesianRating(rating: 4.8, reviewsCount: 0) ?? 0, 3.8000, accuracy: 0.001)
+        XCTAssertEqual(HolidayScoring.bayesianRating(rating: 4.8, reviewsCount: nil) ?? 0, 3.8000, accuracy: 0.001)
+        XCTAssertNil(HolidayScoring.bayesianRating(rating: nil, reviewsCount: 100))
+        XCTAssertNil(HolidayScoring.bayesianRating(rating: 0, reviewsCount: 100))
+        XCTAssertNil(HolidayScoring.bayesianRating(rating: .nan, reviewsCount: 100))
+
+        let benchmarks = [
+            makeOffer(id: "liberty", hotel: "Liberty Fabay", country: "Turcja", price: 7349, score: 11.9, rating: 5.0, reviewsCount: 1),
+            makeOffer(id: "delphin-deluxe", hotel: "Delphin Deluxe", country: "Turcja", price: 3668, score: 49.9, rating: 4.6, reviewsCount: 500),
+            makeOffer(id: "delphin-botanik", hotel: "Delphin Botanik", country: "Turcja", price: 3732, score: 51.4, rating: 4.65, reviewsCount: 420),
+            makeOffer(id: "rixos", hotel: "Rixos Deal", country: "Turcja", price: 3400, score: 71.6, rating: 4.7, reviewsCount: 600),
+            makeOffer(id: "maxx", hotel: "Maxx Royal", country: "Turcja", price: 12500, score: 36.8, rating: 4.85, reviewsCount: 800),
+            makeOffer(id: "boutique", hotel: "Boutique New", country: "Turcja", price: 5500, score: 18.2, rating: 4.9, reviewsCount: 5),
+            makeOffer(id: "no-count", hotel: "Rated No Count", country: "Turcja", price: 4000, score: 16.7, rating: 4.8, reviewsCount: 0),
+            makeOffer(id: "bad-5star", hotel: "Cheap Bad 5", country: "Turcja", price: 2100, score: 24.7, rating: 3.3, reviewsCount: 180),
+            makeOffer(id: "unrated", hotel: "Unrated LM", country: "Turcja", price: 1300, score: 31.9, rating: nil, reviewsCount: nil),
+        ]
+
+        let highestSorted = HolidayFiltering.sortOffers(benchmarks, by: .highestRated)
+        XCTAssertEqual(
+            highestSorted.map(\.id),
+            ["maxx", "rixos", "delphin-botanik", "delphin-deluxe", "boutique", "liberty", "no-count", "bad-5star", "unrated"]
+        )
+
+        let recommendedSorted = HolidayFiltering.sortOffers(benchmarks, by: .recommended)
+        XCTAssertEqual(recommendedSorted.first?.id, "rixos")
+        XCTAssertEqual(recommendedSorted.last?.id, "liberty")
+
+        let tiedScoreHighTrust = makeOffer(id: "a", score: 50.0, rating: 4.6, reviewsCount: 400)
+        let tiedScoreLowTrust = makeOffer(id: "b", score: 50.0, rating: 5.0, reviewsCount: 1)
+        XCTAssertTrue(HolidayScoring.compareRecommended(tiedScoreHighTrust, tiedScoreLowTrust))
+        XCTAssertFalse(HolidayScoring.compareRecommended(tiedScoreLowTrust, tiedScoreHighTrust))
+
+        let expensiveTerm = makeOffer(id: "delphin-exp", hotel: "Delphin Deluxe", country: "Turcja", region: "Alanya", departureDate: "2027-07-01", price: 4900, rating: 4.6, reviewsCount: 500)
+        let cheapTerm = makeOffer(id: "delphin-cheap", hotel: "Delphin Deluxe", country: "Turcja", region: "Alanya", departureDate: "2027-06-10", price: 3668, rating: 4.6, reviewsCount: 500)
+        let grouped = HolidayHotelGroup.group(HolidayFiltering.sortOffers([expensiveTerm, cheapTerm], by: .highestRated))
+        XCTAssertEqual(grouped.count, 1)
+        XCTAssertEqual(grouped.first?.primaryOffer.id, "delphin-cheap")
+
+        for item in benchmarks {
+            XCTAssertFalse(HolidayScoring.compareHighestRated(item, item))
+            XCTAssertFalse(HolidayScoring.compareRecommended(item, item))
+        }
+    }
+
+    func testOneReviewHotelRejectedByHighRatingTierBadgeAndQualityModules() {
+        let oneReview = makeOffer(id: "lib", hotel: "Liberty Fabay", country: "Turcja", stars: 5, price: 2500, rating: 5.0, reviewsCount: 1)
+        let provenGreat = makeOffer(id: "del", hotel: "Delphin Deluxe", country: "Turcja", stars: 5, price: 3668, rating: 4.6, reviewsCount: 500)
+        let provenExceptional = makeOffer(id: "max", hotel: "Maxx Royal", country: "Turcja", stars: 5, price: 8500, rating: 4.85, reviewsCount: 800)
+
+        XCTAssertFalse(HolidayRatingTier.exceptional.matches(oneReview))
+        XCTAssertFalse(HolidayRatingTier.great.matches(oneReview))
+        XCTAssertTrue(HolidayRatingTier.veryGood.matches(oneReview))
+        XCTAssertTrue(HolidayRatingTier.great.matches(provenGreat))
+        XCTAssertTrue(HolidayRatingTier.exceptional.matches(provenExceptional))
+
+        let oneReviewPresentation = HolidayRowPresentation.make(
+            for: oneReview,
+            todayIso: "2026-12-09",
+            referenceYear: 2026,
+            showsOriginTag: false,
+            originCityByCode: [:],
+            region: .europePoland
+        )
+        XCTAssertEqual(oneReviewPresentation.ratingText, "· Bardzo dobry")
+
+        let provenPresentation = HolidayRowPresentation.make(
+            for: provenExceptional,
+            todayIso: "2026-12-09",
+            referenceYear: 2026,
+            showsOriginTag: false,
+            originCityByCode: [:],
+            region: .europePoland
+        )
+        XCTAssertEqual(provenPresentation.ratingText, "· Wyjątkowy")
+
+        let valueSelection = HolidayDiscoveryPlanner.selectValueForMoney(
+            from: [oneReview, provenGreat, provenExceptional],
+            limit: 10,
+            excluding: []
+        )
+        XCTAssertEqual(valueSelection.map(\.id), ["del", "max"])
+    }
+
+    func testEmptyStateFilterResetAndSheetClearCTAAndGroupedSearchCounts() async {
+        let store = makeStore()
+        let vm = makeViewModel(store: store, defaultCityId: "poznan")
+        let offers = [
+            makeOffer(id: "t1", hotel: "Delphin Deluxe", country: "Turcja", region: "Alanya", departureDate: "2026-12-15", price: 3600, score: 80),
+            makeOffer(id: "t2", hotel: "Delphin Deluxe", country: "Turcja", region: "Alanya", departureDate: "2026-12-22", price: 3800, score: 78),
+            makeOffer(id: "e1", hotel: "Delphin Egypt", country: "Egipt", region: "Hurghada", departureDate: "2026-12-18", price: 2400, score: 75),
+            makeOffer(id: "e2", hotel: "Delphin Egypt", country: "Egipt", region: "Hurghada", departureDate: "2026-12-25", price: 2600, score: 74),
+        ]
+        vm.setLoadedOffersForTesting(offers, originCode: "POZ")
+        vm.updateSort(.highestRated)
+        vm.updateCountries(["Turcja"])
+        vm.updateDateRange(DayRange(startOffset: 2, endOffset: 10))
+        vm.toggleQuickChip(.allInclusive)
+        vm.clearAllFilters()
+        vm.rebuildPlanSynchronously()
+
+        XCTAssertEqual(vm.filter.sort, .highestRated)
+        XCTAssertFalse(vm.filter.isNarrowedBeyondTopBars)
+        XCTAssertNil(store.loadDateWindow(todayIso: vm.todayIso))
+
+        var initialSheet = HolidayFilterState()
+        initialSheet.countries = ["Japonia"]
+        initialSheet.minStars = .fiveOnly
+        initialSheet.boards = [.allInclusive]
+        var clearedSheet = initialSheet
+        clearedSheet.minStars = nil
+        clearedSheet.boards = []
+        let clearCTA = HolidayFilterSheet.footerCTA(matchingCount: 0, initial: initialSheet, draft: clearedSheet)
+        XCTAssertTrue(clearCTA.isEnabled)
+        XCTAssertEqual(clearCTA.title, "Wyczyść filtry")
+        let unchangedCTA = HolidayFilterSheet.footerCTA(matchingCount: 0, initial: initialSheet, draft: initialSheet)
+        XCTAssertFalse(unchangedCTA.isEnabled)
+
+        let clearDestinationsCTA = HolidayDestinationPickerSheet.footerCTA(
+            matchingCount: 0,
+            initial: ["Turcja"],
+            draft: []
+        )
+        XCTAssertTrue(clearDestinationsCTA.isEnabled)
+        XCTAssertEqual(clearDestinationsCTA.title, "Wyczyść kierunki")
+
+        let available: Set<String> = ["Egipt", "Grecja"]
+        XCTAssertEqual(
+            HolidayDestinationPickerSheet.toggleSelection("Egipt", in: ["Turcja"], available: available),
+            ["Egipt"]
+        )
+        XCTAssertEqual(
+            HolidayDestinationPickerSheet.toggleSelection("Egipt", in: ["Turcja", "Egipt"], available: available),
+            []
+        )
+
+        let filteredEmptyCopy = HolidayEmptyStateView.copy(canClearFilters: true, hasFallbackShelves: true)
+        XCTAssertEqual(filteredEmptyCopy.title, "Brak ofert dla wybranych filtrów")
+        let originEmptyCopy = HolidayEmptyStateView.copy(canClearFilters: false, hasFallbackShelves: true)
+        XCTAssertEqual(originEmptyCopy.title, "Brak ofert z tego lotniska")
+        XCTAssertFalse(originEmptyCopy.message.contains("filtr"))
+        let originNoShelfCopy = HolidayEmptyStateView.copy(canClearFilters: false, hasFallbackShelves: false)
+        XCTAssertFalse(originNoShelfCopy.message.contains("polecane"))
+
+        vm.updateCountries(["Turcja"])
+        vm.rebuildPlanSynchronously()
+        vm.openSearch()
+        vm.selectHubQuery("Delphin")
+        await vm.waitForSearchForTesting()
+        XCTAssertEqual(vm.searchResultRows.count, 1)
+        XCTAssertEqual(vm.inFilterSearchCount, 1)
+        XCTAssertEqual(vm.outsideFilterSearchCount, 1)
+
+        vm.setIgnoreFiltersInSearch(true)
+        await vm.waitForSearchForTesting()
+        XCTAssertEqual(vm.searchResultRows.count, 2)
+        XCTAssertEqual(vm.inFilterSearchCount + vm.outsideFilterSearchCount, 2)
+    }
+
+    func testDiscoveryPlannerOmitsRedundantShelvesAndArtificialSeasons() {
+        let countries = ["Egipt", "Grecja", "Hiszpania", "Turcja", "Portugalia", "Cypr"]
+        let offers: [HolidayOffer] = (0..<36).map { index in
+            makeOffer(
+                id: "wk:\(index)",
+                hotel: "Resort \(index)",
+                country: countries[index % countries.count],
+                departureDate: index % 2 == 0 ? "2026-12-12" : "2027-07-15",
+                price: 1500 + index * 90,
+                score: 90 - Double(index),
+                rating: 4.7,
+                reviewsCount: 250,
+                tagFlags: index % 2 == 0 ? [.lastMinute, .top10] : [.firstMinute, .exotic],
+                discountPercent: index % 3 == 0 ? 20 : nil,
+                referencePricePLN: index % 3 == 0 ? 3000 + index * 90 : nil,
+                discountSource: index % 3 == 0 ? "hist" : nil
+            )
+        }
+
+        var recommendedFilter = HolidayFilterState()
+        recommendedFilter.sort = .recommended
+        let recommendedPlan = HolidayDiscoveryPlanner.buildPlan(
+            originOffers: offers,
+            allCountryFallbackOffers: offers,
+            showsOriginTag: false,
+            originCityLabel: "Poznań",
+            filter: recommendedFilter,
+            todayIso: "2026-12-09"
+        )
+        let moduleIDs = recommendedPlan.verticalEntries.compactMap { entry -> String? in
+            guard case .module(let module) = entry else { return nil }
+            return module.id
+        }
+        XCTAssertFalse(moduleIDs.contains("shelf:recommended"))
+        XCTAssertFalse(moduleIDs.contains("shelf:summer-2027"))
+
+        var lastMinuteFilter = HolidayFilterState()
+        lastMinuteFilter.tripTypes = [.lastMinute]
+        let lmPlan = HolidayDiscoveryPlanner.buildPlan(
+            originOffers: offers,
+            allCountryFallbackOffers: offers,
+            showsOriginTag: false,
+            originCityLabel: "Poznań",
+            filter: lastMinuteFilter,
+            todayIso: "2026-12-09"
+        )
+        let lmModuleIDs = lmPlan.verticalEntries.compactMap { entry -> String? in
+            guard case .module(let module) = entry else { return nil }
+            return module.id
+        }
+        XCTAssertFalse(lmModuleIDs.contains("shelf:departing-soon"))
     }
 }

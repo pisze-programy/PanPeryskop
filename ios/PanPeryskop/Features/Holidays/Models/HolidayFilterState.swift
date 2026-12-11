@@ -106,8 +106,8 @@ enum HolidayRatingTier: String, CaseIterable, Identifiable, Hashable, Sendable {
         "Min. \(region.hotelScoreLabel(minScore5))"
     }
 
-    func matches(_ rating: Double?) -> Bool {
-        guard let rating else { return false }
+    func matches(_ offer: HolidayOffer) -> Bool {
+        guard let rating = HolidayScoring.bayesianRating(for: offer) else { return false }
         return rating >= minScore5
     }
 }
@@ -179,23 +179,6 @@ struct HolidayFilterState: Equatable, Hashable, Sendable {
         count += nightsBuckets.count
         if maxPricePLN != nil { count += 1 }
         return count
-    }
-
-    var isDefaultUnfiltered: Bool {
-        dateWindow == nil
-            && countries.isEmpty
-            && tripTypes.isEmpty
-            && boards.isEmpty
-            && minStars == nil
-            && minRating == nil
-            && nightsBuckets.isEmpty
-            && maxPricePLN == nil
-            && !hasActiveSearch
-    }
-
-    var isExclusivelyAllInclusiveBoard: Bool {
-        guard !boards.isEmpty else { return false }
-        return boards.allSatisfy { $0 == .allInclusive || $0 == .allInclusive24h }
     }
 
     var isNarrowedBeyondTopBars: Bool {

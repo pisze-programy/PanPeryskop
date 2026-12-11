@@ -10,9 +10,6 @@ struct HolidaysScreen: View {
     @State private var showDateSheet = false
     @State private var showDestinationSheet = false
     @State private var showFilterSheet = false
-    @State private var showInspirationsSheet = false
-    @State private var activeCollection: HolidayInspiration? = nil
-    @State private var pendingCollection: HolidayInspiration? = nil
     @State private var scrollRootToTopToken = 0
     @State private var browserOffer: HolidayOffer? = nil
     @State private var shareOffer: HolidayOffer? = nil
@@ -36,75 +33,60 @@ struct HolidaysScreen: View {
     }
 
     var body: some View {
-        NavigationStack {
-            rootContent
-                .toolbar(.hidden, for: .navigationBar)
-                .navigationDestination(item: $activeCollection) { inspiration in
-                    HolidayCollectionScreen(
-                        inspiration: inspiration,
-                        holidaysViewModel: viewModel
-                    )
-                }
-        }
-        .background(Color(.systemGroupedBackground).ignoresSafeArea())
-        .task {
-            await viewModel.loadCurrentOriginIfNeeded()
-        }
-        .onChange(of: resetToken) { _, _ in
-            handleTabReset()
-        }
-        .sheet(isPresented: $showAirportSheet) {
-            HolidayAirportPickerSheet(
-                options: viewModel.airportOptions,
-                selectedCodes: viewModel.selectedOriginCodes,
-                onApply: { viewModel.selectOrigins($0) }
-            )
-        }
-        .sheet(isPresented: $showDateSheet) {
-            DayListSheet(
-                title: "Wybierz daty",
-                subtitle: "Zakres dat wylotu",
-                showsClearButton: true,
-                showsYearWhenDifferent: true,
-                offsets: Array(0...HolidayCatalog.maxHorizonOffset),
-                selectedRange: viewModel.currentDayRangeForCalendar,
-                availableDayCounts: nil,
-                onSelectRange: { viewModel.updateDateRange($0) }
-            )
-        }
-        .sheet(isPresented: $showDestinationSheet) {
-            HolidayDestinationPickerSheet(
-                facets: viewModel.feedPlan.countryFacets,
-                selectedCountries: viewModel.filter.countries,
-                onApply: { viewModel.updateCountries($0) }
-            )
-        }
-        .sheet(isPresented: $showFilterSheet) {
-            HolidayFilterSheet(
-                offers: viewModel.currentOriginOffers,
-                initialFilter: viewModel.filter,
-                todayIso: viewModel.todayIso,
-                showsDealsChip: viewModel.showsDealsChip,
-                onApply: { viewModel.applyFilterSheet($0) }
-            )
-        }
-        .sheet(isPresented: $showInspirationsSheet, onDismiss: pushPendingCollection) {
-            HolidayInspirationsSheet(
-                sections: viewModel.inspirationSections,
-                onSelect: { pendingCollection = $0 }
-            )
-        }
-        .sheet(item: $browserOffer) { offer in
-            InAppBrowserView(
-                url: HolidayURLValidator.launchURL(for: offer),
-                showsShareButton: true,
-                onClose: { browserOffer = nil }
-            )
-            .presentationDetents([.medium, .large])
-        }
-        .sheet(item: $shareOffer) { offer in
-            ActivityViewController(items: [HolidayURLValidator.launchURL(for: offer)])
-        }
+        rootContent
+            .background(Color(.systemGroupedBackground).ignoresSafeArea())
+            .task {
+                await viewModel.loadCurrentOriginIfNeeded()
+            }
+            .onChange(of: resetToken) { _, _ in
+                handleTabReset()
+            }
+            .sheet(isPresented: $showAirportSheet) {
+                HolidayAirportPickerSheet(
+                    options: viewModel.airportOptions,
+                    selectedCodes: viewModel.selectedOriginCodes,
+                    onApply: { viewModel.selectOrigins($0) }
+                )
+            }
+            .sheet(isPresented: $showDateSheet) {
+                DayListSheet(
+                    title: "Wybierz daty",
+                    subtitle: "Zakres dat wylotu",
+                    showsClearButton: true,
+                    showsYearWhenDifferent: true,
+                    offsets: Array(0...HolidayCatalog.maxHorizonOffset),
+                    selectedRange: viewModel.currentDayRangeForCalendar,
+                    availableDayCounts: nil,
+                    onSelectRange: { viewModel.updateDateRange($0) }
+                )
+            }
+            .sheet(isPresented: $showDestinationSheet) {
+                HolidayDestinationPickerSheet(
+                    facets: viewModel.feedPlan.countryFacets,
+                    selectedCountries: viewModel.filter.countries,
+                    onApply: { viewModel.updateCountries($0) }
+                )
+            }
+            .sheet(isPresented: $showFilterSheet) {
+                HolidayFilterSheet(
+                    offers: viewModel.currentOriginOffers,
+                    initialFilter: viewModel.filter,
+                    todayIso: viewModel.todayIso,
+                    showsDealsChip: viewModel.showsDealsChip,
+                    onApply: { viewModel.applyFilterSheet($0) }
+                )
+            }
+            .sheet(item: $browserOffer) { offer in
+                InAppBrowserView(
+                    url: HolidayURLValidator.launchURL(for: offer),
+                    showsShareButton: true,
+                    onClose: { browserOffer = nil }
+                )
+                .presentationDetents([.medium, .large])
+            }
+            .sheet(item: $shareOffer) { offer in
+                ActivityViewController(items: [HolidayURLValidator.launchURL(for: offer)])
+            }
     }
 
     private var rootContent: some View {
@@ -124,7 +106,6 @@ struct HolidaysScreen: View {
             filter: viewModel.filter,
             availableQuickChips: viewModel.feedPlan.availableQuickChips,
             showsDealsChip: viewModel.showsDealsChip,
-            showsInspirationsPill: !viewModel.inspirationSections.isEmpty,
             isSearchPresented: viewModel.isSearchPresented,
             searchQuery: searchQueryBinding,
             isSearchFocused: $isSearchFocused,
@@ -132,7 +113,6 @@ struct HolidaysScreen: View {
             onDateTap: { showDateSheet = true },
             onDestinationTap: { showDestinationSheet = true },
             onFilterSheetTap: { showFilterSheet = true },
-            onInspirationsTap: { showInspirationsSheet = true },
             onOpenSearch: { viewModel.openSearch() },
             onCancelSearch: { viewModel.dismissSearch() },
             onSelectSort: { viewModel.updateSort($0) },
@@ -174,7 +154,6 @@ struct HolidaysScreen: View {
             onOpenInSafari: openOfferInSafari,
             onShare: { shareOffer = $0 },
             onSelectQuery: selectSearchHubQuery,
-            onSelectInspiration: openInspirationCollection,
             onShowAll: { viewModel.setIgnoreFiltersInSearch(true) },
             onRestoreFilter: { viewModel.setIgnoreFiltersInSearch(false) },
             onClearSearch: clearSearchAndFocus
@@ -221,6 +200,8 @@ struct HolidaysScreen: View {
         } else if viewModel.feedPlan.filteredOffers.isEmpty {
             HolidayEmptyStateView(
                 fallbackShelves: viewModel.feedPlan.emptyFallbackShelves,
+                canClearFilters: viewModel.filter.isNarrowedBeyondTopBars,
+                onClearFilters: { viewModel.clearAllFilters() },
                 onSelectOffer: openOfferInBrowser
             )
         } else {
@@ -237,8 +218,7 @@ struct HolidaysScreen: View {
             onSelectOffer: openOfferInBrowser,
             onOpenInSafari: openOfferInSafari,
             onShare: { shareOffer = $0 },
-            onSelectCountry: { viewModel.selectSingleCountry($0) },
-            onSelectInspiration: openInspirationCollection
+            onSelectCountry: { viewModel.selectSingleCountry($0) }
         )
         HolidayPaginationFooter(state: viewModel.loadMoreState) {
             viewModel.loadNextPage()
@@ -250,23 +230,7 @@ struct HolidaysScreen: View {
         viewModel.selectHubQuery(query)
     }
 
-    private func openInspirationCollection(_ inspiration: HolidayInspiration) {
-        isSearchFocused = false
-        viewModel.dismissSearch()
-        activeCollection = inspiration
-    }
-
-    private func pushPendingCollection() {
-        guard let pending = pendingCollection else { return }
-        pendingCollection = nil
-        activeCollection = pending
-    }
-
     private func handleTabReset() {
-        if activeCollection != nil {
-            activeCollection = nil
-            return
-        }
         if viewModel.isSearchPresented {
             isSearchFocused = false
             viewModel.dismissSearch()

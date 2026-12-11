@@ -126,7 +126,7 @@ struct HolidayRowPresentation: Equatable, Hashable, Sendable {
         let cornerBadge = HolidayFiltering.resolveCornerBadge(for: offer, todayIso: todayIso)
         let eyebrow = makeEyebrow(for: offer)
         let starsText = offer.stars > 0 ? HolidayFormatters.starsText(offer.stars) : nil
-        let ratingWord = offer.rating.map { region.hotelScoreLabel($0) }
+        let ratingWord = HolidayScoring.bayesianRating(for: offer).map { region.hotelScoreLabel($0) }
         let ratingText = ratingWord.map { offer.stars > 0 ? "· \($0)" : $0 }
         let savingsText = HolidayFormatters.operatorSavingsText(for: offer, region: region)
         let boardText = HolidayFormatters.displayBoardLabel(for: offer, languageCode: region.languageCode)

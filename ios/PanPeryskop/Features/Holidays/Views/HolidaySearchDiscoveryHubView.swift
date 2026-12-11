@@ -5,16 +5,12 @@ struct HolidaySearchDiscoveryHubView: View {
     let bottomContentInset: CGFloat
     let onSelectOffer: (HolidayOffer) -> Void
     let onSelectQuery: (String) -> Void
-    let onSelectInspiration: (HolidayInspiration) -> Void
 
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-                travelStylesSection
-                summer2027Section
-                urgentLastMinuteSection
-                recommendedSection
                 popularCountriesSection
+                recommendedSection
                 valueSection
                 countryShelvesSection
             }
@@ -23,50 +19,6 @@ struct HolidaySearchDiscoveryHubView: View {
             .padding(.bottom, bottomContentInset)
         }
         .scrollDismissesKeyboard(.interactively)
-    }
-
-    @ViewBuilder
-    private var travelStylesSection: some View {
-        if let section = hub.travelStylesSection {
-            HolidayInspirationsShelfView(
-                section: section,
-                layout: .twoColumnGrid,
-                onSelectInspiration: onSelectInspiration
-            )
-            .equatable()
-        }
-    }
-
-    @ViewBuilder
-    private var summer2027Section: some View {
-        if let section = hub.summer2027Section {
-            HolidayInspirationsShelfView(
-                section: section,
-                layout: .horizontalShelf,
-                onSelectInspiration: onSelectInspiration
-            )
-            .equatable()
-        }
-    }
-
-    @ViewBuilder
-    private var urgentLastMinuteSection: some View {
-        if let section = hub.urgentLastMinuteSection {
-            HolidayInspirationsShelfView(
-                section: section,
-                layout: .horizontalShelf,
-                onSelectInspiration: onSelectInspiration
-            )
-            .equatable()
-        }
-    }
-
-    @ViewBuilder
-    private var recommendedSection: some View {
-        if let shelf = hub.recommendedShelf {
-            HolidayShelfView(shelf: shelf, onSelect: onSelectOffer)
-                .equatable()
-        }
     }
 
     @ViewBuilder
@@ -79,6 +31,14 @@ struct HolidaySearchDiscoveryHubView: View {
                 onSelectQuery(country)
             }
             .equatable()
+        }
+    }
+
+    @ViewBuilder
+    private var recommendedSection: some View {
+        if let shelf = hub.recommendedShelf {
+            HolidayShelfView(shelf: shelf, onSelect: onSelectOffer)
+                .equatable()
         }
     }
 

@@ -43,8 +43,6 @@ final class HolidaysViewModel {
     var isPlanning = false
     var isRefreshing = false
     var errorMessage: String? = nil
-    private(set) var offersVersion: Int = 0
-    private(set) var inspirationSections: [HolidayInspirationSection] = []
     private var isCustomOriginSelection = false
 
     var isSearchPresented = false
@@ -375,14 +373,6 @@ final class HolidaysViewModel {
         toggleQuickChip(.allInclusive)
     }
 
-    func toggleQuickFourStars() {
-        toggleQuickChip(.fourStars)
-    }
-
-    func toggleQuickWeekStay() {
-        toggleQuickChip(.weekStay)
-    }
-
     func updateSort(_ option: HolidaySortOption) {
         guard filter.sort != option else { return }
         filter.sort = option
@@ -410,7 +400,7 @@ final class HolidaysViewModel {
 
     func openSearch() {
         isSearchPresented = true
-        if searchDiscoveryHub.isEmpty && !mergedCurrentOffers.isEmpty {
+        if searchDiscoveryHub.isEmpty && preparedSearchDocuments.isEmpty && !mergedCurrentOffers.isEmpty {
             scheduleHubAndIndexRebuild()
         }
     }
@@ -458,18 +448,20 @@ final class HolidaysViewModel {
         resetPaginationAndRebuild()
     }
 
+    func clearAllFilters() {
+        var next = HolidayFilterState()
+        next.sort = filter.sort
+        filter = next
+        store.saveDateWindow(nil)
+        resetPaginationAndRebuild()
+    }
+
     func setLoadedOffersForTesting(_ offers: [HolidayOffer], originCode: String) {
         let upper = originCode.uppercased()
         offersByOrigin[upper] = offers
         selectedOriginCodes = upper == HolidayCatalog.allOriginCode ? [] : [upper]
         mergedCurrentOffers = offers
-        offersVersion += 1
         isInitialLoading = false
-        inspirationSections = HolidayInspirationBuilder.allSections(
-            from: offers,
-            todayIso: todayIso,
-            region: activeRegion
-        )
         preparedSearchDocuments = HolidayFuzzyMatcher.prepareDocuments(from: offers, languageCode: activeRegion.languageCode)
         rebuildPlanSynchronously()
     }
@@ -539,9 +531,7 @@ final class HolidaysViewModel {
         hubTask?.cancel()
         hubTask = nil
         mergedCurrentOffers = []
-        offersVersion += 1
         feedPlan = .empty
-        inspirationSections = []
         hasCompletedInitialPlan = false
         searchDiscoveryHub = .empty
         searchResultRows = []
@@ -815,7 +805,6 @@ final class HolidaysViewModel {
         }
         guard codes == effectiveFetchOriginCodes else { return }
         mergedCurrentOffers = merged
-        offersVersion += 1
         if !preservePagination {
             resetLoadMorePagination()
         }
@@ -928,11 +917,6 @@ final class HolidaysViewModel {
             await MainActor.run { [weak self] in
                 guard let self, self.hubGeneration == generation else { return }
                 self.searchDiscoveryHub = hub
-                self.inspirationSections = [
-                    hub.travelStylesSection,
-                    hub.summer2027Section,
-                    hub.urgentLastMinuteSection,
-                ].compactMap { $0 }
                 self.preparedSearchDocuments = docs
                 self.searchDocumentsGeneration = generation
                 if self.isSearchPresented && self.trimmedSearchQuery.count >= HolidayFuzzyMatcher.minimumQueryLength {
@@ -983,10 +967,11 @@ final class HolidaysViewModel {
                     HolidayFiltering.matchesWithoutSearch(offer, state: currentFilter, todayIso: currentTodayIso)
                 }
             )
-            let displayedMatches = ignoreFilters
-                ? (result.inFilter + result.outsideFilter)
-                : result.inFilter
-            let groupedMatches = HolidayHotelGroup.group(displayedMatches.map(\.offer))
+            let inFilterGroups = HolidayHotelGroup.group(result.inFilter.map(\.offer))
+            let allGroups = HolidayHotelGroup.group((result.inFilter + result.outsideFilter).map(\.offer))
+            let groupedMatches = ignoreFilters ? allGroups : inFilterGroups
+            let inFilterHotelCount = inFilterGroups.count
+            let outsideFilterHotelCount = max(0, allGroups.count - inFilterGroups.count)
             let rows = groupedMatches.map { group in
                 HolidaySearchResultRow(
                     offer: group.primaryOffer,
@@ -1007,8 +992,8 @@ final class HolidaysViewModel {
                     self.preparedSearchDocuments = effectiveDocs
                 }
                 self.searchResultRows = rows
-                self.inFilterSearchCount = result.inFilter.count
-                self.outsideFilterSearchCount = result.outsideFilterCount
+                self.inFilterSearchCount = inFilterHotelCount
+                self.outsideFilterSearchCount = outsideFilterHotelCount
                 self.isSearchDebouncing = false
             }
         }

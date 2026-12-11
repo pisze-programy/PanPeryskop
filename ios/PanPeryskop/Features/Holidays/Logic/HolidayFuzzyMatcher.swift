@@ -77,14 +77,6 @@ struct PreparedHolidaySearchDocument: Sendable, Identifiable {
         if offer.tagFlags.contains(.firstMinute) {
             parts.append("First Minute")
         }
-        if HolidayInspirationBuilder.isWinter2026_2027(offer) {
-            parts.append("Zima 2026 2027")
-        }
-        if HolidayInspirationBuilder.isSummer2027(offer)
-            || (offer.tagFlags.contains(.firstMinute) && offer.departureDate >= HolidayDiscoveryPlanner.summer2027StartIso)
-        {
-            parts.append("Lato 2027")
-        }
         if offer.tagFlags.contains(.cityBreak) {
             parts.append("City Break")
         }

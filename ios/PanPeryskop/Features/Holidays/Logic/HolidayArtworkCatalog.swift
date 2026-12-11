@@ -1,15 +1,6 @@
 import UIKit
 
 enum HolidayArtworkCatalog: Sendable {
-    private static let inspirationThemeAssetNames: [String: String] = [
-        "style-all-inclusive": "holiday_insp_all_inclusive",
-        "style-last-minute": "holiday_insp_last_minute",
-        "style-exotic": "holiday_insp_exotic",
-        "style-round-trip": "holiday_insp_round_trip",
-        "style-winter-2026-2027": "holiday_insp_winter",
-        "style-summer-2027": "holiday_insp_summer",
-    ]
-
     private static let countryAssetNames: [String: String] = [
         "turcja": "holiday_country_turcja",
         "grecja": "holiday_country_grecja",
@@ -41,22 +32,10 @@ enum HolidayArtworkCatalog: Sendable {
         "mauritius": "holiday_country_mauritius",
     ]
 
-    static func inspirationAssetName(for id: String) -> String? {
-        inspirationThemeAssetNames[id]
-    }
-
     static func countryAssetName(for country: String) -> String? {
         let key = PolishFuzzyMatcher.normalize(country)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return countryAssetNames[key]
-    }
-
-    static func assetName(for tile: HolidayInspirationTile) -> String? {
-        if let themeAsset = inspirationAssetName(for: tile.id) {
-            return themeAsset
-        }
-        guard let country = tile.flagCountry else { return nil }
-        return countryAssetName(for: country)
     }
 
     static func bundledImage(forAssetName name: String?) -> UIImage? {

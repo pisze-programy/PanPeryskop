@@ -27,6 +27,10 @@ struct HolidayDestinationPickerSheet: View {
         _draft = State(initialValue: selectedCountries)
     }
 
+    private var availableCountryNames: Set<String> {
+        Set(facets.map(\.country))
+    }
+
     private var filteredFacets: [HolidayCountryFacet] {
         let normalized = PolishFuzzyMatcher.normalize(query).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalized.isEmpty else { return facets }
@@ -68,12 +72,7 @@ struct HolidayDestinationPickerSheet: View {
                         Button("Anuluj") { dismiss() }
                     }
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("Gotowe") {
-                            Haptics.selection()
-                            onApply(draft)
-                            dismiss()
-                        }
-                        .fontWeight(.bold)
+                        clearButton
                     }
                 }
             }
@@ -97,6 +96,16 @@ struct HolidayDestinationPickerSheet: View {
         .padding(.horizontal, Theme.Spacing.l)
         .padding(.top, Theme.Spacing.s)
         .padding(.bottom, Theme.Spacing.s)
+    }
+
+    @ViewBuilder
+    private var clearButton: some View {
+        if !draft.isEmpty {
+            Button("Wyczyść") {
+                Haptics.selection()
+                draft.removeAll()
+            }
+        }
     }
 
     @ViewBuilder
@@ -135,8 +144,8 @@ struct HolidayDestinationPickerSheet: View {
                 .padding(.top, Theme.Spacing.xl)
         } else {
             LazyVStack(alignment: .leading, spacing: Theme.Spacing.l) {
-                ForEach(Array(visibleGroups.enumerated()), id: \.element.group.id) { index, section in
-                    groupSection(section.group, items: section.items, showsSelectionSummary: index == 0)
+                ForEach(visibleGroups, id: \.group.id) { section in
+                    groupSection(section.group, items: section.items)
                 }
             }
         }
@@ -144,11 +153,13 @@ struct HolidayDestinationPickerSheet: View {
 
     private func groupSection(
         _ group: HolidayDestinationGroup,
-        items: [HolidayCountryFacet],
-        showsSelectionSummary: Bool
+        items: [HolidayCountryFacet]
     ) -> some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.s) {
-            sectionHeader(group.title, showsSelectionSummary: showsSelectionSummary)
+            Text(group.title.uppercased())
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .accessibilityAddTraits(.isHeader)
             LazyVGrid(columns: Self.columns, spacing: Self.gridSpacing) {
                 ForEach(items) { facet in
                     HolidayCountryCardView(
@@ -163,31 +174,18 @@ struct HolidayDestinationPickerSheet: View {
         }
     }
 
-    private func sectionHeader(_ title: String, showsSelectionSummary: Bool) -> some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(title.uppercased())
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .accessibilityAddTraits(.isHeader)
-            Spacer(minLength: Theme.Spacing.s)
-            if showsSelectionSummary && !draft.isEmpty {
-                Button("Wybrano: \(draft.count) · Odznacz") {
-                    Haptics.selection()
-                    draft.removeAll()
-                }
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(Color.accentColor)
-                .buttonStyle(.plain)
-            }
-        }
-    }
-
     private var stickyFooter: some View {
-        VStack(spacing: 0) {
+        let cta = Self.footerCTA(
+            matchingCount: matchingOfferCount,
+            initial: selectedCountries,
+            draft: draft
+        )
+        return VStack(spacing: 0) {
             Divider()
             CapsuleButton(
-                title: HolidayFormatters.offersCountCTA(matchingOfferCount),
+                title: cta.title,
                 fullWidth: true,
+                isEnabled: cta.isEnabled,
                 cornerRadius: 12
             ) {
                 Haptics.selection()
@@ -200,11 +198,36 @@ struct HolidayDestinationPickerSheet: View {
         .background(.regularMaterial)
     }
 
-    private func toggleCountry(_ country: String) {
-        if draft.contains(country) {
-            draft.remove(country)
-        } else {
-            draft.insert(country)
+    static func footerCTA(
+        matchingCount: Int,
+        initial: Set<String>,
+        draft: Set<String>
+    ) -> (title: String, isEnabled: Bool) {
+        if matchingCount > 0 {
+            return (HolidayFormatters.offersCountCTA(matchingCount), true)
         }
+        if draft != initial && draft.count < initial.count {
+            let title = draft.isEmpty ? "Wyczyść kierunki" : "Zastosuj"
+            return (title, true)
+        }
+        return (HolidayFormatters.offersCountCTA(0), false)
+    }
+
+    static func toggleSelection(
+        _ country: String,
+        in draft: Set<String>,
+        available: Set<String>
+    ) -> Set<String> {
+        var next = draft.intersection(available)
+        if next.contains(country) {
+            next.remove(country)
+        } else {
+            next.insert(country)
+        }
+        return next
+    }
+
+    private func toggleCountry(_ country: String) {
+        draft = Self.toggleSelection(country, in: draft, available: availableCountryNames)
     }
 }

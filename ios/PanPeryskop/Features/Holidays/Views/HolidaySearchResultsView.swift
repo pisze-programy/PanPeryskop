@@ -16,7 +16,6 @@ struct HolidaySearchResultsView: View {
     let onOpenInSafari: (HolidayOffer) -> Void
     let onShare: (HolidayOffer) -> Void
     let onSelectQuery: (String) -> Void
-    let onSelectInspiration: (HolidayInspiration) -> Void
     let onShowAll: () -> Void
     let onRestoreFilter: () -> Void
     let onClearSearch: () -> Void
@@ -36,8 +35,7 @@ struct HolidaySearchResultsView: View {
                 hub: discoveryHub,
                 bottomContentInset: bottomContentInset,
                 onSelectOffer: onSelectOffer,
-                onSelectQuery: onSelectQuery,
-                onSelectInspiration: onSelectInspiration
+                onSelectQuery: onSelectQuery
             )
         } else {
             placeholderScrollView
@@ -99,14 +97,9 @@ struct HolidaySearchResultsView: View {
         inFilterCount == 0 && outsideFilterCount == 0 && !isSearchDebouncing
     }
 
-    private var totalMatchingCount: Int {
-        let counted = ignoreFiltersInSearch ? (inFilterCount + outsideFilterCount) : inFilterCount
-        return max(results.count, counted)
-    }
-
     private var countHeaderRow: some View {
         HStack {
-            Text(PolishFuzzyMatcher.resultsCountLabel(totalMatchingCount))
+            Text(PolishFuzzyMatcher.resultsCountLabel(results.count))
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .monospacedDigit()

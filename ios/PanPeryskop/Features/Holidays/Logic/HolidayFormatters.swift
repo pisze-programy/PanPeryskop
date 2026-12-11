@@ -172,16 +172,6 @@ enum HolidayFormatters: Sendable {
         return "\(count) ofert"
     }
 
-    static func destinationsCountText(_ count: Int) -> String {
-        if count == 1 { return "1 kierunek" }
-        let mod100 = abs(count) % 100
-        let mod10 = abs(count) % 10
-        if (2...4).contains(mod10) && !(12...14).contains(mod100) {
-            return "\(count) kierunki"
-        }
-        return "\(count) kierunków"
-    }
-
     static func displayBoardLabel(for offer: HolidayOffer, languageCode: String) -> String? {
         guard offer.boardGroup != .ro else { return nil }
         let label = boardLabel(for: offer, languageCode: languageCode)

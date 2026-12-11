@@ -8,7 +8,6 @@ struct HolidayFilterBar: View {
     let filter: HolidayFilterState
     let availableQuickChips: [HolidayQuickChip]
     let showsDealsChip: Bool
-    let showsInspirationsPill: Bool
     let isSearchPresented: Bool
     @Binding var searchQuery: String
     @FocusState.Binding var isSearchFocused: Bool
@@ -16,7 +15,6 @@ struct HolidayFilterBar: View {
     let onDateTap: () -> Void
     let onDestinationTap: () -> Void
     let onFilterSheetTap: () -> Void
-    let onInspirationsTap: () -> Void
     let onOpenSearch: () -> Void
     let onCancelSearch: () -> Void
     let onSelectSort: (HolidaySortOption) -> Void
@@ -253,7 +251,7 @@ struct HolidayFilterBar: View {
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
-            TextField("Szukaj hotelu, kraju, objazdówki…", text: $searchQuery)
+            TextField("Szukaj hotelu, kraju, regionu, biura…", text: $searchQuery)
                 .focused($isSearchFocused)
                 .font(.subheadline)
                 .submitLabel(.search)
@@ -307,7 +305,6 @@ struct HolidayFilterBar: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: Theme.Spacing.s) {
                 sortMenuChip
-                inspirationsSlot
                 activeDismissibleChips
                 inactiveQuickChips
             }
@@ -317,36 +314,6 @@ struct HolidayFilterBar: View {
         }
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    @ViewBuilder
-    private var inspirationsSlot: some View {
-        if showsInspirationsPill {
-            inspirationsPill
-        }
-    }
-
-    private var inspirationsPill: some View {
-        Button {
-            Haptics.selection()
-            onInspirationsTap()
-        } label: {
-            HStack(spacing: 4) {
-                Text("Inspiracje")
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 10, weight: .semibold))
-            }
-            .foregroundStyle(Color.primary)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(Color(.secondarySystemGroupedBackground), in: Capsule())
-            .overlay(Capsule().stroke(Color.primary.opacity(Self.borderOpacity), lineWidth: 0.75))
-            .fixedSize(horizontal: true, vertical: false)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Inspiracje")
     }
 
     private var visibleSortOptions: [HolidaySortOption] {

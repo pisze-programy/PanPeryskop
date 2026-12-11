@@ -55,8 +55,8 @@ enum HolidayCoverRanker: Sendable {
             return lhs.pricePerPerson > rhs.pricePerPerson
         }
 
-        let leftBayesian = HolidayDiscoveryPlanner.bayesianScore(for: lhs)
-        let rightBayesian = HolidayDiscoveryPlanner.bayesianScore(for: rhs)
+        let leftBayesian = HolidayScoring.bayesianRating(for: lhs) ?? -1
+        let rightBayesian = HolidayScoring.bayesianRating(for: rhs) ?? -1
         if leftBayesian != rightBayesian { return leftBayesian > rightBayesian }
 
         return lhs.id < rhs.id

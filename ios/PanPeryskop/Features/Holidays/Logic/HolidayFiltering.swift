@@ -91,7 +91,7 @@ enum HolidayFiltering: Sendable {
         if let minStars = state.minStars, !minStars.matches(offer.stars) {
             return false
         }
-        if let minRating = state.minRating, !minRating.matches(offer.rating) {
+        if let minRating = state.minRating, !minRating.matches(offer) {
             return false
         }
         if !matchesNights(offer, buckets: state.nightsBuckets) {
@@ -250,11 +250,11 @@ enum HolidayFiltering: Sendable {
     ) -> Bool {
         switch option {
         case .recommended:
-            return compareRecommended(lhs, rhs)
+            return HolidayScoring.compareRecommended(lhs, rhs)
         case .cheapest:
             return compareCheapest(lhs, rhs)
         case .highestRated:
-            return compareHighestRated(lhs, rhs)
+            return HolidayScoring.compareHighestRated(lhs, rhs)
         case .earliestDeparture:
             return compareEarliestDeparture(lhs, rhs)
         case .biggestDiscount:
@@ -262,26 +262,10 @@ enum HolidayFiltering: Sendable {
         }
     }
 
-    private static func compareRecommended(_ lhs: HolidayOffer, _ rhs: HolidayOffer) -> Bool {
-        if lhs.score != rhs.score { return lhs.score > rhs.score }
-        if lhs.pricePerPerson != rhs.pricePerPerson { return lhs.pricePerPerson < rhs.pricePerPerson }
-        return lhs.id < rhs.id
-    }
-
     private static func compareCheapest(_ lhs: HolidayOffer, _ rhs: HolidayOffer) -> Bool {
         if lhs.pricePerPerson != rhs.pricePerPerson { return lhs.pricePerPerson < rhs.pricePerPerson }
         if lhs.score != rhs.score { return lhs.score > rhs.score }
         return lhs.id < rhs.id
-    }
-
-    private static func compareHighestRated(_ lhs: HolidayOffer, _ rhs: HolidayOffer) -> Bool {
-        let leftRating = lhs.rating ?? -1
-        let rightRating = rhs.rating ?? -1
-        if leftRating != rightRating { return leftRating > rightRating }
-        let leftReviews = lhs.reviewsCount ?? 0
-        let rightReviews = rhs.reviewsCount ?? 0
-        if leftReviews != rightReviews { return leftReviews > rightReviews }
-        return compareCheapest(lhs, rhs)
     }
 
     private static func compareEarliestDeparture(_ lhs: HolidayOffer, _ rhs: HolidayOffer) -> Bool {
@@ -293,6 +277,6 @@ enum HolidayFiltering: Sendable {
         let leftDiscount = lhs.hasVerifiedDiscount ? (lhs.discountPercent ?? 0) : 0
         let rightDiscount = rhs.hasVerifiedDiscount ? (rhs.discountPercent ?? 0) : 0
         if leftDiscount != rightDiscount { return leftDiscount > rightDiscount }
-        return compareRecommended(lhs, rhs)
+        return HolidayScoring.compareRecommended(lhs, rhs)
     }
 }

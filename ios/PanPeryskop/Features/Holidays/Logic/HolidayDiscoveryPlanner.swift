@@ -43,14 +43,12 @@ struct HolidayHeroBanner: Identifiable, Equatable, Sendable {
 enum HolidayDiscoveryModule: Identifiable, Equatable, Sendable {
     case offerShelf(HolidayOfferShelf)
     case countryTiles(id: String, title: String, countries: [HolidayCountryFacet])
-    case inspirations(HolidayInspirationSection)
     case heroBanner(HolidayHeroBanner)
 
     var id: String {
         switch self {
         case .offerShelf(let shelf): return "shelf:\(shelf.id)"
         case .countryTiles(let id, _, _): return "countries:\(id)"
-        case .inspirations(let section): return "inspirations:\(section.id)"
         case .heroBanner(let banner): return "banner:\(banner.id)"
         }
     }
@@ -105,7 +103,6 @@ enum HolidayDiscoveryPlanner: Sendable {
     static let inlineModuleInterval = 12
     static let minimumTrailingRows = 4
     static let maximumDynamicCountryShelves = 3
-    static let summer2027StartIso = "2027-05-01"
 
     private static let highlightBucketSize = 12
     private static let highlightLargeBucketThreshold = 10
@@ -116,9 +113,6 @@ enum HolidayDiscoveryPlanner: Sendable {
     private static let highlightMinimumIndexDistance = 4
     private static let highlightMinimumRows = 3
     private static let highlightShareDivisor = 5
-    private static let bayesianPriorReviews = 20.0
-    private static let bayesianPriorMean = 4.0
-    private static let minimumValueRating = 4.2
     private static let minimumOperatorSavingsPLN = 100
 
     private struct HighlightCandidate {
@@ -238,12 +232,6 @@ enum HolidayDiscoveryPlanner: Sendable {
         return 4
     }
 
-    static func bayesianScore(for offer: HolidayOffer) -> Double {
-        guard let rating = offer.rating, rating > 0 else { return 0 }
-        let count = Double(max(0, offer.reviewsCount ?? 0))
-        return (count * rating + bayesianPriorReviews * bayesianPriorMean) / (count + bayesianPriorReviews)
-    }
-
     static func pricePerNight(for offer: HolidayOffer) -> Double {
         Double(offer.pricePerPerson) / Double(max(1, offer.nights))
     }
@@ -279,7 +267,7 @@ enum HolidayDiscoveryPlanner: Sendable {
         excluding usedIDs: Set<String>
     ) -> [HolidayOffer] {
         let candidates = offers
-            .filter { $0.stars >= 4 && ($0.rating ?? 0) >= minimumValueRating }
+            .filter { isHighQualityStandard($0) }
             .sorted(by: compareValueForMoney)
         return selectDiverse(
             from: candidates,
@@ -322,7 +310,7 @@ enum HolidayDiscoveryPlanner: Sendable {
         region: Region,
         usedIDs: inout Set<String>
     ) -> [HolidayOfferShelf] {
-        let ratedHigh = offers.filter { $0.stars >= 4 && ($0.rating ?? 0) > 0 }
+        let ratedHigh = offers.filter { $0.stars >= 4 && HolidayScoring.bayesianRating(for: $0) != nil }
         let grouped = Dictionary(grouping: ratedHigh, by: \.country)
         let rankedCountries = grouped
             .filter { $0.value.count >= minimumShelfCards }
@@ -531,7 +519,7 @@ enum HolidayDiscoveryPlanner: Sendable {
     private static func highlightTier(for offer: HolidayOffer) -> Int {
         if offer.hasVerifiedDiscount { return 3 }
         if offer.tagFlags.contains(.top10) { return 2 }
-        if offer.stars >= 4 && (offer.rating ?? 0) >= minimumValueRating { return 1 }
+        if isHighQualityStandard(offer) { return 1 }
         if offer.score > 0 { return 0 }
         return -1
     }
@@ -662,12 +650,19 @@ enum HolidayDiscoveryPlanner: Sendable {
     }
 
     private static func bannerQualityTier(for offer: HolidayOffer) -> Int {
-        let highStandard = offer.stars >= 4 && (offer.rating ?? 0) >= minimumValueRating
+        let highStandard = isHighQualityStandard(offer)
         if highStandard && offer.hasVerifiedDiscount { return 4 }
         if highStandard && offer.tagFlags.contains(.top10) { return 3 }
         if highStandard { return 2 }
         if offer.stars >= 4 { return 1 }
         return 0
+    }
+
+    private static func isHighQualityStandard(_ offer: HolidayOffer) -> Bool {
+        guard offer.stars >= 4, let bayesian = HolidayScoring.bayesianRating(for: offer) else {
+            return false
+        }
+        return bayesian >= HolidayScoring.minimumHighQualityBayesianRating
     }
 
     private static func makeHeroBanner(for target: HolidayOffer, context: BuildContext) -> HolidayHeroBanner {
@@ -703,31 +698,12 @@ enum HolidayDiscoveryPlanner: Sendable {
         usedIDs: inout Set<String>
     ) -> [HolidayDiscoveryModule] {
         var shelves: [HolidayDiscoveryModule] = []
-        if allowsRichCatalog {
-            appendInspirationModule(
-                HolidayInspirationBuilder.travelStylesSection(from: filtered, region: context.region),
-                minTiles: 2,
-                into: &shelves
-            )
+        if allowsRichCatalog && filter.sort != .recommended {
             appendBalancedRecommendedShelf(filtered: filtered, context: context, usedIDs: &usedIDs, into: &shelves)
-            appendInspirationModule(
-                HolidayInspirationBuilder.summer2027Section(from: filtered, region: context.region),
-                minTiles: 2,
-                into: &shelves
-            )
         }
         appendValueShelf(filtered: filtered, context: context, usedIDs: &usedIDs, into: &shelves)
-        appendDealsShelf(filtered: filtered, context: context, usedIDs: &usedIDs, into: &shelves)
-        if allowsRichCatalog {
-            appendInspirationModule(
-                HolidayInspirationBuilder.urgentLastMinuteSection(
-                    from: filtered,
-                    todayIso: context.todayIso,
-                    region: context.region
-                ),
-                minTiles: 2,
-                into: &shelves
-            )
+        if !filter.tripTypes.contains(.deals) {
+            appendDealsShelf(filtered: filtered, context: context, usedIDs: &usedIDs, into: &shelves)
         }
         if allowsRichCatalog && !filter.hasActiveCountryFilter && countryFacets.count >= minimumShelfCards {
             shelves.append(.countryTiles(
@@ -741,15 +717,6 @@ enum HolidayDiscoveryPlanner: Sendable {
         }
         appendThemeShelves(filtered: filtered, filter: filter, context: context, usedIDs: &usedIDs, into: &shelves)
         return shelves
-    }
-
-    private static func appendInspirationModule(
-        _ section: HolidayInspirationSection?,
-        minTiles: Int,
-        into shelves: inout [HolidayDiscoveryModule]
-    ) {
-        guard let section, section.tiles.count >= minTiles else { return }
-        shelves.append(.inspirations(section))
     }
 
     private static func appendBalancedRecommendedShelf(
@@ -829,58 +796,75 @@ enum HolidayDiscoveryPlanner: Sendable {
         usedIDs: inout Set<String>,
         into shelves: inout [HolidayDiscoveryModule]
     ) {
-        let urgentCandidates = HolidayFiltering.sortOffers(
+        if !filter.tripTypes.contains(.lastMinute) {
+            appendUrgentShelf(filtered: filtered, context: context, usedIDs: &usedIDs, into: &shelves)
+        }
+        if !filter.tripTypes.contains(.exotic) {
+            appendExoticShelf(filtered: filtered, context: context, usedIDs: &usedIDs, into: &shelves)
+        }
+        if !filter.tripTypes.contains(.cityBreak) {
+            appendCityBreakShelf(filtered: filtered, context: context, usedIDs: &usedIDs, into: &shelves)
+        }
+    }
+
+    private static func appendUrgentShelf(
+        filtered: [HolidayOffer],
+        context: BuildContext,
+        usedIDs: inout Set<String>,
+        into shelves: inout [HolidayDiscoveryModule]
+    ) {
+        let candidates = HolidayFiltering.sortOffers(
             filtered.filter { HolidayFiltering.isUrgentLastMinute($0, todayIso: context.todayIso) },
             by: .recommended
         )
         appendDiverseShelf(
             id: "departing-soon",
             title: "Wylot wkrótce",
-            candidates: urgentCandidates,
+            candidates: candidates,
             context: context,
             usedIDs: &usedIDs,
             into: &shelves
         )
-        if !filter.tripTypes.contains(.exotic) {
-            let exoticCandidates = HolidayFiltering.sortOffers(
-                filtered.filter { $0.tagFlags.contains(.exotic) || HolidayCatalog.exoticCountries.contains($0.country) },
-                by: .recommended
-            )
-            appendDiverseShelf(
-                id: "exotic-escape",
-                title: "Egzotyka",
-                candidates: exoticCandidates,
-                context: context,
-                usedIDs: &usedIDs,
-                into: &shelves
-            )
-        }
-        let summer2027Candidates = HolidayFiltering.sortOffers(
-            filtered.filter { $0.tagFlags.contains(.firstMinute) && $0.departureDate >= summer2027StartIso },
+    }
+
+    private static func appendExoticShelf(
+        filtered: [HolidayOffer],
+        context: BuildContext,
+        usedIDs: inout Set<String>,
+        into shelves: inout [HolidayDiscoveryModule]
+    ) {
+        let candidates = HolidayFiltering.sortOffers(
+            filtered.filter { $0.tagFlags.contains(.exotic) || HolidayCatalog.exoticCountries.contains($0.country) },
             by: .recommended
         )
         appendDiverseShelf(
-            id: "summer-2027",
-            title: "Lato 2027",
-            candidates: summer2027Candidates,
+            id: "exotic-escape",
+            title: "Egzotyka",
+            candidates: candidates,
             context: context,
             usedIDs: &usedIDs,
             into: &shelves
         )
-        if !filter.tripTypes.contains(.cityBreak) {
-            let cityBreakCandidates = HolidayFiltering.sortOffers(
-                filtered.filter { $0.tagFlags.contains(.cityBreak) },
-                by: .recommended
-            )
-            appendDiverseShelf(
-                id: "city-break",
-                title: "City Break",
-                candidates: cityBreakCandidates,
-                context: context,
-                usedIDs: &usedIDs,
-                into: &shelves
-            )
-        }
+    }
+
+    private static func appendCityBreakShelf(
+        filtered: [HolidayOffer],
+        context: BuildContext,
+        usedIDs: inout Set<String>,
+        into shelves: inout [HolidayDiscoveryModule]
+    ) {
+        let candidates = HolidayFiltering.sortOffers(
+            filtered.filter { $0.tagFlags.contains(.cityBreak) },
+            by: .recommended
+        )
+        appendDiverseShelf(
+            id: "city-break",
+            title: "City Break",
+            candidates: candidates,
+            context: context,
+            usedIDs: &usedIDs,
+            into: &shelves
+        )
     }
 
     private static func appendDiverseShelf(
@@ -934,7 +918,7 @@ enum HolidayDiscoveryPlanner: Sendable {
         usedIDs: inout Set<String>,
         into shelves: inout [HolidayOfferShelf]
     ) {
-        let sorted = candidates.sorted(by: compareBayesian)
+        let sorted = candidates.sorted(by: HolidayScoring.compareHighestRated)
         let selected = selectDiverse(
             from: sorted,
             limit: maximumShelfCards,
@@ -1050,15 +1034,7 @@ enum HolidayDiscoveryPlanner: Sendable {
         let leftPpn = pricePerNight(for: lhs)
         let rightPpn = pricePerNight(for: rhs)
         if leftPpn != rightPpn { return leftPpn < rightPpn }
-        return bayesianScore(for: lhs) > bayesianScore(for: rhs)
-    }
-
-    private static func compareBayesian(_ lhs: HolidayOffer, _ rhs: HolidayOffer) -> Bool {
-        let leftBay = bayesianScore(for: lhs)
-        let rightBay = bayesianScore(for: rhs)
-        if leftBay != rightBay { return leftBay > rightBay }
-        if lhs.score != rhs.score { return lhs.score > rhs.score }
-        return lhs.pricePerPerson < rhs.pricePerPerson
+        return HolidayScoring.compareHighestRated(lhs, rhs)
     }
 
     private static func makeCountryFacet(

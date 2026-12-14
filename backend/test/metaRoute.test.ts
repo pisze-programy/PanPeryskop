@@ -85,6 +85,11 @@ test('the endpoint rejects a report without a content id', async () => {
   assert.equal(await post(report({ content_id: undefined }), TOKEN), 400);
 });
 
+test('the endpoint accepts a holiday checkout report', async () => {
+  resetMetaRouteState();
+  assert.equal(await post(report({ event_id: 'event-holiday-1', kind: 'holiday', content_id: 'wakacje.pl' }), TOKEN), 200);
+});
+
 test('the endpoint rejects an unknown kind', async () => {
   assert.equal(await post(report({ kind: 'spaceship' }), TOKEN), 400);
 });

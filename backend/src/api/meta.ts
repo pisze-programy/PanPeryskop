@@ -3,7 +3,7 @@ import { sendCheckout, CheckoutReport } from '../analytics/meta';
 
 export const metaRoutes = new Hono<{ Bindings: Env }>();
 
-const KINDS = new Set(['city', 'event', 'place', 'story', 'flight', 'bus', 'stay', 'banner', 'car', 'luggage', 'partner']);
+const KINDS = new Set(['city', 'event', 'place', 'story', 'flight', 'bus', 'stay', 'banner', 'car', 'luggage', 'partner', 'holiday']);
 const EXTINFO_FIELDS = 16;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ZERO_UUID = '00000000-0000-0000-0000-000000000000';

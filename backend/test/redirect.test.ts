@@ -339,3 +339,114 @@ test('redirect allow-list rejects backslash, userinfo, and custom ports and cano
   assert.equal(okRes.status, 302);
   assert.equal(okRes.headers.get('location'), 'https://www.ryanair.com/pl/pl/trip');
 });
+
+test('holiday redirect kind allows wakacje.pl and tui.pl and rejects untrusted lookalikes', async () => {
+  const db = makeDb([]);
+  const waitPromises: Promise<unknown>[] = [];
+  const ctx = {
+    waitUntil: (p: Promise<unknown>) => { waitPromises.push(p); },
+    passThroughOnException: () => {},
+  } as unknown as ExecutionContext;
+  const env = {
+    DB: db,
+    REDIRECT_BASE: 'https://panperyskop.app',
+    REDIRECT_SIGNING_SECRET: 'test-hmac-secret-key',
+  } as unknown as Env;
+  const futureExp = Math.floor(Date.now() / 1000) + 3600;
+
+  const wakacje = 'https://www.wakacje.pl/oferty/grecja/kreta/hotel-sun-12345.html';
+  const tui = 'https://www.tui.pl/wypoczynek/turcja/hotel-x/OfferCodeWS/ABCDEF1234567890';
+  const signedWakacje = new URL(await signRedirect(env, 'holiday', wakacje, futureExp));
+  const signedTui = new URL(await signRedirect(env, 'holiday', tui, futureExp));
+  assert.equal(signedWakacje.pathname, '/r/s');
+  assert.equal(signedTui.pathname, '/r/s');
+
+  const res = await redirectRoutes.request(
+    signedWakacje.pathname + signedWakacje.search,
+    { method: 'GET', headers: { 'user-agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) Mobile/15E148' } },
+    env,
+    ctx,
+  );
+  assert.equal(res.status, 302);
+  assert.equal(res.headers.get('location'), wakacje);
+  await Promise.all(waitPromises);
+  assert.equal(db._clicks.length, 1);
+  assert.deepEqual(db._clicks[0], { token: db._clicks[0].token, kind: 'holiday', host: 'www.wakacje.pl' });
+
+  const lookalike = 'https://evil-wakacje.pl/offer';
+  assert.equal(await signRedirect(env, 'holiday', lookalike, futureExp), lookalike);
+  const insecure = 'http://www.tui.pl/offer';
+  assert.equal(await signRedirect(env, 'holiday', insecure, futureExp), insecure);
+});
+
+async function withCapturedGa4(
+  run: (payloads: Record<string, unknown>[]) => Promise<void>,
+): Promise<void> {
+  const payloads: Record<string, unknown>[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+    payloads.push(JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as Record<string, unknown>);
+    return new Response(null, { status: 204 });
+  }) as typeof fetch;
+  try {
+    await run(payloads);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+test('GET /r/s skips scanners, fake iPhone 13_2_3, empty UA, and prefetch before D1 and GA4 writes', async () => {
+  await withCapturedGa4(async (ga4Payloads) => {
+    const db = makeDb([]);
+    const waitPromises: Promise<unknown>[] = [];
+    const ctx = {
+      waitUntil: (p: Promise<unknown>) => { waitPromises.push(p); },
+      passThroughOnException: () => {},
+    } as unknown as ExecutionContext;
+    const env = {
+      DB: db,
+      REDIRECT_BASE: 'https://panperyskop.app',
+      REDIRECT_SIGNING_SECRET: 'test-hmac-secret-key',
+      GA4_API_SECRET: 'ga4-secret',
+      ANALYTICS_SALT: 'salt',
+    } as unknown as Env;
+    const target = 'https://www.tui.pl/wypoczynek/grecja/hotel-a/OfferCodeWS/ABCDEF1234567890';
+    const signed = new URL(await signRedirect(env, 'holiday', target, Math.floor(Date.now() / 1000) + 3600));
+    const pathAndQuery = signed.pathname + signed.search;
+
+    const blockedHeaders: Array<Record<string, string>> = [
+      {},
+      { 'user-agent': 'CensysInspect/1.1 (+https://about.censys.io/)' },
+      { 'user-agent': 'Expanse, a Palo Alto Networks company' },
+      { 'user-agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 13_2_3 like Mac OS X) Version/13.0.3 Mobile/15E148 Safari/604.1' },
+      { 'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/128.0.0.0 Safari/537.36' },
+      { 'user-agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) Mobile/15E148', 'sec-purpose': 'prefetch' },
+      { 'user-agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) Mobile/15E148', 'x-purpose': 'preview' },
+    ];
+    for (const headers of blockedHeaders) {
+      const res = await redirectRoutes.request(pathAndQuery, { method: 'GET', headers }, env, ctx);
+      assert.equal(res.status, 302);
+    }
+    await Promise.all(waitPromises);
+    assert.equal(db._clicks.length, 0);
+    assert.equal(ga4Payloads.length, 0);
+
+    const okRes = await redirectRoutes.request(
+      pathAndQuery,
+      { method: 'GET', headers: { 'user-agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) Mobile/15E148' } },
+      env,
+      ctx,
+    );
+    assert.equal(okRes.status, 302);
+    await Promise.all(waitPromises);
+    assert.equal(db._clicks.length, 1);
+    assert.equal(ga4Payloads.length, 1);
+    assert.equal('user_id' in ga4Payloads[0], false);
+    assert.deepEqual(ga4Payloads[0].events, [
+      {
+        name: 'link_click',
+        params: { kind: 'holiday', host: 'www.tui.pl', client_surface: 'web', source: 'server' },
+      },
+    ]);
+  });
+});

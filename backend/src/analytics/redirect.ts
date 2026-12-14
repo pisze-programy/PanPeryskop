@@ -1,6 +1,12 @@
 import { Hono } from 'hono';
 import { nanoid } from 'nanoid';
 import { anonymousClientId, sendGa4Events } from './ga4';
+import {
+  classifyClientSurface,
+  extractTrafficHeaders,
+  type HumanClientSurface,
+  type TrafficHeaders,
+} from './traffic';
 import { deleteInBatches } from '../seed/pipeline/cleanup';
 
 export const redirectRoutes = new Hono<{ Bindings: Env }>();
@@ -9,7 +15,6 @@ const TOKEN_TTL_MS = 14 * 24 * 3_600_000;
 const TOKEN_TTL_SEC = 14 * 24 * 3600;
 const SIGNING_DOMAIN = 'pp-redirect-v1:';
 const DIGITS_ONLY = /^\d+$/;
-const BOT_AGENT = /bot|crawler|spider|slurp|facebookexternalhit|whatsapp|telegram|slackbot|discordbot|preview|curl|wget|python|go-http-client|headless/i;
 
 const ALLOWED_HOSTS = [
   'ryanair.com',
@@ -29,11 +34,25 @@ const ALLOWED_HOSTS = [
   'qeeq.com',
   'tp.media',
   'awin1.com',
+  'wakacje.pl',
+  'tui.pl',
 ];
 
-export type RedirectKind = 'flight' | 'bus' | 'place' | 'event' | 'stay' | 'banner' | 'car' | 'luggage';
+const REDIRECT_KINDS = [
+  'flight',
+  'bus',
+  'place',
+  'event',
+  'stay',
+  'banner',
+  'car',
+  'luggage',
+  'holiday',
+] as const;
 
-const VALID_KINDS = new Set<string>(['flight', 'bus', 'place', 'event', 'stay', 'banner', 'car', 'luggage']);
+export type RedirectKind = (typeof REDIRECT_KINDS)[number];
+
+const VALID_KINDS = new Set<string>(REDIRECT_KINDS);
 
 function isAllowed(target: string): boolean {
   if (target.includes('\\')) return false;
@@ -182,10 +201,22 @@ export async function pruneRedirectTokens(
   );
 }
 
-export function shouldRecordClick(method: string, userAgent: string | undefined): boolean {
-  if (method.toUpperCase() === 'HEAD') return false;
-  if (!userAgent) return true;
-  return !BOT_AGENT.test(userAgent);
+function resolveClickSurface(
+  method: string,
+  userAgent: string | undefined,
+  headers?: TrafficHeaders,
+): HumanClientSurface | null {
+  if (method.toUpperCase() === 'HEAD') return null;
+  const surface = classifyClientSurface(userAgent, headers);
+  return surface === 'bot' ? null : surface;
+}
+
+export function shouldRecordClick(
+  method: string,
+  userAgent: string | undefined,
+  headers?: TrafficHeaders,
+): boolean {
+  return resolveClickSurface(method, userAgent, headers) !== null;
 }
 
 function parseSignedParams(q: Record<string, string | undefined>): { kind: RedirectKind; exp: number; target: string; sig: string; sigBytes: Uint8Array } | null {
@@ -224,8 +255,9 @@ redirectRoutes.get('/r/s', async (c) => {
 
   const canonicalUrl = new URL(parsed.target);
   const host = canonicalUrl.host;
-  if (shouldRecordClick(c.req.method, c.req.header('user-agent'))) {
-    c.executionCtx.waitUntil(recordClickEvent(c.env, `s:${parsed.sig.slice(0, 12)}`, parsed.kind, host));
+  const surface = resolveClickSurface(c.req.method, c.req.header('user-agent'), extractTrafficHeaders(c.req));
+  if (surface) {
+    c.executionCtx.waitUntil(recordClickEvent(c.env, `s:${parsed.sig.slice(0, 12)}`, parsed.kind, host, surface));
   }
   c.header('Cache-Control', 'no-store');
   c.header('Referrer-Policy', 'no-referrer');
@@ -241,8 +273,9 @@ redirectRoutes.get('/r/:token', async (c) => {
     .first<{ target_url: string; kind: string; target_host: string; expires_at: number; active: number }>();
   if (!row || row.active !== 1 || row.expires_at < Date.now()) return c.notFound();
 
-  if (shouldRecordClick(c.req.method, c.req.header('user-agent'))) {
-    c.executionCtx.waitUntil(recordTokenClick(c.env, token, row.kind, row.target_host));
+  const surface = resolveClickSurface(c.req.method, c.req.header('user-agent'), extractTrafficHeaders(c.req));
+  if (surface) {
+    c.executionCtx.waitUntil(recordTokenClick(c.env, token, row.kind, row.target_host, surface));
   }
   c.header('Cache-Control', 'no-store');
   c.header('Referrer-Policy', 'no-referrer');
@@ -250,7 +283,13 @@ redirectRoutes.get('/r/:token', async (c) => {
   return c.redirect(row.target_url, 302);
 });
 
-async function recordClickEvent(env: Env, token: string, kind: string, host: string): Promise<void> {
+async function recordClickEvent(
+  env: Env,
+  token: string,
+  kind: string,
+  host: string,
+  surface: HumanClientSurface,
+): Promise<void> {
   const now = Date.now();
   await env.DB
     .prepare('INSERT INTO click_events (id, token, kind, target_host, created_at) VALUES (?, ?, ?, ?, ?)')
@@ -258,15 +297,25 @@ async function recordClickEvent(env: Env, token: string, kind: string, host: str
     .run()
     .catch(() => {});
   const clientId = await anonymousClientId(env);
-  await sendGa4Events(env, [{ name: 'link_click', params: { kind, host } }], clientId);
+  await sendGa4Events(
+    env,
+    [{ name: 'link_click', params: { kind, host, client_surface: surface, source: 'server' } }],
+    clientId,
+  );
 }
 
-async function recordTokenClick(env: Env, token: string, kind: string, host: string): Promise<void> {
+async function recordTokenClick(
+  env: Env,
+  token: string,
+  kind: string,
+  host: string,
+  surface: HumanClientSurface,
+): Promise<void> {
   const now = Date.now();
   await env.DB
     .prepare('UPDATE redirect_tokens SET hits = hits + 1, last_hit_ms = ? WHERE token = ?')
     .bind(now, token)
     .run()
     .catch(() => {});
-  await recordClickEvent(env, token, kind, host);
+  await recordClickEvent(env, token, kind, host, surface);
 }

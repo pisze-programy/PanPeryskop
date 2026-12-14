@@ -12,12 +12,19 @@ struct StaysAnchorSheet: View {
                 .padding(Theme.Spacing.l)
             ForEach(options) { option in
                 SheetOptionRow(title: option.label, isSelected: option == anchor) {
-                    anchor = option
-                    dismiss()
+                    selectAnchor(option)
                 }
                 Divider()
             }
         }
         .presentationDetents([.height(220)])
+    }
+
+    private func selectAnchor(_ option: StaysAnchor) {
+        if option != anchor {
+            ProductAnalytics.filterChanged(surface: "stays", filter: "anchor", value: option.rawValue)
+        }
+        anchor = option
+        dismiss()
     }
 }

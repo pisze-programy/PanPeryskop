@@ -124,7 +124,16 @@ struct CarrierFlightCard: View {
             returning: returning
         ) else { return }
         MetaSignals.checkout(kind: .flight, id: "\(originIata)-\(destinationIata)", name: carrier.displayName)
-        ProductAnalytics.bookingTapped(kind: .flight, id: "\(originIata)-\(destinationIata)")
+        ProductAnalytics.bookingTapped(
+            kind: .flight,
+            id: "\(originIata)-\(destinationIata)",
+            name: "\(event.title) · \(carrier.displayName)",
+            extra: [
+                "carrier": carrier.rawValue,
+                "event_id": event.id,
+                "surface": "event_flights"
+            ]
+        )
         UIApplication.shared.open(url)
     }
 

@@ -184,9 +184,16 @@ final class StoryViewModel {
     }
 
     private func trackStoryOpened(_ post: Post) {
-        let name = post.eventInfo.title.isEmpty ? post.id : post.eventInfo.title
+        let raw = post.isRestaurant ? post.restaurantInfo.name : post.eventInfo.title
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = trimmed.isEmpty ? post.id : trimmed
         MetaSignals.content(kind: .story, id: post.id, name: name)
-        ProductAnalytics.contentOpened(kind: .story, id: post.id)
+        ProductAnalytics.contentOpened(
+            kind: .story,
+            id: post.id,
+            name: name,
+            extra: ["surface": "story"]
+        )
     }
 
     func goNext() {

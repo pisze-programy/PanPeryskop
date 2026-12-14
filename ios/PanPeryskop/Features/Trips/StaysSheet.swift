@@ -94,7 +94,7 @@ struct StaysSheet: View {
                 ForEach(HotelSegment.allCases) { option in
                     Button {
                         Haptics.selection()
-                        segment.wrappedValue = option
+                        selectSegment(option, binding: segment)
                     } label: {
                         Text(option.label)
                             .font(.caption.weight(.semibold))
@@ -121,7 +121,11 @@ struct StaysSheet: View {
     @ViewBuilder
     private var content: some View {
         if let url = loader.url, !webFailed {
-            Stay22MapView(url: url) { webFailed = true }
+            Stay22MapView(
+                url: url,
+                destinationId: event.id,
+                destinationName: event.title
+            ) { webFailed = true }
                 .id(reloadToken)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if loader.failed || webFailed {
@@ -133,6 +137,12 @@ struct StaysSheet: View {
             ProgressView()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+
+    private func selectSegment(_ option: HotelSegment, binding: Binding<HotelSegment>) {
+        guard binding.wrappedValue != option else { return }
+        binding.wrappedValue = option
+        ProductAnalytics.filterChanged(surface: "stays", filter: "segment", value: option.rawValue)
     }
 
     private func retry() {

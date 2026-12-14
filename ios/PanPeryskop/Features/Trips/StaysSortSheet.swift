@@ -49,6 +49,7 @@ struct StaysSortSheet: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Gotowe") {
+                        trackSortApplied()
                         dismiss()
                     }
                 }
@@ -85,5 +86,10 @@ struct StaysSortSheet: View {
             sort.minguest = option.0
         }
         .listRowInsets(EdgeInsets())
+    }
+
+    private func trackSortApplied() {
+        let value = "anchor:\(anchor.rawValue),adults:\(sort.adults),price:\(sort.priceper),stars:\(sort.minstars ?? 0),guest:\(sort.minguest ?? 0)"
+        ProductAnalytics.filterChanged(surface: "stays", filter: "sort", value: value)
     }
 }

@@ -153,7 +153,12 @@ struct BusDirectionSection: View {
     private func openBusBooking(_ raw: String?) {
         guard let raw, let url = URL(string: raw) else { return }
         MetaSignals.checkout(kind: .bus, id: "\(fromCity)-\(toCity)", name: "\(fromCity) → \(toCity)")
-        ProductAnalytics.bookingTapped(kind: .bus, id: "\(fromCity)-\(toCity)")
+        ProductAnalytics.bookingTapped(
+            kind: .bus,
+            id: "\(fromCity)-\(toCity)",
+            name: "\(fromCity) → \(toCity)",
+            extra: ["surface": "trips_bus"]
+        )
         UIApplication.shared.open(url)
     }
 

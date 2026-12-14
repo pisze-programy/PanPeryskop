@@ -51,12 +51,12 @@ struct TripsEventDetail: View {
     private var actionButtons: some View {
         if let tickets = ticketsURL {
             CapsuleButton(title: "Bilety", fullWidth: true) {
-                openExternally(tickets)
+                openTickets(tickets)
             }
         }
         if let details = detailsURL {
             CapsuleButton(title: detailsTitle, trailingText: detailsTrailing, fullWidth: true) {
-                onOpenURL(details.url, details.access)
+                openDetails(details.url, access: details.access)
             }
         }
     }
@@ -156,6 +156,27 @@ struct TripsEventDetail: View {
 
     private func searchURL(_ url: URL) -> URL? {
         url.host?.hasSuffix("google.com") == true ? url : nil
+    }
+
+    private func openTickets(_ url: URL) {
+        ProductAnalytics.bookingTapped(
+            kind: .event,
+            id: event.id,
+            name: event.title,
+            extra: ["surface": "event_tickets"]
+        )
+        openExternally(url)
+    }
+
+    private func openDetails(_ url: URL, access: BrowserAccess) {
+        ProductAnalytics.outbound(
+            url: url,
+            name: event.title,
+            id: event.id,
+            kind: .event,
+            extra: ["surface": "event_details"]
+        )
+        onOpenURL(url, access)
     }
 
     private func openExternally(_ url: URL) {

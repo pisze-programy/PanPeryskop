@@ -150,7 +150,7 @@ struct StaysSection: View {
                 ForEach(HotelSegment.allCases) { option in
                     Button {
                         Haptics.selection()
-                        segment.wrappedValue = option
+                        selectSegment(option, binding: segment)
                     } label: {
                         Text(option.label)
                             .font(.caption.weight(.semibold))
@@ -197,7 +197,12 @@ struct StaysSection: View {
     }
 
     private func miniMap(_ url: URL) -> some View {
-        Stay22MapView(url: url, isInteractive: false) { webFailed = true }
+        Stay22MapView(
+            url: url,
+            isInteractive: false,
+            destinationId: event.id,
+            destinationName: event.title
+        ) { webFailed = true }
             .id(reloadToken)
             .frame(height: Self.mapHeight)
             .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
@@ -207,6 +212,12 @@ struct StaysSection: View {
             )
             .overlay(tapTarget)
             .padding(.horizontal, Theme.Spacing.l)
+    }
+
+    private func selectSegment(_ option: HotelSegment, binding: Binding<HotelSegment>) {
+        guard binding.wrappedValue != option else { return }
+        binding.wrappedValue = option
+        ProductAnalytics.filterChanged(surface: "stays", filter: "segment", value: option.rawValue)
     }
 
     private func retry() {

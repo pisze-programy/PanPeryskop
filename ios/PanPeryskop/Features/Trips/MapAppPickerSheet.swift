@@ -13,9 +13,9 @@ struct MapAppPickerSheet: View {
                 .font(Theme.Typo.sectionTitle)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(Theme.Spacing.l)
-            option("Google Maps") { open(googleURL) }
+            option("Google Maps") { open(googleURL, app: "google_maps") }
             Divider()
-            option("Apple Maps") { open(appleURL) }
+            option("Apple Maps") { open(appleURL, app: "apple_maps") }
         }
         .presentationDetents([.height(190)])
     }
@@ -54,8 +54,9 @@ struct MapAppPickerSheet: View {
         title.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? title
     }
 
-    private func open(_ url: URL?) {
+    private func open(_ url: URL?, app: String) {
         guard let url else { return }
+        ProductAnalytics.filterChanged(surface: "event_map", filter: "map_app", value: app)
         dismiss()
         UIApplication.shared.open(url)
     }

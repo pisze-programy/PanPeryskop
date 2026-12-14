@@ -5,10 +5,16 @@ import WebKit
 struct Stay22MapView: UIViewRepresentable {
     let url: URL
     var isInteractive = true
+    var destinationId: String? = nil
+    var destinationName: String? = nil
     var onFailure: () -> Void = {}
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onFailure: onFailure)
+        Coordinator(
+            destinationId: destinationId,
+            destinationName: destinationName,
+            onFailure: onFailure
+        )
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -45,6 +51,8 @@ struct Stay22MapView: UIViewRepresentable {
 
     func updateUIView(_ webView: WKWebView, context: Context) {
         webView.isUserInteractionEnabled = isInteractive
+        context.coordinator.destinationId = destinationId
+        context.coordinator.destinationName = destinationName
         guard context.coordinator.loaded != url else { return }
         context.coordinator.loaded = url
         webView.load(request(url))
@@ -52,10 +60,18 @@ struct Stay22MapView: UIViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, WKUIDelegate, WKNavigationDelegate {
+        var destinationId: String?
+        var destinationName: String?
         private let onFailure: () -> Void
         var loaded: URL?
 
-        init(onFailure: @escaping () -> Void) {
+        init(
+            destinationId: String?,
+            destinationName: String?,
+            onFailure: @escaping () -> Void
+        ) {
+            self.destinationId = destinationId
+            self.destinationName = destinationName
             self.onFailure = onFailure
         }
 
@@ -136,9 +152,16 @@ struct Stay22MapView: UIViewRepresentable {
 
         private func trackCheckout(_ url: URL, enabled: Bool) {
             guard enabled else { return }
-            let id = url.host ?? "stay22"
-            MetaSignals.checkout(kind: .stay, id: id, name: "Stay22")
-            ProductAnalytics.bookingTapped(kind: .stay, id: id)
+            let host = url.host ?? "stay22"
+            let targetId = destinationId ?? host
+            let targetName = destinationName ?? "Stay22"
+            MetaSignals.checkout(kind: .stay, id: host, name: "Stay22")
+            ProductAnalytics.bookingTapped(
+                kind: .stay,
+                id: targetId,
+                name: targetName,
+                extra: ["host": host, "surface": "stays"]
+            )
         }
     }
 }

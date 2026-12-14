@@ -62,9 +62,7 @@ struct PlacesSection: View {
             PlaceSlider(
                 places: loader.places,
                 total: loader.total,
-                onOpen: { place in
-                    if let url = place.url { onOpenURL(url) }
-                },
+                onOpen: openPlace,
                 onSeeMore: { onExpand(kind) }
             )
         case .empty:
@@ -78,6 +76,14 @@ struct PlacesSection: View {
         if loader.failed { return .failed }
         if !loader.places.isEmpty { return .loaded }
         return loader.didLoad ? .empty : .loading
+    }
+
+    private func openPlace(_ place: TravelPlace) {
+        guard let url = place.url else { return }
+        let extra = ["surface": "places_preview"]
+        ProductAnalytics.contentOpened(kind: .place, id: place.id, name: place.name, extra: extra)
+        ProductAnalytics.outbound(url: url, name: place.name, id: place.id, kind: .place, extra: extra)
+        onOpenURL(url)
     }
 }
 

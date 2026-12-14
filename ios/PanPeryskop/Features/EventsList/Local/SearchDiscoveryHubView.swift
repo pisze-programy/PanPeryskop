@@ -5,6 +5,7 @@ struct SearchDiscoveryHubView: View {
     let bottomContentInset: CGFloat
     let onSelectPost: (Post) -> Void
     let onSelectQuery: (String) -> Void
+    var onSelectShelfPost: ((Post, String) -> Void)? = nil
 
     private static let categorySpacing: CGFloat = 8
     private static let artistSpacing: CGFloat = 12
@@ -49,6 +50,11 @@ struct SearchDiscoveryHubView: View {
                     LazyHStack(spacing: Self.categorySpacing) {
                         ForEach(hub.categories) { category in
                             DiscoveryCategoryTileView(category: category) {
+                                ProductAnalytics.filterChanged(
+                                    surface: "events_list_local_search",
+                                    filter: "hub_category",
+                                    value: category.id
+                                )
                                 onSelectQuery(category.query)
                             }
                         }
@@ -64,8 +70,10 @@ struct SearchDiscoveryHubView: View {
     @ViewBuilder
     private var mixSection: some View {
         if let mixShelf = hub.mixShelf {
-            DiscoveryShelfView(title: mixShelf.title, posts: mixShelf.posts, onSelect: onSelectPost)
-                .equatable()
+            DiscoveryShelfView(title: mixShelf.title, posts: mixShelf.posts) { post in
+                selectShelfPost(post, title: mixShelf.title)
+            }
+            .equatable()
         }
     }
 
@@ -78,6 +86,11 @@ struct SearchDiscoveryHubView: View {
                     LazyHStack(alignment: .top, spacing: Self.artistSpacing) {
                         ForEach(hub.artists) { entry in
                             DiscoveryArtistTileView(artist: entry.artist, imageURL: entry.imageURL) {
+                                ProductAnalytics.filterChanged(
+                                    surface: "events_list_local_search",
+                                    filter: "hub_artist",
+                                    value: entry.artist.name
+                                )
                                 onSelectQuery(entry.artist.name)
                             }
                             .equatable()
@@ -100,6 +113,11 @@ struct SearchDiscoveryHubView: View {
                     LazyHStack(spacing: Self.venueSpacing) {
                         ForEach(hub.venues) { entry in
                             DiscoveryVenueCardView(venue: entry.venue, imageURL: entry.imageURL) {
+                                ProductAnalytics.filterChanged(
+                                    surface: "events_list_local_search",
+                                    filter: "hub_venue",
+                                    value: entry.venue.name
+                                )
                                 onSelectQuery(entry.venue.name)
                             }
                             .equatable()
@@ -119,16 +137,28 @@ struct SearchDiscoveryHubView: View {
     @ViewBuilder
     private var newestSection: some View {
         if let newestShelf = hub.newestShelf {
-            DiscoveryShelfView(title: newestShelf.title, posts: newestShelf.posts, onSelect: onSelectPost)
-                .equatable()
+            DiscoveryShelfView(title: newestShelf.title, posts: newestShelf.posts) { post in
+                selectShelfPost(post, title: newestShelf.title)
+            }
+            .equatable()
         }
     }
 
     private var categoryShelvesSection: some View {
         ForEach(hub.categoryShelves) { shelf in
-            DiscoveryShelfView(title: shelf.title, posts: shelf.posts, onSelect: onSelectPost)
-                .equatable()
+            DiscoveryShelfView(title: shelf.title, posts: shelf.posts) { post in
+                selectShelfPost(post, title: shelf.title)
+            }
+            .equatable()
         }
+    }
+
+    private func selectShelfPost(_ post: Post, title: String) {
+        if let onSelectShelfPost {
+            onSelectShelfPost(post, title)
+            return
+        }
+        onSelectPost(post)
     }
 
     private func sectionHeader(_ title: String) -> some View {

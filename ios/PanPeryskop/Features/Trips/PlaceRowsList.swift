@@ -8,7 +8,7 @@ struct PlaceRowsList: View {
         LazyVStack(spacing: Theme.Spacing.l) {
             ForEach(model.places) { place in
                 PlaceRowView(place: place) {
-                    if let url = place.url { onOpenURL(url) }
+                    openPlace(place)
                 }
                 .onAppear { loadMoreIfLast(place) }
             }
@@ -17,6 +17,14 @@ struct PlaceRowsList: View {
                     .padding(.vertical, Theme.Spacing.l)
             }
         }
+    }
+
+    private func openPlace(_ place: TravelPlace) {
+        guard let url = place.url else { return }
+        let extra = ["surface": "places_list"]
+        ProductAnalytics.contentOpened(kind: .place, id: place.id, name: place.name, extra: extra)
+        ProductAnalytics.outbound(url: url, name: place.name, id: place.id, kind: .place, extra: extra)
+        onOpenURL(url)
     }
 
     private func loadMoreIfLast(_ place: TravelPlace) {

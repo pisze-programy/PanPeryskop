@@ -83,7 +83,11 @@ struct LuggageBanner: View {
     private func open() {
         guard let url else { return }
         MetaSignals.checkout(kind: .luggage, id: place, name: Self.title)
-        ProductAnalytics.bookingTapped(kind: .luggage, id: place)
+        ProductAnalytics.bookingTapped(
+            kind: .luggage,
+            id: place,
+            name: "\(Self.title) · \(place)"
+        )
         Haptics.selection()
         UIApplication.shared.open(url)
     }

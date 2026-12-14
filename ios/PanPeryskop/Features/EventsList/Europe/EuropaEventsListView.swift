@@ -298,10 +298,12 @@ struct EuropaEventsListView: View {
     private func toggleEventTag(_ id: String) {
         let explicitSelected = visibleEventTags.map(\.rawValue).filter { tripsViewModel.isTagSelected($0) }
         if explicitSelected.isEmpty {
+            ProductAnalytics.filterChanged(surface: "events_list_europe", filter: "tag", value: id)
             selectComplementEventTags(excluding: id)
             return
         }
         if explicitSelected.contains(id), explicitSelected.count <= 1 { return }
+        ProductAnalytics.filterChanged(surface: "events_list_europe", filter: "tag", value: id)
         tripsViewModel.toggleTag(id)
     }
 

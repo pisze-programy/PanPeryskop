@@ -215,6 +215,7 @@ struct CityFlightSheet: View {
 
     private func selectOption(_ option: FlightOption) {
         guard selectedOption?.id != option.id else { return }
+        ProductAnalytics.filterChanged(surface: "city_flights", filter: "flight_option", value: option.id)
         selectedOptionId = option.id
         outbound = nil
         returning = nil
@@ -444,7 +445,16 @@ struct CityFlightSheet: View {
             returning: returning?.date
         ) else { return }
         MetaSignals.checkout(kind: .flight, id: "\(from)-\(to)", name: option.carrier.displayName)
-        ProductAnalytics.bookingTapped(kind: .flight, id: "\(from)-\(to)")
+        ProductAnalytics.bookingTapped(
+            kind: .flight,
+            id: "\(from)-\(to)",
+            name: "\(city.displayName) · \(option.carrier.displayName)",
+            extra: [
+                "carrier": option.carrier.rawValue,
+                "city_id": city.id,
+                "surface": "city_flights"
+            ]
+        )
         UIApplication.shared.open(url)
     }
 }

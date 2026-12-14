@@ -7,6 +7,7 @@ struct LocalEventsListView: View {
     let onCityTap: () -> Void
     let onDayTap: () -> Void
     let onSelectPost: (Post, String?) -> Void
+    var onSelectPostWithSource: ((Post, String?, String, String?) -> Void)? = nil
 
     @FocusState private var isSearchFocused: Bool
 
@@ -73,8 +74,8 @@ struct LocalEventsListView: View {
             onDayTap: onDayTap,
             onCityTap: onCityTap,
             onToggleTag: toggleVisibleTag,
-            onOpenSearch: listViewModel.openSearch,
-            onCancelSearch: listViewModel.dismissSearch
+            onOpenSearch: openSearchMode,
+            onCancelSearch: dismissSearchMode
         )
     }
 
@@ -106,12 +107,17 @@ struct LocalEventsListView: View {
             isSearchDebouncing: listViewModel.isSearchDebouncing,
             searchError: listViewModel.searchError,
             bottomContentInset: Self.bottomContentInset,
-            onSelectPost: onSelectPost,
+            onSelectPost: { post, showtime in
+                selectPost(post, showtime: showtime, source: "search_result", shelfTitle: nil)
+            },
             onSelectQuery: selectSearchQuery,
-            onShowAll: { listViewModel.setIgnoreFiltersInSearch(true) },
-            onRestoreFilter: { listViewModel.setIgnoreFiltersInSearch(false) },
+            onShowAll: enableSearchFilterOverride,
+            onRestoreFilter: disableSearchFilterOverride,
             onClearSearch: clearSearchAndFocus,
-            onRetryIndex: listViewModel.retrySearchIndex
+            onRetryIndex: listViewModel.retrySearchIndex,
+            onSelectHubPost: { post, shelfTitle in
+                selectPost(post, showtime: nil, source: "search_hub", shelfTitle: shelfTitle)
+            }
         )
     }
 
@@ -251,7 +257,7 @@ struct LocalEventsListView: View {
         switch module {
         case .shelf(_, let title, let posts):
             DiscoveryShelfView(title: title, posts: posts) { post in
-                onSelectPost(post, nil)
+                selectPost(post, showtime: nil, source: "shelf", shelfTitle: title)
             }
             .equatable()
             .padding(.top, isInline ? Theme.Spacing.m : Theme.Spacing.xs)
@@ -262,7 +268,7 @@ struct LocalEventsListView: View {
                 badgeSymbol: badgeSymbol,
                 badgeKind: badgeKind
             ) {
-                onSelectPost(post, nil)
+                selectPost(post, showtime: nil, source: "banner", shelfTitle: badgeLabel)
             }
             .equatable()
             .padding(.bottom, isInline ? 0 : Theme.Spacing.s)
@@ -291,13 +297,45 @@ struct LocalEventsListView: View {
             isHighlighted: isHighlighted,
             tagLabelById: tagLabelById,
             visibleTagIdSet: visibleTagIdSet,
-            onSelect: onSelectPost
+            onSelect: { post, showtime in
+                selectPost(post, showtime: showtime, source: "list", shelfTitle: nil)
+            }
         )
         .equatable()
         .padding(.horizontal, Theme.Spacing.l)
         .onAppear {
             prefetchIfNeeded(postId: post.id)
         }
+    }
+
+    private func selectPost(_ post: Post, showtime: String?, source: String, shelfTitle: String?) {
+        if let onSelectPostWithSource {
+            onSelectPostWithSource(post, showtime, source, shelfTitle)
+            return
+        }
+        onSelectPost(post, showtime)
+    }
+
+    private func openSearchMode() {
+        listViewModel.openSearch()
+        ProductAnalytics.filterChanged(surface: "events_list_local", filter: "search_mode", value: "open")
+        ProductAnalytics.screen("events_list_local_search")
+    }
+
+    private func dismissSearchMode() {
+        listViewModel.dismissSearch()
+        ProductAnalytics.filterChanged(surface: "events_list_local", filter: "search_mode", value: "close")
+        ProductAnalytics.screen("events_list_local")
+    }
+
+    private func enableSearchFilterOverride() {
+        listViewModel.setIgnoreFiltersInSearch(true)
+        ProductAnalytics.filterChanged(surface: "events_list_local_search", filter: "ignore_filters", value: "true")
+    }
+
+    private func disableSearchFilterOverride() {
+        listViewModel.setIgnoreFiltersInSearch(false)
+        ProductAnalytics.filterChanged(surface: "events_list_local_search", filter: "ignore_filters", value: "false")
     }
 
     private func selectSearchQuery(_ query: String) {
@@ -345,10 +383,12 @@ struct LocalEventsListView: View {
     private func toggleVisibleTag(_ id: String) {
         let explicitSelected = listViewModel.rawVisibleTags.map(\.id).filter { mapViewModel.isTagSelected($0) }
         if explicitSelected.isEmpty {
+            ProductAnalytics.filterChanged(surface: "events_list_local", filter: "tag", value: id)
             selectComplementVisibleTags(excluding: id)
             return
         }
         if explicitSelected.contains(id), explicitSelected.count <= 1 { return }
+        ProductAnalytics.filterChanged(surface: "events_list_local", filter: "tag", value: id)
         mapViewModel.toggleTag(id)
     }
 

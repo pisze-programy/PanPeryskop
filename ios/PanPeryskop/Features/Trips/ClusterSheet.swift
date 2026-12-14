@@ -137,7 +137,12 @@ struct ClusterSheet: View {
         ProductAnalytics.screen(page.screenName)
         guard includeContent else { return }
         MetaSignals.content(kind: page.contentKind, id: page.contentId, name: page.contentName)
-        ProductAnalytics.contentOpened(kind: page.contentKind, id: page.contentId)
+        ProductAnalytics.contentOpened(
+            kind: page.contentKind,
+            id: page.contentId,
+            name: page.contentName,
+            extra: ["surface": "cluster_sheet"]
+        )
     }
 
     private var currentCoordinate: CLLocationCoordinate2D {
@@ -218,7 +223,13 @@ struct ClusterSheet: View {
 
     private func openExternally(_ url: URL) {
         MetaSignals.outbound(url: url)
-        ProductAnalytics.outbound(url: url)
+        ProductAnalytics.outbound(
+            url: url,
+            name: currentPage?.contentName,
+            id: currentPage?.contentId,
+            kind: currentPage?.contentKind,
+            extra: ["surface": "cluster_sheet"]
+        )
         UIApplication.shared.open(url)
     }
 }

@@ -12,12 +12,19 @@ struct TransportModeSheet: View {
                 .padding(Theme.Spacing.l)
             ForEach(TransportMode.allCases) { option in
                 SheetOptionRow(title: option.label, isSelected: option == mode) {
-                    mode = option
-                    dismiss()
+                    selectMode(option)
                 }
                 Divider()
             }
         }
         .presentationDetents([.height(220)])
+    }
+
+    private func selectMode(_ option: TransportMode) {
+        if option != mode {
+            ProductAnalytics.filterChanged(surface: "event_transport", filter: "mode", value: option.rawValue)
+        }
+        mode = option
+        dismiss()
     }
 }

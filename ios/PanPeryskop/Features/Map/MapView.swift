@@ -95,7 +95,10 @@ struct MapScreen: View {
                 offsets: MapViewModel.dayOffsets,
                 selected: mapViewModel.selectedDayOffset,
                 availableDayCounts: mapViewModel.currentAvailableDayCounts,
-                onSelect: { mapViewModel.commitDay($0) }
+                onSelect: { offset in
+                    ProductAnalytics.filterChanged(surface: "map_local", filter: "day", value: "\(offset)")
+                    mapViewModel.commitDay(offset)
+                }
             )
         }
         .sheet(isPresented: $showTripsDayList) {
@@ -104,7 +107,10 @@ struct MapScreen: View {
                 offsets: TripsViewModel.dayOffsets,
                 selected: tripsViewModel.selectedDayOffset,
                 availableDayCounts: nil,
-                onSelect: { tripsViewModel.commitDay($0) }
+                onSelect: { offset in
+                    ProductAnalytics.filterChanged(surface: "map_europe", filter: "day", value: "\(offset)")
+                    tripsViewModel.commitDay(offset)
+                }
             )
         }
     }
@@ -270,7 +276,7 @@ struct MapScreen: View {
 
     private func handleGroupTap(_ group: MapGroup) {
         Haptics.impact(.medium)
-        ProductAnalytics.pinTapped(kind: "group", id: group.id)
+        ProductAnalytics.pinTapped(kind: "group", id: group.id, name: groupDisplayName(group))
         guard category == .trips else {
             openStoryViewer(group.posts)
             return
@@ -281,13 +287,17 @@ struct MapScreen: View {
     private func handleCityTap(_ city: CityPin) {
         guard category == .trips else { return }
         Haptics.impact(.medium)
-        ProductAnalytics.pinTapped(kind: "city", id: city.city.id)
+        ProductAnalytics.pinTapped(kind: "city", id: city.city.id, name: city.city.displayName)
         tripsViewModel.selectGroup(posts: [], cities: [city.city])
     }
 
     private func handlePinTap(_ pin: MapPin) {
         let post = pin.post
-        ProductAnalytics.pinTapped(kind: category == .trips ? "event" : "story", id: post.id)
+        ProductAnalytics.pinTapped(
+            kind: category == .trips ? "event" : "story",
+            id: post.id,
+            name: postDisplayName(post)
+        )
         if category == .trips {
             Haptics.impact(.medium)
             _ = tripsViewModel.selectTravelEvent(postId: post.id)
@@ -298,11 +308,33 @@ struct MapScreen: View {
 
     private func openStoryViewer(_ posts: [Post]) {
         guard let first = posts.first else { return }
-        MetaSignals.content(kind: .story, id: first.id, name: first.id)
-        ProductAnalytics.contentOpened(kind: .story, id: first.id)
+        let name = postDisplayName(first)
+        MetaSignals.content(kind: .story, id: first.id, name: name)
+        ProductAnalytics.contentOpened(
+            kind: .story,
+            id: first.id,
+            name: name,
+            extra: ["surface": "map_local"]
+        )
         Haptics.impact(.medium)
         storyPosts = posts
         selectedStoryIndex = 0
         showStoryViewer = true
+    }
+
+    private func groupDisplayName(_ group: MapGroup) -> String {
+        if let firstCity = group.cities.first {
+            return firstCity.displayName
+        }
+        if let firstPost = group.posts.first {
+            return postDisplayName(firstPost)
+        }
+        return group.id
+    }
+
+    private func postDisplayName(_ post: Post) -> String {
+        let raw = post.isRestaurant ? post.restaurantInfo.name : post.eventInfo.title
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? post.id : trimmed
     }
 }

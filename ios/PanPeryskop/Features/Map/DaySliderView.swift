@@ -14,7 +14,10 @@ struct DaySliderView: View {
             minorDivisions: Self.minorDivisions,
             currentIndex: viewModel.selectedDayOffset,
             label: { DayLabels.pill(offset: $0) },
-            onCommit: { viewModel.commitDay($0) }
+            onCommit: { offset in
+                ProductAnalytics.filterChanged(surface: "map_local", filter: "day_slider", value: "\(offset)")
+                viewModel.commitDay(offset)
+            }
         )
     }
 }

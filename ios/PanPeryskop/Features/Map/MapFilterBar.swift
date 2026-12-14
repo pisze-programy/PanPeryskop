@@ -19,6 +19,7 @@ struct MapFilterBar: View {
                         .padding(.trailing, 12)
                     ForEach(mapViewModel.sortedTags) { tag in
                         eventChip(tag.label, selected: mapViewModel.isTagSelected(tag.id), badge: mapViewModel.tagCounts[tag.id] ?? 0) {
+                            ProductAnalytics.filterChanged(surface: "map_local", filter: "tag", value: tag.id)
                             mapViewModel.toggleTag(tag.id)
                         }
                     }
@@ -28,6 +29,7 @@ struct MapFilterBar: View {
                         .padding(.trailing, 12)
                     ForEach(tripsViewModel.sortedTags) { tag in
                         Chip(label: tag.label, isSelected: tripsViewModel.isTagSelected(tag.rawValue), badgeCount: tripsViewModel.tagCounts[tag.rawValue] ?? 0, showsBadgeWhenEmpty: true) {
+                            ProductAnalytics.filterChanged(surface: "map_europe", filter: "tag", value: tag.rawValue)
                             tripsViewModel.toggleTag(tag.rawValue)
                         }
                     }

@@ -10,6 +10,8 @@ struct StoryFullScreenView: View {
     @State private var backgroundSeed = StoryGradientSeed.random()
     @State private var browserURL: URL?
     @State private var browserAllowAnyHost = false
+    @State private var browserOutboundId: String?
+    @State private var browserOutboundName: String?
     @State private var showBrowser = false
     @State private var browserOffset: CGFloat = 0
     @State private var browserAnimationTask: Task<Void, Never>?
@@ -76,7 +78,16 @@ struct StoryFullScreenView: View {
             }
 
             if showBrowser, let url = browserURL {
-                StoryBrowserOverlay(url: url, offset: browserOffset, bottomInset: bottomSafeAreaInset, allowAnyHost: browserAllowAnyHost, onClose: closeBrowser)
+                StoryBrowserOverlay(
+                    url: url,
+                    offset: browserOffset,
+                    bottomInset: bottomSafeAreaInset,
+                    allowAnyHost: browserAllowAnyHost,
+                    outboundKind: .event,
+                    outboundId: browserOutboundId,
+                    outboundName: browserOutboundName,
+                    onClose: closeBrowser
+                )
             }
         }
         .ignoresSafeArea()
@@ -117,8 +128,11 @@ struct StoryFullScreenView: View {
     }
 
     private func openBrowser(_ url: URL, allowAnyHost: Bool) {
+        let post = vm.currentPost
         browserAnimationTask?.cancel()
         browserAllowAnyHost = allowAnyHost
+        browserOutboundId = post.id
+        browserOutboundName = storyDisplayName(for: post)
         browserURL = url
         showBrowser = true
         browserOffset = StoryBrowserOverlay.panelHeight
@@ -180,10 +194,17 @@ struct StoryFullScreenView: View {
         Button {
             Haptics.impact(.light)
             vm.pause()
-            Task { await actions.sharePost(vm.currentPost.id) }
+            let post = vm.currentPost
+            ProductAnalytics.shareTapped(
+                kind: .story,
+                id: post.id,
+                name: storyDisplayName(for: post),
+                surface: "story"
+            )
+            Task { await actions.sharePost(post.id) }
             shareItem = ShareItem(
-                id: vm.currentPost.id,
-                text: "\(DeepLink.scheme)://\(DeepLink.host)/\(vm.currentPost.id)"
+                id: post.id,
+                text: "\(DeepLink.scheme)://\(DeepLink.host)/\(post.id)"
             )
         } label: {
             actionButtonLabel(
@@ -193,6 +214,12 @@ struct StoryFullScreenView: View {
             )
         }
         .buttonStyle(.plain)
+    }
+
+    private func storyDisplayName(for post: Post) -> String {
+        let raw = post.isRestaurant ? post.restaurantInfo.name : post.eventInfo.title
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? post.id : trimmed
     }
 
     private func actionButtonLabel(icon: String, color: Color, count: Int) -> some View {

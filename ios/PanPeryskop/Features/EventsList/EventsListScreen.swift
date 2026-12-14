@@ -38,6 +38,8 @@ struct EventsListScreen: View {
         let id = UUID()
         let url: URL
         let allowAnyHost: Bool
+        let postId: String
+        let postName: String
     }
 
     var body: some View {
@@ -101,13 +103,19 @@ struct EventsListScreen: View {
                 title: "Wybierz dzień",
                 offsets: TripsViewModel.dayOffsets,
                 selected: tripsViewModel.selectedDayOffset,
-                onSelect: { tripsViewModel.commitDay($0) }
+                onSelect: { offset in
+                    ProductAnalytics.filterChanged(surface: "city_break_list", filter: "day", value: "\(offset)")
+                    tripsViewModel.commitDay(offset)
+                }
             )
         }
         .sheet(item: $browserTarget) { target in
             InAppBrowserView(
                 url: target.url,
                 allowAnyHost: target.allowAnyHost,
+                outboundKind: .event,
+                outboundId: target.postId,
+                outboundName: target.postName,
                 onClose: { browserTarget = nil }
             )
             .presentationDetents([.medium, .large])
@@ -124,7 +132,10 @@ struct EventsListScreen: View {
                 dayRange: localDayRange,
                 onCityTap: { showCityList = true },
                 onDayTap: { showLocalDayList = true },
-                onSelectPost: handleSelectPost
+                onSelectPost: { post, showtime in
+                    handleSelectPost(post, showtime: showtime, source: "list", shelfTitle: nil)
+                },
+                onSelectPostWithSource: handleSelectPost
             )
         case .trips:
             EuropaEventsListView(
@@ -200,11 +211,27 @@ struct EventsListScreen: View {
     private func commitLocalDayRange(_ range: DayRange) {
         localDayRange = range
         StoredDayRange.save(range, key: Self.localRangePrefsKey)
+        ProductAnalytics.filterChanged(
+            surface: "events_list_local",
+            filter: "day_range",
+            value: Self.dayRangeFilterValue(range)
+        )
     }
 
     private func commitEuropaDayRange(_ range: DayRange) {
         europaDayRange = range
         StoredDayRange.save(range, key: Self.europaRangePrefsKey)
+        ProductAnalytics.filterChanged(
+            surface: "events_list_europe",
+            filter: "day_range",
+            value: Self.dayRangeFilterValue(range)
+        )
+    }
+
+    private static func dayRangeFilterValue(_ range: DayRange) -> String {
+        if range.isDefaultOpen { return "default" }
+        guard let endOffset = range.endOffset else { return "\(range.startOffset)_open" }
+        return "\(range.startOffset)_\(endOffset)"
     }
 
     private func syncSublistState() {
@@ -254,12 +281,24 @@ struct EventsListScreen: View {
         resolvingPostId = nil
     }
 
-    private func handleSelectPost(_ post: Post, showtime: String?) {
+    private func handleSelectPost(
+        _ post: Post,
+        showtime: String?,
+        source: String,
+        shelfTitle: String?
+    ) {
         if resolvingPostId == post.id && resolvePostTask != nil { return }
         cancelPostResolution()
         let livePost = LocalDiscoveryStore.trimmingExpiredShowtimes(post)
+        let fallbackName = Self.postDisplayName(livePost)
         if let target = livePost.externalLinkTarget(selectedShowtime: showtime) {
-            openExternalTarget(target, postId: livePost.id)
+            openExternalTarget(
+                target,
+                postId: livePost.id,
+                postName: fallbackName,
+                source: source,
+                shelfTitle: shelfTitle
+            )
             return
         }
         let targetId = post.id
@@ -269,27 +308,78 @@ struct EventsListScreen: View {
             guard !Task.isCancelled else { return }
             resolvePostTask = nil
             resolvingPostId = nil
-            openResolvedPost(resolved, fallbackId: targetId, showtime: showtime)
+            openResolvedPost(
+                resolved,
+                fallbackId: targetId,
+                fallbackName: fallbackName,
+                showtime: showtime,
+                source: source,
+                shelfTitle: shelfTitle
+            )
         }
     }
 
-    private func openResolvedPost(_ post: Post?, fallbackId: String, showtime: String?) {
+    private func openResolvedPost(
+        _ post: Post?,
+        fallbackId: String,
+        fallbackName: String,
+        showtime: String?,
+        source: String,
+        shelfTitle: String?
+    ) {
         guard let post, let target = post.externalLinkTarget(selectedShowtime: showtime) else {
             ToastManager.shared.show("Nie udało się otworzyć wydarzenia", seconds: 2)
             return
         }
-        openExternalTarget(target, postId: post.id.isEmpty ? fallbackId : post.id)
+        let resolvedId = post.id.isEmpty ? fallbackId : post.id
+        let resolvedName = Self.postDisplayName(post, fallback: fallbackName)
+        openExternalTarget(
+            target,
+            postId: resolvedId,
+            postName: resolvedName,
+            source: source,
+            shelfTitle: shelfTitle
+        )
     }
 
-    private func openExternalTarget(_ target: ExternalLinkTarget, postId: String) {
-        ProductAnalytics.contentOpened(kind: .event, id: postId)
+    private func openExternalTarget(
+        _ target: ExternalLinkTarget,
+        postId: String,
+        postName: String,
+        source: String,
+        shelfTitle: String?
+    ) {
+        let extra = Self.eventAnalyticsExtra(source: source, shelfTitle: shelfTitle)
+        ProductAnalytics.contentOpened(kind: .event, id: postId, name: postName, extra: extra)
         switch target {
         case .inApp(let url, let allowAnyHost):
-            browserTarget = BrowserTarget(url: url, allowAnyHost: allowAnyHost)
+            ProductAnalytics.outbound(url: url, name: postName, id: postId, kind: .event, extra: extra)
+            browserTarget = BrowserTarget(
+                url: url,
+                allowAnyHost: allowAnyHost,
+                postId: postId,
+                postName: postName
+            )
         case .systemSafari(let url):
             MetaSignals.outbound(url: url)
-            ProductAnalytics.outbound(url: url)
+            ProductAnalytics.outbound(url: url, name: postName, id: postId, kind: .event, extra: extra)
             UIApplication.shared.open(url)
         }
+    }
+
+    private static func postDisplayName(_ post: Post, fallback: String? = nil) -> String {
+        let raw = post.isRestaurant ? post.restaurantInfo.name : post.eventInfo.title
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        if let fallback, !fallback.isEmpty { return fallback }
+        return post.id
+    }
+
+    private static func eventAnalyticsExtra(source: String, shelfTitle: String?) -> [String: String] {
+        var extra = ["surface": "events_list_local", "source": source]
+        if let shelfTitle, !shelfTitle.isEmpty {
+            extra["shelf"] = shelfTitle
+        }
+        return extra
     }
 }

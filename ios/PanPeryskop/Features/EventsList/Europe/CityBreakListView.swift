@@ -207,10 +207,20 @@ struct CityBreakListView: View {
     }
 
     private func applyCountrySelection(_ updatedIds: Set<String>) {
+        ProductAnalytics.filterChanged(
+            surface: "city_break_list",
+            filter: "country",
+            value: countryFilterValue(for: updatedIds)
+        )
         if updatedIds == allCountryIds {
             customSelectedCountryIds = nil
             return
         }
         customSelectedCountryIds = updatedIds
+    }
+
+    private func countryFilterValue(for selectedIds: Set<String>) -> String {
+        if selectedIds == allCountryIds { return "all" }
+        return selectedIds.sorted().joined(separator: ",")
     }
 }

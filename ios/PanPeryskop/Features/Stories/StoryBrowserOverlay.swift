@@ -8,6 +8,9 @@ struct StoryBrowserOverlay: View {
     let bottomInset: CGFloat
     /// Keep any http(s) host in-app (restaurant sites are outside the allow-list).
     var allowAnyHost: Bool = false
+    var outboundKind: ContentKind? = nil
+    var outboundId: String? = nil
+    var outboundName: String? = nil
     let onClose: () -> Void
 
     static var panelHeight: CGFloat { UIScreen.main.bounds.height * 0.7 }
@@ -31,7 +34,15 @@ struct StoryBrowserOverlay: View {
                     }
                     .gesture(dragToClose)
 
-                InAppBrowserView(url: url, bottomInset: bottomInset, allowAnyHost: allowAnyHost, onClose: onClose)
+                InAppBrowserView(
+                    url: url,
+                    bottomInset: bottomInset,
+                    allowAnyHost: allowAnyHost,
+                    outboundKind: outboundKind,
+                    outboundId: outboundId,
+                    outboundName: outboundName,
+                    onClose: onClose
+                )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .frame(height: Self.panelHeight)

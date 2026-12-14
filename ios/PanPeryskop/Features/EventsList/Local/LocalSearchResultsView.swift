@@ -24,6 +24,7 @@ struct LocalSearchResultsView: View {
     let onRestoreFilter: () -> Void
     let onClearSearch: () -> Void
     let onRetryIndex: () -> Void
+    var onSelectHubPost: ((Post, String) -> Void)? = nil
 
     var body: some View {
         if trimmedQuery.count < PolishFuzzyMatcher.minimumQueryLength {
@@ -40,7 +41,8 @@ struct LocalSearchResultsView: View {
                 hub: discoveryHub,
                 bottomContentInset: bottomContentInset,
                 onSelectPost: { post in onSelectPost(post, nil) },
-                onSelectQuery: onSelectQuery
+                onSelectQuery: onSelectQuery,
+                onSelectShelfPost: onSelectHubPost
             )
         } else {
             placeholderScrollView

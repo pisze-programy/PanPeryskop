@@ -83,6 +83,7 @@ final class LocalDiscoveryStore {
     nonisolated static let maxDisplayedSearchResults = 200
 
     private static let searchDebounceMs = 60
+    private static let analyticsSearchDebounceMs = 700
     nonisolated private static let hubFreshnessBucketSeconds: TimeInterval = 15 * 60
     private static let searchErrorText = "Nie udało się załadować wyszukiwarki. Spróbuj ponownie."
     private static let fallbackBaseURL = URL(string: "https://api.panperyskop.app")!
@@ -149,6 +150,7 @@ final class LocalDiscoveryStore {
     }
 
     private struct SearchExecutionOutput: Sendable {
+        let query: String
         let inFilterCount: Int
         let outsideFilterCount: Int
         let posts: [Post]
@@ -191,6 +193,9 @@ final class LocalDiscoveryStore {
     private var discoveryHubTask: Task<Void, Never>?
     private var searchDebounceTask: Task<Void, Never>?
     private var searchExecutionTask: Task<Void, Never>?
+    private var analyticsSearchTask: Task<Void, Never>?
+    private var lastReportedSearchQuery: String?
+    private var pendingImmediateAnalyticsReport = false
 
     init(
         baseURL: URL? = nil,
@@ -316,6 +321,7 @@ final class LocalDiscoveryStore {
         let todayIso = AppConstants.isoDayFormatter.string(from: now)
         cancelSearchDebounce()
         cancelSearchExecution()
+        resetSearchAnalytics()
         setIfChanged(\.isSearchPresented, to: false)
         setIfChanged(\.searchQuery, to: "")
         setIfChanged(\.ignoreFiltersInSearch, to: false)
@@ -326,9 +332,12 @@ final class LocalDiscoveryStore {
 
     func setSearchQuery(_ raw: String) {
         setIfChanged(\.searchQuery, to: raw)
+        pendingImmediateAnalyticsReport = false
+        cancelSearchAnalytics()
         cancelSearchDebounce()
         cancelSearchExecution()
         guard Self.collapsedQuery(raw).count >= PolishFuzzyMatcher.minimumQueryLength else {
+            lastReportedSearchQuery = nil
             clearSearchMatches()
             return
         }
@@ -338,9 +347,13 @@ final class LocalDiscoveryStore {
 
     func selectHubQuery(_ raw: String) {
         setIfChanged(\.searchQuery, to: raw)
+        pendingImmediateAnalyticsReport = true
+        cancelSearchAnalytics()
         cancelSearchDebounce()
         cancelSearchExecution()
         guard Self.collapsedQuery(raw).count >= PolishFuzzyMatcher.minimumQueryLength else {
+            pendingImmediateAnalyticsReport = false
+            lastReportedSearchQuery = nil
             clearSearchMatches()
             return
         }
@@ -449,6 +462,7 @@ final class LocalDiscoveryStore {
         cancelDiscoveryHubTask()
         cancelSearchDebounce()
         cancelSearchExecution()
+        resetSearchAnalytics()
         plannedFeedKey = nil
         plannedModules = []
         cachedResolvedFeedModules = []
@@ -1178,10 +1192,51 @@ final class LocalDiscoveryStore {
         setIfChanged(\.outsideFilterCount, to: output.outsideFilterCount)
         setIfChanged(\.searchResultDateLabels, to: output.dateLabels)
         setIfChanged(\.searchResultPosts, to: output.posts)
+        let totalCount = ignoreFiltersInSearch
+            ? (output.inFilterCount + output.outsideFilterCount)
+            : output.inFilterCount
+        scheduleSearchAnalytics(query: output.query, resultsCount: totalCount)
+    }
+
+    private func scheduleSearchAnalytics(query: String, resultsCount: Int) {
+        cancelSearchAnalytics()
+        if pendingImmediateAnalyticsReport {
+            pendingImmediateAnalyticsReport = false
+            reportSearchIfNeeded(query: query, resultsCount: resultsCount)
+            return
+        }
+        analyticsSearchTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(Self.analyticsSearchDebounceMs))
+            guard !Task.isCancelled, let self else { return }
+            self.analyticsSearchTask = nil
+            self.reportSearchIfNeeded(query: query, resultsCount: resultsCount)
+        }
+    }
+
+    private func reportSearchIfNeeded(query: String, resultsCount: Int) {
+        guard isSearchPresented, collapsedSearchQuery == query, lastReportedSearchQuery != query else { return }
+        lastReportedSearchQuery = query
+        ProductAnalytics.search(
+            surface: "events_list_local",
+            queryLength: query.count,
+            resultsCount: resultsCount
+        )
+    }
+
+    private func cancelSearchAnalytics() {
+        analyticsSearchTask?.cancel()
+        analyticsSearchTask = nil
+    }
+
+    private func resetSearchAnalytics() {
+        cancelSearchAnalytics()
+        lastReportedSearchQuery = nil
+        pendingImmediateAnalyticsReport = false
     }
 
     private func clearSearchMatches() {
         cancelSearchExecution()
+        cancelSearchAnalytics()
         setIfChanged(\.isSearchDebouncing, to: false)
         setIfChanged(\.inFilterCount, to: 0)
         setIfChanged(\.outsideFilterCount, to: 0)
@@ -1210,6 +1265,7 @@ final class LocalDiscoveryStore {
         let datePairs = posts.map { ($0.id, DiscoveryDateLabel.format(post: $0, now: now)) }
         let dateLabels = Dictionary(datePairs, uniquingKeysWith: { first, _ in first })
         return SearchExecutionOutput(
+            query: query,
             inFilterCount: partitioned.inFilterCount,
             outsideFilterCount: partitioned.outsideCount,
             posts: posts,

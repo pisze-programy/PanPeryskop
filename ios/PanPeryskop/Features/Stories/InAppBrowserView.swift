@@ -200,9 +200,14 @@ struct InAppBrowserView: View {
     var bottomInset: CGFloat = 0
     var allowAnyHost: Bool = false
     var showsShareButton: Bool = false
+    var outboundKind: ContentKind? = nil
+    var outboundId: String? = nil
+    var outboundName: String? = nil
+    var onShareTapped: (() -> Void)? = nil
     var onClose: () -> Void = {}
 
     @StateObject private var model = BrowserModel()
+    @State private var trackedURL: URL?
 
     private static let progressBarHeight: CGFloat = 2
     private static let minVisibleProgress: Double = 0.08
@@ -220,8 +225,7 @@ struct InAppBrowserView: View {
         .background(Color(.systemBackground))
         .onAppear {
             model.syncStallTimer()
-            MetaSignals.outbound(url: url)
-            ProductAnalytics.outbound(url: url)
+            trackOutboundOnce()
         }
         .onDisappear {
             model.cancelStallTimer()
@@ -402,10 +406,23 @@ struct InAppBrowserView: View {
                 Image(systemName: "square.and.arrow.up")
             }
             .buttonStyle(.borderless)
+            .simultaneousGesture(TapGesture().onEnded { onShareTapped?() })
             .accessibilityLabel("Udostępnij link")
 
             Spacer()
         }
+    }
+
+    private func trackOutboundOnce() {
+        guard trackedURL != url else { return }
+        trackedURL = url
+        MetaSignals.outbound(url: url)
+        ProductAnalytics.outbound(
+            url: url,
+            name: outboundName,
+            id: outboundId,
+            kind: outboundKind
+        )
     }
 }
 

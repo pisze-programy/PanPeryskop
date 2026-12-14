@@ -57,6 +57,6 @@ final class AppRouter {
         guard let post else { return }
         let name = post.eventInfo.title.isEmpty ? post.id : post.eventInfo.title
         MetaSignals.content(kind: .story, id: post.id, name: name)
-        ProductAnalytics.contentOpened(kind: .story, id: post.id)
+        ProductAnalytics.contentOpened(kind: .story, id: post.id, name: name)
     }
 }

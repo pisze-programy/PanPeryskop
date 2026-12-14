@@ -91,6 +91,8 @@ enum MetaTaxonomy {
         ("qeeq.pl", .car),
         ("qeeq.com", .car),
         ("radicalstorage.com", .luggage),
-        ("tp.media", .luggage)
+        ("tp.media", .luggage),
+        ("wakacje.pl", .holiday),
+        ("tui.pl", .holiday)
     ]
 }

@@ -1,4 +1,4 @@
-enum ContentKind: String {
+enum ContentKind: String, CaseIterable {
     case city
     case event
     case place
@@ -9,5 +9,6 @@ enum ContentKind: String {
     case banner
     case car
     case luggage
+    case holiday
     case partner
 }

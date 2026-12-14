@@ -3,9 +3,7 @@ import FBSDKCoreKit
 @testable import PanPeryskop
 
 final class MetaTaxonomyTests: XCTestCase {
-    private let kinds: [ContentKind] = [
-        .city, .event, .place, .story, .flight, .bus, .stay, .banner, .car, .luggage, .partner
-    ]
+    private let kinds: [ContentKind] = ContentKind.allCases
 
     func testEveryParameterValueIsAStringOrANumber() {
         for kind in kinds {
@@ -78,6 +76,15 @@ final class MetaTaxonomyTests: XCTestCase {
     func testLuggageHostsClassifyAsLuggage() {
         XCTAssertEqual(MetaTaxonomy.kind(for: "radicalstorage.com"), .luggage)
         XCTAssertEqual(MetaTaxonomy.kind(for: "tp.media"), .luggage)
+    }
+
+    func testHolidayHostsClassifyAsHolidayCheckout() {
+        let hosts = ["wakacje.pl", "www.wakacje.pl", "tui.pl", "www.tui.pl"]
+        for host in hosts {
+            XCTAssertEqual(MetaTaxonomy.kind(for: host), .holiday, "\(host) must classify as holiday")
+            XCTAssertEqual(MetaTaxonomy.eventName(for: .holiday), MetaTaxonomy.checkout)
+            XCTAssertEqual(MetaTaxonomy.category(for: .holiday), "booking")
+        }
     }
 
     func testNonCommerceAndLocalizedGoogleHostsAreDenied() {

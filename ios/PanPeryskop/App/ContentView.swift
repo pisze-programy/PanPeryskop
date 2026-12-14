@@ -12,6 +12,7 @@ struct ContentView: View {
     @State private var holidaysViewModel = HolidaysViewModel()
     @State private var router = AppRouter()
     @State private var isRequestingConsent = false
+    @State private var wasBackgrounded = false
     @ObservedObject private var catalogueStore = CatalogueStore.shared
 
     var body: some View {
@@ -33,9 +34,6 @@ struct ContentView: View {
         }
         .onChange(of: pendingStoryId) { _, newId in
             handlePendingStoryChange(newId)
-        }
-        .onChange(of: router.activeTab) { _, newTab in
-            handleActiveTabChange(newTab)
         }
         .onChange(of: router.category) { _, newCategory in
             handleCategoryChange(newCategory)
@@ -82,7 +80,7 @@ struct ContentView: View {
         .environmentObject(authManager)
         .opacity(router.activeTab == .map ? 1 : 0)
         .allowsHitTesting(router.activeTab == .map)
-        .trackScreen(mapScreenName)
+        .trackScreen(mapScreenName, isActive: isMapScreenActive)
     }
 
     @ViewBuilder
@@ -97,7 +95,7 @@ struct ContentView: View {
                 isShowingSublist: $bindableRouter.isShowingCityBreakSublist,
                 popToRootToken: router.listNavigationResetToken
             )
-            .trackScreen(eventsListScreenName)
+            .trackScreen(eventsListScreenName, isActive: isListScreenActive)
         }
     }
 
@@ -112,7 +110,7 @@ struct ContentView: View {
                 viewModel: holidaysViewModel,
                 resetToken: router.holidaysResetToken
             )
-            .trackScreen("holidays")
+            .trackScreen("holidays", isActive: isHolidaysScreenActive)
         }
     }
 
@@ -121,7 +119,7 @@ struct ContentView: View {
         if router.activeTab == .profile {
             ProfileView()
                 .environmentObject(authManager)
-                .trackScreen("profile")
+                .trackScreen("profile", isActive: isProfileScreenActive)
         }
     }
 
@@ -209,7 +207,7 @@ struct ContentView: View {
 
     private func selectSharedCity(_ city: City) {
         MetaSignals.content(kind: .city, id: city.id, name: city.name)
-        ProductAnalytics.contentOpened(kind: .city, id: city.id)
+        ProductAnalytics.contentOpened(kind: .city, id: city.id, name: city.name)
         mapViewModel.selectCity(city)
         syncTripsCity(city)
         holidaysViewModel.syncCity(city)
@@ -242,7 +240,12 @@ struct ContentView: View {
     }
 
     private func handleScenePhaseChange(_ phase: ScenePhase) {
+        if phase == .background {
+            wasBackgrounded = true
+            return
+        }
         guard phase == .active else { return }
+        resumeForegroundScreenIfNeeded()
         Task { await catalogueStore.refresh() }
         Task {
             await holidaysViewModel.refreshManifestIfNeeded(
@@ -251,6 +254,12 @@ struct ContentView: View {
             )
         }
         Task { await retryConsentIfNeeded() }
+    }
+
+    private func resumeForegroundScreenIfNeeded() {
+        guard wasBackgrounded else { return }
+        wasBackgrounded = false
+        ProductAnalytics.resumeScreen()
     }
 
     private func handleHolidaysEnabledChange(_ enabled: Bool) {
@@ -277,6 +286,26 @@ struct ContentView: View {
         Task { await router.openStory(id: newId, map: mapViewModel) }
     }
 
+    private var isRootScreenObscured: Bool {
+        router.showStoryViewer || tripsViewModel.selectedEventGroup != nil
+    }
+
+    private var isMapScreenActive: Bool {
+        router.activeTab == .map && !isRootScreenObscured
+    }
+
+    private var isListScreenActive: Bool {
+        router.activeTab == .list && !router.isShowingCityBreakSublist && !isRootScreenObscured
+    }
+
+    private var isHolidaysScreenActive: Bool {
+        router.activeTab == .holidays && isHolidaysTabVisible && !isRootScreenObscured
+    }
+
+    private var isProfileScreenActive: Bool {
+        router.activeTab == .profile && !isRootScreenObscured
+    }
+
     private var categoryScreenSuffix: String {
         router.category == .trips ? "europe" : "local"
     }
@@ -289,27 +318,11 @@ struct ContentView: View {
         "events_list_\(categoryScreenSuffix)"
     }
 
-    private func handleActiveTabChange(_ newTab: AppTab) {
-        guard newTab == .map else { return }
-        ProductAnalytics.screen(mapScreenName)
-    }
-
     private func handleCategoryChange(_ newCategory: MapCategory) {
         tripsViewModel.clearSelectionPublic()
-        trackCurrentCategoryScreen(newCategory)
         guard newCategory == .trips else { return }
         tripsViewModel.syncCity(mapViewModel.selectedCity)
         tripsViewModel.loadCitiesIfNeeded()
-    }
-
-    private func trackCurrentCategoryScreen(_ category: MapCategory) {
-        let suffix = category == .trips ? "europe" : "local"
-        if router.activeTab == .map {
-            ProductAnalytics.screen("map_\(suffix)")
-            return
-        }
-        guard router.activeTab == .list, !router.isShowingCityBreakSublist else { return }
-        ProductAnalytics.screen("events_list_\(suffix)")
     }
 
     private func handleSelectedEventGroupChange() {
@@ -320,6 +333,6 @@ struct ContentView: View {
         let kind: ContentKind = group.events.isEmpty ? .city : .event
         let name = group.events.first?.title ?? group.cities.first?.displayName ?? group.contentId
         MetaSignals.content(kind: kind, id: group.contentId, name: name)
-        ProductAnalytics.contentOpened(kind: kind, id: group.contentId)
+        ProductAnalytics.contentOpened(kind: kind, id: group.contentId, name: name)
     }
 }

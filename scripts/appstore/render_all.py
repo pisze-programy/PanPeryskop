@@ -21,6 +21,7 @@ from appstore.compositions import (  # noqa: E402
 )
 from appstore.header_search import (  # noqa: E402
     HEADER_SEARCH_SPECS,
+    render_asc_preview_html,
     render_header_search_html,
 )
 
@@ -139,6 +140,12 @@ def _copy_previews(preview_dir: Path) -> None:
             rgb.save(dst, format="PNG", optimize=True)
         print(f"PREVIEW {dst}")
 
+    asc_preview_src = QA_DIR / "preview-asc-header-search.png"
+    if asc_preview_src.exists():
+        dst = preview_dir / "preview-asc-header-search.png"
+        dst.write_bytes(asc_preview_src.read_bytes())
+        print(f"PREVIEW {dst}")
+
 
 def _parse_targets(only_arg: str) -> list[str]:
     selected: list[str] = []
@@ -218,6 +225,23 @@ def _render_header_targets(browser: Browser, tmp_dir: Path, skip_qa: bool) -> in
                 broken_count += len(broken_dbg)
         finally:
             context.close()
+    if not skip_qa:
+        universal_path = ASSETS_ROOT / "header-search" / "universal-5244x2950.png"
+        if universal_path.exists():
+            context = browser.new_context(
+                viewport={"width": 2200, "height": 1500},
+                device_scale_factor=1,
+            )
+            page = context.new_page()
+            try:
+                preview_html = render_asc_preview_html(universal_path, str(PROJECT_ROOT))
+                preview_out = QA_DIR / "preview-asc-header-search.png"
+                broken_prev = _render_html_to_png(
+                    page, preview_html, 2200, 1500, preview_out, tmp_dir
+                )
+                broken_count += len(broken_prev)
+            finally:
+                context.close()
     return broken_count
 
 

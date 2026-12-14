@@ -17,6 +17,58 @@ private struct OriginFetchOutcome: Sendable {
     let isCancelled: Bool
 }
 
+@MainActor
+struct HolidayAnalyticsSink {
+    let holidayOfferOpened: @MainActor (String, String, String?, String?, String?) -> Void
+    let outbound: @MainActor (URL, String?, String?, ContentKind?, [String: String]) -> Void
+    let shareTapped: @MainActor (ContentKind, String, String?, String?) -> Void
+    let searchUsed: @MainActor (String, Int, Int) -> Void
+    let filterChanged: @MainActor (String, String, String) -> Void
+
+    static let live = HolidayAnalyticsSink(
+        holidayOfferOpened: { id, name, country, origin, source in
+            ProductAnalytics.holidayOfferOpened(
+                id: id,
+                name: name,
+                country: country,
+                origin: origin,
+                source: source
+            )
+        },
+        outbound: { url, name, id, kind, extra in
+            ProductAnalytics.outbound(
+                url: url,
+                name: name,
+                id: id,
+                kind: kind,
+                extra: extra
+            )
+        },
+        shareTapped: { kind, id, name, surface in
+            ProductAnalytics.shareTapped(
+                kind: kind,
+                id: id,
+                name: name,
+                surface: surface
+            )
+        },
+        searchUsed: { surface, queryLength, resultsCount in
+            ProductAnalytics.search(
+                surface: surface,
+                queryLength: queryLength,
+                resultsCount: resultsCount
+            )
+        },
+        filterChanged: { surface, filter, value in
+            ProductAnalytics.filterChanged(
+                surface: surface,
+                filter: filter,
+                value: value
+            )
+        }
+    )
+}
+
 @Observable
 @MainActor
 final class HolidaysViewModel {
@@ -29,6 +81,7 @@ final class HolidaysViewModel {
     private let httpClient: HTTPClient
     private let store: HolidayStore
     private let nowProvider: () -> Date
+    private let analytics: HolidayAnalyticsSink
 
     @ObservationIgnored let loadMoreState = HolidayLoadMoreState()
 
@@ -78,16 +131,21 @@ final class HolidaysViewModel {
     private var hubTask: Task<Void, Never>? = nil
     private var didSeedOriginFromCity = false
     private var didAttemptAllFallbackFetch = false
+    private var isSearchInFlight = false
+    private var pendingSearchLogOnComplete = false
+    private var lastLoggedSearchKey: String? = nil
 
     init(
         httpClient: HTTPClient = .shared,
         store: HolidayStore = .shared,
         nowProvider: @escaping () -> Date = Date.init,
-        defaultCityIdProvider: @MainActor () -> String? = HolidaysViewModel.defaultSavedCityId
+        defaultCityIdProvider: @MainActor () -> String? = HolidaysViewModel.defaultSavedCityId,
+        analytics: HolidayAnalyticsSink = .live
     ) {
         self.httpClient = httpClient
         self.store = store
         self.nowProvider = nowProvider
+        self.analytics = analytics
 
         let initialToday = HolidayFormatters.todayIso(now: nowProvider())
         self.todayIso = initialToday
@@ -287,6 +345,8 @@ final class HolidaysViewModel {
                 .filter { $0 != HolidayCatalog.allOriginCode && APIClient.isValidHolidayOriginCode($0) }
         )
         guard normalized != selectedOriginCodes else { return }
+        let value = HolidayAnalyticsFormatter.originValue(for: normalized, in: airportOptions)
+        analytics.filterChanged("holidays", "origin", value)
         applyOriginSelection(normalized, persist: true)
     }
 
@@ -322,50 +382,76 @@ final class HolidaysViewModel {
         guard loadMoreState.hasMore else { return }
         let totalRows = feedPlan.groupedHotels.count
         let nextCount = min(totalRows, loadMoreState.visibleRowCount + Self.pageSize)
+        guard nextCount > loadMoreState.visibleRowCount else { return }
         loadMoreState.visibleRowCount = nextCount
         loadMoreState.hasMore = nextCount < totalRows
+        let value = HolidayAnalyticsFormatter.paginationValue(visibleCount: nextCount, pageSize: Self.pageSize)
+        analytics.filterChanged("holidays", "pagination", value)
     }
 
     func updateDateRange(_ range: DayRange) {
         let nextWindow = HolidayFormatters.dateWindow(from: range, todayIso: todayIso)
+        let changed = nextWindow != filter.dateWindow
         filter.dateWindow = nextWindow
         store.saveDateWindow(nextWindow)
+        if changed {
+            analytics.filterChanged("holidays", "date_range", HolidayAnalyticsFormatter.dateWindowValue(nextWindow))
+        }
         resetPaginationAndRebuild()
     }
 
     func clearDateRange() {
+        let hadWindow = filter.dateWindow != nil
         filter.dateWindow = nil
         store.saveDateWindow(nil)
+        if hadWindow {
+            analytics.filterChanged("holidays", "date_range", "clear")
+        }
         resetPaginationAndRebuild()
     }
 
     func updateCountries(_ countries: Set<String>) {
+        let changed = filter.countries != countries
         filter.countries = countries
+        if changed {
+            analytics.filterChanged("holidays", "destination", HolidayAnalyticsFormatter.countriesValue(for: countries))
+        }
         resetPaginationAndRebuild()
     }
 
     func selectSingleCountry(_ country: String) {
         filter.countries = [country]
+        analytics.filterChanged("holidays", "country_tile", country)
         resetPaginationAndRebuild()
     }
 
     func applyFilterSheet(_ updated: HolidayFilterState) {
+        let changed = updated != filter
         filter = updated
         store.saveDateWindow(updated.dateWindow)
-        resetPaginationAndRebuild()
-    }
-
-    func toggleTripType(_ type: HolidayTripTypeFilter) {
-        if filter.tripTypes.contains(type) {
-            filter.tripTypes.remove(type)
-        } else {
-            filter.tripTypes.insert(type)
+        if changed {
+            analytics.filterChanged("holidays", "filter_sheet", HolidayAnalyticsFormatter.filterSheetValue(for: updated))
         }
         resetPaginationAndRebuild()
     }
 
+    func toggleTripType(_ type: HolidayTripTypeFilter) {
+        let isNowActive = !filter.tripTypes.contains(type)
+        if isNowActive {
+            filter.tripTypes.insert(type)
+        } else {
+            filter.tripTypes.remove(type)
+        }
+        let value = HolidayAnalyticsFormatter.toggleValue(name: type.rawValue, isNowActive: isNowActive)
+        analytics.filterChanged("holidays", "trip_type", value)
+        resetPaginationAndRebuild()
+    }
+
     func toggleQuickChip(_ chip: HolidayQuickChip) {
+        let isNowActive = !chip.isActive(in: filter)
         chip.toggle(in: &filter)
+        let value = HolidayAnalyticsFormatter.toggleValue(name: chip.rawValue, isNowActive: isNowActive)
+        analytics.filterChanged("holidays", "quick_chip", value)
         resetPaginationAndRebuild()
     }
 
@@ -376,6 +462,7 @@ final class HolidaysViewModel {
     func updateSort(_ option: HolidaySortOption) {
         guard filter.sort != option else { return }
         filter.sort = option
+        analytics.filterChanged("holidays", "sort", option.rawValue)
         resetPaginationAndRebuild()
     }
 
@@ -383,30 +470,60 @@ final class HolidaysViewModel {
         guard searchQuery != query else { return }
         searchQuery = query
         ignoreFiltersInSearch = false
+        pendingSearchLogOnComplete = false
+        if trimmedSearchQuery.count < HolidayFuzzyMatcher.minimumQueryLength {
+            lastLoggedSearchKey = nil
+        }
         scheduleSearch(debounce: true)
     }
 
     func selectHubQuery(_ query: String) {
         searchQuery = query
         ignoreFiltersInSearch = false
+        analytics.filterChanged("holidays_search", "hub_country", query)
+        pendingSearchLogOnComplete = true
         scheduleSearch(debounce: false)
+    }
+
+    func submitSearch() {
+        guard isSearchPresented, trimmedSearchQuery.count >= HolidayFuzzyMatcher.minimumQueryLength else {
+            return
+        }
+        if isSearchInFlight {
+            pendingSearchLogOnComplete = true
+            return
+        }
+        recordCurrentSearchIfNeeded()
     }
 
     func setIgnoreFiltersInSearch(_ ignore: Bool) {
         guard ignoreFiltersInSearch != ignore else { return }
         ignoreFiltersInSearch = ignore
+        analytics.filterChanged("holidays_search", "search_scope", ignore ? "all" : "filtered")
         scheduleSearch(debounce: false)
     }
 
     func openSearch() {
+        let wasPresented = isSearchPresented
         isSearchPresented = true
+        if !wasPresented {
+            analytics.filterChanged("holidays", "search_mode", "open")
+        }
         if searchDiscoveryHub.isEmpty && preparedSearchDocuments.isEmpty && !mergedCurrentOffers.isEmpty {
             scheduleHubAndIndexRebuild()
         }
     }
 
     func dismissSearch() {
+        let wasPresented = isSearchPresented
+        if wasPresented {
+            recordSettledSearchIfNeeded()
+            analytics.filterChanged("holidays", "search_mode", "close")
+        }
         isSearchPresented = false
+        isSearchInFlight = false
+        pendingSearchLogOnComplete = false
+        lastLoggedSearchKey = nil
         searchTask?.cancel()
         searchTask = nil
         isSearchDebouncing = false
@@ -418,33 +535,77 @@ final class HolidaysViewModel {
         outsideFilterSearchCount = 0
     }
 
+    func recordOfferOpened(_ offer: HolidayOffer, launchURL: URL) {
+        recordSearchResultInteractionIfNeeded()
+        analytics.holidayOfferOpened(
+            offer.id,
+            offer.hotelName,
+            offer.country,
+            offer.originCode,
+            offer.sourceHost
+        )
+        analytics.outbound(
+            launchURL,
+            offer.hotelName,
+            offer.id,
+            .holiday,
+            HolidayAnalyticsFormatter.outboundExtra(for: offer)
+        )
+    }
+
+    func recordOfferShared(_ offer: HolidayOffer, surface: String) {
+        analytics.shareTapped(.holiday, offer.id, offer.hotelName, surface)
+    }
+
     func removeBoard(_ board: HolidayBoardFilter) {
-        filter.boards.remove(board)
+        let removed = filter.boards.remove(board) != nil
+        if removed {
+            analytics.filterChanged("holidays", "board", "clear_\(board.rawValue)")
+        }
         resetPaginationAndRebuild()
     }
 
     func removeNightsBucket(_ bucket: HolidayNightsBucket) {
-        filter.nightsBuckets.remove(bucket)
+        let removed = filter.nightsBuckets.remove(bucket) != nil
+        if removed {
+            analytics.filterChanged("holidays", "nights", "clear_\(bucket.rawValue)")
+        }
         resetPaginationAndRebuild()
     }
 
     func clearMinStars() {
+        let hadStars = filter.minStars != nil
         filter.minStars = nil
+        if hadStars {
+            analytics.filterChanged("holidays", "stars", "clear")
+        }
         resetPaginationAndRebuild()
     }
 
     func clearMinRating() {
+        let hadRating = filter.minRating != nil
         filter.minRating = nil
+        if hadRating {
+            analytics.filterChanged("holidays", "rating", "clear")
+        }
         resetPaginationAndRebuild()
     }
 
     func clearMaxPrice() {
+        let hadMaxPrice = filter.maxPricePLN != nil
         filter.maxPricePLN = nil
+        if hadMaxPrice {
+            analytics.filterChanged("holidays", "max_price", "clear")
+        }
         resetPaginationAndRebuild()
     }
 
     func clearCountries() {
+        let hadCountries = !filter.countries.isEmpty
         filter.countries.removeAll()
+        if hadCountries {
+            analytics.filterChanged("holidays", "destination", "clear")
+        }
         resetPaginationAndRebuild()
     }
 
@@ -453,6 +614,7 @@ final class HolidaysViewModel {
         next.sort = filter.sort
         filter = next
         store.saveDateWindow(nil)
+        analytics.filterChanged("holidays", "clear_all", "all")
         resetPaginationAndRebuild()
     }
 
@@ -528,6 +690,8 @@ final class HolidaysViewModel {
         planTask = nil
         searchTask?.cancel()
         searchTask = nil
+        isSearchInFlight = false
+        pendingSearchLogOnComplete = false
         hubTask?.cancel()
         hubTask = nil
         mergedCurrentOffers = []
@@ -607,6 +771,8 @@ final class HolidaysViewModel {
         planTask = nil
         searchTask?.cancel()
         searchTask = nil
+        isSearchInFlight = false
+        pendingSearchLogOnComplete = false
         hubTask?.cancel()
         hubTask = nil
         hasCompletedInitialPlan = false
@@ -935,6 +1101,8 @@ final class HolidaysViewModel {
 
         guard query.count >= HolidayFuzzyMatcher.minimumQueryLength else {
             isSearchDebouncing = false
+            isSearchInFlight = false
+            pendingSearchLogOnComplete = false
             searchResultRows = []
             inFilterSearchCount = 0
             outsideFilterSearchCount = 0
@@ -942,6 +1110,7 @@ final class HolidaysViewModel {
         }
 
         isSearchDebouncing = debounce
+        isSearchInFlight = true
         let docs = preparedSearchDocuments
         let fallbackOffers = currentOriginOffers
         let currentFilter = filter
@@ -995,8 +1164,34 @@ final class HolidaysViewModel {
                 self.inFilterSearchCount = inFilterHotelCount
                 self.outsideFilterSearchCount = outsideFilterHotelCount
                 self.isSearchDebouncing = false
+                self.isSearchInFlight = false
+                self.completePendingSearchLogIfNeeded()
             }
         }
+    }
+
+    private func completePendingSearchLogIfNeeded() {
+        guard pendingSearchLogOnComplete else { return }
+        pendingSearchLogOnComplete = false
+        recordCurrentSearchIfNeeded()
+    }
+
+    private func recordSearchResultInteractionIfNeeded() {
+        guard isSearchPresented else { return }
+        recordCurrentSearchIfNeeded()
+    }
+
+    private func recordSettledSearchIfNeeded() {
+        guard !isSearchInFlight else { return }
+        recordCurrentSearchIfNeeded()
+    }
+
+    private func recordCurrentSearchIfNeeded() {
+        let query = trimmedSearchQuery
+        guard query.count >= HolidayFuzzyMatcher.minimumQueryLength else { return }
+        guard lastLoggedSearchKey != query else { return }
+        lastLoggedSearchKey = query
+        analytics.searchUsed("holidays", query.count, searchResultRows.count)
     }
 
     private func fetchAllFallbackIfNeeded(for plan: HolidayFeedPlan) {

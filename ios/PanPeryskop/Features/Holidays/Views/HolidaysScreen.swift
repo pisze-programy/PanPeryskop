@@ -115,6 +115,7 @@ struct HolidaysScreen: View {
             onFilterSheetTap: { showFilterSheet = true },
             onOpenSearch: { viewModel.openSearch() },
             onCancelSearch: { viewModel.dismissSearch() },
+            onSubmitSearch: { viewModel.submitSearch() },
             onSelectSort: { viewModel.updateSort($0) },
             onToggleTripType: { viewModel.toggleTripType($0) },
             onToggleQuickChip: { viewModel.toggleQuickChip($0) },
@@ -152,7 +153,7 @@ struct HolidaysScreen: View {
             bottomContentInset: Self.bottomContentInset,
             onSelectOffer: openOfferInBrowser,
             onOpenInSafari: openOfferInSafari,
-            onShare: { shareOffer = $0 },
+            onShare: { presentShareOffer($0, surface: "holidays_search") },
             onSelectQuery: selectSearchHubQuery,
             onShowAll: { viewModel.setIgnoreFiltersInSearch(true) },
             onRestoreFilter: { viewModel.setIgnoreFiltersInSearch(false) },
@@ -217,7 +218,7 @@ struct HolidaysScreen: View {
             onLoadNextPage: { viewModel.loadNextPage() },
             onSelectOffer: openOfferInBrowser,
             onOpenInSafari: openOfferInSafari,
-            onShare: { shareOffer = $0 },
+            onShare: { presentShareOffer($0, surface: "holidays") },
             onSelectCountry: { viewModel.selectSingleCountry($0) }
         )
         HolidayPaginationFooter(state: viewModel.loadMoreState) {
@@ -246,13 +247,20 @@ struct HolidaysScreen: View {
 
     private func openOfferInBrowser(_ offer: HolidayOffer) {
         isSearchFocused = false
+        let launchURL = HolidayURLValidator.launchURL(for: offer)
+        viewModel.recordOfferOpened(offer, launchURL: launchURL)
         browserOffer = offer
     }
 
     private func openOfferInSafari(_ offer: HolidayOffer) {
         let launchURL = HolidayURLValidator.launchURL(for: offer)
+        viewModel.recordOfferOpened(offer, launchURL: launchURL)
         MetaSignals.outbound(url: launchURL)
-        ProductAnalytics.outbound(url: launchURL)
         UIApplication.shared.open(launchURL)
+    }
+
+    private func presentShareOffer(_ offer: HolidayOffer, surface: String) {
+        viewModel.recordOfferShared(offer, surface: surface)
+        shareOffer = offer
     }
 }

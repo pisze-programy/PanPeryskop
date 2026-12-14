@@ -17,6 +17,7 @@ struct HolidayFilterBar: View {
     let onFilterSheetTap: () -> Void
     let onOpenSearch: () -> Void
     let onCancelSearch: () -> Void
+    let onSubmitSearch: () -> Void
     let onSelectSort: (HolidaySortOption) -> Void
     let onToggleTripType: (HolidayTripTypeFilter) -> Void
     let onToggleQuickChip: (HolidayQuickChip) -> Void
@@ -259,6 +260,7 @@ struct HolidayFilterBar: View {
                 .autocorrectionDisabled()
                 .onSubmit {
                     isSearchFocused = false
+                    onSubmitSearch()
                 }
             clearSearchButton
         }

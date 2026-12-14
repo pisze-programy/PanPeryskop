@@ -224,3 +224,91 @@ enum HolidayFormatters: Sendable {
         return "\(date.day) \(monthName) \(date.year)"
     }
 }
+
+enum HolidayAnalyticsFormatter: Sendable {
+    private static let maxListedCountries = 3
+
+    static func originValue(
+        for codes: Set<String>,
+        in options: [HolidayAirportOption]
+    ) -> String {
+        let ordered = HolidayCatalog.orderedOriginCodes(codes, in: options)
+        guard !ordered.isEmpty else { return "all" }
+        return ordered.joined(separator: ",")
+    }
+
+    static func dateWindowValue(_ window: HolidayDateWindow?) -> String {
+        guard let window else { return "clear" }
+        guard let toIso = window.toIso else { return "from_only" }
+        guard let span = HolidayFormatters.daysBetween(fromIso: window.fromIso, toIso: toIso) else {
+            return "custom"
+        }
+        return dateSpanBucket(max(0, span))
+    }
+
+    static func countriesValue(for countries: Set<String>) -> String {
+        guard !countries.isEmpty else { return "clear" }
+        let sorted = countries.sorted()
+        guard sorted.count <= maxListedCountries else {
+            return "multi_\(sorted.count)"
+        }
+        return sorted.joined(separator: ",")
+    }
+
+    static func filterSheetValue(for filter: HolidayFilterState) -> String {
+        let tokens = activeSheetTokens(for: filter)
+        guard !tokens.isEmpty else { return "clear" }
+        return tokens.joined(separator: "|")
+    }
+
+    static func paginationValue(visibleCount: Int, pageSize: Int) -> String {
+        let safeSize = max(1, pageSize)
+        let page = (max(1, visibleCount) + safeSize - 1) / safeSize
+        return "page_\(page)"
+    }
+
+    static func toggleValue(name: String, isNowActive: Bool) -> String {
+        "\(name)_\(isNowActive ? "on" : "off")"
+    }
+
+    static func outboundExtra(for offer: HolidayOffer) -> [String: String] {
+        [
+            "country": offer.country,
+            "origin": offer.originCode,
+        ]
+    }
+
+    private static func dateSpanBucket(_ days: Int) -> String {
+        if days == 0 { return "1d" }
+        if days <= 6 { return "2-7d" }
+        if days <= 13 { return "8-14d" }
+        if days <= 29 { return "15-30d" }
+        return "31+d"
+    }
+
+    private static func activeSheetTokens(for filter: HolidayFilterState) -> [String] {
+        var tokens: [String] = []
+        appendCSVToken("trip", values: filter.tripTypes.map(\.rawValue).sorted(), to: &tokens)
+        appendCSVToken("board", values: filter.boards.map(\.rawValue).sorted(), to: &tokens)
+        if let stars = filter.minStars {
+            tokens.append("stars:\(stars.rawValue)+")
+        }
+        if let rating = filter.minRating {
+            tokens.append("rating:\(rating.rawValue)")
+        }
+        appendCSVToken("nights", values: filter.nightsBuckets.map(\.rawValue).sorted(), to: &tokens)
+        if let maxPrice = filter.maxPricePLN {
+            tokens.append("max:\(maxPrice)")
+        }
+        return tokens
+    }
+
+    private static func appendCSVToken(
+        _ prefix: String,
+        values: [String],
+        to tokens: inout [String]
+    ) {
+        guard !values.isEmpty else { return }
+        tokens.append("\(prefix):\(values.joined(separator: ","))")
+    }
+}

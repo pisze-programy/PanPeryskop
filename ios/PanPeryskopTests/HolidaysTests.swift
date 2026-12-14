@@ -39,13 +39,15 @@ final class HolidaysTests: XCTestCase {
     private func makeViewModel(
         store: HolidayStore? = nil,
         nowProvider: @escaping () -> Date = Date.init,
-        defaultCityId: String? = nil
+        defaultCityId: String? = nil,
+        analytics: HolidayAnalyticsSink = .live
     ) -> HolidaysViewModel {
         HolidaysViewModel(
             httpClient: makeClient(),
             store: store ?? makeStore(),
             nowProvider: nowProvider,
-            defaultCityIdProvider: { defaultCityId }
+            defaultCityIdProvider: { defaultCityId },
+            analytics: analytics
         )
     }
 
@@ -1888,5 +1890,264 @@ final class HolidaysTests: XCTestCase {
             return module.id
         }
         XCTAssertFalse(lmModuleIDs.contains("shelf:departing-soon"))
+    }
+
+    func testAnalyticsFormatterValues() {
+        let options = [HolidayCatalog.allAirportsOption] + HolidayCatalog.defaultAirports
+        XCTAssertEqual(HolidayAnalyticsFormatter.originValue(for: [], in: options), "all")
+        XCTAssertEqual(HolidayAnalyticsFormatter.originValue(for: ["waw"], in: options), "WAW")
+        XCTAssertEqual(HolidayAnalyticsFormatter.originValue(for: ["POZ", "WAW"], in: options), "WAW,POZ")
+
+        XCTAssertEqual(HolidayAnalyticsFormatter.dateWindowValue(nil), "clear")
+        XCTAssertEqual(
+            HolidayAnalyticsFormatter.dateWindowValue(HolidayDateWindow(fromIso: "2026-12-15", toIso: nil)),
+            "from_only"
+        )
+        XCTAssertEqual(
+            HolidayAnalyticsFormatter.dateWindowValue(HolidayDateWindow(fromIso: "2026-12-15", toIso: "2026-12-15")),
+            "1d"
+        )
+        XCTAssertEqual(
+            HolidayAnalyticsFormatter.dateWindowValue(HolidayDateWindow(fromIso: "2026-12-15", toIso: "2026-12-20")),
+            "2-7d"
+        )
+        XCTAssertEqual(
+            HolidayAnalyticsFormatter.dateWindowValue(HolidayDateWindow(fromIso: "2026-12-15", toIso: "2026-12-25")),
+            "8-14d"
+        )
+        XCTAssertEqual(
+            HolidayAnalyticsFormatter.dateWindowValue(HolidayDateWindow(fromIso: "2026-12-15", toIso: "2027-01-05")),
+            "15-30d"
+        )
+        XCTAssertEqual(
+            HolidayAnalyticsFormatter.dateWindowValue(HolidayDateWindow(fromIso: "2026-12-15", toIso: "2027-02-01")),
+            "31+d"
+        )
+
+        XCTAssertEqual(HolidayAnalyticsFormatter.countriesValue(for: []), "clear")
+        XCTAssertEqual(HolidayAnalyticsFormatter.countriesValue(for: ["Grecja"]), "Grecja")
+        XCTAssertEqual(HolidayAnalyticsFormatter.countriesValue(for: ["Turcja", "Egipt"]), "Egipt,Turcja")
+        XCTAssertEqual(
+            HolidayAnalyticsFormatter.countriesValue(for: ["Egipt", "Grecja", "Turcja", "Cypr"]),
+            "multi_4"
+        )
+
+        var sheetFilter = HolidayFilterState()
+        XCTAssertEqual(HolidayAnalyticsFormatter.filterSheetValue(for: sheetFilter), "clear")
+        sheetFilter.tripTypes = [.lastMinute, .deals]
+        sheetFilter.boards = [.allInclusive]
+        sheetFilter.minStars = .fourPlus
+        sheetFilter.minRating = .great
+        sheetFilter.nightsBuckets = [.week]
+        sheetFilter.maxPricePLN = 3000
+        XCTAssertEqual(
+            HolidayAnalyticsFormatter.filterSheetValue(for: sheetFilter),
+            "trip:deals,last_minute|board:all_inclusive|stars:4+|rating:great|nights:6-8|max:3000"
+        )
+
+        XCTAssertEqual(HolidayAnalyticsFormatter.paginationValue(visibleCount: 50, pageSize: 25), "page_2")
+        XCTAssertEqual(HolidayAnalyticsFormatter.toggleValue(name: "deals", isNowActive: true), "deals_on")
+        XCTAssertEqual(HolidayAnalyticsFormatter.toggleValue(name: "deals", isNowActive: false), "deals_off")
+
+        let offer = makeOffer(country: "Grecja", origin: "WAW")
+        XCTAssertEqual(
+            HolidayAnalyticsFormatter.outboundExtra(for: offer),
+            ["country": "Grecja", "origin": "WAW"]
+        )
+    }
+
+    func testAnalyticsFiltersAndPaginationAvoidNoOpDuplicates() {
+        let spy = AnalyticsSpy()
+        let vm = makeViewModel(defaultCityId: "poznan", analytics: spy.sink)
+        let offers = (0..<30).map { index in
+            makeOffer(id: "wk:\(index)", hotel: "Hotel \(index)", country: "Egipt", origin: "POZ", price: 2000 + index)
+        }
+        vm.setLoadedOffersForTesting(offers, originCode: "POZ")
+        spy.filters.removeAll()
+
+        vm.selectOrigins(["POZ"])
+        XCTAssertTrue(spy.filters.isEmpty)
+
+        vm.selectOrigins(["WAW", "KTW"])
+        XCTAssertEqual(spy.filters.last?.1, "origin")
+        XCTAssertEqual(spy.filters.last?.2, "WAW,KTW")
+
+        let countBeforeSync = spy.filters.count
+        vm.syncCity(CatalogueStore.shared.defaultCity)
+        XCTAssertEqual(spy.filters.count, countBeforeSync)
+
+        vm.updateDateRange(DayRange(startOffset: 2, endOffset: 8))
+        XCTAssertEqual(spy.filters.last?.1, "date_range")
+        XCTAssertEqual(spy.filters.last?.2, "2-7d")
+
+        let countBeforeSameDate = spy.filters.count
+        vm.updateDateRange(DayRange(startOffset: 2, endOffset: 8))
+        XCTAssertEqual(spy.filters.count, countBeforeSameDate)
+
+        vm.clearDateRange()
+        XCTAssertEqual(spy.filters.last?.1, "date_range")
+        XCTAssertEqual(spy.filters.last?.2, "clear")
+
+        let countBeforeSameClear = spy.filters.count
+        vm.clearDateRange()
+        XCTAssertEqual(spy.filters.count, countBeforeSameClear)
+
+        vm.updateCountries(["Grecja"])
+        XCTAssertEqual(spy.filters.last?.1, "destination")
+        XCTAssertEqual(spy.filters.last?.2, "Grecja")
+
+        vm.selectSingleCountry("Turcja")
+        XCTAssertEqual(spy.filters.last?.1, "country_tile")
+        XCTAssertEqual(spy.filters.last?.2, "Turcja")
+
+        vm.clearCountries()
+        XCTAssertEqual(spy.filters.last?.1, "destination")
+        XCTAssertEqual(spy.filters.last?.2, "clear")
+
+        vm.updateSort(.highestRated)
+        XCTAssertEqual(spy.filters.last?.1, "sort")
+        XCTAssertEqual(spy.filters.last?.2, "highestRated")
+
+        let countBeforeSameSort = spy.filters.count
+        vm.updateSort(.highestRated)
+        XCTAssertEqual(spy.filters.count, countBeforeSameSort)
+
+        vm.toggleQuickChip(.allInclusive)
+        XCTAssertEqual(spy.filters.last?.1, "quick_chip")
+        XCTAssertEqual(spy.filters.last?.2, "allInclusive_on")
+
+        vm.removeBoard(.allInclusive)
+        XCTAssertEqual(spy.filters.last?.1, "board")
+        XCTAssertEqual(spy.filters.last?.2, "clear_all_inclusive")
+
+        var sheetState = vm.filter
+        sheetState.minStars = .fiveOnly
+        sheetState.minRating = .great
+        sheetState.nightsBuckets = [.week]
+        sheetState.maxPricePLN = 4000
+        vm.applyFilterSheet(sheetState)
+        XCTAssertEqual(spy.filters.last?.1, "filter_sheet")
+        XCTAssertEqual(spy.filters.last?.2, "stars:5+|rating:great|nights:6-8|max:4000")
+
+        let countBeforeSameSheet = spy.filters.count
+        vm.applyFilterSheet(sheetState)
+        XCTAssertEqual(spy.filters.count, countBeforeSameSheet)
+
+        vm.clearMinStars()
+        XCTAssertEqual(spy.filters.last?.1, "stars")
+        vm.clearMinRating()
+        XCTAssertEqual(spy.filters.last?.1, "rating")
+        vm.removeNightsBucket(.week)
+        XCTAssertEqual(spy.filters.last?.1, "nights")
+        vm.clearMaxPrice()
+        XCTAssertEqual(spy.filters.last?.1, "max_price")
+
+        vm.toggleTripType(.lastMinute)
+        XCTAssertEqual(spy.filters.last?.1, "trip_type")
+        XCTAssertEqual(spy.filters.last?.2, "last_minute_on")
+
+        vm.clearAllFilters()
+        XCTAssertEqual(spy.filters.last?.1, "clear_all")
+        XCTAssertEqual(spy.filters.last?.2, "all")
+
+        vm.setLoadedOffersForTesting(offers, originCode: "POZ")
+        let countBeforePage = spy.filters.count
+        vm.loadNextPage()
+        XCTAssertEqual(spy.filters.count, countBeforePage + 1)
+        XCTAssertEqual(spy.filters.last?.1, "pagination")
+        XCTAssertEqual(spy.filters.last?.2, "page_2")
+
+        vm.loadNextPage()
+        XCTAssertEqual(spy.filters.count, countBeforePage + 1)
+    }
+
+    func testAnalyticsSearchAndOfferTrackingWithoutKeystrokeSpam() async {
+        let spy = AnalyticsSpy()
+        let vm = makeViewModel(defaultCityId: "poznan", analytics: spy.sink)
+        let turkey = makeOffer(id: "wakacje.pl:10", hotel: "Delphin Deluxe", country: "Turcja", origin: "POZ")
+        let egypt = makeOffer(id: "wakacje.pl:20", hotel: "Sunrise Resort", country: "Egipt", origin: "POZ")
+        vm.setLoadedOffersForTesting([turkey, egypt], originCode: "POZ")
+
+        vm.openSearch()
+        vm.openSearch()
+        XCTAssertEqual(spy.filters.filter { $0.1 == "search_mode" && $0.2 == "open" }.count, 1)
+
+        vm.updateSearchQuery("De")
+        vm.updateSearchQuery("Del")
+        vm.updateSearchQuery("Delphin")
+        await vm.waitForSearchForTesting()
+        XCTAssertTrue(spy.searches.isEmpty)
+
+        vm.submitSearch()
+        XCTAssertEqual(spy.searches.count, 1)
+        XCTAssertEqual(spy.searches.first?.0, "holidays")
+        XCTAssertEqual(spy.searches.first?.1, 7)
+        XCTAssertEqual(spy.searches.first?.2, 1)
+
+        let launchURL = HolidayURLValidator.launchURL(for: turkey)
+        vm.recordOfferOpened(turkey, launchURL: launchURL)
+        XCTAssertEqual(spy.searches.count, 1)
+        XCTAssertEqual(spy.openedOffers.count, 1)
+        XCTAssertEqual(spy.openedOffers.first?.0, "wakacje.pl:10")
+        XCTAssertEqual(spy.openedOffers.first?.1, "Delphin Deluxe")
+        XCTAssertEqual(spy.openedOffers.first?.2, "Turcja")
+        XCTAssertEqual(spy.openedOffers.first?.3, "POZ")
+        XCTAssertEqual(spy.openedOffers.first?.4, "wakacje.pl")
+        XCTAssertEqual(spy.outbounds.count, 1)
+        XCTAssertEqual(spy.outbounds.first?.0, launchURL)
+        XCTAssertEqual(spy.outbounds.first?.1, "Delphin Deluxe")
+        XCTAssertEqual(spy.outbounds.first?.2, "wakacje.pl:10")
+        XCTAssertEqual(spy.outbounds.first?.3, .holiday)
+        XCTAssertEqual(spy.outbounds.first?.4, ["country": "Turcja", "origin": "POZ"])
+
+        vm.recordOfferShared(turkey, surface: "holidays_search")
+        XCTAssertEqual(spy.shares.count, 1)
+        XCTAssertEqual(spy.shares.first?.0, .holiday)
+        XCTAssertEqual(spy.shares.first?.1, "wakacje.pl:10")
+        XCTAssertEqual(spy.shares.first?.2, "Delphin Deluxe")
+        XCTAssertEqual(spy.shares.first?.3, "holidays_search")
+
+        vm.selectHubQuery("Egipt")
+        await vm.waitForSearchForTesting()
+        XCTAssertEqual(spy.filters.last?.0, "holidays_search")
+        XCTAssertEqual(spy.filters.last?.1, "hub_country")
+        XCTAssertEqual(spy.filters.last?.2, "Egipt")
+        XCTAssertEqual(spy.searches.count, 2)
+        XCTAssertEqual(spy.searches.last?.1, 5)
+        XCTAssertEqual(spy.searches.last?.2, 1)
+
+        vm.setIgnoreFiltersInSearch(true)
+        XCTAssertEqual(spy.filters.last?.1, "search_scope")
+        XCTAssertEqual(spy.filters.last?.2, "all")
+
+        vm.updateSearchQuery("Sunrise")
+        await vm.waitForSearchForTesting()
+        XCTAssertEqual(spy.searches.count, 2)
+
+        vm.dismissSearch()
+        XCTAssertEqual(spy.searches.count, 3)
+        XCTAssertEqual(spy.searches.last?.1, 7)
+        XCTAssertEqual(spy.searches.last?.2, 1)
+        XCTAssertEqual(spy.filters.last?.1, "search_mode")
+        XCTAssertEqual(spy.filters.last?.2, "close")
+    }
+}
+
+@MainActor
+private final class AnalyticsSpy {
+    var filters: [(String, String, String)] = []
+    var searches: [(String, Int, Int)] = []
+    var openedOffers: [(String, String, String?, String?, String?)] = []
+    var outbounds: [(URL, String?, String?, ContentKind?, [String: String])] = []
+    var shares: [(ContentKind, String, String?, String?)] = []
+
+    var sink: HolidayAnalyticsSink {
+        HolidayAnalyticsSink(
+            holidayOfferOpened: { [self] in openedOffers.append(($0, $1, $2, $3, $4)) },
+            outbound: { [self] in outbounds.append(($0, $1, $2, $3, $4)) },
+            shareTapped: { [self] in shares.append(($0, $1, $2, $3)) },
+            searchUsed: { [self] in searches.append(($0, $1, $2)) },
+            filterChanged: { [self] in filters.append(($0, $1, $2)) }
+        )
     }
 }

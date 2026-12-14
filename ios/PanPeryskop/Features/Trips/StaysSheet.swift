@@ -94,7 +94,7 @@ struct StaysSheet: View {
                 ForEach(HotelSegment.allCases) { option in
                     Button {
                         Haptics.selection()
-                        selectSegment(option, binding: segment)
+                        Self.selectSegment(option, binding: segment)
                     } label: {
                         Text(option.label)
                             .font(.caption.weight(.semibold))
@@ -139,7 +139,7 @@ struct StaysSheet: View {
         }
     }
 
-    private func selectSegment(_ option: HotelSegment, binding: Binding<HotelSegment>) {
+    static func selectSegment(_ option: HotelSegment, binding: Binding<HotelSegment>) {
         guard binding.wrappedValue != option else { return }
         binding.wrappedValue = option
         ProductAnalytics.filterChanged(surface: "stays", filter: "segment", value: option.rawValue)

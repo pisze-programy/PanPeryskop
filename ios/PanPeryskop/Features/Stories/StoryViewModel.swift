@@ -183,10 +183,14 @@ final class StoryViewModel {
         }
     }
 
-    private func trackStoryOpened(_ post: Post) {
+    nonisolated static func displayName(for post: Post) -> String {
         let raw = post.isRestaurant ? post.restaurantInfo.name : post.eventInfo.title
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let name = trimmed.isEmpty ? post.id : trimmed
+        return trimmed.isEmpty ? post.id : trimmed
+    }
+
+    private func trackStoryOpened(_ post: Post) {
+        let name = Self.displayName(for: post)
         MetaSignals.content(kind: .story, id: post.id, name: name)
         ProductAnalytics.contentOpened(
             kind: .story,

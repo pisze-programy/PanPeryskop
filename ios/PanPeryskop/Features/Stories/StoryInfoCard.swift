@@ -229,17 +229,11 @@ struct StoryInfoCard: View {
         url.host?.lowercased().contains("google.") == true
     }
 
-    private var postDisplayName: String {
-        let raw = post.isRestaurant ? post.restaurantInfo.name : post.eventInfo.title
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? post.id : trimmed
-    }
-
     private func openRestaurantLink(_ url: URL) {
         MetaSignals.outbound(url: url)
         ProductAnalytics.outbound(
             url: url,
-            name: postDisplayName,
+            name: StoryViewModel.displayName(for: post),
             id: post.id,
             kind: .partner,
             extra: ["surface": "story_restaurant"]
@@ -251,7 +245,7 @@ struct StoryInfoCard: View {
         MetaSignals.outbound(url: url)
         ProductAnalytics.outbound(
             url: url,
-            name: postDisplayName,
+            name: StoryViewModel.displayName(for: post),
             id: post.id,
             kind: .event,
             extra: ["surface": "story"]

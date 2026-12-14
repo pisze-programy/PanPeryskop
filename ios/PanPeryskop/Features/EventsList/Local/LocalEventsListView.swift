@@ -317,23 +317,27 @@ struct LocalEventsListView: View {
     }
 
     private func openSearchMode() {
+        guard !listViewModel.isSearchPresented else { return }
         listViewModel.openSearch()
         ProductAnalytics.filterChanged(surface: "events_list_local", filter: "search_mode", value: "open")
         ProductAnalytics.screen("events_list_local_search")
     }
 
     private func dismissSearchMode() {
+        guard listViewModel.isSearchPresented else { return }
         listViewModel.dismissSearch()
         ProductAnalytics.filterChanged(surface: "events_list_local", filter: "search_mode", value: "close")
         ProductAnalytics.screen("events_list_local")
     }
 
     private func enableSearchFilterOverride() {
+        guard !listViewModel.ignoreFiltersInSearch else { return }
         listViewModel.setIgnoreFiltersInSearch(true)
         ProductAnalytics.filterChanged(surface: "events_list_local_search", filter: "ignore_filters", value: "true")
     }
 
     private func disableSearchFilterOverride() {
+        guard listViewModel.ignoreFiltersInSearch else { return }
         listViewModel.setIgnoreFiltersInSearch(false)
         ProductAnalytics.filterChanged(surface: "events_list_local_search", filter: "ignore_filters", value: "false")
     }

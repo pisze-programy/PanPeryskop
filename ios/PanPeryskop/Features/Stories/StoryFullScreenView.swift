@@ -132,7 +132,7 @@ struct StoryFullScreenView: View {
         browserAnimationTask?.cancel()
         browserAllowAnyHost = allowAnyHost
         browserOutboundId = post.id
-        browserOutboundName = storyDisplayName(for: post)
+        browserOutboundName = StoryViewModel.displayName(for: post)
         browserURL = url
         showBrowser = true
         browserOffset = StoryBrowserOverlay.panelHeight
@@ -198,7 +198,7 @@ struct StoryFullScreenView: View {
             ProductAnalytics.shareTapped(
                 kind: .story,
                 id: post.id,
-                name: storyDisplayName(for: post),
+                name: StoryViewModel.displayName(for: post),
                 surface: "story"
             )
             Task { await actions.sharePost(post.id) }
@@ -214,12 +214,6 @@ struct StoryFullScreenView: View {
             )
         }
         .buttonStyle(.plain)
-    }
-
-    private func storyDisplayName(for post: Post) -> String {
-        let raw = post.isRestaurant ? post.restaurantInfo.name : post.eventInfo.title
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? post.id : trimmed
     }
 
     private func actionButtonLabel(icon: String, color: Color, count: Int) -> some View {

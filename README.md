@@ -19,9 +19,7 @@
 ---
 
 <p align="center">
-  <a href="demo.mp4">
-    <img src="demo-preview.jpg" width="100%" alt="Pan Peryskop Preview" />
-  </a>
+  <img src="demo-preview.jpg" width="100%" alt="Pan Peryskop Preview" />
 </p>
 
 

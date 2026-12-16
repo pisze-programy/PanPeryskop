@@ -103,39 +103,41 @@ interface CityCatalogueRow {
 const CITY_CATALOGUE_TTL_MS = 3_600_000;
 
 let cityCatalogue: { rows: CityCatalogueRow[]; fetchedAt: number } | null = null;
-let cityCatalogueLoading: Promise<CityCatalogueRow[]> | null = null;
 
 export function resetViatorCityCache(): void {
   cityCatalogue = null;
-  cityCatalogueLoading = null;
+}
+
+async function queryCityCatalogue(db: D1Database): Promise<CityCatalogueRow[]> {
+  const { results } = await db
+    .prepare(
+      `SELECT destination_id AS destinationId, name, lat, lng
+         FROM viator_destinations
+        WHERE type = 'CITY' AND iata_codes IS NOT NULL
+          AND lat IS NOT NULL AND lng IS NOT NULL`,
+    )
+    .all<CityCatalogueRow>();
+  return results ?? [];
 }
 
 async function loadCityCatalogue(db: D1Database): Promise<CityCatalogueRow[]> {
   const stale = cityCatalogue;
   try {
-    const { results } = await db
-      .prepare(
-        `SELECT destination_id AS destinationId, name, lat, lng
-           FROM viator_destinations
-          WHERE type = 'CITY' AND iata_codes IS NOT NULL
-            AND lat IS NOT NULL AND lng IS NOT NULL`,
-      )
-      .all<CityCatalogueRow>();
-    cityCatalogue = { rows: results ?? [], fetchedAt: Date.now() };
+    const rows = await queryCityCatalogue(db);
+    cityCatalogue = { rows, fetchedAt: Date.now() };
+    return rows;
   } catch (error) {
-    if (!stale) throw error;
-  } finally {
-    cityCatalogueLoading = null;
+    if (stale) return stale.rows;
+    throw error;
   }
-  return cityCatalogue?.rows ?? [];
 }
 
-function cityCatalogueRows(db: D1Database): Promise<CityCatalogueRow[]> {
+async function cityCatalogueRows(db: D1Database): Promise<CityCatalogueRow[]> {
   if (cityCatalogue && Date.now() - cityCatalogue.fetchedAt < CITY_CATALOGUE_TTL_MS) {
-    return Promise.resolve(cityCatalogue.rows);
+    return cityCatalogue.rows;
   }
-  if (!cityCatalogueLoading) cityCatalogueLoading = loadCityCatalogue(db);
-  return cityCatalogueLoading;
+  // Workers forbid resolving a promise across requests, so never share an in-flight load.
+  return loadCityCatalogue(db);
 }
 
 function nearestCatalogueCity(rows: CityCatalogueRow[], lat: number, lng: number): ViatorCity | null {
@@ -418,6 +420,7 @@ export async function viatorProductsForCity(
   } catch (error) {
     // Serve whatever we already have rather than failing the whole section.
     console.error(`viator: load failed for ${destinationId}: ${(error as Error).message}`);
+    if (!cached) throw error;
   }
   const { results } = await db
     .prepare(

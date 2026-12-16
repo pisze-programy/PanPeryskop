@@ -98,3 +98,35 @@ test('viatorNearestCity: empty catalogue is null', async () => {
   assert.equal(await viatorNearestCity(db, 52.4, 16.9), null);
   resetViatorCityCache();
 });
+
+test('viatorNearestCity: concurrent cold calls do not share a promise and failed call never poisons cache', async () => {
+  resetViatorCityCache();
+  let calls = 0;
+  let releaseFirst: (() => void) | null = null;
+  const db = {
+    prepare: () => ({
+      all: () => {
+        calls += 1;
+        if (calls === 1) {
+          return new Promise<never>((_, reject) => {
+            releaseFirst = () => reject(new Error('aborted request'));
+          });
+        }
+        return Promise.resolve({ results: ROWS.filter(eligible).map(toCity) });
+      },
+    }),
+  } as unknown as D1Database;
+
+  const first = viatorNearestCity(db, 52.4, 16.9);
+  const second = await viatorNearestCity(db, 52.4, 16.9);
+  assert.equal(second?.name, 'Poznan');
+  assert.equal(calls, 2);
+
+  releaseFirst!();
+  await assert.rejects(first, /aborted request/);
+
+  const third = await viatorNearestCity(db, 52.23, 21.01);
+  assert.equal(third?.name, 'Warsaw');
+  assert.equal(calls, 2);
+  resetViatorCityCache();
+});

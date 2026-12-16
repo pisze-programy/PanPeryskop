@@ -181,3 +181,128 @@ final class StayRangeTests: XCTestCase {
         )
     }
 }
+
+@MainActor
+final class Stay22NavigationPolicyTests: XCTestCase {
+    func testAllowsWidgetAndAboutBlankURLs() {
+        XCTAssertTrue(Stay22MapView.Coordinator.isAllowedMainFrameURL(URL(string: "about:blank")!))
+        XCTAssertTrue(Stay22MapView.Coordinator.isAllowedMainFrameURL(URL(string: "https://www.stay22.com/embed/gm?aid=test")!))
+        XCTAssertFalse(Stay22MapView.Coordinator.isAllowedMainFrameURL(URL(string: "https://www.stay22.com/allez/redirect")!))
+        XCTAssertFalse(Stay22MapView.Coordinator.isAllowedMainFrameURL(URL(string: "https://www.booking.com/hotel/it/trento.html")!))
+    }
+
+    func testIgnoresCancelledAndPolicyInterruptedErrorsOnly() {
+        let cancelled = NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)
+        let interrupted = NSError(domain: "WebKitErrorDomain", code: 102)
+        let timedOut = NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut)
+        let webKitOther = NSError(domain: "WebKitErrorDomain", code: 101)
+
+        XCTAssertTrue(Stay22MapView.Coordinator.shouldIgnoreNavigationError(cancelled))
+        XCTAssertTrue(Stay22MapView.Coordinator.shouldIgnoreNavigationError(interrupted))
+        XCTAssertFalse(Stay22MapView.Coordinator.shouldIgnoreNavigationError(timedOut))
+        XCTAssertFalse(Stay22MapView.Coordinator.shouldIgnoreNavigationError(webKitOther))
+    }
+}
+
+@MainActor
+final class PlacesListModelTests: XCTestCase {
+    private final class CallRecorder: @unchecked Sendable {
+        var offsets: [Int] = []
+    }
+
+    private func samplePlace(_ id: String) -> TravelPlace {
+        TravelPlace(
+            id: id,
+            kind: .attraction,
+            name: "Place \(id)",
+            image: "https://example.com/\(id).jpg",
+            price: 100,
+            currency: "PLN",
+            link: "https://example.com/\(id)",
+            rating: 4.8,
+            reviews: 10,
+            source: "viator",
+            durationMinutes: 60,
+            badges: nil
+        )
+    }
+
+    func testSeededModelStartsReadyAndPaginatesFromSeedOffset() async {
+        let recorder = CallRecorder()
+        let first = [samplePlace("1"), samplePlace("2")]
+        let second = [samplePlace("2"), samplePlace("3")]
+        let model = PlacesListModel(
+            kind: .attraction,
+            lat: 46.07,
+            lng: 11.12,
+            day: "2026-12-16",
+            seed: PlacesSeed(places: first, hasMore: true),
+            fetchPlaces: { _, _, _, _, offset, _ in
+                recorder.offsets.append(offset)
+                return TravelPlacesResponse(places: second, total: 3, hasMore: false)
+            },
+            initialDelayNanoseconds: 0
+        )
+
+        XCTAssertTrue(model.isReady)
+        XCTAssertFalse(model.failed)
+        XCTAssertEqual(model.places.map(\.id), ["1", "2"])
+        XCTAssertTrue(model.hasMore)
+
+        await model.loadMore()
+
+        XCTAssertEqual(recorder.offsets, [2])
+        XCTAssertEqual(model.places.map(\.id), ["1", "2", "3"])
+        XCTAssertFalse(model.hasMore)
+        XCTAssertFalse(model.failed)
+    }
+
+    func testCancellationDoesNotMarkFailedOrReady() async {
+        let model = PlacesListModel(
+            fetchPlaces: { _, _, _, _, _, _ in
+                throw CancellationError()
+            },
+            initialDelayNanoseconds: 500_000_000
+        )
+
+        let task = Task {
+            await model.start(kind: .attraction, lat: 46.07, lng: 11.12, day: "2026-12-16")
+        }
+        task.cancel()
+        await task.value
+
+        XCTAssertFalse(model.failed)
+        XCTAssertFalse(model.isReady)
+        XCTAssertTrue(model.places.isEmpty)
+    }
+
+    func testUrlCancelledDoesNotMarkFailedOrReady() async {
+        let model = PlacesListModel(
+            fetchPlaces: { _, _, _, _, _, _ in
+                throw URLError(.cancelled)
+            },
+            initialDelayNanoseconds: 0
+        )
+
+        await model.start(kind: .attraction, lat: 46.07, lng: 11.12, day: "2026-12-16")
+
+        XCTAssertFalse(model.failed)
+        XCTAssertFalse(model.isReady)
+        XCTAssertTrue(model.hasMore)
+    }
+
+    func testServerErrorMarksFailed() async {
+        let model = PlacesListModel(
+            fetchPlaces: { _, _, _, _, _, _ in
+                throw APIError.server(statusCode: 503, message: "Unavailable")
+            },
+            initialDelayNanoseconds: 0
+        )
+
+        await model.start(kind: .attraction, lat: 46.07, lng: 11.12, day: "2026-12-16")
+
+        XCTAssertTrue(model.failed)
+        XCTAssertTrue(model.isReady)
+        XCTAssertFalse(model.hasMore)
+    }
+}

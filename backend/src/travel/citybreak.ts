@@ -291,14 +291,14 @@ const STAY_TTL_MS = 6 * 3_600_000;
 // waits here.
 const STAY_PACE_MS = 1_000;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-let stayGate: Promise<void> = Promise.resolve();
+let nextStayAtMs = 0;
 
-function paceStay(): Promise<void> {
-  const next = stayGate.then(async () => {
-    await sleep(STAY_PACE_MS);
-  });
-  stayGate = next.then(() => undefined, () => undefined);
-  return next;
+// Reserve a timestamp slot so Workers never chain promises across requests.
+async function paceStay(): Promise<void> {
+  const now = Date.now();
+  const scheduledAt = Math.max(now, nextStayAtMs) + STAY_PACE_MS;
+  nextStayAtMs = scheduledAt;
+  await sleep(scheduledAt - now);
 }
 
 async function readStayCache(db: D1Database, key: string): Promise<HotelOffer[] | null> {

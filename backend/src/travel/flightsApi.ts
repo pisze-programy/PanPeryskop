@@ -57,18 +57,15 @@ const REQUEST_ATTEMPTS = 3;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// A caller can ask for a low provider rate. The pace is a per-call parameter,
-// never global state: the iOS app path stays fast, and only content generation
-// opts in. The gate serializes the paced calls of one caller.
-let providerGate: Promise<void> = Promise.resolve();
+let nextProviderAtMs = 0;
 
-function paceProvider(paceMs: number): Promise<void> {
-  if (paceMs <= 0) return Promise.resolve();
-  const next = providerGate.then(async () => {
-    await sleep(paceMs);
-  });
-  providerGate = next.then(() => undefined, () => undefined);
-  return next;
+// Reserve a timestamp slot so Workers never chain promises across requests.
+async function paceProvider(paceMs: number): Promise<void> {
+  if (paceMs <= 0) return;
+  const now = Date.now();
+  const scheduledAt = Math.max(now, nextProviderAtMs) + paceMs;
+  nextProviderAtMs = scheduledAt;
+  await sleep(scheduledAt - now);
 }
 
 function transientStatus(res: Response): boolean {

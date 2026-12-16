@@ -35,7 +35,7 @@ import {
   type RouteDaysEntry,
 } from '../travel/routeDays';
 import { staysWidgetUrl, type StayTheme, type StayView } from '../travel/stay22';
-import { viatorConfigured, viatorNearestCity, viatorProductsForCity, viatorWindowFor } from '../travel/viator';
+import { viatorConfigured, viatorNearestCity, viatorProductsForCity, viatorWindowFor, type ViatorCity } from '../travel/viator';
 
 export const travelRoutes = new Hono<{ Bindings: Env }>();
 
@@ -591,8 +591,13 @@ travelRoutes.get('/places', async (c) => {
   const offset = Math.max(0, Number(q.offset) || 0);
   const limit = Number(q.limit) > 0 ? Math.floor(Number(q.limit)) : 15;
   const day = clampPlacesDay(q.day);
-  const viator = await viatorAttractions(c.env, lat, lng, day, offset, limit);
-  return c.json(viator);
+  try {
+    const viator = await viatorAttractions(c.env, lat, lng, day, offset, limit);
+    return c.json(viator);
+  } catch (error) {
+    console.error(`viator places failed: ${(error as Error).message}`);
+    return c.json({ error: 'Places unavailable' }, 503);
+  }
 });
 
 const noPlaces = { places: [] as TravelPlace[], total: 0, hasMore: false };
@@ -607,36 +612,31 @@ async function viatorAttractions(
   limit: number,
 ): Promise<{ places: TravelPlace[]; total: number; hasMore: boolean }> {
   if (!viatorConfigured(env)) return noPlaces;
-  try {
-    const city = await viatorNearestCity(env.DB, lat, lng);
-    if (!city) return noPlaces;
-    const window = viatorWindowFor(day);
-    const { places, total } = await viatorProductsForCity(env.DB, env, city.destinationId, window, offset, limit);
-    return {
-      places: places.map((p) => ({
-        id: p.productCode,
-        kind: 'attraction' as const,
-        name: p.title,
-        image: p.imageUrl ?? '',
-        price: p.fromPrice === null ? 0 : Math.round(p.fromPrice),
-        currency: p.currency ?? CONFIG.travel.viator.currency,
-        address: city.name,
-        lat: city.lat ?? lat,
-        lng: city.lng ?? lng,
-        link: p.productUrl,
-        rating: p.rating ?? undefined,
-        reviews: p.reviewCount ?? undefined,
-        source: CONFIG.travel.viator.provider,
-        durationMinutes: p.durationMinutes ?? undefined,
-        badges: p.badges,
-      })),
-      total,
-      hasMore: offset + places.length < total,
-    };
-  } catch (error) {
-    console.error(`viator places failed: ${(error as Error).message}`);
-    return noPlaces;
-  }
+  const city = await viatorNearestCity(env.DB, lat, lng);
+  if (!city) return noPlaces;
+  const window = viatorWindowFor(day);
+  const { places, total } = await viatorProductsForCity(env.DB, env, city.destinationId, window, offset, limit);
+  return {
+    places: places.map((p) => ({
+      id: p.productCode,
+      kind: 'attraction' as const,
+      name: p.title,
+      image: p.imageUrl ?? '',
+      price: p.fromPrice === null ? 0 : Math.round(p.fromPrice),
+      currency: p.currency ?? CONFIG.travel.viator.currency,
+      address: city.name,
+      lat: city.lat ?? lat,
+      lng: city.lng ?? lng,
+      link: p.productUrl,
+      rating: p.rating ?? undefined,
+      reviews: p.reviewCount ?? undefined,
+      source: CONFIG.travel.viator.provider,
+      durationMinutes: p.durationMinutes ?? undefined,
+      badges: p.badges,
+    })),
+    total,
+    hasMore: offset + places.length < total,
+  };
 }
 
 function flightRoute(q: Record<string, string | undefined>): { origin: string; destination: string } | null {
@@ -747,6 +747,26 @@ interface StayAnchor {
   address: string | undefined;
 }
 
+function anchorFromCity(city: ViatorCity | null, address: string): StayAnchor {
+  if (city?.lat == null || city?.lng == null) return { lat: undefined, lng: undefined, address };
+  return { lat: city.lat, lng: city.lng, address: undefined };
+}
+
+async function resolveNearCityAnchor(
+  db: D1Database,
+  nearLat: number,
+  nearLng: number,
+  address: string,
+): Promise<StayAnchor> {
+  try {
+    const city = await viatorNearestCity(db, nearLat, nearLng);
+    return anchorFromCity(city, address);
+  } catch (error) {
+    console.error(`stays anchor lookup failed: ${(error as Error).message}`);
+    return { lat: nearLat, lng: nearLng, address: undefined };
+  }
+}
+
 async function resolveStayAnchor(
   db: D1Database,
   q: Record<string, string | undefined>,
@@ -760,9 +780,7 @@ async function resolveStayAnchor(
   const nearLng = Number(q.nearLng);
   const nearValid = Number.isFinite(nearLat) && Number.isFinite(nearLng) && Math.abs(nearLat) <= 90 && Math.abs(nearLng) <= 180;
   if (!nearValid) return { lat: undefined, lng: undefined, address };
-  const city = await viatorNearestCity(db, nearLat, nearLng);
-  if (city?.lat == null || city?.lng == null) return { lat: undefined, lng: undefined, address };
-  return { lat: city.lat, lng: city.lng, address: undefined };
+  return resolveNearCityAnchor(db, nearLat, nearLng, address);
 }
 
 travelRoutes.get('/stays-widget', async (c) => {

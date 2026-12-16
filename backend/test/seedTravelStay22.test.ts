@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { travelRoutes } from '../src/api/travel';
 import { staysWidgetUrl } from '../src/travel/stay22';
+import { resetViatorCityCache } from '../src/travel/viator';
 
 const base = { checkin: '2026-10-17', checkout: '2026-10-19', theme: 'light' as const, view: 'mini' as const };
 
@@ -76,4 +78,76 @@ test('staysWidgetUrl: the full sheet keeps the map and drops its chrome', () => 
   assert.equal(url.searchParams.get('hideallezbutton'), 'true');
   assert.equal(url.searchParams.get('hidenavbuttons'), 'true');
   assert.equal(url.searchParams.get('hideenlargemap'), 'true');
+});
+
+test('travelRoutes GET /stays-widget: resolves nearest city coordinates from nearLat/nearLng', async () => {
+  resetViatorCityCache();
+  const db = {
+    prepare: () => ({
+      all: async () => ({ results: [{ destinationId: 29399, name: 'Trento', lat: 46.07478, lng: 11.12175 }] }),
+    }),
+  } as unknown as D1Database;
+  const env = { DB: db, STAY22_AID: 'panperyskop' } as unknown as Env;
+
+  const res = await travelRoutes.request(
+    '/stays-widget?checkin=2026-12-15&checkout=2026-12-16&theme=dark&view=mini&address=Trento%2C%20Italy&nearLat=46.0700915&nearLng=11.1197626',
+    undefined,
+    env,
+  );
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as { url: string };
+  const stayUrl = new URL(body.url);
+  assert.equal(stayUrl.searchParams.get('lat'), '46.07478');
+  assert.equal(stayUrl.searchParams.get('lng'), '11.12175');
+  assert.equal(stayUrl.searchParams.get('address'), null);
+  resetViatorCityCache();
+});
+
+test('travelRoutes GET /stays-widget: falls back to nearLat/nearLng when city lookup throws', async () => {
+  resetViatorCityCache();
+  const failingDb = {
+    prepare: () => ({
+      all: async () => {
+        throw new Error('D1 unavailable');
+      },
+    }),
+  } as unknown as D1Database;
+  const env = { DB: failingDb, STAY22_AID: 'panperyskop' } as unknown as Env;
+
+  const res = await travelRoutes.request(
+    '/stays-widget?checkin=2026-12-15&checkout=2026-12-16&theme=dark&view=mini&address=Trento%2C%20Italy&nearLat=46.0700915&nearLng=11.1197626',
+    undefined,
+    env,
+  );
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as { url: string };
+  const stayUrl = new URL(body.url);
+  assert.equal(stayUrl.searchParams.get('lat'), '46.0700915');
+  assert.equal(stayUrl.searchParams.get('lng'), '11.1197626');
+  assert.equal(stayUrl.searchParams.get('address'), null);
+  resetViatorCityCache();
+});
+
+test('travelRoutes GET /stays-widget: falls back to address when near coordinates are absent', async () => {
+  resetViatorCityCache();
+  const unusedDb = {
+    prepare: () => ({
+      all: async () => {
+        throw new Error('should not query');
+      },
+    }),
+  } as unknown as D1Database;
+  const env = { DB: unusedDb, STAY22_AID: 'panperyskop' } as unknown as Env;
+
+  const res = await travelRoutes.request(
+    '/stays-widget?checkin=2026-12-15&checkout=2026-12-16&theme=dark&view=mini&address=Trento%2C%20Italy',
+    undefined,
+    env,
+  );
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as { url: string };
+  const stayUrl = new URL(body.url);
+  assert.equal(stayUrl.searchParams.get('address'), 'Trento, Italy');
+  assert.equal(stayUrl.searchParams.get('lat'), null);
+  resetViatorCityCache();
 });

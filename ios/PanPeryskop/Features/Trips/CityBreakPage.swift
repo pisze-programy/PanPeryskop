@@ -9,7 +9,7 @@ struct CityBreakPage: View {
     var scrollTopToken = 0
     var onTapHeader: () -> Void = {}
     @State private var showsFlights = false
-    @State private var expanded: PlaceKind?
+    @State private var expanded: PlacesExpansion?
     @State private var browserItem: BrowserItem?
     @State private var outbound: FlightWindowCell?
     @State private var returning: FlightWindowCell?
@@ -109,11 +109,12 @@ struct CityBreakPage: View {
             )
             .presentationDetents([.medium, .large])
         }
-        .sheet(item: $expanded) { kind in
+        .sheet(item: $expanded) { expansion in
             PlacesListSheet(
-                kind: kind,
+                kind: expansion.kind,
                 eventCoordinate: CLLocationCoordinate2D(latitude: event.lat, longitude: event.lng),
                 eventDay: event.isoDay,
+                seed: expansion.seed,
                 onClose: { expanded = nil }
             )
             .trackScreen("places")

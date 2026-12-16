@@ -5,6 +5,7 @@ struct PlacesListSheet: View {
     let kind: PlaceKind
     let eventCoordinate: CLLocationCoordinate2D
     let eventDay: String
+    var seed: PlacesSeed? = nil
     let onClose: () -> Void
 
     @State private var detent: PresentationDetent = .large
@@ -16,6 +17,7 @@ struct PlacesListSheet: View {
                 kind: kind,
                 eventCoordinate: eventCoordinate,
                 eventDay: eventDay,
+                seed: seed,
                 onBack: onClose,
                 onOpenURL: { url in browserItem = BrowserItem(url: url, access: .restricted) }
             )

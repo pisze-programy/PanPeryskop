@@ -5,7 +5,7 @@ struct PlacesSection: View {
     let event: TravelEvent
     var info: String? = nil
     let onOpenURL: (URL) -> Void
-    let onExpand: (PlaceKind) -> Void
+    let onExpand: (PlacesExpansion) -> Void
 
     @StateObject private var loader = PlacePreviewLoader()
 
@@ -63,7 +63,7 @@ struct PlacesSection: View {
                 places: loader.places,
                 total: loader.total,
                 onOpen: openPlace,
-                onSeeMore: { onExpand(kind) }
+                onSeeMore: { onExpand(PlacesExpansion(kind: kind, seed: loader.seed)) }
             )
         case .empty:
             EmptyView()

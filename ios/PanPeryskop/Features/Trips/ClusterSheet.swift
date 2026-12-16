@@ -21,7 +21,7 @@ struct ClusterSheet: View {
     @ObservedObject var viewModel: TripsViewModel
     @State private var activeIndex: Int? = 0
     @State private var detent: PresentationDetent = .medium
-    @State private var expanded: PlaceKind?
+    @State private var expanded: PlacesExpansion?
     @State private var browserItem: BrowserItem?
     @State private var mapPicker: MapPickerRequest?
     @State private var pageWidth: CGFloat = defaultPageWidth
@@ -91,11 +91,12 @@ struct ClusterSheet: View {
             try? await Task.sleep(for: .milliseconds(Self.warmupDelayMilliseconds))
             WebKitWarmup.warm()
         }
-        .sheet(item: $expanded) { kind in
+        .sheet(item: $expanded) { expansion in
             PlacesListSheet(
-                kind: kind,
+                kind: expansion.kind,
                 eventCoordinate: currentCoordinate,
                 eventDay: currentEvent?.isoDay ?? "",
+                seed: expansion.seed,
                 onClose: { expanded = nil }
             )
             .trackScreen("places")
@@ -200,8 +201,8 @@ struct ClusterSheet: View {
         }
     }
 
-    private func expandPlaces(_ kind: PlaceKind) {
-        expanded = kind
+    private func expandPlaces(_ expansion: PlacesExpansion) {
+        expanded = expansion
     }
 
     private func openBrowser(_ url: URL, access: BrowserAccess) {
@@ -245,7 +246,7 @@ struct ClusterEventPage: View {
     let onTapHeader: () -> Void
     let onOpenURL: (URL, BrowserAccess) -> Void
     let onOpenMap: (CLLocationCoordinate2D, String) -> Void
-    let onExpand: (PlaceKind) -> Void
+    let onExpand: (PlacesExpansion) -> Void
     @StateObject private var planner = TripsEventPlanner()
 
     private static let topId = "trips-page-top"

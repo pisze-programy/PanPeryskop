@@ -1,6 +1,6 @@
 import Foundation
 
-struct TravelPlace: Codable, Identifiable, Equatable {
+struct TravelPlace: Codable, Identifiable, Equatable, Sendable {
     let id: String
     let kind: PlaceKind
     let name: String
@@ -15,13 +15,25 @@ struct TravelPlace: Codable, Identifiable, Equatable {
     let badges: [String]?
 }
 
-struct TravelPlacesResponse: Codable {
+struct TravelPlacesResponse: Codable, Sendable {
     let places: [TravelPlace]
     let total: Int
     let hasMore: Bool
 }
 
-enum PlaceKind: String, Codable, CaseIterable, Identifiable {
+struct PlacesSeed: Equatable, Sendable {
+    let places: [TravelPlace]
+    let hasMore: Bool
+}
+
+struct PlacesExpansion: Identifiable, Equatable, Sendable {
+    let kind: PlaceKind
+    let seed: PlacesSeed
+
+    var id: String { kind.id }
+}
+
+enum PlaceKind: String, Codable, CaseIterable, Identifiable, Sendable {
     case attraction
 
     var id: String { rawValue }
@@ -29,6 +41,12 @@ enum PlaceKind: String, Codable, CaseIterable, Identifiable {
     var label: String {
         switch self {
         case .attraction: return "Atrakcje"
+        }
+    }
+
+    var emptyTitle: String {
+        switch self {
+        case .attraction: return "Brak dostępnych atrakcji"
         }
     }
 }

@@ -4,8 +4,13 @@ import SwiftUI
 final class PlacePreviewLoader: ObservableObject {
     @Published var places: [TravelPlace] = []
     @Published var total = 0
+    @Published private(set) var hasMore = false
     @Published var failed = false
     @Published private(set) var didLoad = false
+
+    var seed: PlacesSeed {
+        PlacesSeed(places: places, hasMore: hasMore)
+    }
 
     private struct CacheKey: Equatable {
         let kind: PlaceKind
@@ -25,10 +30,7 @@ final class PlacePreviewLoader: ObservableObject {
         )
         if loadedKey == key { return }
         if loadedKey != nil {
-            loadedKey = nil
-            places = []
-            total = 0
-            didLoad = false
+            resetCache()
         }
         failed = false
         do {
@@ -36,12 +38,21 @@ final class PlacePreviewLoader: ObservableObject {
             guard !Task.isCancelled else { return }
             places = resp.places
             total = resp.total
+            hasMore = resp.hasMore
             loadedKey = key
             didLoad = true
         } catch {
-            guard !(error is CancellationError), !Task.isCancelled else { return }
+            guard !PlacesListModel.isCancellation(error) else { return }
             failed = true
         }
+    }
+
+    private func resetCache() {
+        loadedKey = nil
+        places = []
+        total = 0
+        hasMore = false
+        didLoad = false
     }
 
     static func coordBucket(_ value: Double) -> Int {

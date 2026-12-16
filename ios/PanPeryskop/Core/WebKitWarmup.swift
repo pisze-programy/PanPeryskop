@@ -16,6 +16,7 @@ enum WebKitWarmup {
 
     static func take() -> WKWebView? {
         let webView = pool.popLast()
+        webView?.stopLoading()
         refill()
         return webView
     }

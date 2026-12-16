@@ -75,6 +75,9 @@ struct Stay22MapView: UIViewRepresentable {
             self.onFailure = onFailure
         }
 
+        private static let webKitErrorDomain = "WebKitErrorDomain"
+        private static let frameLoadInterruptedCode = 102
+
         func webView(
             _ webView: WKWebView,
             decidePolicyFor navigationAction: WKNavigationAction,
@@ -85,12 +88,12 @@ struct Stay22MapView: UIViewRepresentable {
                 decisionHandler(.allow)
                 return
             }
-            guard isWidgetPage(url) else {
-                decisionHandler(.cancel)
-                openExternally(url, navigationType: navigationAction.navigationType)
+            if Self.isAllowedMainFrameURL(url) {
+                decisionHandler(.allow)
                 return
             }
-            decisionHandler(.allow)
+            decisionHandler(.cancel)
+            openExternally(url, navigationType: navigationAction.navigationType)
         }
 
         func webView(
@@ -117,32 +120,46 @@ struct Stay22MapView: UIViewRepresentable {
             webView.reload()
         }
 
+        static func isAllowedMainFrameURL(_ url: URL) -> Bool {
+            isBlankURL(url) || isWidgetPage(url)
+        }
+
+        static func shouldIgnoreNavigationError(_ error: Error) -> Bool {
+            let nsError = error as NSError
+            if nsError.code == NSURLErrorCancelled { return true }
+            return nsError.domain == webKitErrorDomain && nsError.code == frameLoadInterruptedCode
+        }
+
         private func report(_ error: Error) {
-            guard (error as NSError).code != NSURLErrorCancelled else { return }
+            guard !Self.shouldIgnoreNavigationError(error) else { return }
             onFailure()
         }
 
-        private func isWebURL(_ url: URL) -> Bool {
+        private static func isBlankURL(_ url: URL) -> Bool {
+            url.scheme?.lowercased() == "about"
+        }
+
+        private static func isWebURL(_ url: URL) -> Bool {
             let scheme = url.scheme?.lowercased()
             return scheme == "http" || scheme == "https"
         }
 
-        private func isAllezURL(_ url: URL) -> Bool {
+        private static func isAllezURL(_ url: URL) -> Bool {
             url.path.lowercased().contains("/allez")
         }
 
-        private func isWidgetPage(_ url: URL) -> Bool {
+        private static func isWidgetPage(_ url: URL) -> Bool {
             guard isWebURL(url), !isAllezURL(url) else { return false }
             guard let host = url.host?.lowercased() else { return false }
             return host == "stay22.com" || host.hasSuffix(".stay22.com")
         }
 
         private func shouldTrackCheckout(_ url: URL, navigationType: WKNavigationType) -> Bool {
-            navigationType == .linkActivated || isAllezURL(url)
+            navigationType == .linkActivated || Self.isAllezURL(url)
         }
 
         private func openExternally(_ url: URL, navigationType: WKNavigationType) {
-            guard isWebURL(url) else { return }
+            guard Self.isWebURL(url) else { return }
             let track = shouldTrackCheckout(url, navigationType: navigationType)
             Task { @MainActor in
                 trackCheckout(url, enabled: track)

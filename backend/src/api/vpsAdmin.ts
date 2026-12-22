@@ -117,6 +117,7 @@ export interface SignalUpdateItem {
 export interface VpsRejectInput {
   externalId: string;
   reason: string;
+  day?: string;
 }
 
 export interface FailureInput {
@@ -668,13 +669,21 @@ function dedupePostsByExternalId(raw: unknown): VpsPostPayload[] | null {
   return [...new Map(parsed.map((item) => [item.externalId, item])).values()];
 }
 
+function parseOptionalIsoDay(v: unknown): OptionalParseResult<string | undefined> {
+  if (v === undefined) return { ok: true, value: undefined };
+  if (typeof v !== 'string' || !ISO_DAY_RE.test(v)) return { ok: false };
+  return { ok: true, value: v };
+}
+
 function parseRejectInput(raw: unknown): VpsRejectInput | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const o = raw as Record<string, unknown>;
   const externalId = typeof o.externalId === 'string' ? o.externalId.trim() : '';
   const reason = typeof o.reason === 'string' ? o.reason.trim() : '';
   if (!externalId || externalId.length > MAX_EXTERNAL_ID_LEN) return null;
-  return { externalId, reason: reason || 'higher-priority provider wins dedupe' };
+  const day = parseOptionalIsoDay(o.day);
+  if (!day.ok) return null;
+  return { externalId, reason: reason || 'higher-priority provider wins dedupe', day: day.value };
 }
 
 function parseRejectInputs(raw: unknown): VpsRejectInput[] | null {
@@ -748,6 +757,18 @@ function buildUpsertStatement(
 }
 
 function buildRejectStmt(db: D1Database, item: VpsRejectInput): D1PreparedStatement {
+  if (item.day) {
+    return db
+      .prepare(
+        `UPDATE posts
+            SET status = '${STATUS_REJECTED}', rejection_reason = ?
+          WHERE external_id = ?
+            AND event_date = ?
+            AND status <> '${STATUS_REJECTED}'
+            AND geo_locked = 0 AND tags_locked = 0 AND time_locked = 0 AND sold_out_locked = 0`,
+      )
+      .bind(item.reason, item.externalId, item.day);
+  }
   return db
     .prepare(
       `UPDATE posts

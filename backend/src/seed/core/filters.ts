@@ -3,7 +3,21 @@ import { SeedCandidate, ProviderId } from './types';
 import { toWarsawIso } from './dates';
 import { diacriticFold, linkKey, containment, titleTokens, venuesClose } from './match';
 
-const CANCELLED_MARKERS = ['cancelled', 'odwolany', 'odwolana', 'odwolane', 'anulowany', 'anulowana', 'anulowane'];
+const CANCELLED_MARKERS = [
+  'cancelled',
+  'canceled',
+  'postponed',
+  'odwolany',
+  'odwolana',
+  'odwolane',
+  'anulowany',
+  'anulowana',
+  'anulowane',
+  'przelozone',
+];
+// Restrict masculine/feminine forms to status contexts so nouns like "Matka przełożona" pass.
+const POSTPONED_STATUS_RE =
+  /(?:[\[\(\*:\-–—/|]\s*przelozon[ya]\b|^przelozon[ya]\s*[\]\)\*:\-–—/|]|\b(?:koncert|spektakl|wystep|pokaz|seans|mecz|festiwal|event|kabaret|recital|impreza|gala|trasa|wystawa)\s+przelozon[ya]\b)/;
 const GLOBAL_BAN_PATTERNS = [
     'KONCERTY FORTEPIANOWE PRZY ŚWIECACH',
     'Koncert przy świecach',
@@ -38,8 +52,8 @@ export function isBannedGlobal(title: string): boolean {
 }
 
 export function isCancelled(title: string): boolean {
-    const t = diacriticFold(title);
-    return CANCELLED_MARKERS.some((m) => t.includes(m));
+  const t = diacriticFold(title);
+  return CANCELLED_MARKERS.some((m) => t.includes(m)) || POSTPONED_STATUS_RE.test(t);
 }
 
 export function dropCancelled(events: SeedCandidate[]): SeedCandidate[] {

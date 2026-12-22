@@ -335,3 +335,71 @@ test('prepareSavePostStmt: revives only upstream-removed rejections in SQLite an
     assert.equal(row.rejection_reason, tc.expectedReason, `${tc.id}: rejection_reason`);
   }
 });
+
+test('prepareSavePostStmt: time_locked preserves created_at, event_date, showtimes, and description', async () => {
+  const { sqlite, db } = createPostsSqliteDb();
+  const dayA = Date.parse('2027-01-18T05:00:00Z');
+  const dayB = Date.parse('2027-01-25T05:00:00Z');
+  const insertPost = (postId: string, externalId: string) =>
+    prepareSavePostStmt(db, {
+      userId: 'u1',
+      postId,
+      type: 'photo',
+      lat: 52.4,
+      lng: 16.9,
+      description: 'Show A: 18:00, Apollo, Poznań',
+      mediaKey: null,
+      thumbKey: null,
+      createdAt: dayA,
+      isSponsored: true,
+      linkUrl: 'https://example.pl/a',
+      externalId,
+      isUpdate: false,
+      showtimes: '["18:00"]',
+      showtimeBooking: '[{"time":"18:00","kind":"link","params":{"url":"https://example.pl/a"}}]',
+    }).run();
+
+  await insertPost('p-locked', 'ext-locked');
+  await insertPost('p-unlocked', 'ext-unlocked');
+  sqlite.prepare('UPDATE posts SET time_locked = 1 WHERE id = ?').run('p-locked');
+
+  const updatePost = (postId: string, externalId: string) =>
+    prepareSavePostStmt(db, {
+      userId: 'u1',
+      postId,
+      type: 'photo',
+      lat: 52.4,
+      lng: 16.9,
+      description: 'Show B: 20:00, Apollo, Poznań',
+      mediaKey: null,
+      thumbKey: null,
+      createdAt: dayB,
+      isSponsored: true,
+      linkUrl: 'https://example.pl/b',
+      externalId,
+      isUpdate: true,
+      showtimes: '["20:00"]',
+      showtimeBooking: '[{"time":"20:00","kind":"link","params":{"url":"https://example.pl/b"}}]',
+    }).run();
+
+  await updatePost('p-locked', 'ext-locked');
+  await updatePost('p-unlocked', 'ext-unlocked');
+
+  const locked = sqlite
+    .prepare('SELECT created_at, event_date, showtimes, showtime_booking, description FROM posts WHERE id = ?')
+    .get('p-locked') as Record<string, unknown>;
+  assert.equal(locked.created_at, dayA);
+  assert.equal(locked.event_date, '2027-01-18');
+  assert.equal(locked.showtimes, '["18:00"]');
+  assert.equal(locked.showtime_booking, '[{"time":"18:00","kind":"link","params":{"url":"https://example.pl/a"}}]');
+  assert.equal(locked.description, 'Show A: 18:00, Apollo, Poznań');
+
+  const unlocked = sqlite
+    .prepare('SELECT created_at, event_date, showtimes, showtime_booking, description FROM posts WHERE id = ?')
+    .get('p-unlocked') as Record<string, unknown>;
+  assert.equal(unlocked.created_at, dayB);
+  assert.equal(unlocked.event_date, '2027-01-25');
+  assert.equal(unlocked.showtimes, '["20:00"]');
+  assert.equal(unlocked.showtime_booking, '[{"time":"20:00","kind":"link","params":{"url":"https://example.pl/b"}}]');
+  assert.equal(unlocked.description, 'Show B: 20:00, Apollo, Poznań');
+});

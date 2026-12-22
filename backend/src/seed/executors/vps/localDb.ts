@@ -128,6 +128,7 @@ CREATE TABLE IF NOT EXISTS local_raw (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_local_raw_uniq ON local_raw(day, provider, external_id);
 CREATE INDEX IF NOT EXISTS idx_local_raw_day_status ON local_raw(day, status);
 CREATE INDEX IF NOT EXISTS idx_local_raw_provider_day ON local_raw(provider, day, status);
+CREATE INDEX IF NOT EXISTS idx_local_raw_provider_ext ON local_raw(provider, external_id);
 
 CREATE TABLE IF NOT EXISTS local_going_places (
   slug TEXT PRIMARY KEY,
@@ -411,6 +412,7 @@ function ensureLocalSchemaUpgrades(sqlite: DatabaseSync): void {
   ensureColumn(sqlite, 'local_raw', 'sources_count', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn(sqlite, 'local_raw', 'first_seen_at', 'INTEGER');
   ensureColumn(sqlite, 'local_raw', 'signals_hash', 'TEXT');
+  sqlite.exec('CREATE INDEX IF NOT EXISTS idx_local_raw_provider_ext ON local_raw(provider, external_id);');
 }
 
 export function openLocalDb(customPath?: string): LocalDbHandle {
@@ -589,6 +591,14 @@ function unwrapSqlite(target: Pick<LocalDbHandle, 'sqlite'> | DatabaseSync): Dat
   return 'sqlite' in target ? target.sqlite : target;
 }
 
+export const NO_LIVE_OTHER_DAY_SQL = `NOT EXISTS (
+  SELECT 1 FROM local_raw other
+   WHERE other.provider = local_raw.provider
+     AND other.external_id = local_raw.external_id
+     AND other.day <> local_raw.day
+     AND other.status NOT IN ('removed', 'duplicate')
+)`;
+
 export function hasDeferredReconcileWork(
   target: Pick<LocalDbHandle, 'sqlite'> | DatabaseSync,
   today: string,
@@ -599,7 +609,7 @@ export function hasDeferredReconcileWork(
         WHERE day >= ?
           AND (
             status IN ('raw', 'winner')
-            OR (status IN ('duplicate', 'removed') AND pushed_hash IS NOT NULL)
+            OR (status IN ('duplicate', 'removed') AND pushed_hash IS NOT NULL AND ${NO_LIVE_OTHER_DAY_SQL})
           )
         LIMIT 1`,
     )
@@ -615,6 +625,20 @@ export function clearLocalRawPushed(sqlite: DatabaseSync, ids: string[], nowMs =
   });
 }
 
+function markOneLocalRawSeen(
+  updatePs: ReturnType<DatabaseSync['prepare']>,
+  retireOtherDayPs: ReturnType<DatabaseSync['prepare']>,
+  provider: string,
+  batchId: string,
+  key: { day: string; externalId: string },
+  nowMs: number,
+): number {
+  const changes = Number(updatePs.run(batchId, nowMs, provider, key.day, key.externalId).changes);
+  if (changes === 0) return 0;
+  retireOtherDayPs.run(provider, key.externalId, key.day);
+  return changes;
+}
+
 export function markLocalRawSeen(
   sqlite: DatabaseSync,
   provider: string,
@@ -623,7 +647,7 @@ export function markLocalRawSeen(
   nowMs = Date.now(),
 ): number {
   if (seenKeys.length === 0) return 0;
-  const ps = sqlite.prepare(
+  const updatePs = sqlite.prepare(
     `UPDATE local_raw
         SET last_seen_batch_id = ?,
             miss_count = 0,
@@ -634,10 +658,15 @@ export function markLocalRawSeen(
             updated_at = CASE WHEN status = 'removed' THEN ? ELSE updated_at END
       WHERE provider = ? AND day = ? AND external_id = ?`,
   );
+  // Drop stale rows on other days so rescheduled date-less external_ids cannot self-reject.
+  const retireOtherDayPs = sqlite.prepare(
+    `DELETE FROM local_raw
+      WHERE provider = ? AND external_id = ? AND day <> ?`,
+  );
   let touched = 0;
   runInTransaction(sqlite, () => {
     for (const key of seenKeys) {
-      touched += Number(ps.run(batchId, nowMs, provider, key.day, key.externalId).changes);
+      touched += markOneLocalRawSeen(updatePs, retireOtherDayPs, provider, batchId, key, nowMs);
     }
   });
   return touched;
@@ -662,7 +691,8 @@ export function recordCleanCatalogSweep(
             WHERE provider = ?
               AND day >= ? AND day <= ?
               AND status IN ('raw', 'winner', 'done')
-              AND (last_seen_batch_id IS NULL OR last_seen_batch_id <> ?)`,
+              AND (last_seen_batch_id IS NULL OR last_seen_batch_id <> ?)
+              AND ${NO_LIVE_OTHER_DAY_SQL}`,
         )
         .run(nowMs, provider, fromDay, toDay, batchId).changes,
     );
@@ -677,7 +707,8 @@ export function recordCleanCatalogSweep(
             WHERE provider = ?
               AND day >= ? AND day <= ?
               AND status IN ('raw', 'winner', 'done')
-              AND miss_count >= 2`,
+              AND miss_count >= 2
+              AND ${NO_LIVE_OTHER_DAY_SQL}`,
         )
         .run(nowMs, provider, fromDay, toDay).changes,
     );

@@ -89,12 +89,23 @@ test('rescueRealShows: gap of exactly 2h is rescued, 1h59m is not', () => {
 
 test('isCancelled: drops PL/EN variants, keeps normal titles', () => {
   assert.ok(isCancelled('*CANCELLED* Missio'));
+  assert.ok(isCancelled('[CANCELED] Missio'));
+  assert.ok(isCancelled('[POSTPONED] Missio'));
   assert.ok(isCancelled('Koncert odwołany'));
   assert.ok(isCancelled('Odwołane wydarzenie'));
   assert.ok(isCancelled('Anulowany pokaz'));
+  assert.ok(isCancelled('Koncert - przełożony'));
+  assert.ok(isCancelled('PRZEŁOŻONY: Koncert'));
+  assert.ok(isCancelled('Koncert przełożony'));
+  assert.ok(isCancelled('Impreza przełożona'));
+  assert.ok(isCancelled('[PRZEŁOŻONE] Missio'));
+  assert.ok(isCancelled('Wydarzenie przełożone'));
   assert.ok(isCancelled('cancelled: XXX'));
   assert.ok(!isCancelled('Koncert przy świecach'));
   assert.ok(!isCancelled('Przeniesiony na inny termin'));
+  assert.ok(!isCancelled('Matka przełożona'));
+  assert.ok(!isCancelled('Mój przełożony'));
+  assert.ok(!isCancelled('Teatr: Matka przełożona'));
 });
 
 test('rescueRealShows: does NOT rescue aggregator sources (getyourguide)', () => {

@@ -64,33 +64,66 @@ function compareBookingTime(a: ShowtimeBooking, b: ShowtimeBooking): number {
   return a.time > b.time ? 1 : 0;
 }
 
-function mergeCandidateGroup(arr: SeedCandidate[]): SeedCandidate {
-  if (arr.length === 1) return arr[0];
-  arr.sort((a, b) => a.startMs - b.startMs);
-  const winner = arr[0];
+interface MergedGroupFields {
+  times: string[];
+  showtimeBooking: ShowtimeBooking[] | undefined;
+  price: number | null;
+  rawRankScore: number | undefined;
+  rawSignalFlags: number | undefined;
+  providerFirstSeenMs: number | null | undefined;
+}
+
+function mergeGroupFields(activeMembers: SeedCandidate[], allMembers: SeedCandidate[]): MergedGroupFields {
   const times = new Set<string>();
   const bookings = new Map<string, ShowtimeBooking>();
   let price: number | null = null;
-  let rawRankScore: number | undefined;
-  let rawSignalFlags: number | undefined;
-  let providerFirstSeenMs: number | null | undefined;
-  for (const m of arr) {
+  for (const m of activeMembers) {
     addMemberTimes(times, m);
     addMemberBookings(bookings, times, m);
     price = minKnownPrice(price, m.price);
+  }
+  let rawRankScore: number | undefined;
+  let rawSignalFlags: number | undefined;
+  let providerFirstSeenMs: number | null | undefined;
+  for (const m of allMembers) {
     rawRankScore = maxRawScore(rawRankScore, m.rawRankScore);
     rawSignalFlags = orSignalFlags(rawSignalFlags, m.rawSignalFlags);
     providerFirstSeenMs = minFirstSeenMs(providerFirstSeenMs, m.providerFirstSeenMs);
   }
   const sortedBookings = [...bookings.values()].sort(compareBookingTime);
-  winner.times = [...times].sort();
-  winner.showtimeBooking = sortedBookings.length > 0 ? sortedBookings : undefined;
-  winner.price = price;
-  winner.isSoldOut = arr.every((m) => m.isSoldOut);
-  if (rawRankScore !== undefined) winner.rawRankScore = rawRankScore;
-  if (rawSignalFlags !== undefined) winner.rawSignalFlags = rawSignalFlags;
-  if (providerFirstSeenMs !== undefined) winner.providerFirstSeenMs = providerFirstSeenMs;
-  return winner;
+  return {
+    times: [...times].sort(),
+    showtimeBooking: sortedBookings.length > 0 ? sortedBookings : undefined,
+    price,
+    rawRankScore,
+    rawSignalFlags,
+    providerFirstSeenMs,
+  };
+}
+
+function mergeCandidateGroup(arr: SeedCandidate[]): SeedCandidate {
+  if (arr.length === 1) return arr[0];
+  arr.sort((a, b) => a.startMs - b.startMs);
+  const winner = arr[0];
+  const available = arr.filter((m) => m.isSoldOut !== true);
+  const activeMembers = available.length > 0 ? available : arr;
+  const primaryActive = activeMembers[0];
+  const merged = mergeGroupFields(activeMembers, arr);
+  // Keep arr[0].externalId stable so selling out an early showtime never duplicates the D1 post.
+  const result: SeedCandidate = {
+    ...winner,
+    startMs: primaryActive.startMs,
+    link: primaryActive.link,
+    affiliateLink: primaryActive.affiliateLink,
+    times: merged.times,
+    showtimeBooking: merged.showtimeBooking,
+    price: merged.price,
+    isSoldOut: available.length === 0,
+  };
+  if (merged.rawRankScore !== undefined) result.rawRankScore = merged.rawRankScore;
+  if (merged.rawSignalFlags !== undefined) result.rawSignalFlags = merged.rawSignalFlags;
+  if (merged.providerFirstSeenMs !== undefined) result.providerFirstSeenMs = merged.providerFirstSeenMs;
+  return result;
 }
 
 export function aggregateDayCandidates(cands: SeedCandidate[]): SeedCandidate[] {

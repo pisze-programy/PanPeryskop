@@ -55,6 +55,7 @@ import {
   markLocalRawPushed,
   markLocalRawSeen,
   markLocalRawSignalsSynced,
+  NO_LIVE_OTHER_DAY_SQL,
   openLocalDb,
   recordCleanCatalogSweep,
   recordReconcilePushCount,
@@ -102,10 +103,10 @@ export const VPS_UPSERT_BATCH = 35;
 export const VPS_SIGNALS_BATCH = 80;
 
 const DEFAULT_AWIN_FEED_ID = '99885';
-const AWIN_COLUMNS =
+export const AWIN_COLUMNS =
   'aw_deep_link,aw_product_id,aw_image_url,merchant_deep_link,Tickets%3Aevent_name,Tickets%3Aevent_date,' +
   'Tickets%3Avenue_name,Tickets%3Avenue_address,Tickets%3Alatitude,Tickets%3Alongitude,Tickets%3Agenre,' +
-  'Tickets%3Amin_price,Tickets%3Amax_price,merchant_category,custom_1,in_stock';
+  'Tickets%3Amin_price,Tickets%3Amax_price,merchant_category,custom_1,in_stock,stock_status,is_for_sale,pre_order';
 const EBILET_LAST_UPDATED_URL = 'https://api.tradedoubler.com/1.0/productsUnlimited/lastUpdated.json;fid=94944';
 const RAW_WRITE_BATCH = 50;
 const KUP_STREAM_CHUNK = 500;
@@ -211,8 +212,17 @@ export interface PreparedSignalUpdate {
 
 interface DisplacedRow {
   id: string;
+  day: string;
   external_id: string;
   reason: string | null;
+}
+
+function toRejectInput(row: DisplacedRow): VpsRejectInput {
+  return {
+    externalId: row.external_id,
+    reason: row.reason || 'higher-priority provider wins dedupe',
+    day: row.day,
+  };
 }
 
 export function chunkArray<T>(items: T[], size: number): T[][] {
@@ -589,7 +599,7 @@ export async function runScopeSource(
     totalSeen += res.seen;
   }
   if (failed === 0) state.providersDone += 1;
-  if (failed === 0 && !isCinemaSource(src.source) && totalSeen > 0) {
+  if (failed === 0 && totalSeen > 0) {
     const sweep = recordCleanCatalogSweep(handle.sqlite, src.source, sweepId, bounds.fromDay, bounds.toDay);
     log(`${modeLabel} ${src.source} sweep: seen=${totalSeen} missed=${sweep.missed} removed=${sweep.removed}`);
   }
@@ -1416,14 +1426,12 @@ export async function reconcileDayAndPreparePushes(
 
   const displaced = handle.sqlite
     .prepare(
-      `SELECT id, external_id, reason FROM local_raw
-        WHERE day = ? AND status IN ('duplicate', 'removed') AND pushed_hash IS NOT NULL`,
+      `SELECT id, day, external_id, reason FROM local_raw
+        WHERE day = ? AND status IN ('duplicate', 'removed') AND pushed_hash IS NOT NULL
+          AND ${NO_LIVE_OTHER_DAY_SQL}`,
     )
     .all(day) as unknown as DisplacedRow[];
-  const rejects: VpsRejectInput[] = displaced.map((r) => ({
-    externalId: r.external_id,
-    reason: r.reason || 'higher-priority provider wins dedupe',
-  }));
+  const rejects: VpsRejectInput[] = displaced.map(toRejectInput);
   return { pushes, signalUpdates, rejects, displacedIds: displaced.map((r) => r.id), unchanged: unchangedIds.length, capped };
 }
 
@@ -1675,19 +1683,17 @@ export function listPendingDaysForFilter(
   return rows.map((r) => r.day);
 }
 
-function listPendingRejects(handle: LocalDbHandle, today: string): { rejects: VpsRejectInput[]; displacedIds: string[] } {
+export function listPendingRejects(handle: LocalDbHandle, today: string): { rejects: VpsRejectInput[]; displacedIds: string[] } {
   const rows = handle.sqlite
     .prepare(
-      `SELECT id, external_id, reason FROM local_raw
+      `SELECT id, day, external_id, reason FROM local_raw
         WHERE day >= ? AND status IN ('duplicate', 'removed') AND pushed_hash IS NOT NULL
+          AND ${NO_LIVE_OTHER_DAY_SQL}
         ORDER BY day ASC`,
     )
     .all(today) as unknown as DisplacedRow[];
   return {
-    rejects: rows.map((r) => ({
-      externalId: r.external_id,
-      reason: r.reason || 'higher-priority provider wins dedupe',
-    })),
+    rejects: rows.map(toRejectInput),
     displacedIds: rows.map((r) => r.id),
   };
 }

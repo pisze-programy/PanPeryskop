@@ -1163,7 +1163,7 @@ test('capped reconcile on a due 3-day seed day still reports and stores markCade
   try {
     await stageGuardCandidates(handle, '2026-12-02', 3, 10);
     setLocalMeta(handle.sqlite, 'last_seed_day', '2026-11-28');
-    setLocalMeta(handle.sqlite, 'seed_run:2026-12-02', JSON.stringify({ batchId: 'b-due', day: '2026-12-02', runType: 'cron', providersTotal: 1, providersDone: 1, scopesTotal: 1, scopesDone: 1, errors: [] }));
+    setLocalMeta(handle.sqlite, 'seed_run:2026-12-02', JSON.stringify({ batchId: 'b-due', day: '2026-12-02', runType: 'cron', providersTotal: 12, providersDone: 12, scopesTotal: 12, scopesDone: 12, errors: [] }));
     recordReconcilePushCount(handle, '2026-12-02', 20, 20);
 
     await runModeWithHandle(handle, {

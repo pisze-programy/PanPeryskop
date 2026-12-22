@@ -224,6 +224,14 @@ test('shouldAdvanceCadenceDay withholds on systemic failures and advances on min
     true,
   );
   assert.equal(
+    shouldAdvanceCadenceDay(day, { day, providersTotal: 1, providersDone: 1, scopesTotal: 19, scopesDone: 19 }, day),
+    false,
+  );
+  assert.equal(
+    shouldAdvanceCadenceDay(day, { day, providersTotal: 11, providersDone: 11, scopesTotal: 138, scopesDone: 138 }, day),
+    true,
+  );
+  assert.equal(
     shouldAdvanceCadenceDay(day, { day, providersTotal: 12, providersDone: 0, scopesTotal: 157, scopesDone: 0 }, day),
     false,
   );

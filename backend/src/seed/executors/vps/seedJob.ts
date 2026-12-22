@@ -1717,6 +1717,8 @@ export function parseMaxWriteUnitsArg(argv: string[]): number {
   return parsePositiveIntArg(argv, 'max-write-units', CONFIG.seed.defaultMaxWriteUnits);
 }
 
+export const EXPECTED_SEED_PROVIDERS =
+  PROXY_SOURCES.length + DIRECT_SOURCES.length + DIRECT_PROVIDER_IDS.length;
 export const MIN_CADENCE_PROVIDER_PCT = 75;
 export const MIN_CADENCE_SCOPE_PCT = 80;
 
@@ -1734,7 +1736,9 @@ export function shouldAdvanceCadenceDay(
   today: string,
 ): markCadenceDay is string {
   if (!markCadenceDay || state.day !== today || state.providersDone <= 0) return false;
-  if (!meetsCompletionPct(state.providersDone, state.providersTotal, MIN_CADENCE_PROVIDER_PCT)) return false;
+  const providerDenominator =
+    state.providersTotal === undefined ? undefined : Math.max(state.providersTotal, EXPECTED_SEED_PROVIDERS);
+  if (!meetsCompletionPct(state.providersDone, providerDenominator, MIN_CADENCE_PROVIDER_PCT)) return false;
   return meetsCompletionPct(state.scopesDone ?? 0, state.scopesTotal, MIN_CADENCE_SCOPE_PCT);
 }
 

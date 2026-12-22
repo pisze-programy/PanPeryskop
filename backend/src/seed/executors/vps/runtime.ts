@@ -51,7 +51,7 @@ const BASE_URL = process.env.BASE_URL || 'https://api.panperyskop.app';
 const ADMIN_SECRET = process.env.ADMIN_SECRET || '';
 export const PACING_MS = 500;
 
-export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+export const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 // ---------- per-scope fetch retry ----------
 // A scope fetch can fail transiently when the rotating residential proxy hands us
@@ -663,10 +663,34 @@ function seedDays(args: CommonArgs): { days: string[]; target: string } {
   return { days, target: farEdge };
 }
 
+export const RESOURCE_WAIT_BACKOFF_MS = 10_000;
+export const RESOURCE_WAIT_MAX_MS = 60_000;
+export const RESOURCE_RUN_WAIT_BUDGET_MS = 180_000;
+
 export interface ResourceCheckOptions {
   platform?: NodeJS.Platform;
   readMemMb?: () => number;
   readLoad1?: () => number;
+  nowMs?: () => number;
+}
+
+export interface ResourceWaitOptions extends ResourceCheckOptions {
+  maxWaitMs?: number;
+  backoffMs?: number;
+  sleepFn?: (ms: number) => Promise<void>;
+}
+
+export interface ResourceWaitResult {
+  ok: boolean;
+  waitedMs: number;
+}
+
+export interface ResourceWaitBudget {
+  remainingMs: number;
+}
+
+export function createResourceWaitBudget(budgetMs = RESOURCE_RUN_WAIT_BUDGET_MS): ResourceWaitBudget {
+  return { remainingMs: Math.max(0, budgetMs) };
 }
 
 let lastCheck = 0;
@@ -682,7 +706,7 @@ export function resourcesOk(phase = '', opts?: ResourceCheckOptions): boolean {
   if (process.env.IGNORE_MEM_CHECK === '1') return true;
   const platform = opts?.platform ?? process.platform;
   if (platform !== 'linux') return true;
-  const now = Date.now();
+  const now = (opts?.nowMs ?? Date.now)();
   if (now - lastCheck < 10_000) return lastOk;
   lastCheck = now;
   const mem = (opts?.readMemMb ?? memAvailableMb)();
@@ -690,6 +714,36 @@ export function resourcesOk(phase = '', opts?: ResourceCheckOptions): boolean {
   lastOk = mem >= CONFIG.vps.minMemAvailableMb && load < CONFIG.vps.maxLoad1;
   if (!lastOk) logResourceGatePause(phase, mem, load);
   return lastOk;
+}
+
+async function waitStepAndRecheck(
+  phase: string,
+  delayMs: number,
+  sleepFn: (ms: number) => Promise<void>,
+  opts?: ResourceCheckOptions,
+): Promise<boolean> {
+  await sleepFn(delayMs);
+  resetResourceCheck();
+  return resourcesOk(phase, opts);
+}
+
+export async function waitForResources(
+  phase = '',
+  opts?: ResourceWaitOptions,
+): Promise<ResourceWaitResult> {
+  if (resourcesOk(phase, opts)) return { ok: true, waitedMs: 0 };
+  const maxWaitMs = Math.max(0, opts?.maxWaitMs ?? RESOURCE_WAIT_MAX_MS);
+  const backoffMs = Math.max(1, opts?.backoffMs ?? RESOURCE_WAIT_BACKOFF_MS);
+  const sleepFn = opts?.sleepFn ?? sleep;
+  let waitedMs = 0;
+  let ok = false;
+  while (!ok && waitedMs < maxWaitMs) {
+    const delay = Math.min(backoffMs, maxWaitMs - waitedMs);
+    waitedMs += delay;
+    ok = await waitStepAndRecheck(phase, delay, sleepFn, opts);
+  }
+  if (ok && waitedMs > 0) logLoad('gate-resume', `${phase ? `${phase} | ` : ''}waited=${waitedMs}ms`);
+  return { ok, waitedMs };
 }
 function memAvailableMb(): number {
   try {

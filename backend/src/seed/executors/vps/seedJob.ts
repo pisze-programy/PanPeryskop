@@ -70,7 +70,20 @@ import { lumaSource } from './runners/luma';
 import { meetupSource } from './runners/meetup';
 import { multikinoSource } from './runners/multikino';
 import { assertDirectNoProxy, PROXY_ENV_KEY_SET } from './proxyGuard';
-import { fetchWithRetry, findRepoDir, gcNow, logLoad, resourcesOk, SEED_DIR, type ScopeCtx, type ScopeSource } from './runtime';
+import {
+  createResourceWaitBudget,
+  fetchWithRetry,
+  findRepoDir,
+  gcNow,
+  logLoad,
+  RESOURCE_WAIT_MAX_MS,
+  SEED_DIR,
+  waitForResources,
+  type ResourceWaitBudget,
+  type ResourceWaitOptions,
+  type ScopeCtx,
+  type ScopeSource,
+} from './runtime';
 import {
   createWriteBudget,
   D1_WRITE_WEIGHT,
@@ -119,7 +132,7 @@ export const DIRECT_PROVIDER_IDS: ProviderId[] = [
   ProviderId.MARATONYPOLSKIE,
 ];
 
-interface SeedRunState {
+export interface SeedRunState {
   batchId: string;
   day: string;
   runType: 'cron' | 'manual';
@@ -469,7 +482,24 @@ export function applyVpsEnvToProcess(env: Record<string, string>, mode: SeedMode
   }
 }
 
-async function runSingleProxyScope(
+export interface ScopeRunOptions {
+  modeLabel?: 'proxy' | 'direct';
+  resourceBudget?: ResourceWaitBudget;
+  resourceOpts?: ResourceWaitOptions;
+}
+
+async function acquireScopeResources(
+  phase: string,
+  budget: ResourceWaitBudget,
+  opts?: ResourceWaitOptions,
+): Promise<boolean> {
+  const maxWaitMs = Math.min(opts?.maxWaitMs ?? RESOURCE_WAIT_MAX_MS, budget.remainingMs);
+  const gate = await waitForResources(phase, { ...opts, maxWaitMs });
+  budget.remainingMs = Math.max(0, budget.remainingMs - gate.waitedMs);
+  return gate.ok;
+}
+
+async function runSingleScope(
   handle: LocalDbHandle,
   venueSession: VenueSession,
   src: ScopeSource,
@@ -478,8 +508,11 @@ async function runSingleProxyScope(
   bounds: DayBounds,
   sweepId: string,
   state: SeedRunState,
+  modeLabel: 'proxy' | 'direct',
+  resourceBudget: ResourceWaitBudget,
+  resourceOpts?: ResourceWaitOptions,
 ): Promise<{ ok: boolean; seen: number }> {
-  if (!resourcesOk(`proxy:${src.source}/${scope}`)) {
+  if (!(await acquireScopeResources(`${modeLabel}:${src.source}/${scope}`, resourceBudget, resourceOpts))) {
     state.errors.push(`${src.source}/${scope}: resources tight`);
     return { ok: false, seen: 0 };
   }
@@ -496,7 +529,7 @@ async function runSingleProxyScope(
       bounds,
     );
     markLocalRawSeen(handle.sqlite, src.source, sweepId, res.seen);
-    log(`proxy ${src.source}/${scope}: fetched=${candidates.length} staged=${res.written}`);
+    log(`${modeLabel} ${src.source}/${scope}: fetched=${candidates.length} staged=${res.written}`);
     state.scopesDone += 1;
     return { ok: true, seen: res.seen.length };
   } catch (err) {
@@ -507,14 +540,17 @@ async function runSingleProxyScope(
   }
 }
 
-async function runProxySource(
+export async function runScopeSource(
   handle: LocalDbHandle,
   venueSession: VenueSession,
   src: ScopeSource,
   today: string,
   stateDir: string,
   state: SeedRunState,
+  opts?: ScopeRunOptions,
 ): Promise<void> {
+  const modeLabel = opts?.modeLabel ?? 'proxy';
+  const resourceBudget = opts?.resourceBudget ?? createResourceWaitBudget();
   setNetSource(src.source);
   const scopes = src.scopes();
   const { days, bounds } = providerHorizonBounds(src.source, today);
@@ -532,16 +568,28 @@ async function runProxySource(
   let failed = 0;
   let totalSeen = 0;
   for (const scope of scopes) {
-    const res = await runSingleProxyScope(handle, venueSession, src, scope, ctx, bounds, sweepId, state);
+    const res = await runSingleScope(
+      handle,
+      venueSession,
+      src,
+      scope,
+      ctx,
+      bounds,
+      sweepId,
+      state,
+      modeLabel,
+      resourceBudget,
+      opts?.resourceOpts,
+    );
     failed += res.ok ? 0 : 1;
     totalSeen += res.seen;
   }
   if (failed === 0) state.providersDone += 1;
   if (failed === 0 && !isCinemaSource(src.source) && totalSeen > 0) {
     const sweep = recordCleanCatalogSweep(handle.sqlite, src.source, sweepId, bounds.fromDay, bounds.toDay);
-    log(`proxy ${src.source} sweep: seen=${totalSeen} missed=${sweep.missed} removed=${sweep.removed}`);
+    log(`${modeLabel} ${src.source} sweep: seen=${totalSeen} missed=${sweep.missed} removed=${sweep.removed}`);
   }
-  gcNow(`proxy:${src.source}`);
+  gcNow(`${modeLabel}:${src.source}`);
 }
 
 async function runProxyMode(
@@ -554,9 +602,13 @@ async function runProxyMode(
   mkdirSync(SEED_DIR, { recursive: true });
   installNetStats();
   const venueSession = new VenueSession(handle.d1);
+  const resourceBudget = createResourceWaitBudget();
   const sources = providerFilter ? PROXY_SOURCES.filter((s) => s.source === providerFilter) : PROXY_SOURCES;
   for (const src of sources) {
-    await runProxySource(handle, venueSession, src, today, stateDir, state);
+    await runScopeSource(handle, venueSession, src, today, stateDir, state, {
+      modeLabel: 'proxy',
+      resourceBudget,
+    });
   }
   logLoad('net', JSON.stringify(netSnapshot()));
   log(`proxy mode done: scopes=${state.scopesDone}/${state.scopesTotal} errors=${state.errors.length}`);

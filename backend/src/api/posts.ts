@@ -5,6 +5,13 @@ import { storyJson } from './stories';
 
 export const postsRoutes = new Hono<{ Bindings: Env }>();
 
+export const UPSTREAM_REMOVED_REASON_PREFIX = 'removed upstream';
+
+function rejectionReasonUpdateSql(incomingStatus: string): string {
+  if (incomingStatus === STATUS_REJECTED) return 'rejection_reason';
+  return `CASE WHEN status = '${STATUS_REJECTED}' AND COALESCE(rejection_reason, '') LIKE '${UPSTREAM_REMOVED_REASON_PREFIX}%' THEN NULL ELSE rejection_reason END`;
+}
+
 export interface SavePostInput {
   userId: string;
   postId: string;
@@ -69,7 +76,8 @@ export function prepareSavePostStmt(db: D1Database, input: SavePostInput): D1Pre
              media_key = COALESCE(?, media_key), thumb_key = COALESCE(?, thumb_key),
              external_media_url = ?, external_thumb_url = ?,
              is_sponsored = ?, category = ?, link_url = ?, created_at = ?, external_id = ?,
-             status = CASE WHEN status = '${STATUS_REJECTED}' THEN status ELSE ? END,
+             status = CASE WHEN status = '${STATUS_REJECTED}' AND COALESCE(rejection_reason, '') NOT LIKE '${UPSTREAM_REMOVED_REASON_PREFIX}%' THEN status ELSE ? END,
+             rejection_reason = ${rejectionReasonUpdateSql(status)},
              is_sold_out = CASE WHEN sold_out_locked = 1 THEN is_sold_out ELSE ? END,
              event_date = ?, showtimes = CASE WHEN time_locked = 1 THEN showtimes ELSE ? END,
              showtime_booking = CASE WHEN time_locked = 1 THEN showtime_booking ELSE ? END,

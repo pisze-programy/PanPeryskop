@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { doSavePost } from '../src/api/posts';
+import { DatabaseSync } from 'node:sqlite';
+import { doSavePost, prepareSavePostStmt } from '../src/api/posts';
 
 test('doSavePost: persists is_sold_out flag on insert and update', async () => {
   // Fake DB recording bind values per statement.
@@ -109,7 +110,14 @@ test('doSavePost: update promotes pending→approved (status bound) but preserve
   const upd = calls.find((c) => /UPDATE posts/i.test(c.sql));
   assert.ok(upd, 'UPDATE executed');
   assert.equal(upd!.binds[13], 'approved', 'status column bound to the new status (pending→approved promotion)');
-  assert.ok(/status = CASE WHEN status = 'rejected' THEN status ELSE \?/i.test(upd!.sql), 'UPDATE keeps status but preserves admin rejection');
+  assert.ok(
+    /status = CASE WHEN status = 'rejected' AND COALESCE\(rejection_reason, ''\) NOT LIKE 'removed upstream%' THEN status ELSE \? END/i.test(upd!.sql),
+    'UPDATE revives upstream removals while preserving non-upstream rejections',
+  );
+  assert.ok(
+    /rejection_reason = CASE WHEN status = 'rejected' AND COALESCE\(rejection_reason, ''\) LIKE 'removed upstream%' THEN NULL ELSE rejection_reason END/i.test(upd!.sql),
+    'UPDATE clears rejection_reason only when reviving an upstream removal',
+  );
 });
 
 test('doSavePost: update preserves tags when tags_locked=1, applies the new tag when unlocked', async () => {
@@ -122,7 +130,208 @@ test('doSavePost: update preserves tags when tags_locked=1, applies the new tag 
   await doSavePost(env, user, 'p1', 'photo', 52.4, 16.9, 'Koncert: 20:00', 'm1', 't1', now, true, 'https://x.pl', 'ext-1', true, false, null, null, '["sport"]', 'approved');
   const upd = calls.find((c) => /UPDATE posts/i.test(c.sql));
   assert.ok(upd, 'UPDATE executed');
-  // The lock decision lives in SQL: keep current tags when tags_locked=1, else take the bound value.
   assert.ok(/tags = CASE WHEN tags_locked = 1 THEN tags ELSE \?/i.test(upd!.sql), 'UPDATE preserves locked tags');
   assert.equal(upd!.binds[18], '["sport"]', 'tags JSON bound for the unlocked path');
+});
+
+function createPostsSqliteDb(): { sqlite: DatabaseSync; db: D1Database } {
+  const sqlite = new DatabaseSync(':memory:');
+  sqlite.exec(`
+    CREATE TABLE posts (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      type TEXT NOT NULL,
+      lat REAL NOT NULL,
+      lng REAL NOT NULL,
+      description TEXT NOT NULL,
+      status TEXT NOT NULL,
+      rejection_reason TEXT,
+      media_key TEXT,
+      thumb_key TEXT,
+      external_media_url TEXT,
+      external_thumb_url TEXT,
+      created_at INTEGER NOT NULL,
+      grid_cell_id INTEGER NOT NULL,
+      is_sponsored INTEGER NOT NULL DEFAULT 0,
+      category TEXT NOT NULL DEFAULT 'events',
+      link_url TEXT,
+      source_url TEXT,
+      external_id TEXT,
+      is_sold_out INTEGER NOT NULL DEFAULT 0,
+      event_date TEXT,
+      showtimes TEXT,
+      showtime_booking TEXT,
+      tags TEXT,
+      partner_id TEXT,
+      partner_name TEXT,
+      price_pln REAL,
+      meta TEXT,
+      geo_tile TEXT,
+      rank_score REAL NOT NULL DEFAULT 0,
+      signal_flags INTEGER NOT NULL DEFAULT 0,
+      sources_count INTEGER NOT NULL DEFAULT 1,
+      first_seen_at INTEGER,
+      geo_locked INTEGER NOT NULL DEFAULT 0,
+      tags_locked INTEGER NOT NULL DEFAULT 0,
+      time_locked INTEGER NOT NULL DEFAULT 0,
+      sold_out_locked INTEGER NOT NULL DEFAULT 0
+    );
+  `);
+  const db = {
+    prepare: (sql: string) => ({
+      bind: (...binds: unknown[]) => ({
+        run: async () => {
+          sqlite.prepare(sql).run(...(binds as (string | number | null)[]));
+        },
+      }),
+    }),
+  } as unknown as D1Database;
+  return { sqlite, db };
+}
+
+test('prepareSavePostStmt: revives only upstream-removed rejections in SQLite and preserves all others', async () => {
+  const { sqlite, db } = createPostsSqliteDb();
+  const now = Date.parse('2026-12-30T18:00:00Z');
+  const cases: Array<{
+    id: string;
+    initialStatus: string;
+    initialReason: string | null;
+    incomingStatus: string;
+    expectedStatus: string;
+    expectedReason: string | null;
+  }> = [
+    {
+      id: 'revive-2-misses',
+      initialStatus: 'rejected',
+      initialReason: 'removed upstream (2 consecutive misses)',
+      incomingStatus: 'approved',
+      expectedStatus: 'approved',
+      expectedReason: null,
+    },
+    {
+      id: 'revive-prefix',
+      initialStatus: 'rejected',
+      initialReason: 'removed upstream',
+      incomingStatus: 'approved',
+      expectedStatus: 'approved',
+      expectedReason: null,
+    },
+    {
+      id: 'revive-to-pending',
+      initialStatus: 'rejected',
+      initialReason: 'removed upstream (2 consecutive misses)',
+      incomingStatus: 'pending',
+      expectedStatus: 'pending',
+      expectedReason: null,
+    },
+    {
+      id: 'keep-incoming-rejected',
+      initialStatus: 'rejected',
+      initialReason: 'removed upstream (2 consecutive misses)',
+      incomingStatus: 'rejected',
+      expectedStatus: 'rejected',
+      expectedReason: 'removed upstream (2 consecutive misses)',
+    },
+    {
+      id: 'keep-manual-null',
+      initialStatus: 'rejected',
+      initialReason: null,
+      incomingStatus: 'approved',
+      expectedStatus: 'rejected',
+      expectedReason: null,
+    },
+    {
+      id: 'keep-manual-reason',
+      initialStatus: 'rejected',
+      initialReason: 'admin: spam',
+      incomingStatus: 'approved',
+      expectedStatus: 'rejected',
+      expectedReason: 'admin: spam',
+    },
+    {
+      id: 'keep-blacklist',
+      initialStatus: 'rejected',
+      initialReason: 'blacklist: Body Worlds',
+      incomingStatus: 'approved',
+      expectedStatus: 'rejected',
+      expectedReason: 'blacklist: Body Worlds',
+    },
+    {
+      id: 'keep-duplicate',
+      initialStatus: 'rejected',
+      initialReason: 'duplicate of going-2412328 (going)',
+      incomingStatus: 'approved',
+      expectedStatus: 'rejected',
+      expectedReason: 'duplicate of going-2412328 (going)',
+    },
+    {
+      id: 'keep-covered',
+      initialStatus: 'rejected',
+      initialReason: 'covered by going/going-2418588',
+      incomingStatus: 'approved',
+      expectedStatus: 'rejected',
+      expectedReason: 'covered by going/going-2418588',
+    },
+    {
+      id: 'keep-cancelled',
+      initialStatus: 'rejected',
+      initialReason: 'title: cancelled',
+      incomingStatus: 'approved',
+      expectedStatus: 'rejected',
+      expectedReason: 'title: cancelled',
+    },
+    {
+      id: 'promote-pending',
+      initialStatus: 'pending',
+      initialReason: null,
+      incomingStatus: 'approved',
+      expectedStatus: 'approved',
+      expectedReason: null,
+    },
+  ];
+
+  for (const tc of cases) {
+    await prepareSavePostStmt(db, {
+      userId: 'u1',
+      postId: tc.id,
+      type: 'photo',
+      lat: 52.23,
+      lng: 21.01,
+      description: 'Lady Pank: 20:00, Stodoła, Warszawa',
+      mediaKey: null,
+      thumbKey: null,
+      createdAt: now,
+      isSponsored: true,
+      linkUrl: 'https://ebilet.pl/x',
+      externalId: `ebilet-${tc.id}`,
+      isUpdate: false,
+      status: tc.initialStatus,
+    }).run();
+    sqlite
+      .prepare('UPDATE posts SET status = ?, rejection_reason = ? WHERE id = ?')
+      .run(tc.initialStatus, tc.initialReason, tc.id);
+
+    await prepareSavePostStmt(db, {
+      userId: 'u1',
+      postId: tc.id,
+      type: 'photo',
+      lat: 52.23,
+      lng: 21.01,
+      description: 'Lady Pank: 20:00, Stodoła, Warszawa',
+      mediaKey: null,
+      thumbKey: null,
+      createdAt: now,
+      isSponsored: true,
+      linkUrl: 'https://ebilet.pl/x',
+      externalId: `ebilet-${tc.id}`,
+      isUpdate: true,
+      status: tc.incomingStatus,
+    }).run();
+
+    const row = sqlite
+      .prepare('SELECT status, rejection_reason FROM posts WHERE id = ?')
+      .get(tc.id) as { status: string; rejection_reason: string | null };
+    assert.equal(row.status, tc.expectedStatus, `${tc.id}: status`);
+    assert.equal(row.rejection_reason, tc.expectedReason, `${tc.id}: rejection_reason`);
+  }
 });

@@ -1,3 +1,7 @@
 /media/posts/defaults/*
   Cache-Control: public, max-age=2592000, immutable
   Access-Control-Allow-Origin: *
+
+/media/seed/restaurant/*
+  Cache-Control: public, max-age=2592000, immutable
+  Access-Control-Allow-Origin: *

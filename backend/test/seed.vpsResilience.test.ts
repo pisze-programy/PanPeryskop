@@ -1,8 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import { vpsAdminRoutes } from '../src/api/vpsAdmin';
 import { ProviderId } from '../src/seed/core/types';
 import { warsawMidnightMs } from '../src/seed/core/dates';
 import { getLocalMeta, openLocalDb, setLocalMeta } from '../src/seed/executors/vps/localDb';
@@ -323,5 +325,147 @@ test('reconcile withholds last_seed_day on Dec 15 407 failure and advances on 1-
     globalThis.fetch = prevFetch;
     handle.close();
     rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+function createWorkerReportFixture(snitch?: { url: string; token: string }): { sqlite: DatabaseSync; env: Env } {
+  const sqlite = new DatabaseSync(':memory:');
+  const dir = join(import.meta.dirname, '..', 'migrations');
+  for (const file of readdirSync(dir).filter((f) => f.endsWith('.sql')).sort()) {
+    sqlite.exec(readFileSync(join(dir, file), 'utf8'));
+  }
+  const wrap = (ps: ReturnType<DatabaseSync['prepare']>, isSelect: boolean, args: unknown[]) => {
+    const binds = args.map((v) => (v === undefined ? null : (v as SQLInputValue)));
+    return {
+      _execSync: () => {
+        if (isSelect) {
+          return { success: true, meta: {}, results: (ps.all(...binds) as Record<string, unknown>[]).map((r) => ({ ...r })) };
+        }
+        const r = ps.run(...binds);
+        return { success: true, meta: { changes: Number(r.changes), last_row_id: Number(r.lastInsertRowid) }, results: [] };
+      },
+    };
+  };
+  const db = {
+    prepare(sql: string) {
+      const ps = sqlite.prepare(sql);
+      const isSelect = /^\s*(SELECT|PRAGMA|EXPLAIN)/i.test(sql);
+      return { bind: (...args: unknown[]) => wrap(ps, isSelect, args) };
+    },
+    async batch(stmts: D1PreparedStatement[]) {
+      return stmts.map((s) => (s as unknown as { _execSync: () => unknown })._execSync());
+    },
+  } as unknown as D1Database;
+  const env = {
+    DB: db,
+    SEED_VPS_TOKEN: 'vps-seed-token',
+    SNITCH_URL: snitch?.url,
+    SNITCH_TOKEN: snitch?.token,
+  } as unknown as Env;
+  return { sqlite, env };
+}
+
+interface SnitchCall {
+  url: string;
+  auth: string | null;
+  body: Record<string, unknown>;
+}
+
+test('POST /admin/seed/report fires snitchReport on failed batches and stays quiet on done', async () => {
+  const { sqlite, env } = createWorkerReportFixture({ url: 'https://snitch.example.test', token: 'snitch-secret' });
+  const prevFetch = globalThis.fetch;
+  const snitchCalls: SnitchCall[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const headers = new Headers(init?.headers);
+    snitchCalls.push({
+      url: String(input),
+      auth: headers.get('Authorization'),
+      body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
+    });
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    const headers = { Authorization: 'Bearer vps-seed-token', 'Content-Type': 'application/json' };
+    const failedRes = await vpsAdminRoutes.request(
+      '/seed/report',
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          batchId: 'b-dec15',
+          day: '2026-12-15',
+          runType: 'cron',
+          status: 'failed',
+          providersTotal: 12,
+          providersDone: 7,
+          scopesTotal: 157,
+          scopesDone: 7,
+          reason: 'helios/6: fetch failed; helios/43: fetch failed',
+        }),
+      },
+      env,
+    );
+    assert.equal(failedRes.status, 200);
+    assert.equal(snitchCalls.length, 1);
+    assert.equal(snitchCalls[0].url, 'https://snitch.example.test/v1/report');
+    assert.equal(snitchCalls[0].auth, 'Bearer snitch-secret');
+    assert.equal(snitchCalls[0].body.source, 'panperyskop/seed/vps-batch');
+    assert.equal(snitchCalls[0].body.status, 'failed');
+    assert.equal(snitchCalls[0].body.notify, 'on-error');
+    assert.match(String(snitchCalls[0].body.message), /2026-12-15.*7\/12.*7\/157/);
+    const data = snitchCalls[0].body.data as Record<string, unknown>;
+    assert.equal(data.cadenceMarked, false);
+    assert.equal(data.providersDone, 7);
+    assert.equal(data.scopesDone, 7);
+
+    const flakeRes = await vpsAdminRoutes.request(
+      '/seed/report',
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          batchId: 'b-dec16',
+          day: '2026-12-16',
+          runType: 'cron',
+          status: 'failed',
+          providersTotal: 12,
+          providersDone: 11,
+          scopesTotal: 157,
+          scopesDone: 156,
+          reason: 'helios/43: fetch failed',
+          markCadenceDay: '2026-12-16',
+        }),
+      },
+      env,
+    );
+    assert.equal(flakeRes.status, 200);
+    assert.equal(snitchCalls.length, 2);
+    assert.equal((snitchCalls[1].body.data as Record<string, unknown>).cadenceMarked, true);
+
+    const okRes = await vpsAdminRoutes.request(
+      '/seed/report',
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          batchId: 'b-dec19',
+          day: '2026-12-19',
+          runType: 'cron',
+          status: 'done',
+          providersTotal: 12,
+          providersDone: 12,
+          scopesTotal: 157,
+          scopesDone: 157,
+          markCadenceDay: '2026-12-19',
+        }),
+      },
+      env,
+    );
+    assert.equal(okRes.status, 200);
+    assert.equal(snitchCalls.length, 2);
+  } finally {
+    globalThis.fetch = prevFetch;
+    sqlite.close();
   }
 });

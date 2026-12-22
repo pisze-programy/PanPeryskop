@@ -10,6 +10,7 @@ import { CONFIG } from '../../../config/index';
 import { POST_TYPE_PHOTO, STATUS_APPROVED, STATUS_PENDING } from '../../../core/models';
 import { presentUrl } from '../../../core/media';
 import type { FailureInput, SignalUpdateItem, VpsPostPayload, VpsRejectInput } from '../../../api/vpsAdmin';
+import { snitchReport } from '../../alert';
 import { seedDue } from '../../cadence';
 import { aggregateDayCandidates } from '../../core/aggregate';
 import { blacklistReason, findBlacklist, ruleFromRow, type BlacklistRule } from '../../core/blacklist';
@@ -2045,6 +2046,25 @@ export async function runModeWithHandle(handle: LocalDbHandle, opts: RunModeOpti
   saveRunState(handle, state);
 }
 
+async function reportFatalSeedJobError(
+  env: Record<string, string>,
+  mode: SeedMode,
+  today: string,
+  err: unknown,
+): Promise<void> {
+  const message = err instanceof Error ? err.message : String(err);
+  await snitchReport(
+    { SNITCH_URL: env.SNITCH_URL, SNITCH_TOKEN: env.SNITCH_TOKEN },
+    'panperyskop/seed/vps-job',
+    'failed',
+    {
+      notify: 'on-error',
+      message: `VPS seed-job --mode=${mode} crashed on ${today}: ${message}`,
+      data: { mode, day: today, error: message },
+    },
+  );
+}
+
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   const mode = parseMode(argv);
@@ -2086,6 +2106,9 @@ async function main(): Promise<void> {
       utcDay: utcDayOf(),
       ignoreDailyCap,
     });
+  } catch (err) {
+    await reportFatalSeedJobError(env, mode, today, err);
+    throw err;
   } finally {
     handle.close();
   }

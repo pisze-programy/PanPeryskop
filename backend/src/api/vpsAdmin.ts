@@ -9,6 +9,7 @@ import {
 } from '../core/models';
 import { CONFIG } from '../config/index';
 import { addDaysWarsaw, todayWarsaw } from '../seed/core/dates';
+import { snitchReport } from '../seed/alert';
 import { getOrCreateSeedUser } from '../seed/pipeline/queue/state';
 import { ORIGIN_PAGES, type OriginPage } from '../travel/webpage';
 import { pageKey, putOriginJson, TEMPLATE_VERSION } from '../travel/content';
@@ -927,6 +928,40 @@ function prepareFailureStmt(db: D1Database, batchId: string, f: FailureInput, no
     .bind(f.id, f.day, batchId, f.provider, f.externalId, f.title ?? null, f.reason, f.snapshot ?? '{}', nowMs);
 }
 
+interface SeedBatchAlertInput {
+  batchId: string;
+  day: string;
+  runType: string;
+  providersDone: number;
+  providersTotal: number;
+  scopesDone: number;
+  scopesTotal: number;
+  cadenceMarked: boolean;
+  reason: string | null;
+}
+
+async function alertFailedSeedBatch(env: Env, info: SeedBatchAlertInput): Promise<void> {
+  const suffix = info.reason ? ` (${info.reason})` : '';
+  const message =
+    `VPS seed failed for ${info.day}: providers ${info.providersDone}/${info.providersTotal}, ` +
+    `scopes ${info.scopesDone}/${info.scopesTotal}${suffix}`;
+  await snitchReport(env, 'panperyskop/seed/vps-batch', 'failed', {
+    notify: 'on-error',
+    message,
+    data: {
+      batchId: info.batchId,
+      day: info.day,
+      runType: info.runType,
+      providersDone: info.providersDone,
+      providersTotal: info.providersTotal,
+      scopesDone: info.scopesDone,
+      scopesTotal: info.scopesTotal,
+      cadenceMarked: info.cadenceMarked,
+      reason: info.reason,
+    },
+  });
+}
+
 vpsAdminRoutes.post('/seed/report', async (c) => {
   if (!(await hasSeedAuth(c))) return c.json({ error: 'Forbidden' }, 403);
   const body = await c.req
@@ -964,6 +999,10 @@ vpsAdminRoutes.post('/seed/report', async (c) => {
   const nowMs = Date.now();
   const batchId = body.batchId.trim();
   const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : null;
+  const providersTotal = parseNonNegInt(body.providersTotal);
+  const providersDone = parseNonNegInt(body.providersDone);
+  const scopesTotal = parseNonNegInt(body.scopesTotal);
+  const scopesDone = parseNonNegInt(body.scopesDone);
   const stmts: D1PreparedStatement[] = [
     c.env.DB
       .prepare(
@@ -984,10 +1023,10 @@ vpsAdminRoutes.post('/seed/report', async (c) => {
         body.day,
         runType,
         status,
-        parseNonNegInt(body.providersTotal),
-        parseNonNegInt(body.providersDone),
-        parseNonNegInt(body.scopesTotal),
-        parseNonNegInt(body.scopesDone),
+        providersTotal,
+        providersDone,
+        scopesTotal,
+        scopesDone,
         reason,
         nowMs,
         nowMs,
@@ -1002,6 +1041,19 @@ vpsAdminRoutes.post('/seed/report', async (c) => {
     );
   }
   await c.env.DB.batch(stmts);
+  if (status === 'failed') {
+    await alertFailedSeedBatch(c.env, {
+      batchId,
+      day: body.day,
+      runType,
+      providersDone,
+      providersTotal,
+      scopesDone,
+      scopesTotal,
+      cadenceMarked: markCadenceDay !== null,
+      reason,
+    });
+  }
   return c.json({
     ok: true,
     batchId,

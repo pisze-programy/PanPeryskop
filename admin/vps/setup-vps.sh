@@ -84,7 +84,7 @@ printf '%s\n' "45 2 * * * $REPO_DIR/admin/vps/no-proxy.sh $REPO_DIR/backend/dist
 printf '%s\n' "15 3 * * * $REPO_DIR/admin/vps/no-proxy.sh $REPO_DIR/backend/dist/seed-job.mjs --mode=reconcile >> $LOGS_DIR/seed-reconcile.log 2>&1" >> "$TMP_CRON"
 printf '%s\n' "30 4 * * * $REPO_DIR/admin/vps/no-proxy.sh $REPO_DIR/backend/dist/cleanup-job.mjs >> $LOGS_DIR/cleanup.log 2>&1" >> "$TMP_CRON"
 printf '%s\n' "10 */2 * * * $REPO_DIR/admin/vps/no-proxy.sh $REPO_DIR/backend/dist/content-job.mjs >> $LOGS_DIR/content.log 2>&1" >> "$TMP_CRON"
-printf '%s\n' "0 11 * * * $REPO_DIR/admin/vps/with-proxy.sh $REPO_DIR/backend/dist/travel.mjs --provider=route-days >> $LOGS_DIR/travel-route-days.log 2>&1" >> "$TMP_CRON"
+printf '%s\n' "0 11 * * * $REPO_DIR/admin/vps/no-proxy.sh $REPO_DIR/backend/dist/travel.mjs --provider=route-days >> $LOGS_DIR/travel-route-days.log 2>&1" >> "$TMP_CRON"
 printf '%s\n' "10 0 * * 1 $REPO_DIR/admin/vps/no-proxy.sh $REPO_DIR/backend/dist/travel.mjs --provider=espn >> $LOGS_DIR/travel-espn.log 2>&1" >> "$TMP_CRON"
 printf '%s\n' "25 0 * * 1 $REPO_DIR/admin/vps/no-proxy.sh $REPO_DIR/backend/dist/travel.mjs --provider=worldsmarathons >> $LOGS_DIR/travel-wm.log 2>&1" >> "$TMP_CRON"
 printf '%s\n' "35 0 * * 1 $REPO_DIR/admin/vps/no-proxy.sh $REPO_DIR/backend/dist/travel.mjs --provider=maratonypolskie >> $LOGS_DIR/travel-mp.log 2>&1" >> "$TMP_CRON"

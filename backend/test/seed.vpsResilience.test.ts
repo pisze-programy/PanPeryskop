@@ -15,6 +15,9 @@ import {
   type ScopeSource,
 } from '../src/seed/executors/vps/runtime';
 import {
+  DIRECT_PROVIDER_IDS,
+  DIRECT_SOURCES,
+  PROXY_SOURCES,
   runModeWithHandle,
   runScopeSource,
   shouldAdvanceCadenceDay,
@@ -468,4 +471,29 @@ test('POST /admin/seed/report fires snitchReport on failed batches and stays qui
     globalThis.fetch = prevFetch;
     sqlite.close();
   }
+});
+
+test('VPS routing keeps only multikino on proxy and routes 11 seed sources + route-days directly', () => {
+  assert.deepEqual(
+    PROXY_SOURCES.map((s) => s.source),
+    [ProviderId.MULTIKINO],
+  );
+  assert.deepEqual(
+    DIRECT_SOURCES.map((s) => s.source),
+    [ProviderId.GOING, ProviderId.HELIOS, ProviderId.CINEMACITY, ProviderId.LUMA, ProviderId.MEETUP],
+  );
+  const allProviders = [
+    ...PROXY_SOURCES.map((s) => s.source),
+    ...DIRECT_SOURCES.map((s) => s.source),
+    ...DIRECT_PROVIDER_IDS,
+  ];
+  assert.equal(allProviders.length, 12);
+  assert.equal(new Set(allProviders).size, 12);
+
+  const vpsDir = join(import.meta.dirname, '..', '..', 'admin', 'vps');
+  const setupScript = readFileSync(join(vpsDir, 'setup-vps.sh'), 'utf8');
+  const routeDaysScript = readFileSync(join(vpsDir, 'route-days.sh'), 'utf8');
+  assert.match(setupScript, /0 11 \* \* \* \$REPO_DIR\/admin\/vps\/no-proxy\.sh .*--provider=route-days/);
+  assert.doesNotMatch(setupScript, /with-proxy\.sh .*--provider=route-days/);
+  assert.match(routeDaysScript, /no-proxy\.sh .*--provider=route-days/);
 });

@@ -116,9 +116,12 @@ const ISO_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 export type SeedMode = 'proxy' | 'direct' | 'reconcile';
 
 export const PROXY_SOURCES: ScopeSource[] = [
+  multikinoSource,
+];
+
+export const DIRECT_SOURCES: ScopeSource[] = [
   goingSource,
   heliosSource,
-  multikinoSource,
   cinemacitySource,
   lumaSource,
   meetupSource,
@@ -1088,7 +1091,17 @@ async function runDirectMode(
   for (const id of ids) {
     await runOneDirectProvider(id, handle, venueSession, env, stateDir, bounds, state);
   }
-  log(`direct mode done: providers=${state.providersDone}/${state.providersTotal} errors=${state.errors.length}`);
+  const resourceBudget = createResourceWaitBudget();
+  const sources = providerFilter ? DIRECT_SOURCES.filter((s) => s.source === providerFilter) : DIRECT_SOURCES;
+  for (const src of sources) {
+    await runScopeSource(handle, venueSession, src, today, stateDir, state, {
+      modeLabel: 'direct',
+      resourceBudget,
+    });
+  }
+  log(
+    `direct mode done: providers=${state.providersDone}/${state.providersTotal} scopes=${state.scopesDone}/${state.scopesTotal} errors=${state.errors.length}`,
+  );
 }
 
 function rowToCandidate(row: LocalRawWinnerRow, dayStart: number, lat: number, lng: number, link: string): SeedCandidate {

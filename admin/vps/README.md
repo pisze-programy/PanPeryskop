@@ -28,8 +28,8 @@ Node 24 reads `NODE_USE_ENV_PROXY` only at process startup. Two launcher scripts
 
 Both scripts acquire the same mutex (`/var/lock/panperyskop.lock` via `flock`) and cap the Node heap at 96 MB. Only one Node job can run at a time.
 
-- `with-proxy.sh`: unsets competing proxy vars and exports `HTTPS_PROXY=$WEBSHARE_URL`, `NO_PROXY=api.panperyskop.app,.algolia.net,.algolianet.com`, and `NODE_USE_ENV_PROXY=1`. Use it only for the six Cloudflare-blocked seed sources (`going`, `helios`, `multikino`, `cinemacity`, `luma`, `meetup`) and `route-days`.
-- `no-proxy.sh`: runs `unset HTTPS_PROXY HTTP_PROXY ALL_PROXY https_proxy http_proxy all_proxy NODE_USE_ENV_PROXY`. Use it for the six direct seed sources (`kupbilecik`, `eventim`, `ebilet`, `ticketmaster`, `residentadvisor`, `maratonypolskie`), `reconcile`, `content-job` (Stay22 must never use Webshare), `viator-job`, `cleanup-job`, `espn`, and `worldsmarathons`.
+- `with-proxy.sh`: unsets competing proxy vars and exports `HTTPS_PROXY=$WEBSHARE_URL`, `NO_PROXY=api.panperyskop.app,.algolia.net,.algolianet.com`, and `NODE_USE_ENV_PROXY=1`. Use it only for `multikino` (the only Cloudflare-blocked seed source).
+- `no-proxy.sh`: runs `unset HTTPS_PROXY HTTP_PROXY ALL_PROXY https_proxy http_proxy all_proxy NODE_USE_ENV_PROXY`. Use it for the eleven direct seed sources (`kupbilecik`, `eventim`, `ebilet`, `ticketmaster`, `residentadvisor`, `maratonypolskie`, `going`, `helios`, `cinemacity`, `luma`, `meetup`), `reconcile`, `route-days`, `content-job` (Stay22 must never use Webshare), `viator-job`, `cleanup-job`, `espn`, and `worldsmarathons`.
 
 ## Schedule
 
@@ -37,12 +37,12 @@ All cron entries use Warsaw time and serialize through `/var/lock/panperyskop.lo
 
 | Job | Cron | Launcher | Bundle and flags | Purpose |
 | --- | --- | --- | --- | --- |
-| Proxy seed | `0 2 * * *` | `with-proxy.sh` | `seed-job.mjs --mode=proxy` | Fetch 6 proxy sources into SQLite on seed days |
-| Direct seed | `45 2 * * *` | `no-proxy.sh` | `seed-job.mjs --mode=direct` | Fetch 6 direct sources into SQLite on seed days |
+| Proxy seed | `0 2 * * *` | `with-proxy.sh` | `seed-job.mjs --mode=proxy` | Fetch `multikino` into SQLite on seed days |
+| Direct seed | `45 2 * * *` | `no-proxy.sh` | `seed-job.mjs --mode=direct` | Fetch 11 direct sources into SQLite on seed days |
 | Reconcile and push | `15 3 * * *` | `no-proxy.sh` | `seed-job.mjs --mode=reconcile` | Dedupe, geocode, diff, and push changed posts |
 | Daily cleanup | `30 4 * * *` | `no-proxy.sh` | `cleanup-job.mjs` | Drain D1 retention tasks and prune local SQLite |
 | Content build | `10 */2 * * *` | `no-proxy.sh` | `content-job.mjs` | Rebuild one stale origin airport and submit IndexNow |
-| Flight schedules | `0 11 * * *` | `with-proxy.sh` | `travel.mjs --provider=route-days` | Refresh `route_days` via Webshare |
+| Flight schedules | `0 11 * * *` | `no-proxy.sh` | `travel.mjs --provider=route-days` | Refresh `route_days` directly |
 | ESPN soccer | `10 0 * * 1` | `no-proxy.sh` | `travel.mjs --provider=espn` | Replenish European soccer events |
 | Worldsmarathons | `25 0 * * 1` | `no-proxy.sh` | `travel.mjs --provider=worldsmarathons` | Replenish European running events |
 | MaratonyPolskie | `35 0 * * 1` | `no-proxy.sh` | `travel.mjs --provider=maratonypolskie` | Replenish Polish running events |
@@ -100,8 +100,8 @@ ssh frog 'sudo /opt/panperyskop/admin/vps/no-proxy.sh /opt/panperyskop/backend/d
 # Refresh Viator destinations
 ssh frog 'sudo /opt/panperyskop/admin/vps/no-proxy.sh /opt/panperyskop/backend/dist/viator-job.mjs'
 
-# Run a small route-days batch through Webshare
-ssh frog 'sudo /opt/panperyskop/admin/vps/with-proxy.sh /opt/panperyskop/backend/dist/travel.mjs --provider=route-days --limit=10 --batches=1'
+# Run a small route-days batch directly
+ssh frog 'sudo /opt/panperyskop/admin/vps/no-proxy.sh /opt/panperyskop/backend/dist/travel.mjs --provider=route-days --limit=10 --batches=1'
 
 # Inspect logs
 ssh frog 'tail -n 50 /opt/panperyskop/admin/vps/logs/seed-reconcile.log'

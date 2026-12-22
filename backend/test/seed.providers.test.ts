@@ -146,25 +146,36 @@ test('multikino: parseMkFilms builds one film×cinema candidate per day', () => 
   ]);
 });
 
-test('multikino: parseMkFilms marks sold out only when ALL sessions are sold out', () => {
+test('multikino: parseMkFilms filters sold-out sessions when others are available and keeps all when all are sold out', () => {
   const data = {
     result: [
       { filmId: 'F1', filmTitle: 'Film', posterImageSrc: 'https://x.pl/p.jpg', hasSessions: true,
         showingGroups: [{ date: '2026-08-22T00:00:00', sessions: [
-          { startTime: '2026-08-22T10:00:00', showTimeWithTimeZone: '2026-08-22T10:00:00+02:00', isSoldOut: true },
-          { startTime: '2026-08-22T14:00:00', showTimeWithTimeZone: '2026-08-22T14:00:00+02:00', isSoldOut: true },
+          { startTime: '2026-08-22T10:00:00', showTimeWithTimeZone: '2026-08-22T10:00:00+02:00', isSoldOut: true, sessionId: 's1' },
+          { startTime: '2026-08-22T14:00:00', showTimeWithTimeZone: '2026-08-22T14:00:00+02:00', isSoldOut: true, sessionId: 's2' },
         ]} ] },
       { filmId: 'F2', filmTitle: 'Film 2', posterImageSrc: 'https://x.pl/p2.jpg', hasSessions: true,
         showingGroups: [{ date: '2026-08-22T00:00:00', sessions: [
-          { startTime: '2026-08-22T10:00:00', showTimeWithTimeZone: '2026-08-22T10:00:00+02:00', isSoldOut: true },
-          { startTime: '2026-08-22T14:00:00', showTimeWithTimeZone: '2026-08-22T14:00:00+02:00', isSoldOut: false },
+          { startTime: '2026-08-22T10:00:00', showTimeWithTimeZone: '2026-08-22T10:00:00+02:00', isSoldOut: true, sessionId: 's3' },
+          { startTime: '2026-08-22T14:00:00', showTimeWithTimeZone: '2026-08-22T14:00:00+02:00', isSoldOut: false, sessionId: 's4' },
         ]} ] },
     ],
   };
   const out = parseMkFilms(data, '0011', ['2026-08-22']);
   assert.equal(out.length, 2);
   assert.equal(out[0].isSoldOut, true);
+  assert.equal(out[0].startMs, Date.parse('2026-08-22T10:00:00+02:00'));
+  assert.deepEqual(out[0].times, ['10:00', '14:00']);
+  assert.deepEqual(out[0].showtimeBooking, [
+    { time: '10:00', kind: 'multikino', params: { cinemaId: '0011', filmId: 'F1', sessionId: 's1' } },
+    { time: '14:00', kind: 'multikino', params: { cinemaId: '0011', filmId: 'F1', sessionId: 's2' } },
+  ]);
   assert.equal(out[1].isSoldOut, false);
+  assert.equal(out[1].startMs, Date.parse('2026-08-22T14:00:00+02:00'));
+  assert.deepEqual(out[1].times, ['14:00']);
+  assert.deepEqual(out[1].showtimeBooking, [
+    { time: '14:00', kind: 'multikino', params: { cinemaId: '0011', filmId: 'F2', sessionId: 's4' } },
+  ]);
 });
 
 test('multikino: parseMkFilms filters sessions to the target day only', () => {
@@ -297,6 +308,41 @@ test('cinemacity: booking carries the per-event order id and cinema code', () =>
   ]);
 });
 
+test('cinemacity: parseCcScope filters sold-out screenings when others are available and keeps all when all are sold out', () => {
+  const data = {
+    body: {
+      films: [
+        { id: 'f-partial', name: 'Partial Film', posterLink: 'https://img.cc.pl/p1.jpg' },
+        { id: 'f-full', name: 'Full Film', posterLink: 'https://img.cc.pl/p2.jpg' },
+      ],
+      events: [
+        { id: '101', filmId: 'f-partial', eventDateTime: '2026-08-22T10:10:00', soldOut: true },
+        { id: '102', filmId: 'f-partial', eventDateTime: '2026-08-22T14:30:00', soldOut: false },
+        { id: '201', filmId: 'f-full', eventDateTime: '2026-08-22T12:00:00', soldOut: true },
+        { id: '202', filmId: 'f-full', eventDateTime: '2026-08-22T18:00:00', soldOut: true },
+      ],
+    },
+  };
+  const out = parseCcScope(data, '1081', '2026-08-22');
+  assert.equal(out.length, 2);
+  const partial = out.find((c) => c.externalId === 'cinemacity-f-partial-1081-2026-08-22')!;
+  assert.equal(partial.isSoldOut, false);
+  assert.equal(partial.startMs, Date.parse('2026-08-22T14:30:00+02:00'));
+  assert.deepEqual(partial.times, ['14:30']);
+  assert.deepEqual(partial.showtimeBooking, [
+    { time: '14:30', kind: 'cinemacity', params: { order: '102', cinema: '1081' } },
+  ]);
+
+  const full = out.find((c) => c.externalId === 'cinemacity-f-full-1081-2026-08-22')!;
+  assert.equal(full.isSoldOut, true);
+  assert.equal(full.startMs, Date.parse('2026-08-22T12:00:00+02:00'));
+  assert.deepEqual(full.times, ['12:00', '18:00']);
+  assert.deepEqual(full.showtimeBooking, [
+    { time: '12:00', kind: 'cinemacity', params: { order: '201', cinema: '1081' } },
+    { time: '18:00', kind: 'cinemacity', params: { order: '202', cinema: '1081' } },
+  ]);
+});
+
 test('luma: parseLumaEntry keeps offline events, drops online, UTC start', async () => {
   const { parseLumaEntry } = await import('../src/seed/providers/luma');
   const opts = { day: '2026-08-18', dayStart: 0, dayEnd: 0 };
@@ -344,6 +390,50 @@ test('luma: obfuscated geo falls back to sublocality as the venue', async () => 
   assert.equal(c!.venue, 'Poznań Old Town');
 });
 
+test('luma: parseLumaEntry maps ticket_info.spots_remaining to isSoldOut', async () => {
+  const { parseLumaEntry } = await import('../src/seed/providers/luma');
+  const opts = { day: '2026-08-18', dayStart: 0, dayEnd: 0 };
+  const baseEvent = {
+    api_id: 'evt-CAP',
+    name: 'AI Builders Warsaw',
+    location_type: 'offline',
+    coordinate: { latitude: 52.2297, longitude: 21.0122 },
+    geo_address_info: { city: 'Warszawa', short_address: 'HubHub, Warszawa' },
+    cover_url: 'https://images.lumacdn.com/uploads/ak/x.png',
+  };
+  const soldOut = await parseLumaEntry(
+    { start_at: '2026-08-18T17:00:00.000Z', ticket_info: { spots_remaining: 0, is_near_capacity: false, is_free: true }, waitlist_active: true, event: baseEvent },
+    'Warszawa',
+    { lat: 52.2297, lng: 21.0122 },
+    opts,
+  );
+  assert.equal(soldOut?.isSoldOut, true);
+
+  const available = await parseLumaEntry(
+    { start_at: '2026-08-18T17:00:00.000Z', ticket_info: { spots_remaining: 12, is_free: false, price: { cents: 5000, currency: 'pln' } }, event: baseEvent },
+    'Warszawa',
+    { lat: 52.2297, lng: 21.0122 },
+    opts,
+  );
+  assert.equal(available?.isSoldOut, false);
+
+  const unlimited = await parseLumaEntry(
+    { start_at: '2026-08-18T17:00:00.000Z', ticket_info: { spots_remaining: null }, event: baseEvent },
+    'Warszawa',
+    { lat: 52.2297, lng: 21.0122 },
+    opts,
+  );
+  assert.equal(unlimited?.isSoldOut, false);
+
+  const missingInfo = await parseLumaEntry(
+    { start_at: '2026-08-18T17:00:00.000Z', event: baseEvent },
+    'Warszawa',
+    { lat: 52.2297, lng: 21.0122 },
+    opts,
+  );
+  assert.equal(missingInfo?.isSoldOut, false);
+});
+
 test('meetup: parseMeetupNode uses venue coords, resolves (0,0) via fallback, PHYSICAL only', async () => {
   const { parseMeetupNode } = await import('../src/seed/providers/meetup');
   const opts = { day: '2026-08-18', dayStart: 0, dayEnd: 0 };
@@ -374,6 +464,76 @@ test('meetup: parseMeetupNode uses venue coords, resolves (0,0) via fallback, PH
   // ONLINE → dropped
   const online = await parseMeetupNode({ ...node, eventType: 'ONLINE' }, 'Poznań', fb, opts);
   assert.equal(online, null);
+});
+
+test('meetup: parseMeetupNode filters non-ACTIVE status and computes isSoldOut from maxTickets and rsvpsClosed', async () => {
+  const { parseMeetupNode, fetchMeetupCity } = await import('../src/seed/providers/meetup');
+  const opts = { day: '2026-08-18', dayStart: 0, dayEnd: 0 };
+  const fb = { lat: 52.2297, lng: 21.0122 };
+  const baseNode = {
+    id: '555',
+    title: 'Warsaw JS',
+    dateTime: '2026-08-27T18:30:00+02:00',
+    eventType: 'PHYSICAL',
+    status: 'ACTIVE',
+    venue: { id: '1', name: 'Campus', address: 'Ząbkowska 33', city: 'Warszawa', lat: 52.256, lon: 21.045 },
+    featuredEventPhoto: { highResUrl: 'https://secure.meetupstatic.com/photos/event/x/highres_1.jpeg' },
+    group: { name: 'Warsaw JS', urlname: 'warsawjs' },
+  };
+
+  const activeAvailable = await parseMeetupNode(
+    { ...baseNode, maxTickets: 33, going: { totalCount: 26 }, rsvpSettings: { rsvpsClosed: false } },
+    'Warszawa',
+    fb,
+    opts,
+  );
+  assert.equal(activeAvailable?.isSoldOut, false);
+
+  const full = await parseMeetupNode(
+    { ...baseNode, maxTickets: 10, going: { totalCount: 10 }, rsvpSettings: { rsvpsClosed: false } },
+    'Warszawa',
+    fb,
+    opts,
+  );
+  assert.equal(full?.isSoldOut, true);
+
+  const unlimited = await parseMeetupNode(
+    { ...baseNode, maxTickets: 0, going: { totalCount: 20 }, rsvpSettings: { rsvpsClosed: false } },
+    'Warszawa',
+    fb,
+    opts,
+  );
+  assert.equal(unlimited?.isSoldOut, false);
+
+  const closed = await parseMeetupNode(
+    { ...baseNode, maxTickets: 0, going: { totalCount: 5 }, rsvpSettings: { rsvpsClosed: true } },
+    'Warszawa',
+    fb,
+    opts,
+  );
+  assert.equal(closed?.isSoldOut, true);
+
+  const cancelled = await parseMeetupNode({ ...baseNode, status: 'CANCELLED' }, 'Warszawa', fb, opts);
+  assert.equal(cancelled, null);
+
+  const past = await parseMeetupNode({ ...baseNode, status: 'PAST' }, 'Warszawa', fb, opts);
+  assert.equal(past, null);
+
+  const prevFetch = globalThis.fetch;
+  let sentQuery = '';
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as { query?: string };
+    sentQuery = body.query ?? '';
+    return new Response(JSON.stringify({ data: { result: { edges: [], pageInfo: { hasNextPage: false } } } }), { status: 200 });
+  }) as typeof fetch;
+  try {
+    await fetchMeetupCity({ day: '2026-08-27', dayStart: Date.parse('2026-08-27T00:00:00Z'), dayEnd: 0 }, 'warszawa');
+    assert.ok(sentQuery.includes('status'));
+    assert.ok(sentQuery.includes('maxTickets'));
+    assert.ok(sentQuery.includes('rsvpSettings { rsvpsClosed }'));
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
 });
 
 test('vps runtime: fetchWithRetry retries a flaky scope fetch, succeeds on retry', async () => {

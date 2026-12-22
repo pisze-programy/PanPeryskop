@@ -121,12 +121,20 @@ export function tmStartMs(e: TmEvent): number | null {
   return null;
 }
 
+const DROPPED_TM_STATUSES = new Set(['canceled', 'cancelled', 'postponed']);
+
+function normalizeTmStatus(e: TmEvent): string {
+  return (e.dates?.status?.code || '').trim().toLowerCase();
+}
+
 /** Build the candidate for ONE performance. Returns [] when the row cannot form
  *  a post (no id/title/start). The day window is the sink's job, not ours. */
 export function parseTmEvent(e: TmEvent): SeedCandidate[] {
   const id = (e.id || '').trim();
   const title = (e.name || '').trim();
   if (!id || !title) return [];
+  const status = normalizeTmStatus(e);
+  if (DROPPED_TM_STATUSES.has(status)) return [];
   const startMs = tmStartMs(e);
   if (startMs === null) return [];
 
@@ -136,7 +144,6 @@ export function parseTmEvent(e: TmEvent): SeedCandidate[] {
   const hasGeo = Number.isFinite(lat) && Number.isFinite(lng) && lat !== 0 && lng !== 0;
   const c = (e.classifications || [])[0];
   const tag = tmTag(c?.segment?.name ?? null, c?.genre?.name ?? null, c?.subGenre?.name ?? null);
-  const status = (e.dates?.status?.code || '').trim().toLowerCase();
   const link = (e.url || '').trim() || `https://www.ticketmaster.pl/event/${id}`;
   const image = tmImage(e.images);
 
@@ -153,7 +160,7 @@ export function parseTmEvent(e: TmEvent): SeedCandidate[] {
     link,
     mediaUrl: image || '',
     thumbUrl: image,
-    isSoldOut: status === 'offsale' || status === 'cancelled',
+    isSoldOut: status === 'offsale',
     times: [e.dates?.start?.localTime?.slice(0, 5) || ''],
     tags: tag ? [tag] : undefined,
   }];

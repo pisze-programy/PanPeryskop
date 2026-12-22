@@ -35,6 +35,34 @@ export interface AwinRow {
   merchant_category?: string;
   custom_1?: string;
   in_stock?: string;
+  is_for_sale?: string;
+  pre_order?: string;
+  stock_status?: string;
+}
+
+const EVENTIM_CANCELLED_STATUS_RE = /\b(cancel+ed|odwo[łl]an|anulowan)/i;
+const EVENTIM_SOLD_OUT_STATUS_RE = /\b(out\s*of\s*stock|sold\s*out|unavailable|not\s*available|wyprzedan|brak\s*bilet)/i;
+
+function isAwinFalseFlag(value: string | undefined): boolean {
+  const normalized = (value ?? '').trim().toLowerCase();
+  return normalized === '0' || normalized === 'false' || normalized === 'no';
+}
+
+function isAwinTrueFlag(value: string | undefined): boolean {
+  const normalized = (value ?? '').trim().toLowerCase();
+  return normalized === '1' || normalized === 'true' || normalized === 'yes';
+}
+
+function isEventimCancelledRow(row: AwinRow): boolean {
+  return EVENTIM_CANCELLED_STATUS_RE.test((row.stock_status ?? '').trim());
+}
+
+function isEventimSoldOut(row: AwinRow): boolean {
+  if (isAwinFalseFlag(row.in_stock)) return true;
+  if (EVENTIM_SOLD_OUT_STATUS_RE.test((row.stock_status ?? '').trim())) return true;
+  // Pre-order rows may carry is_for_sale=0 before general sales open.
+  if (isAwinTrueFlag(row.pre_order)) return false;
+  return isAwinFalseFlag(row.is_for_sale);
 }
 
 /** City out of a venue address ("ul. Działowa 25, 61-747 POZNAŃ, PL" → "POZNAŃ"). */
@@ -122,7 +150,7 @@ export function parseEventimRow(row: AwinRow, day: string, dayStartMs: number): 
   const link = (row.merchant_deep_link || '').trim() || `https://www.eventim.pl/event/${id}`;
   const aff = (row.aw_deep_link || '').trim() || undefined;
   const code = (row.merchant_category || '').trim();
-  if (isEventimVoucher(code)) return []; // vouchers / merch are not events
+  if (isEventimVoucher(code) || isEventimCancelledRow(row)) return [];
   const tag = eventimCategoryTag(code) ?? eventimTags(row['Tickets:genre'] ?? null) ?? eventimTitleTag(title);
 
   return [{
@@ -139,7 +167,7 @@ export function parseEventimRow(row: AwinRow, day: string, dayStartMs: number): 
     affiliateLink: aff,
     mediaUrl: img,
     thumbUrl: img || null,
-    isSoldOut: (row.in_stock ?? '').trim() === '0',
+    isSoldOut: isEventimSoldOut(row),
     price,
     tags: tag ? [tag] : undefined,
     times: [time],

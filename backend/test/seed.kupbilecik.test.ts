@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseKupEvent, kupTagsFor, decodeHtmlEntities } from '../src/seed/providers/kupbilecik';
+import { parseKupEvent, kupTagsFor, decodeHtmlEntities, scanKupEvents } from '../src/seed/providers/kupbilecik';
 import { aggregateDayCandidates } from '../src/seed/core/aggregate';
 
 const DAY = '2026-09-08';
@@ -39,7 +39,7 @@ test('parseKupEvent: maps the direct-API row onto a candidate (price, coords, af
   assert.match(c.link, /^https:\/\/www\.kupbilecik\.pl\/imprezy\/185922\//);
   assert.match(c.link, /utm_source=pp&utm_medium=631/, 'affiliate params stamped into the link');
   assert.deepEqual(c.tags, ['teatr']);
-  assert.equal(c.isSoldOut, false, 'API exposes no availability');
+  assert.equal(c.isSoldOut, false);
   assert.deepEqual(c.times, ['16:00']);
   assert.deepEqual(c.showtimeBooking, [{ time: '16:00', kind: 'link', params: { url: c.link } }], 'per-showtime link = this performance page');
   assert.deepEqual(parseKupEvent(ev({ Date: '2026-09-20 19:00:00' }), DAY, DAY_MS), [], 'other-day rows are dropped');
@@ -140,6 +140,84 @@ test('aggregateDayCandidates: two performances of the same event-day-venue → o
   assert.equal(byTime.get('16:00')?.kind, 'link');
   assert.match(byTime.get('16:00')!.params.url, /\/imprezy\/185922\//, '16:00 → 16:00 page');
   assert.match(byTime.get('19:00')!.params.url, /\/imprezy\/185927\//, '19:00 → 19:00 page');
+});
+
+test('parseKupEvent: sold-out requires both Price === 0 and PriceWithFee === 0 and keeps price null', () => {
+  const [soldOut] = parseKupEvent(ev({ TicketsInfo: { Price: 0, PriceWithFee: 0 } }), DAY, DAY_MS);
+  assert.equal(soldOut.isSoldOut, true);
+  assert.equal(soldOut.price, null);
+
+  const [soldOutStrings] = parseKupEvent(ev({ TicketsInfo: { Price: '0', PriceWithFee: '0' } }), DAY, DAY_MS);
+  assert.equal(soldOutStrings.isSoldOut, true);
+  assert.equal(soldOutStrings.price, null);
+
+  const [onSale] = parseKupEvent(ev({ TicketsInfo: { Price: 120, PriceWithFee: 129 } }), DAY, DAY_MS);
+  assert.equal(onSale.isSoldOut, false);
+  assert.equal(onSale.price, 120);
+
+  const [nullPrice] = parseKupEvent(ev({ TicketsInfo: { Price: null, PriceWithFee: null } }), DAY, DAY_MS);
+  assert.equal(nullPrice.isSoldOut, false);
+  assert.equal(nullPrice.price, null);
+
+  const [zeroPriceWithFee] = parseKupEvent(ev({ TicketsInfo: { Price: 0, PriceWithFee: 15 } }), DAY, DAY_MS);
+  assert.equal(zeroPriceWithFee.isSoldOut, false);
+  assert.equal(zeroPriceWithFee.price, null);
+
+  const [zeroPriceMissingFee] = parseKupEvent(ev({ TicketsInfo: { Price: 0 } }), DAY, DAY_MS);
+  assert.equal(zeroPriceMissingFee.isSoldOut, false);
+  assert.equal(zeroPriceMissingFee.price, null);
+});
+
+test('scanKupEvents: preserves TicketsInfo.PriceWithFee through trimming for sold-out detection', async () => {
+  const catalog = JSON.stringify({
+    events: [
+      ev({ Id: 185930, TicketsInfo: { Currency: 'PLN', Price: 0, PriceWithFee: 0 } }),
+      ev({ Id: 185931, TicketsInfo: { Currency: 'PLN', Price: 120, PriceWithFee: 129 } }),
+    ],
+  });
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(catalog));
+      controller.close();
+    },
+  });
+  const { byDay } = await scanKupEvents(stream, 5, { startDay: DAY });
+  const rows = byDay.get(DAY) ?? [];
+  assert.equal(rows.length, 2);
+  assert.deepEqual(rows[0].TicketsInfo, { Price: 0, PriceWithFee: 0 });
+  assert.deepEqual(rows[1].TicketsInfo, { Price: 120, PriceWithFee: 129 });
+
+  const [soldOut] = parseKupEvent(rows[0], DAY, DAY_MS);
+  const [onSale] = parseKupEvent(rows[1], DAY, DAY_MS);
+  assert.equal(soldOut.isSoldOut, true);
+  assert.equal(soldOut.price, null);
+  assert.equal(onSale.isSoldOut, false);
+  assert.equal(onSale.price, 120);
+});
+
+test('aggregateDayCandidates: sold-out and on-sale KupBilecik showtimes merge without zero price', () => {
+  const soldOut = parseKupEvent(
+    ev({ Id: 185940, Date: '2026-09-08 16:00:00', TicketsInfo: { Price: 0, PriceWithFee: 0 } }),
+    DAY,
+    DAY_MS,
+  );
+  const onSale = parseKupEvent(
+    ev({ Id: 185941, Date: '2026-09-08 19:00:00', TicketsInfo: { Price: 120, PriceWithFee: 129 } }),
+    DAY,
+    DAY_MS,
+  );
+  const [mixed] = aggregateDayCandidates([...soldOut, ...onSale]);
+  assert.equal(mixed.isSoldOut, false);
+  assert.equal(mixed.price, 120);
+
+  const soldOut2 = parseKupEvent(
+    ev({ Id: 185942, Date: '2026-09-08 21:00:00', TicketsInfo: { Price: 0, PriceWithFee: 0 } }),
+    DAY,
+    DAY_MS,
+  );
+  const [allSoldOut] = aggregateDayCandidates([...soldOut, ...soldOut2]);
+  assert.equal(allSoldOut.isSoldOut, true);
+  assert.equal(allSoldOut.price, null);
 });
 
 test('decodeHtmlEntities: API leaves &quot; in some names', () => {

@@ -48,7 +48,7 @@ const EBILET_FID = '94944';
 // TD reports "not for sale right now" through availability tokens. Treat only the
 // explicit sold-out/ended vocabulary as sold-out — anything unknown stays available
 // rather than showing a false "Wyprzedane" badge.
-const SOLD_OUT_RE = /out\s*of\s*stock|not\s*available|sold\s*out|ended|wyprzedan|przedsprzedan/i;
+const SOLD_OUT_RE = /out\s*of\s*stock|not\s*available|unavailable|sold\s*out|ended|wyprzedan|przedsprzedan|brak\s*bilet/i;
 
 interface EbiletOffer {
   productUrl?: string;

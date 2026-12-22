@@ -37,15 +37,18 @@ const MEETUP_QUERY = `query recommendedEventsWithSeries($first: Int, $after: Str
   result: recommendedEvents(filter: { lat: $lat, lon: $lon, radius: $radius, startDateRange: $startDateRange, eventType: $eventType }, sort: { sortField: RELEVANCE }, first: $first, after: $after) {
     totalCount
     pageInfo { hasNextPage endCursor __typename }
-    edges { node { id title dateTime eventType eventUrl going { totalCount } venue { id name address city state country lat lon __typename } featuredEventPhoto { id baseUrl highResUrl __typename } group { id name urlname timezone __typename } __typename } }
+    edges { node { id title dateTime eventType status maxTickets rsvpSettings { rsvpsClosed } eventUrl going { totalCount } venue { id name address city state country lat lon __typename } featuredEventPhoto { id baseUrl highResUrl __typename } group { id name urlname timezone __typename } __typename } }
   }
 }`;
 
 interface MeetupNode {
   id?: string;
   title?: string;
-  dateTime?: string; // local wall-clock WITH offset ("2026-08-20T21:00:00+02:00")
+  dateTime?: string;
   eventType?: string;
+  status?: string | null;
+  maxTickets?: number | null;
+  rsvpSettings?: { rsvpsClosed?: boolean | null } | null;
   eventUrl?: string;
   going?: { totalCount?: number | null } | null;
   venue?: {
@@ -93,11 +96,21 @@ async function resolveMeetupNodeCoords(
   return { lat: resolved.lat, lng: resolved.lng, ok: true };
 }
 
+function meetupGoingCount(node: Pick<MeetupNode, 'going'>): number {
+  const raw = node.going?.totalCount;
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 0;
+}
+
+function isMeetupSoldOut(node: MeetupNode): boolean {
+  if (node.rsvpSettings?.rsvpsClosed === true) return true;
+  const max = node.maxTickets;
+  return typeof max === 'number' && max > 0 && meetupGoingCount(node) >= max;
+}
+
 export function extractMeetupSignals(
   node: Pick<MeetupNode, 'going'>,
 ): { rawRankScore: number; rawSignalFlags: number } {
-  const raw = node.going?.totalCount;
-  const count = typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 0;
+  const count = meetupGoingCount(node);
   const rawRankScore = count > 0 ? roundRankScore(Math.min(MEETUP_SCORE_CAP, Math.log10(1 + count) * MEETUP_LOG_FACTOR)) : 0;
   return { rawRankScore, rawSignalFlags: count >= MEETUP_POPULAR_MIN ? SIGNAL_POPULAR : 0 };
 }
@@ -110,6 +123,7 @@ export async function parseMeetupNode(
 ): Promise<SeedCandidate | null> {
   if (!n.id || !n.title) return null;
   if (n.eventType && n.eventType !== 'PHYSICAL') return null;
+  if (n.status && n.status !== 'ACTIVE') return null;
   const startMs = Date.parse(n.dateTime || '');
   if (Number.isNaN(startMs)) return null;
 
@@ -132,6 +146,7 @@ export async function parseMeetupNode(
     mediaUrl: n.featuredEventPhoto?.highResUrl || '',
     thumbUrl: null,
     tags: ['meetup'],
+    isSoldOut: isMeetupSoldOut(n),
     rawRankScore: signals.rawRankScore,
     rawSignalFlags: signals.rawSignalFlags,
   };

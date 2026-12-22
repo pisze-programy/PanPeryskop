@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  parseEbiletProduct, splitSegment, parseEbiletLocation, ebiletPrice, ebiletPageUrl,
+  parseEbiletProduct, parseEbiletProductsInRange, splitSegment, parseEbiletLocation, ebiletPrice, ebiletPageUrl,
   ebiletTags, firstEbiletCategory, aggregateEbiletDayCandidates,
 } from '../src/seed/providers/ebilet';
 
@@ -87,6 +87,38 @@ test('parseEbiletProduct: sold-out mapping', () => {
   assert.equal(m.isSoldOut, false);
   assert.equal(m.startMs - DAY_MS, 19 * 60 * 60_000, 'skips the sold-out early slot');
   assert.deepEqual(m.times, ['19:00'], 'showtimes list only on-sale slots when any is available');
+
+  const sameTimeMixed = product({
+    fields: [
+      seg('Availability|Location|Date|Segment1', 'Sold Out|Teatr Studio, Warszawa|2026-09-08 19:00:00|Segment 1'),
+      seg('Availability|Location|Date|Segment2', 'In Stock|Teatr Studio, Warszawa|2026-09-08 19:00:00|Segment 2'),
+    ],
+  });
+  const [sameTime] = parseEbiletProduct(sameTimeMixed, DAY, DAY_MS);
+  assert.equal(sameTime.isSoldOut, false);
+  assert.deepEqual(sameTime.times, ['19:00']);
+
+  for (const token of ['Sold Out', 'Not Available', 'Unavailable', 'Ended', 'Wyprzedane', 'Brak biletów']) {
+    const p = product({
+      fields: [seg('Availability|Location|Date|Segment1', `${token}|Teatr Studio, Warszawa|2026-09-08 19:00:00|Segment 1`)],
+    });
+    assert.equal(parseEbiletProduct(p, DAY, DAY_MS)[0].isSoldOut, true, token);
+  }
+
+  const byDay = parseEbiletProductsInRange(
+    [
+      product({
+        fields: [
+          seg('Availability|Location|Date|Segment1', 'Out of Stock|Teatr Studio, Warszawa|2026-09-08 19:00:00|Segment 1'),
+          seg('Availability|Location|Date|Segment2', 'In Stock|Teatr Studio, Warszawa|2026-09-09 19:00:00|Segment 2'),
+        ],
+      }),
+    ],
+    '2026-09-08',
+    '2026-09-09',
+  );
+  assert.equal(byDay.get('2026-09-08')?.[0].isSoldOut, true);
+  assert.equal(byDay.get('2026-09-09')?.[0].isSoldOut, false);
 });
 
 test('parseEbiletProduct: duplicated-city venue name is normalized', () => {

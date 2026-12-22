@@ -43,7 +43,7 @@ export interface KupEvent {
   City?: string;
   Category?: KupCategory;
   Images?: { Image?: string; Mini?: string };
-  TicketsInfo?: { Price?: number | null };
+  TicketsInfo?: { Price?: number | string | null; PriceWithFee?: number | string | null };
   Object?: { Name?: string; Address?: string; Code?: string; Location?: { Lat?: string | number | null; Long?: string | number | null } };
   Link?: string;
   Start?: string;
@@ -171,6 +171,26 @@ function tourCityCountForEvent(e: KupEvent, tourCityCounts: Map<string, number> 
   return artistKey ? (tourCityCounts.get(artistKey) ?? 0) : 0;
 }
 
+function parseKupNumericPrice(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const parsed = Number(trimmed.replace(',', '.'));
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function isKupSoldOut(ticketsInfo: KupEvent['TicketsInfo']): boolean {
+  // KupBilecik catalog marks sold-out rows with both Price and PriceWithFee equal to 0.
+  return parseKupNumericPrice(ticketsInfo?.Price) === 0 && parseKupNumericPrice(ticketsInfo?.PriceWithFee) === 0;
+}
+
+function resolveKupPrice(ticketsInfo: KupEvent['TicketsInfo'], soldOut: boolean): number | null {
+  if (soldOut) return null;
+  const parsed = parseKupNumericPrice(ticketsInfo?.Price);
+  return parsed !== null && parsed > 0 ? parsed : null;
+}
+
 /** Build the candidate for ONE performance row (single time). Rows sharing the same
  *  event-day-venue collapse later via aggregateDayCandidates → showtimes[]. */
 export function parseKupEvent(
@@ -193,7 +213,8 @@ export function parseKupEvent(
   const lat = parseFloatOrNull(obj.Location?.Lat);
   const lng = parseFloatOrNull(obj.Location?.Long);
   const img = (e.Images?.Image || '').trim();
-  const price = typeof e.TicketsInfo?.Price === 'number' ? e.TicketsInfo.Price : null;
+  const soldOut = isKupSoldOut(e.TicketsInfo);
+  const price = resolveKupPrice(e.TicketsInfo, soldOut);
   const rowLink = (e.Link || '').trim();
   const tag = kupTagsFor(e.Category, { title, link: rowLink });
   // Every performance is its OWN page (/imprezy/<Id>/), so the post must carry a
@@ -218,7 +239,7 @@ export function parseKupEvent(
     // The Mini variant is a 3:2 crop of a 1:1 image; using it as the preview makes
     // the story jump when the full image loads. The full image is small enough.
     thumbUrl: img || null,
-    isSoldOut: false, // the API does not expose availability
+    isSoldOut: soldOut,
     price,
     tags: tag ?? undefined,
     times: [time],
@@ -266,7 +287,10 @@ function trimKupEvent(raw: Record<string, unknown>): KupEvent {
     City: raw.City as string,
     Category: { Type: cat.Type as string, SubCategory: { Type: sc.Type as string } },
     Images: { Image: img.Image as string, Mini: img.Mini as string },
-    TicketsInfo: { Price: typeof ti.Price === 'number' ? ti.Price : null },
+    TicketsInfo: {
+      Price: parseKupNumericPrice(ti.Price),
+      PriceWithFee: parseKupNumericPrice(ti.PriceWithFee),
+    },
     Object: {
       Name: obj.Name as string,
       Address: obj.Address as string,

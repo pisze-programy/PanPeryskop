@@ -15,58 +15,104 @@ function cinemaById(code: string) {
   return CC_CINEMAS.find((c) => c.id === code);
 }
 
-// One cinema's films+events for the target day → candidates. Wall-clock showtimes
-// (no tz) are parsed in Europe/Warsaw via warsawMidnightMs — the worker runs UTC.
+interface CcFilm {
+  id?: string;
+  name?: string;
+  posterLink?: string;
+  link?: string;
+}
+
+interface CcEvent {
+  id?: string | number;
+  filmId?: string;
+  eventDateTime?: string;
+  soldOut?: boolean;
+}
+
+interface CcScreening {
+  id: string | null;
+  hhmm: string;
+  minutes: number;
+  soldOut: boolean;
+}
+
+function parseCcScreening(event: CcEvent): CcScreening | null {
+  const match = /T(\d{2}):(\d{2})/.exec(event.eventDateTime || '');
+  if (!match) return null;
+  const hours = parseInt(match[1], 10);
+  const mins = parseInt(match[2], 10);
+  return {
+    id: event.id ? String(event.id) : null,
+    hhmm: `${match[1]}:${match[2]}`,
+    minutes: hours * 60 + mins,
+    soldOut: event.soldOut === true,
+  };
+}
+
+function selectActiveCcScreenings(screenings: CcScreening[]): { active: CcScreening[]; isSoldOut: boolean } {
+  const available = screenings.filter((s) => !s.soldOut);
+  const isSoldOut = available.length === 0;
+  const picked = isSoldOut ? screenings : available;
+  return {
+    active: [...picked].sort((a, b) => a.minutes - b.minutes),
+    isSoldOut,
+  };
+}
+
+function buildCcBookings(screenings: CcScreening[], code: string): ShowtimeBooking[] {
+  return screenings
+    .filter((s): s is CcScreening & { id: string } => s.id !== null)
+    .map((s) => ({
+      time: s.hhmm,
+      kind: 'cinemacity',
+      params: { order: s.id, cinema: code },
+    }));
+}
+
+function buildCcCandidate(
+  film: CcFilm,
+  events: CcEvent[],
+  code: string,
+  day: string,
+  dayStart: number,
+): SeedCandidate | null {
+  if (!film.id || !film.name || !film.posterLink) return null;
+  const screenings = events
+    .filter((e) => e.filmId === film.id)
+    .map(parseCcScreening)
+    .filter((s): s is CcScreening => s !== null);
+  if (screenings.length === 0) return null;
+  const { active, isSoldOut } = selectActiveCcScreenings(screenings);
+  const cinema = cinemaById(code);
+  return {
+    source: ProviderId.CINEMACITY,
+    externalId: `cinemacity-${film.id}-${code}-${day}`,
+    title: film.name,
+    startMs: dayStart + active[0].minutes * 60_000,
+    times: [...new Set(active.map((s) => s.hhmm))].sort(),
+    showtimeBooking: buildCcBookings(active, code),
+    tags: ['filmy'],
+    lat: cinema?.lat ?? null,
+    lng: cinema?.lng ?? null,
+    city: cinema?.city || '',
+    venue: `Cinema City ${cinema?.name || code}`,
+    venueId: `cinemacity-${code}`,
+    link: film.link || CONFIG.providers.cinemacity.filmUrl(film.id),
+    mediaUrl: film.posterLink,
+    thumbUrl: null,
+    isSoldOut,
+  };
+}
+
+// Wall-clock showtimes carry no timezone offset, so anchor them via warsawMidnightMs.
 export function parseCcScope(data: unknown, code: string, day: string): SeedCandidate[] {
-  const body = (data as { body?: { films?: any[]; events?: any[] } } | null)?.body;
+  const body = (data as { body?: { films?: CcFilm[]; events?: CcEvent[] } } | null)?.body;
   const films = body?.films || [];
   const events = body?.events || [];
-  const cinema = cinemaById(code);
-  const out: SeedCandidate[] = [];
   const dayStart = warsawMidnightMs(day);
-  for (const f of films) {
-    const dayEvents = events.filter((e) => e.filmId === f.id);
-    if (!dayEvents.length || !f.name) continue;
-    const first = dayEvents.map((e) => e.eventDateTime).sort()[0];
-    const m = /T(\d{2}):(\d{2})/.exec(first || '');
-    if (!m) continue;
-    const startMs = dayStart + (parseInt(m[1], 10) * 60 + parseInt(m[2], 10)) * 60_000;
-    const times = dayEvents
-      .map((e) => { const mm = /T(\d{2}):(\d{2})/.exec(e.eventDateTime || ''); return mm ? `${mm[1]}:${mm[2]}` : null; })
-      .filter((x): x is string => x !== null)
-      .sort();
-    const showtimeBooking: ShowtimeBooking[] = [];
-    for (const e of dayEvents) {
-      const mm = /T(\d{2}):(\d{2})/.exec(e.eventDateTime || '');
-      if (!mm) continue;
-      if (!e.id) continue;
-      showtimeBooking.push({
-        time: `${mm[1]}:${mm[2]}`,
-        kind: 'cinemacity',
-        params: { order: String(e.id), cinema: code },
-      });
-    }
-    const poster = f.posterLink || '';
-    if (!poster) continue;
-    out.push({
-      source: ProviderId.CINEMACITY,
-      externalId: `cinemacity-${f.id}-${code}-${day}`,
-      title: f.name,
-      startMs,
-      times,
-      showtimeBooking,
-      tags: ['filmy'],
-      lat: cinema?.lat ?? null, lng: cinema?.lng ?? null,
-      city: cinema?.city || '',
-      venue: `Cinema City ${cinema?.name || code}`,
-      venueId: `cinemacity-${code}`,
-      link: f.link || CONFIG.providers.cinemacity.filmUrl(f.id),
-      mediaUrl: poster,
-      thumbUrl: null,
-      isSoldOut: dayEvents.every((e) => e.soldOut === true),
-    });
-  }
-  return out;
+  return films
+    .map((film) => buildCcCandidate(film, events, code, day, dayStart))
+    .filter((cand): cand is SeedCandidate => cand !== null);
 }
 
 // Fetch one cinema (queue scope = externalCode).

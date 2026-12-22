@@ -116,71 +116,117 @@ interface MkFilm {
   showingGroups?: MkShowingGroup[];
 }
 
-// One cinema's programme for the seed-window days → candidates (film×cinema×day).
-// A single request without `showingDate` returns the WHOLE programme (all days),
-// so the window [today..today+SEED_DAYS_AHEAD] is covered by one call per cinema.
+interface ParsedMkSession {
+  startMs: number;
+  hhmm: string;
+  sessionId: string | null;
+  isSoldOut: boolean;
+}
+
+function parseMkSessionStartMs(session: MkSession): number | null {
+  const parsed = Date.parse(session.showTimeWithTimeZone || '');
+  if (!Number.isNaN(parsed)) return parsed;
+  const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})/.exec(session.startTime || '');
+  if (!match) return null;
+  const fallback = Date.parse(`${match[1]}T${match[2]}:00+02:00`);
+  return Number.isNaN(fallback) ? null : fallback;
+}
+
+function parseMkSessionTime(session: MkSession): string | null {
+  const match = /T(\d{2}:\d{2})/.exec(session.showTimeWithTimeZone || '')
+    || /^.*T(\d{2}:\d{2})/.exec(session.startTime || '');
+  return match ? match[1] : null;
+}
+
+function parseMkSession(session: MkSession): ParsedMkSession | null {
+  const startMs = parseMkSessionStartMs(session);
+  const hhmm = parseMkSessionTime(session);
+  if (startMs === null || !hhmm) return null;
+  return {
+    startMs,
+    hhmm,
+    sessionId: session.sessionId || null,
+    isSoldOut: session.isSoldOut === true,
+  };
+}
+
+function selectActiveMkSessions(sessions: ParsedMkSession[]): { active: ParsedMkSession[]; isSoldOut: boolean } {
+  const available = sessions.filter((s) => !s.isSoldOut);
+  const isSoldOut = available.length === 0;
+  const picked = isSoldOut ? sessions : available;
+  return {
+    active: [...picked].sort((a, b) => a.startMs - b.startMs),
+    isSoldOut,
+  };
+}
+
+function buildMkBookings(sessions: ParsedMkSession[], cinemaId: string, filmId: string): ShowtimeBooking[] {
+  return sessions
+    .filter((s): s is ParsedMkSession & { sessionId: string } => s.sessionId !== null)
+    .map((s) => ({
+      time: s.hhmm,
+      kind: 'multikino',
+      params: { cinemaId, filmId, sessionId: s.sessionId },
+    }));
+}
+
+function resolveMkFilmLink(film: MkFilm, cinemaId: string): string {
+  const filmSlug = (film.filmUrl || '').split('/filmy/')[1]?.split(/[?#]/)[0]?.replace(/\/$/, '') || '';
+  const cinema = cinemaById(cinemaId);
+  if (cinema?.urlCinemaSlug && filmSlug) {
+    return `${CONFIG.providers.multikino.base}/repertuar/${cinema.urlCinemaSlug}/filmy/${filmSlug}`;
+  }
+  return film.filmUrl || `${CONFIG.providers.multikino.base}/filmy`;
+}
+
+function buildMkDayCandidate(
+  film: MkFilm,
+  cinemaId: string,
+  day: string,
+  poster: string,
+  link: string,
+): SeedCandidate | null {
+  const groups = (film.showingGroups || []).filter((g) => (g.date || '').slice(0, 10) === day);
+  const parsed = groups
+    .flatMap((g) => g.sessions || [])
+    .map(parseMkSession)
+    .filter((s): s is ParsedMkSession => s !== null);
+  if (parsed.length === 0) return null;
+  const { active, isSoldOut } = selectActiveMkSessions(parsed);
+  const filmId = film.filmId!;
+  return {
+    source: ProviderId.MULTIKINO,
+    externalId: `multikino-${cinemaId}-${filmId}-${day}`,
+    title: film.filmTitle!,
+    startMs: active[0].startMs,
+    times: [...new Set(active.map((s) => s.hhmm))].sort(),
+    showtimeBooking: buildMkBookings(active, cinemaId, filmId),
+    tags: ['filmy'],
+    lat: null,
+    lng: null,
+    city: cinemaCity(cinemaId),
+    venue: `Multikino ${cinemaName(cinemaId)}`,
+    address: '',
+    link,
+    mediaUrl: poster,
+    thumbUrl: `${poster}${CONFIG.providers.multikino.thumbQuery}`,
+    isSoldOut,
+  };
+}
+
+function buildMkFilmCandidates(film: MkFilm, cinemaId: string, days: string[]): SeedCandidate[] {
+  if (!film.hasSessions || !film.filmId || !film.filmTitle) return [];
+  const poster = isUsableImage(film.posterImageSrc);
+  if (!poster) return [];
+  const link = resolveMkFilmLink(film, cinemaId);
+  return days
+    .map((day) => buildMkDayCandidate(film, cinemaId, day, poster, link))
+    .filter((cand): cand is SeedCandidate => cand !== null);
+}
+
 export function parseMkFilms(data: unknown, cinemaId: string, days: string[]): SeedCandidate[] {
   const films = ((data as { result?: MkFilm[] } | null)?.result) || [];
-  const out: SeedCandidate[] = [];
-  for (const f of films) {
-    if (!f.hasSessions || !f.filmId || !f.filmTitle) continue;
-    const poster = isUsableImage(f.posterImageSrc);
-    if (!poster) continue;
-    const filmSlug = (f.filmUrl || '').split('/filmy/')[1]?.split(/[?#]/)[0]?.replace(/\/$/, '') || '';
-    const cinema = cinemaById(cinemaId);
-    const link = cinema?.urlCinemaSlug && filmSlug
-      ? `${CONFIG.providers.multikino.base}/repertuar/${cinema.urlCinemaSlug}/filmy/${filmSlug}`
-      : (f.filmUrl || `${CONFIG.providers.multikino.base}/filmy`);
-    for (const day of days) {
-      const groups = (f.showingGroups || []).filter((g) => (g.date || '').slice(0, 10) === day);
-      const sessions = groups.flatMap((g) => g.sessions || []);
-      if (!sessions.length) continue;
-      // startMs from the first session of that day. showTimeWithTimeZone has an
-      // explicit offset; fall back to local wall-clock with the Warsaw offset.
-      const first = sessions[0];
-      let startMs = Date.parse(first.showTimeWithTimeZone || '');
-      if (Number.isNaN(startMs)) {
-        const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})/.exec(first.startTime || '');
-        if (m) startMs = Date.parse(`${m[1]}T${m[2]}:00+02:00`);
-      }
-      if (Number.isNaN(startMs)) continue;
-      const times = sessions
-        .map((s) => {
-          const mm = /T(\d{2}:\d{2})/.exec(s.showTimeWithTimeZone || '') || /^.*T(\d{2}:\d{2})/.exec(s.startTime || '');
-          return mm ? mm[1] : null;
-        })
-        .filter((x): x is string => x !== null)
-        .sort();
-      const showtimeBooking: ShowtimeBooking[] = [];
-      for (const s of sessions) {
-        const mm = /T(\d{2}:\d{2})/.exec(s.showTimeWithTimeZone || '') || /^.*T(\d{2}:\d{2})/.exec(s.startTime || '');
-        if (!mm || !s.sessionId) continue;
-        showtimeBooking.push({
-          time: mm[1],
-          kind: 'multikino',
-          params: { cinemaId, filmId: f.filmId, sessionId: s.sessionId },
-        });
-      }
-      out.push({
-        source: ProviderId.MULTIKINO,
-        externalId: `multikino-${cinemaId}-${f.filmId}-${day}`,
-        title: f.filmTitle,
-        startMs,
-        times,
-        showtimeBooking,
-        tags: ['filmy'],
-        lat: null, lng: null, // resolved via cinema geo (venues store / SSR)
-        city: cinemaCity(cinemaId),
-        venue: `Multikino ${cinemaName(cinemaId)}`,
-        address: '',
-        link,
-        mediaUrl: poster,
-        thumbUrl: `${poster}${CONFIG.providers.multikino.thumbQuery}`,
-        isSoldOut: sessions.every((s) => s.isSoldOut),
-      });
-    }
-  }
-  return out;
+  return films.flatMap((film) => buildMkFilmCandidates(film, cinemaId, days));
 }
 
 function cinemaById(id: string) {

@@ -27,9 +27,19 @@ const LUMA_HEADERS = {
   'x-luma-web-url': 'https://luma.com/',
 };
 
+interface LumaTicketInfo {
+  spots_remaining?: number | null;
+  is_near_capacity?: boolean;
+  is_free?: boolean;
+  price?: { cents?: number; currency?: string } | null;
+}
+
 interface LumaEntry {
   api_id?: string;
-  start_at?: string; // true UTC ("2026-08-18T14:00:00.000Z")
+  start_at?: string;
+  ticket_info?: LumaTicketInfo | null;
+  waitlist_active?: boolean;
+  registration_availability?: string | null;
   event?: {
     api_id?: string;
     name?: string;
@@ -152,6 +162,7 @@ export async function parseLumaEntry(
     mediaUrl: isUsableImage(ev.cover_url) || isUsableImage(ev.social_image_url),
     thumbUrl: null,
     tags: ['meetup'],
+    isSoldOut: e.ticket_info?.spots_remaining === 0,
   };
 }
 

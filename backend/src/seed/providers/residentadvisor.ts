@@ -57,11 +57,14 @@ const QUERY = `query Events($areas: [Int!], $from: DateTime!, $to: DateTime!, $p
         title
         date
         startTime
+        status
+        live
         isTicketed
         isFestival
         attending
         interestedCount
         pick { id }
+        ticketing { ticketStatus }
         cost
         minimumAge
         contentUrl
@@ -85,11 +88,14 @@ interface RaEvent {
   title?: string;
   date?: string;
   startTime?: string;
+  status?: string | null;
+  live?: boolean | null;
   isTicketed?: boolean;
   isFestival?: boolean;
   attending?: number | null;
   interestedCount?: number | null;
   pick?: { id?: string } | null;
+  ticketing?: { ticketStatus?: string | null } | null;
   cost?: string;
   minimumAge?: number;
   contentUrl?: string;
@@ -240,12 +246,22 @@ export function extractRaSignals(
   return { rawRankScore: roundRankScore(Math.min(RA_RAW_SCORE_CAP, score)), rawSignalFlags };
 }
 
+const DROPPED_RA_TICKET_STATUSES = new Set(['cancelled', 'deleted']);
+
+function isRaEventInactive(e: RaEvent): boolean {
+  if (e.live === false) return true;
+  const status = text(e.status).trim().toUpperCase();
+  if (status && status !== 'LIVE') return true;
+  const ticketStatus = text(e.ticketing?.ticketStatus).trim().toLowerCase();
+  return DROPPED_RA_TICKET_STATUSES.has(ticketStatus);
+}
+
 /** Build the candidate for one night. Returns [] when the row cannot form a
  *  post: no id, no title, no start, or no position. */
 export function parseRaEvent(e: RaEvent): SeedCandidate[] {
   const id = text(e.id).trim();
   const rawTitle = text(e.title).trim();
-  if (!id || !rawTitle) return [];
+  if (!id || !rawTitle || isRaEventInactive(e)) return [];
   const startMs = e.startTime ? Date.parse(e.startTime) : NaN;
   if (!Number.isFinite(startMs)) return [];
 

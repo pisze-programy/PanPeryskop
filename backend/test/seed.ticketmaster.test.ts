@@ -79,11 +79,27 @@ test('parseTmEvent: a venue without coordinates yields null geo, not zero', () =
   assert.equal(c.lng, null);
 });
 
-test('parseTmEvent: offsale and cancelled map to isSoldOut', () => {
-  const off = event({ dates: { start: { dateTime: '2026-09-23T12:30:00Z' }, status: { code: 'offsale' } } });
-  const can = event({ dates: { start: { dateTime: '2026-09-23T12:30:00Z' }, status: { code: 'cancelled' } } });
-  assert.equal(parseTmEvent(off)[0].isSoldOut, true);
-  assert.equal(parseTmEvent(can)[0].isSoldOut, true);
+test('parseTmEvent: status codes map onsale/rescheduled/offsale and drop canceled/cancelled/postponed', () => {
+  const onsale = event({ dates: { start: { dateTime: '2026-09-23T12:30:00Z' }, status: { code: 'onsale' } } });
+  const offsale = event({ dates: { start: { dateTime: '2026-09-23T12:30:00Z' }, status: { code: 'offsale' } } });
+  const canceled = event({ dates: { start: { dateTime: '2026-09-23T12:30:00Z' }, status: { code: 'canceled' } } });
+  const cancelled = event({ dates: { start: { dateTime: '2026-09-23T12:30:00Z' }, status: { code: 'cancelled' } } });
+  const postponed = event({ dates: { start: { dateTime: '2026-09-23T12:30:00Z' }, status: { code: 'postponed' } } });
+  const rescheduled = event({
+    dates: { start: { dateTime: '2026-10-05T18:00:00Z', localTime: '20:00:00' }, status: { code: 'rescheduled' } },
+  });
+
+  assert.equal(parseTmEvent(onsale)[0].isSoldOut, false);
+  assert.equal(parseTmEvent(offsale)[0].isSoldOut, true);
+  assert.deepEqual(parseTmEvent(canceled), []);
+  assert.deepEqual(parseTmEvent(cancelled), []);
+  assert.deepEqual(parseTmEvent(postponed), []);
+
+  const [moved] = parseTmEvent(rescheduled);
+  assert.ok(moved);
+  assert.equal(moved.isSoldOut, false);
+  assert.equal(moved.startMs, Date.parse('2026-10-05T18:00:00Z'));
+  assert.deepEqual(moved.times, ['20:00']);
 });
 
 test('tmTag: segment first, genre refines arts', () => {

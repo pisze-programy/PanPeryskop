@@ -162,3 +162,13 @@ test('parseRaEvent: a row with no start produces nothing', () => {
   assert.equal(parseRaEvent(event({ id: '' })).length, 0);
   assert.equal(parseRaEvent(event({ title: '' })).length, 0);
 });
+
+test('parseRaEvent: keeps LIVE events and drops non-live, non-LIVE, or cancelled/deleted ticketing events', () => {
+  const active = event({ live: true, status: 'LIVE', ticketing: { ticketStatus: 'approved' } });
+  assert.equal(parseRaEvent(active).length, 1);
+
+  assert.deepEqual(parseRaEvent(event({ live: false, status: 'LIVE' })), []);
+  assert.deepEqual(parseRaEvent(event({ live: true, status: 'PENDING' })), []);
+  assert.deepEqual(parseRaEvent(event({ live: true, status: 'LIVE', ticketing: { ticketStatus: 'cancelled' } })), []);
+  assert.deepEqual(parseRaEvent(event({ live: true, status: 'LIVE', ticketing: { ticketStatus: 'deleted' } })), []);
+});

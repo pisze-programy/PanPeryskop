@@ -136,6 +136,21 @@ test('parseEventimRow: voucher codes are skipped (not events)', () => {
   assert.equal(parseEventimRow(row({ merchant_category: '5A' }), DAY, DAY_MS).length, 0);
 });
 
+test('parseEventimRow: stock availability, pre_order, and cancelled stock_status handling', () => {
+  assert.equal(parseEventimRow(row(), DAY, DAY_MS)[0].isSoldOut, false);
+  assert.equal(parseEventimRow(row({ in_stock: '1' }), DAY, DAY_MS)[0].isSoldOut, false);
+  assert.equal(parseEventimRow(row({ in_stock: '0' }), DAY, DAY_MS)[0].isSoldOut, true);
+  assert.equal(parseEventimRow(row({ in_stock: '1', is_for_sale: '0' }), DAY, DAY_MS)[0].isSoldOut, true);
+  assert.equal(parseEventimRow(row({ in_stock: '1', is_for_sale: '0', pre_order: '1' }), DAY, DAY_MS)[0].isSoldOut, false);
+  assert.equal(parseEventimRow(row({ in_stock: '1', stock_status: 'out of stock' }), DAY, DAY_MS)[0].isSoldOut, true);
+  assert.equal(parseEventimRow(row({ in_stock: '1', stock_status: 'Sold Out' }), DAY, DAY_MS)[0].isSoldOut, true);
+  assert.equal(parseEventimRow(row({ in_stock: '1', stock_status: 'wyprzedane' }), DAY, DAY_MS)[0].isSoldOut, true);
+  assert.equal(parseEventimRow(row({ in_stock: '1', stock_status: 'in stock' }), DAY, DAY_MS)[0].isSoldOut, false);
+  assert.deepEqual(parseEventimRow(row({ in_stock: '0', stock_status: 'cancelled' }), DAY, DAY_MS), []);
+  assert.deepEqual(parseEventimRow(row({ stock_status: 'canceled' }), DAY, DAY_MS), []);
+  assert.deepEqual(parseEventimRow(row({ stock_status: 'Odwołane' }), DAY, DAY_MS), []);
+});
+
 test('aggregate: same event-day-venue at different times → one post with showtimes[]', () => {
   const a = parseEventimRow(row({ aw_product_id: '1', custom_1: '16:00' }), DAY, DAY_MS);
   const b = parseEventimRow(row({ aw_product_id: '2', custom_1: '19:00' }), DAY, DAY_MS);

@@ -851,6 +851,32 @@ function shouldIncludeFood(category: string | null, tags: string[] | null): bool
   return tags === null || tags.includes(TAG_RESTAURANTS);
 }
 
+function sortByStoryRankDesc(rows: HydratedStoryRow[]): HydratedStoryRow[] {
+  return [...rows].sort((a, b) => storyRank(b) - storyRank(a));
+}
+
+function reserveOtherStoryQuota(rowLimit: number, otherCount: number): number {
+  return Math.min(otherCount, Math.floor(rowLimit / 2));
+}
+
+function mergeBoundedStoryRows(
+  rawRows: HydratedStoryRow[],
+  today: string,
+  rowLimit: number,
+): HydratedStoryRow[] {
+  const liveRows = rawRows.filter((row) => applyEventLiveness(row, today));
+  const eventRows = sortByStoryRankDesc(liveRows.filter((row) => row.category === CATEGORY_EVENTS));
+  const otherRows = sortByStoryRankDesc(liveRows.filter((row) => row.category !== CATEGORY_EVENTS));
+  if (eventRows.length + otherRows.length <= rowLimit) {
+    return sortByStoryRankDesc([...eventRows, ...otherRows]);
+  }
+  // Reserve slots for non-event rows so high-volume event days cannot truncate zero-view restaurants.
+  const otherQuota = Math.max(Math.floor(rowLimit / 2), rowLimit - eventRows.length);
+  const keptOther = otherRows.slice(0, Math.min(otherRows.length, otherQuota));
+  const keptEvents = eventRows.slice(0, rowLimit - keptOther.length);
+  return sortByStoryRankDesc([...keptEvents, ...keptOther]);
+}
+
 async function fetchTodayBoundedStoriesRows(
   db: D1Database,
   input: StoryQueryInput,
@@ -869,7 +895,8 @@ async function fetchTodayBoundedStoriesRows(
   const otherRows = batchResults
     .slice(1)
     .flatMap((res) => (res.results ?? []) as unknown as HydratedStoryRow[]);
-  const liveIds = selectLiveTodayEventIds(candidates, input.today, rowLimit);
+  const eventLimit = rowLimit - reserveOtherStoryQuota(rowLimit, otherRows.length);
+  const liveIds = selectLiveTodayEventIds(candidates, input.today, eventLimit);
   const eventRows = await hydrateStoriesByIds(db, liveIds);
   return [...eventRows, ...otherRows];
 }
@@ -905,9 +932,7 @@ async function fetchStoriesRows(db: D1Database, input: StoryQueryInput): Promise
   const rawRows = useTodayPrefilter
     ? await fetchTodayBoundedStoriesRows(db, input, tiles, includeLive, includeFood, rowLimit)
     : await fetchStandardStoriesRows(db, input, targetDay, tiles, includeEvents, includeLive, includeFood, rowLimit);
-  const liveRows = rawRows.filter((row) => applyEventLiveness(row, input.today));
-  liveRows.sort((a, b) => storyRank(b) - storyRank(a));
-  return liveRows.slice(0, rowLimit);
+  return mergeBoundedStoryRows(rawRows, input.today, rowLimit);
 }
 
 function listStoriesCacheKey(

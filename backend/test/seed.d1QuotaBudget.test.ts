@@ -866,6 +866,25 @@ async function verifyOldIosTwoMinSession(ctx: QuotaContext): Promise<number> {
   return sessionPostsScanned;
 }
 
+async function verifyZoomedOutFoodPreservation(ctx: QuotaContext): Promise<number> {
+  clearStoriesCache();
+  ctx.meter.reset();
+  const futureDay = addDaysWarsaw(BASE_DAY, 5);
+  const res = await storiesRoutes.request(
+    `/?sw_lat=49&sw_lng=14&ne_lat=55&ne_lng=24&day=${futureDay}&limit=1000`,
+    {},
+    ctx.env,
+  );
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as { stories: Array<{ category: string }> };
+  assert.equal(body.stories.filter((s) => s.category === 'food').length, RESTAURANTS.length);
+  assert.ok(body.stories.length <= 150);
+  assertPlanUsesIndex(ctx.meter.log, /category = 'food'/, 'idx_posts_approved_food_geo');
+  const scanned = ctx.meter.totalPostsScanned();
+  assert.ok(scanned < 500, `zoomed-out map scanned ${scanned} entries`);
+  return scanned;
+}
+
 test('40k-row D1 quota budget: live map (04:30 & 14:00), calendar, tag-counts, sparse range pagination, auth, admin, and old-iOS v1.3.5 2-min session', async () => {
   clearTagCountsCache();
   clearCitiesCache();
@@ -878,6 +897,7 @@ test('40k-row D1 quota budget: live map (04:30 & 14:00), calendar, tag-counts, s
       const ctx: QuotaContext = { sqlite, meter, env, setNow };
       const endDay = addDaysWarsaw(BASE_DAY, 365);
       const early = await verifyEarlyMorningLiveMap(ctx);
+      const zoomedOutScanned = await verifyZoomedOutFoodPreservation(ctx);
       const coldAfternoon = await verifyAfternoonAuthedPollCache(ctx, early.eventIds[0], early.eventIds[1] ?? early.eventIds[0]);
       const agg = await verifyCalendarAndTagCounts(ctx, endDay);
       const sparseMax = await verifySparseLublinPagination(ctx, endDay);
@@ -887,7 +907,7 @@ test('40k-row D1 quota budget: live map (04:30 & 14:00), calendar, tag-counts, s
       const sessionPosts = await verifyOldIosTwoMinSession(ctx);
 
       console.log(
-        `[d1-quota-40k] 04:30=${early.scanned} | 14:00-cold=${coldAfternoon} | 14:00-warm=0 | ` +
+        `[d1-quota-40k] 04:30=${early.scanned} | zoomed-out=${zoomedOutScanned} | 14:00-cold=${coldAfternoon} | 14:00-warm=0 | ` +
           `cal(lublin=${agg.calLublin},waw=${agg.calWarsaw}) | tc(lublin=${agg.tcLublin},waw=${agg.tcWarsaw}) | ` +
           `sparse-lublin=${sparseMax} | admin(overview=${admin.overviewScanned},events=${admin.eventsPageScanned}) | ` +
           `old-ios-2min-posts=${sessionPosts}`,

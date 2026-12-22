@@ -411,3 +411,96 @@ test('GET /stories?category=live queries only live category for both day=null an
   assert.equal(todayRun.queries.every((sql) => sql.includes("p.category = 'live'")), true);
   clearStoriesCache();
 });
+
+test('GET /stories: preserves all zero-view restaurants on busy zoomed-out and zoomed-in days', async () => {
+  clearStoriesCache();
+  const poland = 'sw_lat=49&sw_lng=14&ne_lat=55&ne_lng=24';
+  const day = '2026-12-31';
+  const polandEvents = Array.from({ length: 150 }, (_, i) => ({
+    ...row,
+    id: `ev-pl-${i}`,
+    event_date: day,
+    views_count: i < 20 ? 5 : 0,
+  }));
+  const polandFood = Array.from({ length: 49 }, (_, i) => ({
+    ...row,
+    id: `food-pl-${i}`,
+    category: 'food',
+    event_date: null,
+    tags: '["restauracje"]',
+    views_count: i < 19 ? 1 : 0,
+  }));
+
+  const zoomedOutDb = makeCategorySplitDb(polandEvents, [], polandFood).db;
+  const zoomedOutRes = await storiesRoutes.request(`/?${poland}&day=${day}&limit=1000`, {}, { DB: zoomedOutDb } as unknown as Env);
+  assert.equal(zoomedOutRes.status, 200);
+  const zoomedOutBody = (await zoomedOutRes.json()) as { stories: Array<{ id: string; category: string }> };
+  assert.equal(zoomedOutBody.stories.length, 150);
+  assert.equal(zoomedOutBody.stories.filter((s) => s.category === 'food').length, 49);
+  assert.equal(zoomedOutBody.stories.filter((s) => s.category === 'events').length, 101);
+
+  clearStoriesCache();
+  const busyDay = '2026-12-12';
+  const busyNowMs = Date.parse('2026-12-12T07:00:00+01:00');
+  const wawEvents = Array.from({ length: 325 }, (_, i) => ({
+    ...row,
+    id: `ev-waw-${i}`,
+    event_date: busyDay,
+    showtimes: '["20:00"]',
+    views_count: 5,
+  }));
+  const wawFood = Array.from({ length: 14 }, (_, i) => ({
+    ...row,
+    id: `food-waw-${i}`,
+    category: 'food',
+    event_date: null,
+    tags: '["restauracje"]',
+    views_count: 0,
+  }));
+
+  await withMockedNow(busyNowMs, async () => {
+    const todayDb = makeCategorySplitDb(wawEvents, [], wawFood).db;
+    const todayRes = await storiesRoutes.request(`/?city=warszawa&day=${busyDay}&limit=1000`, {}, { DB: todayDb } as unknown as Env);
+    assert.equal(todayRes.status, 200);
+    const todayBody = (await todayRes.json()) as { stories: Array<{ id: string; category: string }> };
+    assert.equal(todayBody.stories.length, 300);
+    assert.equal(todayBody.stories.filter((s) => s.category === 'food').length, 14);
+    assert.equal(todayBody.stories.filter((s) => s.category === 'events').length, 286);
+
+    clearStoriesCache();
+    const futureDay = '2026-12-13';
+    const futureEvents = wawEvents.map((e, i) => ({ ...e, id: `ev-fut-${i}`, event_date: futureDay }));
+    const futureDb = makeCategorySplitDb(futureEvents, [], wawFood).db;
+    const futureRes = await storiesRoutes.request(`/?city=warszawa&day=${futureDay}&limit=1000`, {}, { DB: futureDb } as unknown as Env);
+    assert.equal(futureRes.status, 200);
+    const futureBody = (await futureRes.json()) as { stories: Array<{ id: string; category: string }> };
+    assert.equal(futureBody.stories.length, 300);
+    assert.equal(futureBody.stories.filter((s) => s.category === 'food').length, 14);
+    assert.equal(futureBody.stories.filter((s) => s.category === 'events').length, 286);
+  });
+
+  clearStoriesCache();
+  const manyFood = Array.from({ length: 120 }, (_, i) => ({
+    ...row,
+    id: `food-many-${i}`,
+    category: 'food',
+    event_date: null,
+    tags: '["restauracje"]',
+    views_count: 0,
+  }));
+  const foodOnlyDb = makeCategorySplitDb([], [], manyFood).db;
+  const foodOnlyRes = await storiesRoutes.request(`/?${poland}&day=${day}&tags=restauracje&limit=1000`, {}, { DB: foodOnlyDb } as unknown as Env);
+  assert.equal(foodOnlyRes.status, 200);
+  const foodOnlyBody = (await foodOnlyRes.json()) as { stories: Array<{ category: string }> };
+  assert.equal(foodOnlyBody.stories.length, 120);
+
+  clearStoriesCache();
+  const balancedDb = makeCategorySplitDb(polandEvents, [], manyFood).db;
+  const balancedRes = await storiesRoutes.request(`/?${poland}&day=${day}&limit=1000`, {}, { DB: balancedDb } as unknown as Env);
+  assert.equal(balancedRes.status, 200);
+  const balancedBody = (await balancedRes.json()) as { stories: Array<{ category: string }> };
+  assert.equal(balancedBody.stories.length, 150);
+  assert.equal(balancedBody.stories.filter((s) => s.category === 'food').length, 75);
+  assert.equal(balancedBody.stories.filter((s) => s.category === 'events').length, 75);
+  clearStoriesCache();
+});

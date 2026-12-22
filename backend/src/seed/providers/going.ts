@@ -5,6 +5,7 @@ import { upsertVenue } from '../venues/venueStore';
 import { goingSlugKey } from '../core/goingTd';
 import { roundRankScore, SIGNAL_POPULAR, SIGNAL_PROMOTED } from '../core/signals';
 import { hasNonMusicSignal, isMusicTitle } from '../core/musicTag';
+import { CITIES } from '../../admin/cities';
 
 export const GOING_SLICE_MS = 30 * 86_400_000;
 export const GOING_MIN_SLICE_MS = 3_600_000;
@@ -14,6 +15,7 @@ export const GOING_ATTRIBUTES = [
   'start_date_timestamp',
   'place_slug',
   'place_name',
+  'caption',
   'path',
   'thumbnail',
   'objectID',
@@ -33,6 +35,7 @@ interface GoingHit {
   start_date_timestamp?: number;
   place_slug?: string;
   place_name?: string;
+  caption?: string;
   path?: string;
   thumbnail?: string;
   objectID?: string;
@@ -255,8 +258,36 @@ async function fetchGoingPlaceRemote(slug: string): Promise<PlaceInfo | null> {
   }
 }
 
-async function resolveGoingPlace(slug: string | undefined, store: GoingPlaceStore | undefined): Promise<PlaceInfo> {
-  if (!slug) return {};
+const CITIES_BY_SLUG_LEN = [...CITIES].sort((a, b) => b.id.length - a.id.length);
+
+function cityFromGoingCaption(caption: string | undefined, placeName: string | undefined): string {
+  const raw = (caption || '').trim();
+  const place = (placeName || '').trim();
+  if (!raw || raw.toLowerCase() === place.toLowerCase()) return '';
+  if (place && raw.toLowerCase().startsWith(`${place.toLowerCase()},`)) {
+    return raw.slice(place.length + 1).trim();
+  }
+  const commaIdx = raw.lastIndexOf(',');
+  return commaIdx >= 0 ? raw.slice(commaIdx + 1).trim() : '';
+}
+
+function cityFromGoingRundateSlug(rundateSlug: string | undefined): string {
+  const slug = (rundateSlug || '').trim().toLowerCase();
+  if (!slug) return '';
+  const match = CITIES_BY_SLUG_LEN.find((c) => slug === c.id || slug.startsWith(`${c.id}-`));
+  return match ? match.name : '';
+}
+
+export function extractGoingCity(hit: Pick<GoingHit, 'caption' | 'place_name' | 'rundate_slug'>): string {
+  return cityFromGoingCaption(hit.caption, hit.place_name) || cityFromGoingRundateSlug(hit.rundate_slug);
+}
+
+async function resolveGoingPlace(
+  slug: string | undefined,
+  store: GoingPlaceStore | undefined,
+  failedSlugs: Set<string>,
+): Promise<PlaceInfo> {
+  if (!slug || failedSlugs.has(slug)) return {};
   const memHit = placeCache.get(slug);
   if (memHit) return memHit;
   const persisted = store ? await store.get(slug) : null;
@@ -265,7 +296,10 @@ async function resolveGoingPlace(slug: string | undefined, store: GoingPlaceStor
     return persisted;
   }
   const fetched = await fetchGoingPlaceRemote(slug);
-  if (!fetched) return {};
+  if (!fetched) {
+    failedSlugs.add(slug);
+    return {};
+  }
   placeCache.set(slug, fetched);
   if (store) await store.set(slug, fetched);
   return fetched;
@@ -325,7 +359,7 @@ function buildGoingCandidate(
     startMs,
     lat: typeof place.lat === 'number' ? place.lat : null,
     lng: typeof place.lon === 'number' ? place.lon : null,
-    city: place.city?.name ?? '',
+    city: place.city?.name?.trim() || extractGoingCity(h),
     venue,
     address: place.address ?? '',
     link: h.slug && h.rundate_slug
@@ -347,10 +381,11 @@ async function processGoingHit(
   ctx: SeedContext,
   cloudSig: string,
   tdMap: Record<string, string> | undefined,
+  failedSlugs: Set<string>,
   rejected: string[],
   out: SeedCandidate[],
 ): Promise<void> {
-  const place = await resolveGoingPlace(hit.place_slug, ctx.env.GOING_PLACE_STORE);
+  const place = await resolveGoingPlace(hit.place_slug, ctx.env.GOING_PLACE_STORE, failedSlugs);
   await maybeUpsertGoingVenue(ctx.env.DB, place);
   const cand = buildGoingCandidate(hit, place, cloudSig, tdMap, rejected);
   if (cand) out.push(cand);
@@ -372,8 +407,12 @@ export async function fetchGoing(ctx: SeedContext): Promise<SeedCandidate[]> {
 
   const out: SeedCandidate[] = [];
   const rejected: string[] = [];
+  const failedSlugs = new Set<string>();
   for (const h of hits) {
-    await processGoingHit(h, ctx, cloudSig, tdMap, rejected, out);
+    await processGoingHit(h, ctx, cloudSig, tdMap, failedSlugs, rejected, out);
+  }
+  if (failedSlugs.size > 0) {
+    console.warn(`going: place lookup failed for ${failedSlugs.size} venue(s), using Algolia city fallback`);
   }
   if (rejected.length) {
     console.warn(`going: rejected ${rejected.length} malformed hit(s): ${rejected.slice(0, 5).join('; ')}${rejected.length > 5 ? ' …' : ''}`);

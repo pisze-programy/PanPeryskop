@@ -11,6 +11,7 @@ import { renderMarkdownDoc, renderSeoPage } from '../render/layout';
 import { diffManifestUrls } from '../render/meta';
 import { buildSite, verticalGenerators } from './buildSite';
 import { runIndexNow } from './submitIndexNow';
+import { buildEventSchemas } from '../verticals/wydarzenia/components';
 
 test('resolveOutputFilePath uses Cloudflare Pages flat .html convention with zero directory index conflicts', () => {
   const base = {
@@ -302,4 +303,52 @@ test('buildSite preserves manifest hashes and lastmod across consecutive build d
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }
+});
+
+test('buildEventSchemas propagates isSoldOut to schema.org SoldOut availability', () => {
+  const nodes = buildEventSchemas(
+    [
+      {
+        id: 'ev-1',
+        cityId: 'poznan',
+        cityName: 'Poznań',
+        title: 'Wyprzedany stand-up',
+        eventDate: '2026-12-13',
+        showtime: '19:30',
+        venue: 'Scena na Piętrze',
+        primaryTag: 'komedia',
+        tags: ['komedia'],
+        sourceKey: 'kupbilecik',
+        sourceLabel: 'KupBilecik',
+        isFeatured: false,
+        isSoldOut: true,
+        rankScore: 80,
+      },
+      {
+        id: 'ev-2',
+        cityId: 'poznan',
+        cityName: 'Poznań',
+        title: 'Dostępny koncert',
+        eventDate: '2026-12-14',
+        showtime: '20:00',
+        venue: 'Tama',
+        primaryTag: 'muzyka',
+        tags: ['muzyka'],
+        sourceKey: 'going',
+        sourceLabel: 'Going',
+        isFeatured: true,
+        isSoldOut: false,
+        rankScore: 95,
+      },
+    ],
+    '/wydarzenia/poznan',
+  ) as Array<Record<string, unknown>>;
+
+  assert.equal(nodes.length, 2);
+  assert.deepEqual(nodes[0].offers, {
+    '@type': 'Offer',
+    url: 'https://panperyskop.app/wydarzenia/poznan',
+    availability: 'https://schema.org/SoldOut',
+  });
+  assert.equal('offers' in nodes[1], false);
 });

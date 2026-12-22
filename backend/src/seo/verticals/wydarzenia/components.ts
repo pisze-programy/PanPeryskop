@@ -42,6 +42,7 @@ function toEventSchemaNode(event: NormalizedLocalEvent, pagePath: string): Recor
     city: event.cityName,
     country: 'PL',
     eventType: eventSchemaTypeFor(event),
+    isSoldOut: event.isSoldOut,
   });
 }
 

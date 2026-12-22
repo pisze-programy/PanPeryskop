@@ -76,6 +76,7 @@ export interface EventSchemaOptions {
   image?: string;
   eventType?: 'Event' | 'SportsEvent' | 'MusicEvent';
   offersUrl?: string;
+  isSoldOut?: boolean;
 }
 
 export interface RestaurantSchemaOptions {
@@ -297,6 +298,17 @@ function buildAddressNode(city?: string, country?: string, streetAddress?: strin
   return hasField ? address : null;
 }
 
+function buildEventOffer(opts: EventSchemaOptions, pageUrl: string | undefined): JsonLdObject | null {
+  if (!opts.offersUrl && !opts.isSoldOut) return null;
+  const offer: JsonLdObject = {
+    '@type': 'Offer',
+    availability: opts.isSoldOut ? 'https://schema.org/SoldOut' : 'https://schema.org/InStock',
+  };
+  const offerUrl = opts.offersUrl ?? pageUrl;
+  if (offerUrl) offer.url = offerUrl;
+  return offer;
+}
+
 export function eventSchema(opts: EventSchemaOptions): JsonLdObject {
   const url = opts.url ?? (opts.path ? canonicalUrl(opts.path) : undefined);
   const location: JsonLdObject = { '@type': 'Place', name: opts.locationName };
@@ -315,13 +327,8 @@ export function eventSchema(opts: EventSchemaOptions): JsonLdObject {
   if (url) schema.url = url;
   if (opts.description) schema.description = opts.description;
   if (opts.image) schema.image = opts.image;
-  if (opts.offersUrl) {
-    schema.offers = {
-      '@type': 'Offer',
-      url: opts.offersUrl,
-      availability: 'https://schema.org/InStock',
-    };
-  }
+  const offer = buildEventOffer(opts, url);
+  if (offer) schema.offers = offer;
   return schema;
 }
 

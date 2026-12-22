@@ -109,3 +109,62 @@ test('offer, trip, destination, event, and restaurant builders set required sche
   assert.equal(rest['@type'], 'Restaurant');
   assert.equal(rest.award, '2 gwiazdki Michelin');
 });
+
+test('eventSchema emits InStock or SoldOut availability and keeps non-sold-out without offersUrl unchanged', () => {
+  const plain = eventSchema({
+    name: 'Koncert w klubie',
+    startDate: '2026-12-12T20:00:00',
+    path: '/wydarzenia/poznan',
+    locationName: 'Tama',
+    city: 'Poznań',
+    country: 'PL',
+  });
+  assert.equal('offers' in plain, false);
+
+  const explicitNotSoldOut = eventSchema({
+    name: 'Koncert w klubie',
+    startDate: '2026-12-12T20:00:00',
+    path: '/wydarzenia/poznan',
+    locationName: 'Tama',
+    isSoldOut: false,
+  });
+  assert.equal('offers' in explicitNotSoldOut, false);
+
+  const inStockWithUrl = eventSchema({
+    name: 'Koncert z biletami',
+    startDate: '2026-12-12T20:00:00',
+    locationName: 'Tama',
+    offersUrl: 'https://tickets.example/1',
+  });
+  assert.deepEqual(inStockWithUrl.offers, {
+    '@type': 'Offer',
+    url: 'https://tickets.example/1',
+    availability: 'https://schema.org/InStock',
+  });
+
+  const soldOutWithUrl = eventSchema({
+    name: 'Wyprzedany koncert',
+    startDate: '2026-12-12T20:00:00',
+    locationName: 'Tama',
+    offersUrl: 'https://tickets.example/2',
+    isSoldOut: true,
+  });
+  assert.deepEqual(soldOutWithUrl.offers, {
+    '@type': 'Offer',
+    url: 'https://tickets.example/2',
+    availability: 'https://schema.org/SoldOut',
+  });
+
+  const soldOutPageOnly = eventSchema({
+    name: 'Wyprzedany stand-up',
+    startDate: '2026-12-13T19:30:00',
+    path: '/wydarzenia/poznan',
+    locationName: 'Scena na Piętrze',
+    isSoldOut: true,
+  });
+  assert.deepEqual(soldOutPageOnly.offers, {
+    '@type': 'Offer',
+    url: 'https://panperyskop.app/wydarzenia/poznan',
+    availability: 'https://schema.org/SoldOut',
+  });
+});

@@ -79,7 +79,7 @@ say "legacy daemon and warm files removed"
 TMP_CRON=$(mktemp)
 crontab -l 2>/dev/null | grep -vE 'panperyskop|vps-seed\.mjs|seed-consumer\.mjs|(kup-warm|awin-warm|travel|consumer-ensure|route-days|seed-job|content-job|viator-job|cleanup-job|with-proxy|no-proxy)\.(mjs|sh)' > "$TMP_CRON" || true
 
-printf '%s\n' "0 2 * * * $REPO_DIR/admin/vps/with-proxy.sh $REPO_DIR/backend/dist/seed-job.mjs --mode=proxy >> $LOGS_DIR/seed-proxy.log 2>&1" >> "$TMP_CRON"
+printf '%s\n' "5 2 * * * $REPO_DIR/admin/vps/with-proxy.sh $REPO_DIR/backend/dist/seed-job.mjs --mode=proxy >> $LOGS_DIR/seed-proxy.log 2>&1" >> "$TMP_CRON"
 printf '%s\n' "45 2 * * * $REPO_DIR/admin/vps/no-proxy.sh $REPO_DIR/backend/dist/seed-job.mjs --mode=direct >> $LOGS_DIR/seed-direct.log 2>&1" >> "$TMP_CRON"
 printf '%s\n' "15 3 * * * $REPO_DIR/admin/vps/no-proxy.sh $REPO_DIR/backend/dist/seed-job.mjs --mode=reconcile >> $LOGS_DIR/seed-reconcile.log 2>&1" >> "$TMP_CRON"
 printf '%s\n' "30 4 * * * $REPO_DIR/admin/vps/no-proxy.sh $REPO_DIR/backend/dist/cleanup-job.mjs >> $LOGS_DIR/cleanup.log 2>&1" >> "$TMP_CRON"

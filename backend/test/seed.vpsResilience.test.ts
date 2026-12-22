@@ -493,7 +493,12 @@ test('VPS routing keeps only multikino on proxy and routes 11 seed sources + rou
   const vpsDir = join(import.meta.dirname, '..', '..', 'admin', 'vps');
   const setupScript = readFileSync(join(vpsDir, 'setup-vps.sh'), 'utf8');
   const routeDaysScript = readFileSync(join(vpsDir, 'route-days.sh'), 'utf8');
+  const readme = readFileSync(join(vpsDir, 'README.md'), 'utf8');
+  assert.match(setupScript, /5 2 \* \* \* \$REPO_DIR\/admin\/vps\/with-proxy\.sh .*--mode=proxy/);
+  assert.doesNotMatch(setupScript, /0 2 \* \* \* \$REPO_DIR\/admin\/vps\/with-proxy\.sh/);
   assert.match(setupScript, /0 11 \* \* \* \$REPO_DIR\/admin\/vps\/no-proxy\.sh .*--provider=route-days/);
   assert.doesNotMatch(setupScript, /with-proxy\.sh .*--provider=route-days/);
   assert.match(routeDaysScript, /no-proxy\.sh .*--provider=route-days/);
+  assert.match(readme, /`5 2 \* \* \*`/);
+  assert.match(readme, /frog01\.frogvps\.dev/);
 });

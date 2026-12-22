@@ -37,7 +37,7 @@ All cron entries use Warsaw time and serialize through `/var/lock/panperyskop.lo
 
 | Job | Cron | Launcher | Bundle and flags | Purpose |
 | --- | --- | --- | --- | --- |
-| Proxy seed | `0 2 * * *` | `with-proxy.sh` | `seed-job.mjs --mode=proxy` | Fetch `multikino` into SQLite on seed days |
+| Proxy seed | `5 2 * * *` | `with-proxy.sh` | `seed-job.mjs --mode=proxy` | Fetch `multikino` into SQLite on seed days |
 | Direct seed | `45 2 * * *` | `no-proxy.sh` | `seed-job.mjs --mode=direct` | Fetch 11 direct sources into SQLite on seed days |
 | Reconcile and push | `15 3 * * *` | `no-proxy.sh` | `seed-job.mjs --mode=reconcile` | Dedupe, geocode, diff, and push changed posts |
 | Daily cleanup | `30 4 * * *` | `no-proxy.sh` | `cleanup-job.mjs` | Drain D1 retention tasks and prune local SQLite |
@@ -81,7 +81,7 @@ sh admin/vps/deploy.sh
 `deploy.sh` performs three steps:
 
 1. Runs `node admin/vps/build.mjs` to bundle `seed-job.mjs`, `content-job.mjs`, `viator-job.mjs`, `cleanup-job.mjs`, and `travel.mjs` into `backend/dist/`.
-2. Copies the bundles and shell scripts to `/tmp/` on `HOST` (default `frog`).
+2. Copies the bundles and shell scripts to `/tmp/` on `HOST` (default `frog`, SSH `HostName frog01.frogvps.dev`).
 3. Runs `sudo -n sh /tmp/setup-vps.sh` on the VPS to install files, stop any old daemon, remove legacy scripts, and refresh crontab.
 
 Do not commit `backend/dist/`. The directory is gitignored and rebuilt on every deploy.

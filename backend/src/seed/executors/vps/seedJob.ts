@@ -1703,12 +1703,25 @@ export function parseMaxWriteUnitsArg(argv: string[]): number {
   return parsePositiveIntArg(argv, 'max-write-units', CONFIG.seed.defaultMaxWriteUnits);
 }
 
+export const MIN_CADENCE_PROVIDER_PCT = 75;
+export const MIN_CADENCE_SCOPE_PCT = 80;
+
+export type CadenceRunState = Pick<SeedRunState, 'day' | 'providersDone'> &
+  Partial<Pick<SeedRunState, 'providersTotal' | 'scopesTotal' | 'scopesDone'>>;
+
+function meetsCompletionPct(done: number, total: number | undefined, minPct: number): boolean {
+  if (total === undefined || total <= 0) return true;
+  return done * 100 >= total * minPct;
+}
+
 export function shouldAdvanceCadenceDay(
   markCadenceDay: string | undefined,
-  state: Pick<SeedRunState, 'day' | 'providersDone'>,
+  state: CadenceRunState,
   today: string,
 ): markCadenceDay is string {
-  return Boolean(markCadenceDay) && state.day === today && state.providersDone > 0;
+  if (!markCadenceDay || state.day !== today || state.providersDone <= 0) return false;
+  if (!meetsCompletionPct(state.providersDone, state.providersTotal, MIN_CADENCE_PROVIDER_PCT)) return false;
+  return meetsCompletionPct(state.scopesDone ?? 0, state.scopesTotal, MIN_CADENCE_SCOPE_PCT);
 }
 
 async function recordCappedReconcileSkip(
@@ -1870,7 +1883,9 @@ async function runReconcileMode(
 ): Promise<void> {
   const cadenceDayToMark = shouldAdvanceCadenceDay(markCadenceDay, state, today) ? markCadenceDay : undefined;
   if (markCadenceDay && !cadenceDayToMark) {
-    log(`withholding cadence advance for ${today}: providersDone=${state.providersDone}`);
+    log(
+      `withholding cadence advance for ${today}: providersDone=${state.providersDone}/${state.providersTotal} scopesDone=${state.scopesDone}/${state.scopesTotal}`,
+    );
   }
   const effectiveCap = ignoreDailyCap ? maxPush : effectiveDailyReconcileCap(handle, maxPush, utcDay);
   const pushBudget = ignoreDailyCap ? maxPush : remainingDailyReconcileBudget(handle, maxPush, utcDay);

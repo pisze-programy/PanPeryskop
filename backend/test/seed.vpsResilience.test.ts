@@ -5,14 +5,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ProviderId } from '../src/seed/core/types';
 import { warsawMidnightMs } from '../src/seed/core/dates';
-import { openLocalDb } from '../src/seed/executors/vps/localDb';
+import { getLocalMeta, openLocalDb, setLocalMeta } from '../src/seed/executors/vps/localDb';
 import {
   createResourceWaitBudget,
   resetResourceCheck,
   waitForResources,
   type ScopeSource,
 } from '../src/seed/executors/vps/runtime';
-import { runScopeSource, type SeedRunState } from '../src/seed/executors/vps/seedJob';
+import {
+  runModeWithHandle,
+  runScopeSource,
+  shouldAdvanceCadenceDay,
+  type SeedRunState,
+} from '../src/seed/executors/vps/seedJob';
 import { VenueSession } from '../src/seed/venues/venueStore';
 
 function restoreIgnoreMemCheck(prev: string | undefined): void {
@@ -174,6 +179,148 @@ test('runScopeSource bounds total wait across scopes during sustained load exhau
   } finally {
     restoreIgnoreMemCheck(prevIgnore);
     resetResourceCheck();
+    handle.close();
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('shouldAdvanceCadenceDay withholds on systemic failures and advances on minor flakes or Multikino-only outage', () => {
+  const day = '2026-12-15';
+  assert.equal(
+    shouldAdvanceCadenceDay(day, { day, providersTotal: 12, providersDone: 12, scopesTotal: 157, scopesDone: 157 }, day),
+    true,
+  );
+  assert.equal(
+    shouldAdvanceCadenceDay(day, { day, providersTotal: 12, providersDone: 7, scopesTotal: 157, scopesDone: 7 }, day),
+    false,
+  );
+  assert.equal(
+    shouldAdvanceCadenceDay(day, { day, providersTotal: 12, providersDone: 6, scopesTotal: 157, scopesDone: 6 }, day),
+    false,
+  );
+  assert.equal(
+    shouldAdvanceCadenceDay(day, { day, providersTotal: 12, providersDone: 11, scopesTotal: 157, scopesDone: 105 }, day),
+    false,
+  );
+  assert.equal(
+    shouldAdvanceCadenceDay(day, { day, providersTotal: 12, providersDone: 8, scopesTotal: 157, scopesDone: 153 }, day),
+    false,
+  );
+  assert.equal(
+    shouldAdvanceCadenceDay(day, { day, providersTotal: 12, providersDone: 11, scopesTotal: 157, scopesDone: 156 }, day),
+    true,
+  );
+  assert.equal(
+    shouldAdvanceCadenceDay(day, { day, providersTotal: 12, providersDone: 10, scopesTotal: 157, scopesDone: 155 }, day),
+    true,
+  );
+  assert.equal(
+    shouldAdvanceCadenceDay(day, { day, providersTotal: 12, providersDone: 11, scopesTotal: 157, scopesDone: 138 }, day),
+    true,
+  );
+  assert.equal(
+    shouldAdvanceCadenceDay(day, { day, providersTotal: 12, providersDone: 0, scopesTotal: 157, scopesDone: 0 }, day),
+    false,
+  );
+});
+
+interface RecordedReport {
+  status?: string;
+  markCadenceDay?: string;
+  providersDone?: number;
+  scopesDone?: number;
+}
+
+function createReconcileStubFetch(
+  lastSeedDay: { value: string | null },
+  reports: RecordedReport[],
+): typeof fetch {
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith('/admin/seed/cadence')) {
+      return new Response(JSON.stringify({ lastSeedDay: lastSeedDay.value }), { status: 200 });
+    }
+    if (url.endsWith('/admin/seed/blacklist/active')) {
+      return new Response(JSON.stringify({ rules: [] }), { status: 200 });
+    }
+    if (url.endsWith('/admin/seed/report')) {
+      const body = JSON.parse(String(init?.body ?? '{}')) as RecordedReport;
+      reports.push(body);
+      if (body.markCadenceDay) lastSeedDay.value = body.markCadenceDay;
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    return new Response('Not Found', { status: 404 });
+  }) as typeof fetch;
+}
+
+test('reconcile withholds last_seed_day on Dec 15 407 failure and advances on 1-cinema flake', async () => {
+  const handle = openLocalDb(':memory:');
+  const stateDir = mkdtempSync(join(tmpdir(), 'pp-cadence-guard-'));
+  const prevFetch = globalThis.fetch;
+  const lastSeedDay = { value: '2026-12-12' as string | null };
+  const reports: RecordedReport[] = [];
+  globalThis.fetch = createReconcileStubFetch(lastSeedDay, reports);
+
+  try {
+    setLocalMeta(handle.sqlite, 'last_seed_day', '2026-12-12');
+    const dec15Errors = Array.from({ length: 150 }, (_, i) => `helios/${i + 1}: fetch failed`);
+    setLocalMeta(
+      handle.sqlite,
+      'seed_run:2026-12-15',
+      JSON.stringify({
+        batchId: 'b-dec15-407',
+        day: '2026-12-15',
+        runType: 'cron',
+        providersTotal: 12,
+        providersDone: 7,
+        scopesTotal: 157,
+        scopesDone: 7,
+        errors: dec15Errors,
+      }),
+    );
+
+    const baseOpts = {
+      mode: 'reconcile' as const,
+      env: {},
+      base: 'http://worker.local',
+      token: 'seed-tok',
+      adminSecret: 'adm-sec',
+      stateDir,
+      force: false,
+      providerFilter: null,
+      maxPush: 4000,
+    };
+
+    await runModeWithHandle(handle, { ...baseOpts, today: '2026-12-15', utcDay: '2026-12-15' });
+    assert.equal(reports.length, 1);
+    assert.equal(reports[0].status, 'failed');
+    assert.equal(reports[0].markCadenceDay, undefined);
+    assert.equal(lastSeedDay.value, '2026-12-12');
+    assert.equal(getLocalMeta(handle.sqlite, 'last_seed_day'), '2026-12-12');
+
+    setLocalMeta(
+      handle.sqlite,
+      'seed_run:2026-12-16',
+      JSON.stringify({
+        batchId: 'b-dec16-flake',
+        day: '2026-12-16',
+        runType: 'cron',
+        providersTotal: 12,
+        providersDone: 11,
+        scopesTotal: 157,
+        scopesDone: 156,
+        errors: ['helios/43: fetch failed'],
+      }),
+    );
+
+    await runModeWithHandle(handle, { ...baseOpts, today: '2026-12-16', utcDay: '2026-12-16' });
+    assert.equal(reports.length, 2);
+    assert.equal(reports[1].status, 'failed');
+    assert.equal(reports[1].markCadenceDay, '2026-12-16');
+    assert.equal(lastSeedDay.value, '2026-12-16');
+    assert.equal(getLocalMeta(handle.sqlite, 'last_seed_day'), '2026-12-16');
+  } finally {
+    globalThis.fetch = prevFetch;
     handle.close();
     rmSync(stateDir, { recursive: true, force: true });
   }

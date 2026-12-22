@@ -158,7 +158,7 @@ export const travel = {
       pageUrl: 'https://wizzair.com/en-gb',
       apiHost: 'https://be.wizzair.com',
       versionPattern: 'be\\.wizzair\\.com/(\\d+\\.\\d+\\.\\d+)/Api',
-      apiVersion: '29.17.0',
+      apiVersion: '29.33.0',
       versionTtlMs: 7 * 24 * 3_600_000,
       windowTtlMs: 24 * 3_600_000,
     },

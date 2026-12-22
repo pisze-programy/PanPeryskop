@@ -23,6 +23,7 @@ import { parseFeedJson, detectBlockedBody, SourceBlockedError, SourceShapeError 
 import { todayWarsaw, addDaysWarsaw, warsawDateOf, warsawLocalMs } from '../core/dates';
 import { flatNorm } from '../core/match';
 import { roundRankScore, SIGNAL_TOUR } from '../core/signals';
+import { hasNonMusicSignal, isMusicSlug, isMusicTitle } from '../core/musicTag';
 
 const KUP_START_RE = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}):(\d{2})$/;
 const KUP_MIN_START_MS = Date.UTC(2020, 0, 1);
@@ -70,23 +71,28 @@ export function decodeHtmlEntities(s: string): string {
     .replace(/&gt;/g, '>');
 }
 
-/** Category → canonical tag (reviewed with the user):
- *  safe: muzyka→muzyka, teatr→teatr (teatr_widowisko EXCLUDED → inne), standup+kabaret→
- *  komedia, film→filmy, sport→inne; decided ambiguous: impro→komedia, dzieci→inne,
- *  festiwal→inne, teatr_widowisko→inne; inne→inne (catch-all). Unknown → null. */
-export function kupTagsFor(cat: KupCategory | null | undefined): string[] | null {
+export interface KupTagHints {
+  title?: string;
+  link?: string;
+}
+
+function kupMusicFallback(hints?: KupTagHints): string[] | null {
+  if (!hints || hasNonMusicSignal(hints.title)) return null;
+  if (isMusicTitle(hints.title) || isMusicSlug(hints.link)) return ['muzyka'];
+  return null;
+}
+
+export function kupTagsFor(cat: KupCategory | null | undefined, hints?: KupTagHints): string[] | null {
   const type = cat?.Type;
   const sub = cat?.SubCategory?.Type;
   if (type === 'muzyka') return ['muzyka'];
   if (type === 'standup' || type === 'kabaret' || type === 'impro') return ['komedia'];
   if (type === 'film') return ['filmy'];
   if (type === 'sport') return ['inne'];
-  if (type === 'teatr') {
-    if (sub === 'teatr_widowisko') return ['inne'];
-    return ['teatr'];
-  }
-  if (type === 'dzieci' || type === 'festiwal' || type === 'inne') return ['inne'];
-  return null;
+  if (type === 'teatr') return sub === 'teatr_widowisko' ? ['inne'] : ['teatr'];
+  if (type === 'festiwal') return kupMusicFallback(hints) ?? ['inne'];
+  if (type === 'dzieci' || type === 'inne') return ['inne'];
+  return kupMusicFallback(hints);
 }
 
 export function parseFloatOrNull(v: unknown): number | null {
@@ -188,8 +194,8 @@ export function parseKupEvent(
   const lng = parseFloatOrNull(obj.Location?.Long);
   const img = (e.Images?.Image || '').trim();
   const price = typeof e.TicketsInfo?.Price === 'number' ? e.TicketsInfo.Price : null;
-  const tag = kupTagsFor(e.Category);
   const rowLink = (e.Link || '').trim();
+  const tag = kupTagsFor(e.Category, { title, link: rowLink });
   // Every performance is its OWN page (/imprezy/<Id>/), so the post must carry a
   // per-showtime link (kind 'link') — mirroring how cinema carries per-session
   // booking identities. Selecting this time in the app opens THIS performance.

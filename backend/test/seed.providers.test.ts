@@ -455,3 +455,44 @@ test('goingTags: real concert titles from the live feed', () => {
     assert.deepEqual(goingTags('koncert', t), ['muzyka'], `"${t}" → muzyka`);
   }
 });
+
+test('goingTags: classifies music in rozrywka and kultura without false positives', () => {
+  assert.deepEqual(
+    goingTags('rozrywka', 'SYLWESTER ELEKTRYKÓW: PLANETARIUM', ['_house', '_techno', '_sylwester2020']),
+    ['muzyka'],
+  );
+  assert.deepEqual(
+    goingTags('rozrywka', 'Jazzowy Dancing w Hotelu Bristol', ['jazz', 'taniec']),
+    ['muzyka'],
+  );
+  assert.deepEqual(goingTags('rozrywka', 'Polski Rock - Dobry Rock!'), ['muzyka']);
+  assert.deepEqual(goingTags('rozrywka', 'Singers Battle - KARAOKE LIVE BAND'), ['muzyka']);
+  assert.deepEqual(
+    goingTags('kultura', 'Koncert Wiedeński na bis', null, 'Filharmonia Zielonogórska'),
+    ['muzyka'],
+  );
+  assert.deepEqual(
+    goingTags('kultura', 'Gala Sylwestrowa - Opowieści Tysiąca i jednej nocy', ['_sylwester2020'], 'Filharmonia Zielonogórska'),
+    ['muzyka'],
+  );
+  assert.deepEqual(
+    goingTags('kultura', '„Chopin – Poeta Fortepianu” – Grzegorz Niemczuk', ['_klasyka'], 'Polska Filharmonia Bałtycka'),
+    ['muzyka'],
+  );
+  assert.deepEqual(goingTags('kultura', 'Koncert z muzyką filmową'), ['muzyka']);
+
+  assert.equal(
+    goingTags('rozrywka', 'Twój tydzień w Alpach z Taksidi | Voucher', ['pop', '_house', 'sporty-zimowe']),
+    null,
+  );
+  assert.equal(goingTags('kultura', 'IV KONFERENCJA AI w MUZYCE - FUTUROPOLIS'), null);
+  assert.equal(goingTags('rozrywka', 'Klub Dziewczyński | Jak odróżniać fakty od opinii?', null, 'Klub Empik'), null);
+  assert.equal(goingTags('rozrywka', 'Świąteczna Przygoda Peppy', ['_kids-2'], 'Klub Empik'), null);
+  assert.equal(goingTags('rozrywka', 'ŚWIĄTECZNE MALOWANIE PRZY GRZAŃCU W KRAKOWIE!'), null);
+  assert.equal(goingTags('rozrywka', 'Warsaw Coffee Festiwal 2027', ['targi']), null);
+  assert.equal(goingTags('rozrywka', 'DEAD INK EVENT', ['tattoo']), null);
+  assert.equal(goingTags('kultura', 'Balet VAN GOGH - obraz w ruchu', ['balet']), null);
+  assert.equal(goingTags('kultura', 'Oto Oliver Twist 12:00', ['musical']), null);
+  assert.equal(goingTags('rozrywka', 'Pora na Performans', ['burleska', 'drag-show']), null);
+  assert.equal(goingTags('rozrywka', 'Rodzinne warsztaty kreatywne z Ewą'), null);
+});

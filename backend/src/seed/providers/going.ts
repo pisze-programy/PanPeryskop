@@ -4,6 +4,7 @@ import { getJson } from './http';
 import { upsertVenue } from '../venues/venueStore';
 import { goingSlugKey } from '../core/goingTd';
 import { roundRankScore, SIGNAL_POPULAR, SIGNAL_PROMOTED } from '../core/signals';
+import { hasNonMusicSignal, isMusicTitle } from '../core/musicTag';
 
 export const GOING_SLICE_MS = 30 * 86_400_000;
 export const GOING_MIN_SLICE_MS = 3_600_000;
@@ -77,6 +78,10 @@ export function clearGoingPlaceCache(): void {
 
 const GOING_FILM_KW = /(reż|film|pokaz|kino|dokument|seans|festiwal filmowy|premiera|dyrygent|serial)/i;
 const GOING_COMEDY_TAG_RE = /^(stand-?up|kabaret|kabarety|komedia)$/i;
+const GOING_MUSIC_TAG_RE =
+  /^_?(klasyka|jazz|house|techno|hip-?hop(-\d+)?|elektroniczne-inspiracje|drum-n-bass|petarda-rock|rock|metal|punk-hc|punk|k-?pop|ambient|alternatywa|pop|rap|blues|reggae|funk|soul|folk|indie|r-?n-?b|muzyka-klasyczna|muzyka-filmowa|koncerty?|classics|disco|electronic|elektronika)$/i;
+const GOING_PHILHARMONIC_RE = /filharmoni/i;
+const GOING_GALA_RE = /(?:^|[^\p{L}\p{N}_])gala(?=$|[^\p{L}\p{N}_])/iu;
 const GOING_POPULAR_WEIGHT_MIN = 5000;
 const GOING_PROMOTED_SCORE = 35;
 const GOING_WEIGHT_SCORE_CAP = 45;
@@ -86,6 +91,43 @@ const GOING_RAW_SCORE_CAP = 60;
 function hasGoingComedyTag(tagSlugs: string[] | null | undefined): boolean {
   if (!Array.isArray(tagSlugs)) return false;
   return tagSlugs.some((slug) => typeof slug === 'string' && GOING_COMEDY_TAG_RE.test(slug.trim()));
+}
+
+function hasGoingMusicTag(tagSlugs: string[] | null | undefined): boolean {
+  if (!Array.isArray(tagSlugs)) return false;
+  return tagSlugs.some((slug) => typeof slug === 'string' && GOING_MUSIC_TAG_RE.test(slug.trim()));
+}
+
+function isGoingPhilharmonicGala(title: string | undefined, placeName: string | undefined): boolean {
+  return Boolean(placeName && GOING_PHILHARMONIC_RE.test(placeName) && title && GOING_GALA_RE.test(title));
+}
+
+function classifyGoingMusic(
+  title: string | undefined,
+  tagSlugs: string[] | null | undefined,
+  placeName: string | undefined,
+): string[] | null {
+  if (hasNonMusicSignal(title)) return null;
+  if (hasGoingMusicTag(tagSlugs) || isMusicTitle(title)) return ['muzyka'];
+  return isGoingPhilharmonicGala(title, placeName) ? ['muzyka'] : null;
+}
+
+function classifyGoingRozrywka(
+  title: string | undefined,
+  tagSlugs: string[] | null | undefined,
+  placeName: string | undefined,
+): string[] | null {
+  if (hasGoingComedyTag(tagSlugs)) return ['komedia'];
+  return classifyGoingMusic(title, tagSlugs, placeName);
+}
+
+function classifyGoingKultura(
+  title: string | undefined,
+  tagSlugs: string[] | null | undefined,
+  placeName: string | undefined,
+): string[] | null {
+  if (GOING_FILM_KW.test(title || '') && !isMusicTitle(title)) return ['filmy'];
+  return classifyGoingMusic(title, tagSlugs, placeName);
 }
 
 export function extractGoingSignals(
@@ -107,13 +149,13 @@ export function goingTags(
   categorySlug: string | undefined,
   title: string | undefined,
   tagSlugs?: string[] | null,
+  placeName?: string | null,
 ): string[] | null {
   if (categorySlug === 'koncert') return ['muzyka'];
   if (categorySlug === 'teatr') return ['teatr'];
-  if (categorySlug === 'inne') return ['inne'];
-  if (categorySlug === 'sport') return ['inne'];
-  if (categorySlug === 'rozrywka') return hasGoingComedyTag(tagSlugs) ? ['komedia'] : null;
-  if (categorySlug === 'kultura') return GOING_FILM_KW.test(title || '') ? ['filmy'] : null;
+  if (categorySlug === 'inne' || categorySlug === 'sport') return ['inne'];
+  if (categorySlug === 'rozrywka') return classifyGoingRozrywka(title, tagSlugs, placeName ?? undefined);
+  if (categorySlug === 'kultura') return classifyGoingKultura(title, tagSlugs, placeName ?? undefined);
   return null;
 }
 
@@ -273,7 +315,8 @@ function buildGoingCandidate(
     return null;
   }
   const enc = encodeURIComponent(cloudPath).replace(/%2F/g, '/');
-  const goingTagList = goingTags(h.category_slug, h.name_pl, h.tags_slugs ?? h.tags_names);
+  const venue = place.name || h.place_name || '';
+  const goingTagList = goingTags(h.category_slug, h.name_pl, h.tags_slugs ?? h.tags_names, venue);
   const signals = extractGoingSignals(h);
   return {
     source: ProviderId.GOING,
@@ -283,7 +326,7 @@ function buildGoingCandidate(
     lat: typeof place.lat === 'number' ? place.lat : null,
     lng: typeof place.lon === 'number' ? place.lon : null,
     city: place.city?.name ?? '',
-    venue: place.name || h.place_name || '',
+    venue,
     address: place.address ?? '',
     link: h.slug && h.rundate_slug
       ? `${CONFIG.providers.going.base}/wydarzenie/${h.slug}/${h.rundate_slug}`

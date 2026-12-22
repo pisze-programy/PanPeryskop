@@ -71,6 +71,56 @@ test('kupTagsFor: safe types + reviewed ambiguous map', () => {
   assert.equal(kupTagsFor({ Type: 'coś_nowego' }), null, 'unknown type stays untagged');
 });
 
+test('kupTagsFor: classifies unmapped music concerts and music festivals without false positives', () => {
+  assert.deepEqual(
+    kupTagsFor(null, { title: 'Michael Jackson Classic Piano Concert By Candle Glow' }),
+    ['muzyka'],
+  );
+  assert.deepEqual(kupTagsFor(null, { title: 'Magia Świąt na fortepianie!' }), ['muzyka']);
+  assert.deepEqual(kupTagsFor(null, { title: 'Koncert z muzyką filmową' }), ['muzyka']);
+  assert.deepEqual(
+    kupTagsFor(null, { title: 'K-POP Koncert: Taneczna Mikołajkowa Misja "Łowcy Gwiazd"' }),
+    ['muzyka'],
+  );
+  assert.deepEqual(
+    kupTagsFor(null, {
+      title: 'Pluto "Podróż"',
+      link: 'https://www.kupbilecik.pl/pl/event/227313/rzeszow/koncert-pluto?utm_source=pp&utm_medium=631',
+    }),
+    ['muzyka'],
+  );
+  assert.deepEqual(
+    kupTagsFor({ Type: 'festiwal' }, { title: 'Lyski Rock Festival 2027' }),
+    ['muzyka'],
+  );
+  assert.deepEqual(
+    kupTagsFor({ Type: 'festiwal' }, { title: 'Festiwal Ezoteryki i Rozwoju Osobistego EzoFest' }),
+    ['inne'],
+  );
+  assert.equal(
+    kupTagsFor(null, {
+      title: 'Spektakl kabaretowy',
+      link: 'https://www.kupbilecik.pl/pl/event/226808/jawor/kabaret-flanele-lo-jazzu',
+    }),
+    null,
+  );
+  assert.equal(kupTagsFor(null, { title: 'Spektakl świąteczny dla dzieci' }), null);
+  assert.equal(kupTagsFor(null, { title: 'Genialna czarna komedia' }), null);
+  assert.equal(kupTagsFor(null, { title: 'Festiwal Rękodzieła Cudeńka' }), null);
+  assert.equal(kupTagsFor(null, { title: 'Bazar Smaków Świata w Łodzi' }), null);
+  assert.equal(kupTagsFor(null, { title: 'Iluzjonista Marcin Gogołowicz - Rodzinny Pokaz Iluzji' }), null);
+
+  const [parsed] = parseKupEvent(
+    ev({
+      Name: 'Koncert Wiedeński &quot;Z Wiednia na Broadway&quot;',
+      Category: { Type: '' },
+    }),
+    DAY,
+    DAY_MS,
+  );
+  assert.deepEqual(parsed?.tags, ['muzyka']);
+});
+
 test('aggregateDayCandidates: two performances of the same event-day-venue → one post with showtimes[]', () => {
   const a = parseKupEvent(ev({ Id: 185922, Date: '2026-09-08 16:00:00' }), DAY, DAY_MS);
   const b = parseKupEvent(ev({

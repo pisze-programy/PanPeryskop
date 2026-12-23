@@ -71,6 +71,22 @@ enum HolidayFeedEntry: Identifiable, Equatable, Sendable {
     }
 }
 
+struct HolidayFeedPresentationContext: Equatable, Sendable {
+    let showsOriginTag: Bool
+    let originCityByCode: [String: String]
+    let todayIso: String
+    let referenceYear: Int
+    let region: Region
+
+    static let empty = HolidayFeedPresentationContext(
+        showsOriginTag: false,
+        originCityByCode: [:],
+        todayIso: "",
+        referenceYear: 2026,
+        region: .fallback
+    )
+}
+
 struct HolidayFeedPlan: Equatable, Sendable {
     let filteredOffers: [HolidayOffer]
     let groupedHotels: [HolidayHotelGroup]
@@ -80,6 +96,12 @@ struct HolidayFeedPlan: Equatable, Sendable {
     let availableQuickChips: [HolidayQuickChip]
     let dealsOfferCount: Int
     let totalMatchingCount: Int
+    let highlightedOfferIDs: Set<String>
+    let inlineModules: [HolidayDiscoveryModule]
+    let presentationContext: HolidayFeedPresentationContext
+    let materializedRowCount: Int
+    let placedModuleCount: Int
+    let nextModuleInsertionRow: Int
 
     static let empty = HolidayFeedPlan(
         filteredOffers: [],
@@ -89,11 +111,52 @@ struct HolidayFeedPlan: Equatable, Sendable {
         countryFacets: [],
         availableQuickChips: [],
         dealsOfferCount: 0,
-        totalMatchingCount: 0
+        totalMatchingCount: 0,
+        highlightedOfferIDs: [],
+        inlineModules: [],
+        presentationContext: .empty,
+        materializedRowCount: 0,
+        placedModuleCount: 0,
+        nextModuleInsertionRow: HolidayDiscoveryPlanner.firstInlineModuleAfterRow
     )
+
+    func expandingVisibleRows(to targetRowCount: Int) -> HolidayFeedPlan {
+        let clampedTarget = min(max(0, targetRowCount), groupedHotels.count)
+        guard clampedTarget > materializedRowCount else { return self }
+        var entries = verticalEntries
+        var moduleIndex = placedModuleCount
+        var nextInsertionRow = nextModuleInsertionRow
+        HolidayDiscoveryPlanner.appendMaterializedRows(
+            groups: groupedHotels,
+            range: materializedRowCount..<clampedTarget,
+            highlightedIDs: highlightedOfferIDs,
+            inlineModules: inlineModules,
+            context: presentationContext,
+            moduleIndex: &moduleIndex,
+            nextInsertionRow: &nextInsertionRow,
+            into: &entries
+        )
+        return HolidayFeedPlan(
+            filteredOffers: filteredOffers,
+            groupedHotels: groupedHotels,
+            verticalEntries: entries,
+            emptyFallbackShelves: emptyFallbackShelves,
+            countryFacets: countryFacets,
+            availableQuickChips: availableQuickChips,
+            dealsOfferCount: dealsOfferCount,
+            totalMatchingCount: totalMatchingCount,
+            highlightedOfferIDs: highlightedOfferIDs,
+            inlineModules: inlineModules,
+            presentationContext: presentationContext,
+            materializedRowCount: clampedTarget,
+            placedModuleCount: moduleIndex,
+            nextModuleInsertionRow: nextInsertionRow
+        )
+    }
 }
 
 enum HolidayDiscoveryPlanner: Sendable {
+    static let defaultVisibleRowLimit = 25
     static let minimumShelfCards = 3
     static let maximumShelfCards = 10
     static let maxPerCountryRecommended = 2
@@ -130,13 +193,7 @@ enum HolidayDiscoveryPlanner: Sendable {
         var viewportCount = 0
     }
 
-    private struct BuildContext {
-        let showsOriginTag: Bool
-        let originCityByCode: [String: String]
-        let todayIso: String
-        let referenceYear: Int
-        let region: Region
-    }
+    private typealias BuildContext = HolidayFeedPresentationContext
 
     static func buildPlan(
         originOffers: [HolidayOffer],
@@ -146,7 +203,8 @@ enum HolidayDiscoveryPlanner: Sendable {
         originCityByCode: [String: String] = [:],
         filter: HolidayFilterState,
         todayIso: String,
-        region: Region = .fallback
+        region: Region = .fallback,
+        visibleRowLimit: Int = HolidayDiscoveryPlanner.defaultVisibleRowLimit
     ) -> HolidayFeedPlan {
         let filtered = HolidayFiltering.filterAndSort(originOffers, state: filter, todayIso: todayIso)
         let groupedHotels = HolidayHotelGroup.group(filtered)
@@ -189,7 +247,13 @@ enum HolidayDiscoveryPlanner: Sendable {
                 countryFacets: countryFacets,
                 availableQuickChips: availableQuickChips,
                 dealsOfferCount: dealsCount,
-                totalMatchingCount: 0
+                totalMatchingCount: 0,
+                highlightedOfferIDs: [],
+                inlineModules: [],
+                presentationContext: context,
+                materializedRowCount: 0,
+                placedModuleCount: 0,
+                nextModuleInsertionRow: firstInlineModuleAfterRow
             )
         }
 
@@ -205,11 +269,20 @@ enum HolidayDiscoveryPlanner: Sendable {
             from: groupedHotels.map(\.primaryOffer),
             excluding: bannerOfferIDs
         )
-        let verticalEntries = interleave(
+        let initialRowLimit = min(max(0, visibleRowLimit), groupedHotels.count)
+        var verticalEntries: [HolidayFeedEntry] = []
+        verticalEntries.reserveCapacity(initialRowLimit + min(inlineModules.count, 4))
+        var moduleIndex = 0
+        var nextInsertionRow = firstInlineModuleAfterRow
+        appendMaterializedRows(
             groups: groupedHotels,
+            range: 0..<initialRowLimit,
             highlightedIDs: highlightedIDs,
             inlineModules: inlineModules,
-            context: context
+            context: context,
+            moduleIndex: &moduleIndex,
+            nextInsertionRow: &nextInsertionRow,
+            into: &verticalEntries
         )
 
         return HolidayFeedPlan(
@@ -220,7 +293,13 @@ enum HolidayDiscoveryPlanner: Sendable {
             countryFacets: countryFacets,
             availableQuickChips: availableQuickChips,
             dealsOfferCount: dealsCount,
-            totalMatchingCount: filtered.count
+            totalMatchingCount: filtered.count,
+            highlightedOfferIDs: highlightedIDs,
+            inlineModules: inlineModules,
+            presentationContext: context,
+            materializedRowCount: initialRowLimit,
+            placedModuleCount: moduleIndex,
+            nextModuleInsertionRow: nextInsertionRow
         )
     }
 
@@ -1081,17 +1160,18 @@ enum HolidayDiscoveryPlanner: Sendable {
         return "\(offer.country)|\(folded)"
     }
 
-    private static func interleave(
+    static func appendMaterializedRows(
         groups: [HolidayHotelGroup],
+        range: Range<Int>,
         highlightedIDs: Set<String>,
         inlineModules: [HolidayDiscoveryModule],
-        context: BuildContext
-    ) -> [HolidayFeedEntry] {
-        var entries: [HolidayFeedEntry] = []
-        entries.reserveCapacity(groups.count + inlineModules.count)
-        var moduleIndex = 0
-        var nextInsertionRow = firstInlineModuleAfterRow
-        for (index, group) in groups.enumerated() {
+        context: HolidayFeedPresentationContext,
+        moduleIndex: inout Int,
+        nextInsertionRow: inout Int,
+        into entries: inout [HolidayFeedEntry]
+    ) {
+        for index in range {
+            let group = groups[index]
             let presentation = HolidayRowPresentation.make(
                 for: group,
                 todayIso: context.todayIso,
@@ -1111,7 +1191,6 @@ enum HolidayDiscoveryPlanner: Sendable {
                 into: &entries
             )
         }
-        return entries
     }
 
     private static func appendInlineModuleIfDue(

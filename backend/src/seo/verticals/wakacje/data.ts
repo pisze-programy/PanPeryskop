@@ -1,4 +1,4 @@
-import { isAllowedHolidayOfferUrl } from '../../../config/holidayProviders';
+import { isAllowedHolidayOfferUrl, type HolidaySourceHost } from '../../../config/holidayProviders';
 import {
   computeDaysUntilDeparture,
   HOLIDAY_SIGNAL_HIST_DROP,
@@ -12,6 +12,9 @@ import {
   KNOWN_ORIGIN_IATAS,
   type BoardGroup,
   type HolidayOfferWire,
+  type HolidayV2SeoMonthStat,
+  type HolidayV2SeoSliceSummary,
+  type HolidayV2SeoSummary,
 } from '../../../config/holidays';
 import { slugifyPl } from '../../domain/polish';
 import type { HolidayOriginSnapshot, LiveSiteData } from '../../domain/types';
@@ -25,6 +28,20 @@ import {
   type WakacjeThemeId,
 } from './grammar';
 import { isReservedWakacjeSlug } from './links';
+import {
+  formatHolidaySourcesComma,
+  formatHolidaySourcesPl,
+  resolveActiveHolidaySources,
+} from './sourcesLabel';
+import {
+  collectSummaryOffers,
+  convertSummaryMonths,
+  indexSummaryCountries,
+  lookupOriginSlice,
+  lookupThemeSlice,
+  summaryTimestampIso,
+  type SummaryCountryEntry,
+} from './summaryAdapter';
 
 export const MIN_COUNTRY_OFFERS = 2;
 export const MIN_REGION_OFFERS = 5;
@@ -49,6 +66,17 @@ export interface MonthPriceSummary {
   minPrice: number;
 }
 
+export interface ThemeSummary {
+  offers: HolidayOfferWire[];
+  offerCount: number;
+  hotelCount: number | null;
+  minPrice: number | null;
+  maxPrice: number | null;
+  allInclusiveMinPrice: number | null;
+  topRating: number | null;
+  months: MonthPriceSummary[];
+}
+
 export interface RegionSummary {
   name: string;
   slug: string;
@@ -70,10 +98,12 @@ export interface CountrySummary {
   curated: boolean;
   offers: HolidayOfferWire[];
   offerCount: number;
+  hotelCount: number | null;
   minPrice: number | null;
   maxPrice: number | null;
   allInclusiveMinPrice: number | null;
   topRating: number | null;
+  months: MonthPriceSummary[];
   regions: RegionSummary[];
   airports: AirportRouteSummary[];
 }
@@ -95,9 +125,11 @@ export interface AirportSummary {
   airport: WakacjeAirportMeta;
   offers: HolidayOfferWire[];
   offerCount: number;
+  hotelCount: number | null;
   minPrice: number | null;
   maxPrice: number | null;
   allInclusiveMinPrice: number | null;
+  months: MonthPriceSummary[];
   countries: AirportRouteSummary[];
 }
 
@@ -107,12 +139,21 @@ export interface WakacjeDataset {
   generatedAt: string;
   updatedAtIso: string;
   isLive: boolean;
+  holidaySummary: HolidayV2SeoSummary | null;
+  activeSources: readonly HolidaySourceHost[];
+  sourcesLabel: string;
+  sourcesCommaLabel: string;
+  totalOfferCount: number;
+  totalHotelCount: number | null;
   allOffers: HolidayOfferWire[];
+  overallTopOffers: HolidayOfferWire[];
+  overallMonths: MonthPriceSummary[];
   minPrice: number | null;
   maxPrice: number | null;
   allInclusiveMinPrice: number | null;
   verifiedDropCount: number;
   themeOffers: Record<WakacjeThemeId, HolidayOfferWire[]>;
+  themeSummaries: Record<WakacjeThemeId, ThemeSummary>;
   airports: AirportSummary[];
   airportByCode: Map<string, AirportSummary>;
   countries: CountrySummary[];
@@ -146,13 +187,30 @@ function insertDedupedOffer(map: Map<string, HolidayOfferWire>, raw: HolidayOffe
   if (!existing || offer.sc > existing.sc) map.set(offer.id, offer);
 }
 
+function collectUsableOffers(rawOffers: readonly HolidayOfferWire[]): HolidayOfferWire[] {
+  const byId = new Map<string, HolidayOfferWire>();
+  rawOffers.forEach((offer) => insertDedupedOffer(byId, offer));
+  return Array.from(byId.values());
+}
+
+function mergeOfferLists(
+  primary: readonly HolidayOfferWire[],
+  secondary: readonly HolidayOfferWire[],
+): HolidayOfferWire[] {
+  const byId = new Map<string, HolidayOfferWire>();
+  primary.forEach((offer) => insertDedupedOffer(byId, offer));
+  secondary.forEach((offer) => insertDedupedOffer(byId, offer));
+  return Array.from(byId.values());
+}
+
 function appendSnapshotOffers(map: Map<string, HolidayOfferWire>, snap: HolidayOriginSnapshot | undefined): void {
   if (!snap || !Array.isArray(snap.offers)) return;
   snap.offers.forEach((offer) => insertDedupedOffer(map, offer));
 }
 
-function collectDeduplicatedOffers(data: LiveSiteData): HolidayOfferWire[] {
+function collectDeduplicatedOffers(data: LiveSiteData, summary: HolidayV2SeoSummary | null): HolidayOfferWire[] {
   const byId = new Map<string, HolidayOfferWire>();
+  if (summary) collectSummaryOffers(summary).forEach((offer) => insertDedupedOffer(byId, offer));
   WAKACJE_AIRPORTS.forEach((airport) => appendSnapshotOffers(byId, data.holidaysByOrigin[airport.code]));
   appendSnapshotOffers(byId, data.holidaysByOrigin.ALL);
   const extraKeys = Object.keys(data.holidaysByOrigin).filter(
@@ -162,7 +220,9 @@ function collectDeduplicatedOffers(data: LiveSiteData): HolidayOfferWire[] {
   return Array.from(byId.values());
 }
 
-function latestSnapshotTimestamp(data: LiveSiteData): string {
+function latestSnapshotTimestamp(data: LiveSiteData, summary: HolidayV2SeoSummary | null): string {
+  const summaryIso = summaryTimestampIso(summary);
+  if (summaryIso) return summaryIso;
   const stamps = Object.values(data.holidaysByOrigin)
     .map((snap) => snap.updatedAt)
     .filter((ts): ts is number => typeof ts === 'number' && Number.isFinite(ts) && ts > 0);
@@ -348,10 +408,21 @@ export function summarizeByMonth(offers: readonly HolidayOfferWire[]): MonthPric
     .sort((a, b) => a.yearMonth.localeCompare(b.yearMonth));
 }
 
-export function cheapestMonth(offers: readonly HolidayOfferWire[]): MonthPriceSummary | null {
-  const months = summarizeByMonth(offers);
+function resolveSliceMonths(
+  stats: readonly HolidayV2SeoMonthStat[] | undefined,
+  offers: readonly HolidayOfferWire[],
+): MonthPriceSummary[] {
+  const converted = stats ? convertSummaryMonths(stats) : [];
+  return converted.length > 0 ? converted : summarizeByMonth(offers);
+}
+
+export function cheapestMonthFromSummaries(months: readonly MonthPriceSummary[]): MonthPriceSummary | null {
   if (months.length === 0) return null;
   return [...months].sort((a, b) => a.minPrice - b.minPrice || b.count - a.count)[0];
+}
+
+export function cheapestMonth(offers: readonly HolidayOfferWire[]): MonthPriceSummary | null {
+  return cheapestMonthFromSummaries(summarizeByMonth(offers));
 }
 
 interface RegionBucket {
@@ -454,23 +525,46 @@ function recordCountryOffer(grouped: Map<string, CountryBucket>, offer: HolidayO
   existing.offers.push(offer);
 }
 
-function buildCountrySummaries(allOffers: readonly HolidayOfferWire[]): CountrySummary[] {
+function buildSingleCountrySummary(
+  slug: string,
+  bucket: CountryBucket | undefined,
+  summaryEntry: SummaryCountryEntry | undefined,
+): CountrySummary | null {
+  const slice = summaryEntry?.slice;
+  const offers = slice
+    ? mergeOfferLists(collectUsableOffers(slice.topOffers), bucket?.offers ?? [])
+    : bucket?.offers ?? [];
+  const offerCount = slice ? slice.offerCount : offers.length;
+  if (offerCount <= 0 && offers.length === 0) return null;
+  const name = summaryEntry?.name ?? bucket?.name ?? slug;
+  return {
+    name,
+    slug,
+    curated: CURATED_COUNTRY_SLUGS.has(slug),
+    offers,
+    offerCount,
+    hotelCount: slice ? slice.hotelCount : null,
+    minPrice: slice?.minPricePln ?? minOfferPrice(offers),
+    maxPrice: slice?.maxPricePln ?? maxOfferPrice(offers),
+    allInclusiveMinPrice: slice?.allInclusiveMinPricePln ?? minAllInclusivePrice(offers),
+    topRating: slice?.topRating ?? highestOfferRating(offers),
+    months: resolveSliceMonths(slice?.months, offers),
+    regions: buildRegionsForCountry(name, slug, offers),
+    airports: buildAirportRoutesForCountry(name, slug, offers),
+  };
+}
+
+function buildCountrySummaries(
+  allOffers: readonly HolidayOfferWire[],
+  summary: HolidayV2SeoSummary | null,
+): CountrySummary[] {
   const grouped = new Map<string, CountryBucket>();
   allOffers.forEach((offer) => recordCountryOffer(grouped, offer));
-  return Array.from(grouped.entries())
-    .map(([slug, bucket]) => ({
-      name: bucket.name,
-      slug,
-      curated: CURATED_COUNTRY_SLUGS.has(slug),
-      offers: bucket.offers,
-      offerCount: bucket.offers.length,
-      minPrice: minOfferPrice(bucket.offers),
-      maxPrice: maxOfferPrice(bucket.offers),
-      allInclusiveMinPrice: minAllInclusivePrice(bucket.offers),
-      topRating: highestOfferRating(bucket.offers),
-      regions: buildRegionsForCountry(bucket.name, slug, bucket.offers),
-      airports: buildAirportRoutesForCountry(bucket.name, slug, bucket.offers),
-    }))
+  const summaryCountries = indexSummaryCountries(summary);
+  const slugs = new Set([...grouped.keys(), ...summaryCountries.keys()]);
+  return Array.from(slugs)
+    .map((slug) => buildSingleCountrySummary(slug, grouped.get(slug), summaryCountries.get(slug)))
+    .filter((entry): entry is CountrySummary => entry !== null)
     .sort((a, b) => b.offerCount - a.offerCount || (a.minPrice ?? 0) - (b.minPrice ?? 0) || a.slug.localeCompare(b.slug));
 }
 
@@ -481,10 +575,12 @@ function buildOfflineCountries(): CountrySummary[] {
     curated: true,
     offers: [],
     offerCount: 0,
+    hotelCount: null,
     minPrice: null,
     maxPrice: null,
     allInclusiveMinPrice: null,
     topRating: null,
+    months: [],
     regions: [],
     airports: [],
   }));
@@ -496,29 +592,43 @@ function pushAirportRoute(map: Map<string, AirportRouteSummary[]>, route: Airpor
   else map.set(route.airport.code, [route]);
 }
 
+function buildSingleAirportSummary(
+  airport: WakacjeAirportMeta,
+  offersByCode: Map<string, HolidayOfferWire[]>,
+  routesByCode: Map<string, AirportRouteSummary[]>,
+  summary: HolidayV2SeoSummary | null,
+): AirportSummary {
+  const slice = lookupOriginSlice(summary, airport.code);
+  const pooled = offersByCode.get(airport.code) ?? [];
+  const offers = slice ? mergeOfferLists(collectUsableOffers(slice.topOffers), pooled) : pooled;
+  const routes = (routesByCode.get(airport.code) ?? []).sort(
+    (a, b) => b.offerCount - a.offerCount || a.minPrice - b.minPrice || a.countrySlug.localeCompare(b.countrySlug),
+  );
+  return {
+    airport,
+    offers,
+    offerCount: slice ? slice.offerCount : offers.length,
+    hotelCount: slice ? slice.hotelCount : null,
+    minPrice: slice?.minPricePln ?? minOfferPrice(offers),
+    maxPrice: slice?.maxPricePln ?? maxOfferPrice(offers),
+    allInclusiveMinPrice: slice?.allInclusiveMinPricePln ?? minAllInclusivePrice(offers),
+    months: resolveSliceMonths(slice?.months, offers),
+    countries: routes,
+  };
+}
+
 function buildAirportSummaries(
   allOffers: readonly HolidayOfferWire[],
   countries: readonly CountrySummary[],
+  summary: HolidayV2SeoSummary | null,
 ): AirportSummary[] {
   const offersByCode = new Map<string, HolidayOfferWire[]>();
   allOffers.forEach((offer) => pushGroupedOffer(offersByCode, offer.or, offer));
   const routesByCode = new Map<string, AirportRouteSummary[]>();
   countries.flatMap((country) => country.airports).forEach((route) => pushAirportRoute(routesByCode, route));
-  return WAKACJE_AIRPORTS.map((airport) => {
-    const offers = offersByCode.get(airport.code) ?? [];
-    const routes = (routesByCode.get(airport.code) ?? []).sort(
-      (a, b) => b.offerCount - a.offerCount || a.minPrice - b.minPrice || a.countrySlug.localeCompare(b.countrySlug),
-    );
-    return {
-      airport,
-      offers,
-      offerCount: offers.length,
-      minPrice: minOfferPrice(offers),
-      maxPrice: maxOfferPrice(offers),
-      allInclusiveMinPrice: minAllInclusivePrice(offers),
-      countries: routes,
-    };
-  });
+  return WAKACJE_AIRPORTS.map((airport) =>
+    buildSingleAirportSummary(airport, offersByCode, routesByCode, summary),
+  );
 }
 
 function shouldPublishCountry(country: CountrySummary): boolean {
@@ -540,30 +650,86 @@ function selectPublishedAirportCountries(countries: readonly CountrySummary[]): 
     .slice(0, MAX_AIRPORT_COUNTRY_PAGES);
 }
 
-function buildThemeBuckets(
+function buildThemeSummary(
+  themeId: WakacjeThemeId,
   allOffers: readonly HolidayOfferWire[],
   todayIso: string,
-): Record<WakacjeThemeId, HolidayOfferWire[]> {
+  summary: HolidayV2SeoSummary | null,
+): ThemeSummary {
+  const matched = allOffers.filter((offer) => matchesTheme(offer, themeId, todayIso));
+  const slice: HolidayV2SeoSliceSummary | null = lookupThemeSlice(summary, themeId);
+  const offers = slice ? mergeOfferLists(collectUsableOffers(slice.topOffers), matched) : matched;
   return {
-    'all-inclusive': allOffers.filter((offer) => matchesTheme(offer, 'all-inclusive', todayIso)),
-    'last-minute': allOffers.filter((offer) => matchesTheme(offer, 'last-minute', todayIso)),
-    egzotyka: allOffers.filter((offer) => matchesTheme(offer, 'egzotyka', todayIso)),
-    objazdowe: allOffers.filter((offer) => matchesTheme(offer, 'objazdowe', todayIso)),
-    'dla-rodzin': allOffers.filter((offer) => matchesTheme(offer, 'dla-rodzin', todayIso)),
-    okazje: allOffers.filter((offer) => matchesTheme(offer, 'okazje', todayIso)),
+    offers,
+    offerCount: slice ? slice.offerCount : offers.length,
+    hotelCount: slice ? slice.hotelCount : null,
+    minPrice: slice?.minPricePln ?? minOfferPrice(offers),
+    maxPrice: slice?.maxPricePln ?? maxOfferPrice(offers),
+    allInclusiveMinPrice: slice?.allInclusiveMinPricePln ?? minAllInclusivePrice(offers),
+    topRating: slice?.topRating ?? highestOfferRating(offers),
+    months: resolveSliceMonths(slice?.months, offers),
   };
 }
 
+function buildThemeSummaries(
+  allOffers: readonly HolidayOfferWire[],
+  todayIso: string,
+  summary: HolidayV2SeoSummary | null,
+): Record<WakacjeThemeId, ThemeSummary> {
+  return {
+    'all-inclusive': buildThemeSummary('all-inclusive', allOffers, todayIso, summary),
+    'last-minute': buildThemeSummary('last-minute', allOffers, todayIso, summary),
+    egzotyka: buildThemeSummary('egzotyka', allOffers, todayIso, summary),
+    objazdowe: buildThemeSummary('objazdowe', allOffers, todayIso, summary),
+    'dla-rodzin': buildThemeSummary('dla-rodzin', allOffers, todayIso, summary),
+    okazje: buildThemeSummary('okazje', allOffers, todayIso, summary),
+  };
+}
+
+function extractThemeOfferLists(
+  summaries: Record<WakacjeThemeId, ThemeSummary>,
+): Record<WakacjeThemeId, HolidayOfferWire[]> {
+  return {
+    'all-inclusive': summaries['all-inclusive'].offers,
+    'last-minute': summaries['last-minute'].offers,
+    egzotyka: summaries.egzotyka.offers,
+    objazdowe: summaries.objazdowe.offers,
+    'dla-rodzin': summaries['dla-rodzin'].offers,
+    okazje: summaries.okazje.offers,
+  };
+}
+
+function resolveOverallTopOffers(
+  summary: HolidayV2SeoSummary | null,
+  allOffers: readonly HolidayOfferWire[],
+): HolidayOfferWire[] {
+  if (!summary) return [...allOffers];
+  const primary = collectUsableOffers(summary.overall.topOffers);
+  return primary.length > 0 ? primary : [...allOffers];
+}
+
+function resolveTotalOfferCount(
+  summary: HolidayV2SeoSummary | null,
+  allOffers: readonly HolidayOfferWire[],
+): number {
+  if (!summary) return allOffers.length;
+  return summary.totalOffers > 0 ? summary.totalOffers : summary.overall.offerCount;
+}
+
 export function buildWakacjeDataset(data: LiveSiteData): WakacjeDataset {
+  const summary = data.holidaySummary ?? null;
   const todayIso = data.generatedAt.slice(0, 10);
-  const updatedAtIso = latestSnapshotTimestamp(data);
-  const allOffers = collectDeduplicatedOffers(data);
-  const isLive = allOffers.length > 0;
-  const countries = isLive ? buildCountrySummaries(allOffers) : buildOfflineCountries();
+  const updatedAtIso = latestSnapshotTimestamp(data, summary);
+  const allOffers = collectDeduplicatedOffers(data, summary);
+  const totalOfferCount = resolveTotalOfferCount(summary, allOffers);
+  const isLive = totalOfferCount > 0 || allOffers.length > 0;
+  const countries = isLive ? buildCountrySummaries(allOffers, summary) : buildOfflineCountries();
   const publishedCountries = isLive ? countries.filter(shouldPublishCountry) : countries;
   const publishedRegions = isLive ? selectPublishedRegions(publishedCountries) : [];
   const publishedAirportCountries = isLive ? selectPublishedAirportCountries(publishedCountries) : [];
-  const airports = buildAirportSummaries(allOffers, countries);
+  const airports = buildAirportSummaries(allOffers, countries, summary);
+  const themeSummaries = buildThemeSummaries(allOffers, todayIso, summary);
+  const activeSources = resolveActiveHolidaySources(summary?.activeSources);
 
   return {
     todayIso,
@@ -571,12 +737,21 @@ export function buildWakacjeDataset(data: LiveSiteData): WakacjeDataset {
     generatedAt: data.generatedAt,
     updatedAtIso,
     isLive,
+    holidaySummary: summary,
+    activeSources,
+    sourcesLabel: formatHolidaySourcesPl(activeSources),
+    sourcesCommaLabel: formatHolidaySourcesComma(activeSources),
+    totalOfferCount,
+    totalHotelCount: summary ? summary.totalHotels : null,
     allOffers,
-    minPrice: minOfferPrice(allOffers),
-    maxPrice: maxOfferPrice(allOffers),
-    allInclusiveMinPrice: minAllInclusivePrice(allOffers),
+    overallTopOffers: resolveOverallTopOffers(summary, allOffers),
+    overallMonths: resolveSliceMonths(summary?.overall.months, allOffers),
+    minPrice: summary?.overall.minPricePln ?? minOfferPrice(allOffers),
+    maxPrice: summary?.overall.maxPricePln ?? maxOfferPrice(allOffers),
+    allInclusiveMinPrice: summary?.overall.allInclusiveMinPricePln ?? minAllInclusivePrice(allOffers),
     verifiedDropCount: allOffers.filter((offer) => offer.dp !== undefined && offer.dp >= 10).length,
-    themeOffers: buildThemeBuckets(allOffers, todayIso),
+    themeOffers: extractThemeOfferLists(themeSummaries),
+    themeSummaries,
     airports,
     airportByCode: new Map(airports.map((item) => [item.airport.code, item])),
     countries,

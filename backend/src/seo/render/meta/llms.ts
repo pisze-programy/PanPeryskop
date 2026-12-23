@@ -2,6 +2,7 @@ import { CONTACT_EMAIL, FLIGHT_AIRPORT_LINKS } from '../../../config/seo';
 import { HOLIDAY_AIRPORTS } from '../../../config/holidays';
 import { buildCatalogue } from '../../../travel/catalogue';
 import { PUBLIC_BASE } from '../../../travel/webpage';
+import { formatHolidaySourcesPl } from '../../domain/holidaySources';
 import { appStoreCampaignUrl, canonicalPath, canonicalUrl } from '../../domain/paths';
 import { formatPlCount } from '../../domain/polish';
 import type { GeneratedPage, LiveSiteData, SitemapGroup } from '../../domain/types';
@@ -19,10 +20,12 @@ const GROUP_LABELS: Record<SitemapGroup, string> = {
 };
 
 export function countLiveHolidayOrigins(data: LiveSiteData): number {
+  if (data.holidaySummary) return data.holidaySummary.activeOrigins;
   return Object.keys(data.holidaysByOrigin).filter((code) => code !== 'ALL').length;
 }
 
 export function countLiveHolidayOffers(data: LiveSiteData): number {
+  if (data.holidaySummary) return data.holidaySummary.totalOffers;
   const allSnap = data.holidaysByOrigin.ALL;
   if (allSnap) return allSnap.offers.length;
   return Object.values(data.holidaysByOrigin).reduce((sum, snap) => sum + snap.offers.length, 0);
@@ -53,11 +56,12 @@ function defaultHubLines(pages: readonly GeneratedPage[]): string[] {
 
 function llmsFactLines(data: LiveSiteData, indexableCount: number, citiesCount: number): string[] {
   const holidayOffers = countLiveHolidayOffers(data);
+  const holidaySources = formatHolidaySourcesPl(data.holidaySummary?.activeSources);
   const offersNote =
     holidayOffers > 0 ? `, ${formatPlCount(holidayOffers, 'oferta', 'oferty', 'ofert')} w aktywnym przeglądzie` : '';
   return [
     `- Platforma: iOS (iPhone i iPad), darmowa, bez reklam — ${appStoreCampaignUrl('seo_llms')}`,
-    `- Wakacje (all inclusive, last minute, egzotyka, objazdowe): ${HOLIDAY_AIRPORTS.length} lotnisk wylotu (15 w Polsce + Berlin i Praga)${offersNote}.`,
+    `- Wakacje (all inclusive, last minute, egzotyka, objazdowe): ${HOLIDAY_AIRPORTS.length} lotnisk wylotu (15 w Polsce + Berlin i Praga)${offersNote} (${holidaySources}).`,
     `- Tanie loty: ${FLIGHT_AIRPORT_LINKS.length} polskich lotnisk, bezpośrednie połączenia Ryanair i Wizz Air.`,
     '- City-break: 322 miasta z danymi sezonowymi i klimatem.',
     `- Wydarzenia lokalne: ${citiesCount} głównych miast Polski (koncerty, kino, teatr, stand-up, sport).`,
@@ -125,6 +129,7 @@ export function renderLlmsFullTxt(pages: readonly GeneratedPage[], data: LiveSit
     mdDocs.length > 0 ? ['', '## Dokumenty Markdown (.md)', ...mdDocs.map(renderMdLinkLine)] : [];
   const airportList = FLIGHT_AIRPORT_LINKS.map((a) => `${a.name} (${a.iata}): ${PUBLIC_BASE}/${a.slug}`).join('\n- ');
   const holidayAirports = HOLIDAY_AIRPORTS.map((a) => `${a.name} (${a.code})`).join(', ');
+  const holidaySources = formatHolidaySourcesPl(data.holidaySummary?.activeSources);
   const cityNames = catalogue.cities.map((c) => c.name).join(', ');
   return [
     '# Pan Peryskop — Pełny przewodnik danych',
@@ -136,7 +141,7 @@ export function renderLlmsFullTxt(pages: readonly GeneratedPage[], data: LiveSit
     '## Zakres danych',
     `- Lotniska wakacyjne (${HOLIDAY_AIRPORTS.length}): ${holidayAirports}.`,
     `- Miasta wydarzeń lokalnych (${catalogue.cities.length}): ${cityNames}.`,
-    `- Migawki wakacji w buildzie: ${formatPlCount(countLiveHolidayOrigins(data), 'lotnisko', 'lotniska', 'lotnisk')}, ${formatPlCount(countLiveHolidayOffers(data), 'oferta', 'oferty', 'ofert')} w głównym widoku.`,
+    `- Migawki wakacji w buildzie: ${formatPlCount(countLiveHolidayOrigins(data), 'lotnisko', 'lotniska', 'lotnisk')}, ${formatPlCount(countLiveHolidayOffers(data), 'oferta', 'oferty', 'ofert')} w głównym widoku (${holidaySources}).`,
     `- Miasta city-break z danymi live: ${data.travelCities.length}.`,
     `- Wydarzenia sportowe i biegowe w Europie: ${data.travelEvents.length}.`,
     `- Migawki wydarzeń lokalnych: ${Object.keys(data.localSearchByCity).length} miast.`,

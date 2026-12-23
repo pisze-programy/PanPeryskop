@@ -21,11 +21,11 @@ export interface HolidayProviderSpec {
   readonly buildOfferUrl: (hotelSlug: string, offerToken: string) => string | null;
 }
 
-const BLOCKED_HOLIDAY_HOSTS: ReadonlySet<string> = new Set(['fbsmaster.fly.pl']);
+const BLOCKED_HOLIDAY_HOSTS: readonly string[] = ['fbsmaster.fly.pl'];
 const BLOCKED_HOLIDAY_PATH_RE = /(?:^|\/)tester(?:\/|$)/i;
 
 const FLY_OFFER_URL_RE =
-  /^https:\/\/(?:www\.)?fly\.pl\/wycieczka\/[a-z0-9,-]+\/[a-z0-9-]+\/[A-Za-z0-9_-]{16,320}\/?$/;
+  /^https:\/\/(?:www\.)?fly\.pl\/wycieczka\/(?:[a-z0-9,-]|%[0-9a-fA-F]{2})+\/(?:[a-z0-9-]|%[0-9a-fA-F]{2})+\/[A-Za-z0-9_-]{16,320}\/?$/;
 const FLY_IMAGE_URL_RE =
   /^https:\/\/cdn(?:-\d+)?\.fly\.pl\/[A-Za-z0-9/_.:,@-]+\.(?:jpg|jpeg|png|webp)(?:@webp)?$/i;
 
@@ -45,7 +45,7 @@ const WAKACJE_IMAGE_URL_RE =
   /^https:\/\/i\.wakacje\.pl\/[A-Za-z0-9/_.-]+\.(?:jpg|jpeg|png|webp)$/i;
 
 const URLOP_OFFER_URL_RE =
-  /^https:\/\/(?:www\.)?urlop\.pl\/wakacje\/[a-z0-9-]+(?:\/[a-z0-9-]+){1,4}\/?$/;
+  /^https:\/\/(?:www\.)?urlop\.pl\/wakacje\/[a-z0-9-]+(?:\/[a-z0-9-]+){1,6}\/?$/;
 const URLOP_IMAGE_URL_RE =
   /^https:\/\/(?:(?:www|cdn|img|static)\.)?urlop\.pl\/[A-Za-z0-9/_.-]+\.(?:jpg|jpeg|png|webp)$/i;
 
@@ -232,11 +232,17 @@ function parseUrlSafe(raw: string): URL | null {
   }
 }
 
+function isBlockedHolidayHost(host: string): boolean {
+  return BLOCKED_HOLIDAY_HOSTS.some(
+    (blocked) => host === blocked || host.endsWith(`.${blocked}`),
+  );
+}
+
 export function isBlockedHolidayUrl(rawUrl: string): boolean {
   const parsed = parseUrlSafe(rawUrl);
   if (!parsed) return true;
   const host = parsed.hostname.toLowerCase();
-  if (BLOCKED_HOLIDAY_HOSTS.has(host)) return true;
+  if (isBlockedHolidayHost(host)) return true;
   return BLOCKED_HOLIDAY_PATH_RE.test(parsed.pathname);
 }
 

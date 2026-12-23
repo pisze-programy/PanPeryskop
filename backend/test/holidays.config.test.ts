@@ -127,9 +127,35 @@ test('holidayProviders builds and validates canonical URLs while rejecting fbsma
   );
   assert.equal(isAllowedHolidayOfferUrl(tuiUrl!, 'tui.pl'), true);
 
+  const flyEncodedLoc = buildHolidayOfferUrl(
+    'fly.pl',
+    'albania,riwiera-albal%C2%84ska,durres/amara-13',
+    flyToken,
+  );
+  assert.equal(
+    flyEncodedLoc,
+    `https://fly.pl/wycieczka/albania,riwiera-albal%c2%84ska,durres/amara-13/${flyToken}/`,
+  );
+  assert.equal(isAllowedHolidayOfferUrl(flyEncodedLoc!, 'fly.pl'), true);
+
+  const flyEncodedHotel = `https://fly.pl/wycieczka/grecja,kreta/%cf%84he-noverian-antama-beach-12/${flyToken}/`;
+  assert.equal(isAllowedHolidayOfferUrl(flyEncodedHotel, 'fly.pl'), true);
+
+  const urlop7Seg = buildHolidayOfferUrl(
+    'urlop.pl',
+    'portugalia/azory/terceira/angra-do-heroismo/azoris-angra-garden',
+    'ftr-189349-123',
+  );
+  assert.equal(
+    urlop7Seg,
+    'https://www.urlop.pl/wakacje/portugalia/azory/terceira/angra-do-heroismo/azoris-angra-garden/ftr-189349-123/',
+  );
+  assert.equal(isAllowedHolidayOfferUrl(urlop7Seg!, 'urlop.pl'), true);
+
   const blockedCases = [
     'https://fbsmaster.fly.pl/tester/4/offer/VITX/2/0/pQUVzL0bho4VE63RnNG6KKAA',
     'https://fbsmaster.fly.pl/wycieczka/malta/the-district/pcIXoyTq4bfBwUAX_BLGwcAA/',
+    'https://sub.fbsmaster.fly.pl/wycieczka/malta,wyspa-malta/the-district/pcIXoyTq4bfBwUAX_BLGwcAA/',
     'https://fly.pl/tester/4/offer/VITX/2/0/pQUVzL0bho4VE63RnNG6KKAA',
     'https://r.pl/tester/grecja/hotel-1',
   ];

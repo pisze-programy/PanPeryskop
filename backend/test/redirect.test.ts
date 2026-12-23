@@ -387,8 +387,10 @@ test('holiday redirect kind allows wakacje.pl and tui.pl and rejects untrusted l
   }
 
   const fbsmaster = 'https://fbsmaster.fly.pl/tester/4/offer/VITX/2/0/pQUVzL0bho4VE63RnNG6KKAA';
+  const fbsmasterSub = 'https://sub.fbsmaster.fly.pl/wycieczka/malta,wyspa-malta/the-district/pcIXoyTq4bfBwUAX_BLGwcAA/';
   const testerPath = 'https://fly.pl/tester/4/offer/VITX';
   assert.equal(await signRedirect(env, 'holiday', fbsmaster, futureExp), fbsmaster);
+  assert.equal(await signRedirect(env, 'holiday', fbsmasterSub, futureExp), fbsmasterSub);
   assert.equal(await signRedirect(env, 'holiday', testerPath, futureExp), testerPath);
 });
 

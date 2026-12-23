@@ -1240,7 +1240,7 @@ enum HolidayDiscoveryPlanner: Sendable {
         guard nationwide.count >= minimumShelfCards else { return }
         shelves.append(makeShelf(
             id: "fallback-poland",
-            title: "Najlepsze okazje z Polski",
+            title: "Najlepsze okazje (PL, Berlin, Praga)",
             offers: nationwide,
             showsOriginTag: true,
             originCityByCode: context.originCityByCode,

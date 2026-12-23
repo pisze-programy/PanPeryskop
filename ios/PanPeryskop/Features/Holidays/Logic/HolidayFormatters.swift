@@ -232,6 +232,9 @@ enum HolidayAnalyticsFormatter: Sendable {
         for codes: Set<String>,
         in options: [HolidayAirportOption]
     ) -> String {
+        if let preset = HolidayCatalog.activeAirportPreset(for: codes) {
+            return preset.rawValue
+        }
         let ordered = HolidayCatalog.orderedOriginCodes(codes, in: options)
         guard !ordered.isEmpty else { return "all" }
         return ordered.joined(separator: ",")

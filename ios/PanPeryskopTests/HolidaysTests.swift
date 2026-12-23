@@ -927,7 +927,152 @@ final class HolidaysTests: XCTestCase {
         vm.updateCountries(["Malediwy"])
         await vm.waitForPlanForTesting()
         XCTAssertEqual(allFetchCount, 1)
-        XCTAssertEqual(vm.feedPlan.emptyFallbackShelves.first?.title, "Najlepsze okazje z Polski")
+        XCTAssertEqual(vm.feedPlan.emptyFallbackShelves.first?.title, "Najlepsze okazje (PL, Berlin, Praga)")
+    }
+
+    func testAllFallbackFetchResetsOnFailureAndOriginSwitch() async {
+        var allAttempts = 0
+        var shouldFailAll = true
+        StubURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path == "/holidays/manifest" {
+                let body = """
+                {"v":1,"enabled":true,"disabledMessage":null,"updatedAt":1700000000000,"origins":[
+                  {"code":"ALL","city":"Wszystkie","name":"Wszystkie","country":"ALL","tier":0,"gen":"g1","etag":"\\"ea\\"","offerCount":3,"updatedAt":1700000000000},
+                  {"code":"IEG","city":"Zielona Góra","name":"Zielona Góra","country":"PL","tier":3,"gen":"g1","etag":"\\"ei\\"","offerCount":1,"updatedAt":1700000000000},
+                  {"code":"SZY","city":"Olsztyn","name":"Olsztyn","country":"PL","tier":3,"gen":"g1","etag":"\\"es\\"","offerCount":1,"updatedAt":1700000000000}
+                ]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if path.hasSuffix("/ALL") {
+                allAttempts += 1
+                if shouldFailAll {
+                    return (HTTPURLResponse(url: request.url!, statusCode: 503, httpVersion: nil, headerFields: nil)!, Data())
+                }
+                let body = """
+                {"v":1,"origin":"ALL","gen":"g1","updatedAt":1700000000000,"offers":[
+                  {"id":"all:1","h":"Alpha","c":"Egipt","r":"Hurghada","o":"Itaka","s":5,"or":"WAW","d":"2026-12-20","n":7,"b":"all_inclusive","bd":"All Inclusive","z":2100,"im":"https://i.wakacje.pl/no-index/hotel/a-570-428.jpg","u":"https://www.wakacje.pl/oferty/egipt/hurghada/hurghada/a-1.html","sh":"wakacje.pl","sc":80.0},
+                  {"id":"all:2","h":"Beta","c":"Grecja","r":"Kreta","o":"Coral","s":4,"or":"KRK","d":"2026-12-21","n":7,"b":"all_inclusive","bd":"All Inclusive","z":2300,"im":"https://i.wakacje.pl/no-index/hotel/b-570-428.jpg","u":"https://www.wakacje.pl/oferty/grecja/kreta/heraklion/b-2.html","sh":"wakacje.pl","sc":78.0},
+                  {"id":"all:3","h":"Gamma","c":"Turcja","r":"Antalya","o":"TUI","s":5,"or":"BER","d":"2026-12-22","n":7,"b":"all_inclusive","bd":"All Inclusive","z":2400,"im":"https://i.wakacje.pl/no-index/hotel/c-570-428.jpg","u":"https://www.wakacje.pl/oferty/turcja/antalya/belek/c-3.html","sh":"wakacje.pl","sc":76.0}
+                ]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            let origin = path.hasSuffix("/SZY") ? "SZY" : "IEG"
+            let body = """
+            {"v":1,"origin":"\(origin)","gen":"g1","updatedAt":1700000000000,"offers":[
+              {"id":"\(origin):1","h":"Tiny Airport Hotel","c":"Egipt","r":"Hurghada","o":"Itaka","s":4,"or":"\(origin)","d":"2026-12-20","n":7,"b":"hb","bd":"Half Board","z":2500,"im":"https://i.wakacje.pl/no-index/hotel/i-570-428.jpg","u":"https://www.wakacje.pl/oferty/egipt/hurghada/hurghada/i-1.html","sh":"wakacje.pl","sc":70.0}
+            ]}
+            """.data(using: .utf8)!
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+        }
+
+        let vm = makeViewModel()
+        await vm.refreshManifestIfNeeded(region: .europePoland, preferredCityId: "zielona-gora", force: true)
+        await vm.loadCurrentOriginIfNeeded()
+        await vm.waitForPlanForTesting()
+        await vm.waitForAllFallbackForTesting()
+        XCTAssertEqual(allAttempts, 1)
+
+        vm.selectOrigin("SZY")
+        await vm.waitForOriginFetchForTesting()
+        await vm.waitForPlanForTesting()
+        await vm.waitForAllFallbackForTesting()
+        XCTAssertEqual(allAttempts, 2)
+
+        shouldFailAll = false
+        vm.updateCountries(["Malediwy"])
+        await vm.waitForPlanForTesting()
+        await vm.waitForAllFallbackForTesting()
+        await vm.waitForPlanForTesting()
+        XCTAssertEqual(allAttempts, 3)
+        XCTAssertEqual(vm.feedPlan.emptyFallbackShelves.first?.title, "Najlepsze okazje (PL, Berlin, Praga)")
+    }
+
+    func testAirportPresetsFilterPolandAndCrossBorderCleanly() async {
+        XCTAssertEqual(HolidayAirportPreset.all.title, "Wszystkie (17: PL + BER + PRG)")
+        XCTAssertEqual(HolidayAirportPreset.poland.title, "Cała Polska (15)")
+        XCTAssertEqual(HolidayAirportPreset.crossBorder.title, "Przygraniczne (BER + PRG)")
+        XCTAssertEqual(HolidayCatalog.polishOriginCodes.count, 15)
+        XCTAssertEqual(HolidayCatalog.crossBorderOriginCodes, ["BER", "PRG"])
+        XCTAssertFalse(HolidayCatalog.polishOriginCodes.contains("BER"))
+        XCTAssertFalse(HolidayCatalog.polishOriginCodes.contains("PRG"))
+
+        let options = [HolidayCatalog.allAirportsOption] + HolidayCatalog.defaultAirports
+        XCTAssertEqual(HolidayCatalog.displayOriginsLabel(for: HolidayCatalog.polishOriginCodes, in: options), "Cała Polska")
+        XCTAssertEqual(HolidayCatalog.displayOriginsLabel(for: ["BER", "PRG"], in: options), "Przygraniczne")
+        XCTAssertEqual(HolidayCatalog.activeAirportPreset(for: HolidayCatalog.knownOriginCodes), .all)
+        XCTAssertEqual(HolidayCatalog.activeAirportPreset(for: HolidayCatalog.polishOriginCodes), .poland)
+        XCTAssertEqual(HolidayCatalog.activeAirportPreset(for: ["BER", "PRG"]), .crossBorder)
+        XCTAssertNil(HolidayCatalog.activeAirportPreset(for: ["POZ", "BER"]))
+
+        StubURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path == "/holidays/manifest" {
+                let body = """
+                {"v":1,"enabled":true,"disabledMessage":null,"updatedAt":1700000000000,"origins":[
+                  {"code":"ALL","city":"Wszystkie","name":"Wszystkie","country":"ALL","tier":0,"gen":"g1","etag":"\\"ea\\"","offerCount":4,"updatedAt":1700000000000},
+                  {"code":"BER","city":"Berlin","name":"Berlin","country":"DE","tier":2,"gen":"g1","etag":"\\"eb\\"","offerCount":1,"updatedAt":1700000000000},
+                  {"code":"PRG","city":"Praga","name":"Praga","country":"CZ","tier":2,"gen":"g1","etag":"\\"ep\\"","offerCount":1,"updatedAt":1700000000000}
+                ]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if path.hasSuffix("/ALL") {
+                let body = """
+                {"v":1,"origin":"ALL","gen":"g1","updatedAt":1700000000000,"offers":[
+                  {"id":"waw:1","h":"Warsaw Resort","c":"Egipt","r":"Hurghada","o":"Itaka","s":5,"or":"WAW","d":"2026-12-20","n":7,"b":"all_inclusive","bd":"All Inclusive","z":2100,"im":"https://i.wakacje.pl/no-index/hotel/a-570-428.jpg","u":"https://www.wakacje.pl/oferty/egipt/hurghada/hurghada/a-1.html","sh":"wakacje.pl","sc":80.0},
+                  {"id":"poz:1","h":"Poznan Resort","c":"Grecja","r":"Kreta","o":"Coral","s":4,"or":"POZ","d":"2026-12-21","n":7,"b":"all_inclusive","bd":"All Inclusive","z":2200,"im":"https://i.wakacje.pl/no-index/hotel/b-570-428.jpg","u":"https://www.wakacje.pl/oferty/grecja/kreta/heraklion/b-2.html","sh":"wakacje.pl","sc":78.0},
+                  {"id":"ber:all","h":"Berlin Resort","c":"Turcja","r":"Antalya","o":"TUI","s":5,"or":"BER","d":"2026-12-22","n":7,"b":"all_inclusive","bd":"All Inclusive","z":2000,"im":"https://i.wakacje.pl/no-index/hotel/c-570-428.jpg","u":"https://www.wakacje.pl/oferty/turcja/antalya/belek/c-3.html","sh":"wakacje.pl","sc":76.0},
+                  {"id":"prg:all","h":"Prague Resort","c":"Hiszpania","r":"Majorka","o":"TUI","s":4,"or":"PRG","d":"2026-12-23","n":7,"b":"hb","bd":"Half Board","z":1950,"im":"https://i.wakacje.pl/no-index/hotel/d-570-428.jpg","u":"https://www.wakacje.pl/oferty/hiszpania/majorka/palma/d-4.html","sh":"wakacje.pl","sc":74.0}
+                ]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if path.hasSuffix("/BER") {
+                let body = """
+                {"v":1,"origin":"BER","gen":"g1","updatedAt":1700000000000,"offers":[
+                  {"id":"ber:1","h":"Berlin Direct","c":"Turcja","r":"Antalya","o":"TUI","s":5,"or":"BER","d":"2026-12-22","n":7,"b":"all_inclusive","bd":"All Inclusive","z":2000,"im":"https://i.wakacje.pl/no-index/hotel/c-570-428.jpg","u":"https://www.wakacje.pl/oferty/turcja/antalya/belek/c-3.html","sh":"wakacje.pl","sc":76.0}
+                ]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            let body = """
+            {"v":1,"origin":"PRG","gen":"g1","updatedAt":1700000000000,"offers":[
+              {"id":"prg:1","h":"Prague Direct","c":"Hiszpania","r":"Majorka","o":"TUI","s":4,"or":"PRG","d":"2026-12-23","n":7,"b":"hb","bd":"Half Board","z":1950,"im":"https://i.wakacje.pl/no-index/hotel/d-570-428.jpg","u":"https://www.wakacje.pl/oferty/hiszpania/majorka/palma/d-4.html","sh":"wakacje.pl","sc":74.0}
+            ]}
+            """.data(using: .utf8)!
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+        }
+
+        let vm = makeViewModel()
+        await vm.refreshManifestIfNeeded(region: .europePoland, force: true)
+        await vm.loadCurrentOriginIfNeeded()
+        await vm.waitForPlanForTesting()
+        XCTAssertEqual(Set(vm.currentOriginOffers.map(\.originCode)), ["WAW", "POZ", "BER", "PRG"])
+
+        vm.selectAirportPreset(.poland)
+        await vm.waitForOriginFetchForTesting()
+        await vm.waitForPlanForTesting()
+        XCTAssertEqual(vm.activeAirportPreset, .poland)
+        XCTAssertEqual(vm.selectedOriginCityLabel, "Cała Polska")
+        XCTAssertEqual(Set(vm.currentOriginOffers.map(\.originCode)), ["WAW", "POZ"])
+        XCTAssertFalse(vm.currentOriginOffers.contains { $0.originCode == "BER" || $0.originCode == "PRG" })
+
+        vm.selectAirportPreset(.crossBorder)
+        await vm.waitForOriginFetchForTesting()
+        await vm.waitForPlanForTesting()
+        XCTAssertEqual(vm.activeAirportPreset, .crossBorder)
+        XCTAssertEqual(vm.selectedOriginCityLabel, "Przygraniczne")
+        XCTAssertEqual(Set(vm.currentOriginOffers.map(\.originCode)), ["BER", "PRG"])
+
+        vm.selectAirportPreset(.all)
+        await vm.waitForOriginFetchForTesting()
+        await vm.waitForPlanForTesting()
+        XCTAssertEqual(vm.activeAirportPreset, .all)
+        XCTAssertEqual(vm.selectedOriginCityLabel, "Wszystkie")
+        XCTAssertEqual(Set(vm.currentOriginOffers.map(\.originCode)), ["WAW", "POZ", "BER", "PRG"])
     }
 
     func testBiggestDiscountSortVisibilityAndRowPresentation() {

@@ -179,8 +179,7 @@ final class HolidaysViewModel {
             self.isHolidaysTabEnabled = store.loadLastKnownManifestEnabled()
         }
 
-        let initialOrdered = HolidayCatalog.orderedOriginCodes(self.selectedOriginCodes, in: self.airportOptions)
-        let initialCodes = initialOrdered.isEmpty ? [HolidayCatalog.allOriginCode] : initialOrdered
+        let initialCodes = HolidayCatalog.fetchOriginCodes(for: self.selectedOriginCodes, in: self.airportOptions)
         let hasDiskCache = initialCodes.contains { store.hasCachedSnapshot(for: $0) }
         self.isInitialLoading = !hasDiskCache
     }
@@ -196,9 +195,12 @@ final class HolidaysViewModel {
         return only
     }
 
+    var activeAirportPreset: HolidayAirportPreset? {
+        HolidayCatalog.activeAirportPreset(for: selectedOriginCodes)
+    }
+
     var effectiveFetchOriginCodes: [String] {
-        let ordered = HolidayCatalog.orderedOriginCodes(selectedOriginCodes, in: airportOptions)
-        return ordered.isEmpty ? [HolidayCatalog.allOriginCode] : ordered
+        HolidayCatalog.fetchOriginCodes(for: selectedOriginCodes, in: airportOptions)
     }
 
     var showsOriginTag: Bool {
@@ -344,12 +346,12 @@ final class HolidaysViewModel {
         selectOrigins(target)
     }
 
+    func selectAirportPreset(_ preset: HolidayAirportPreset) {
+        selectOrigins(HolidayCatalog.originCodes(for: preset))
+    }
+
     func selectOrigins(_ codes: Set<String>) {
-        let normalized = Set(
-            codes
-                .map { $0.uppercased() }
-                .filter { $0 != HolidayCatalog.allOriginCode && APIClient.isValidHolidayOriginCode($0) }
-        )
+        let normalized = HolidayCatalog.normalizedOriginSelection(codes)
         guard normalized != selectedOriginCodes else { return }
         let value = HolidayAnalyticsFormatter.originValue(for: normalized, in: airportOptions)
         analytics.filterChanged("holidays", "origin", value)
@@ -702,6 +704,9 @@ final class HolidaysViewModel {
     private func applyOriginSelection(_ target: Set<String>, persist: Bool) {
         selectedOriginCodes = target
         didSeedOriginFromCity = true
+        didAttemptAllFallbackFetch = false
+        allFallbackFetchTask?.cancel()
+        allFallbackFetchTask = nil
         if persist {
             isCustomOriginSelection = !target.isEmpty
             store.saveOriginCodes(target)
@@ -789,6 +794,7 @@ final class HolidaysViewModel {
         originFetchTask = nil
         allFallbackFetchTask?.cancel()
         allFallbackFetchTask = nil
+        didAttemptAllFallbackFetch = false
         planGeneration += 1
         planTask?.cancel()
         planTask = nil
@@ -993,12 +999,18 @@ final class HolidaysViewModel {
             }.value
         }
         guard codes == effectiveFetchOriginCodes else { return }
-        mergedCurrentOffers = merged
+        mergedCurrentOffers = filterOffersForSelectedOrigins(merged)
         if !preservePagination {
             resetLoadMorePagination()
         }
         schedulePlanRebuild()
         scheduleHubAndIndexRebuild()
+    }
+
+    private func filterOffersForSelectedOrigins(_ offers: [HolidayOffer]) -> [HolidayOffer] {
+        let allowed = selectedOriginCodes
+        guard !allowed.isEmpty else { return offers }
+        return offers.filter { allowed.contains($0.originCode.uppercased()) }
     }
 
     private nonisolated static func isCancellationErrorStatic(_ error: Error) -> Bool {
@@ -1255,7 +1267,7 @@ final class HolidaysViewModel {
             )
             handleAllFallbackResult(result.snapshot, etag: result.etag, existingEtag: existingEtag)
         } catch {
-            return
+            didAttemptAllFallbackFetch = false
         }
     }
 

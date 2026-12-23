@@ -13,6 +13,30 @@ struct HolidayAirportOption: Identifiable, Hashable, Sendable {
     var isCrossBorder: Bool { country != "PL" && !isAllAirports }
 }
 
+enum HolidayAirportPreset: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case all = "all"
+    case poland = "poland"
+    case crossBorder = "cross_border"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .all: return "Wszystkie (17: PL + BER + PRG)"
+        case .poland: return "Cała Polska (15)"
+        case .crossBorder: return "Przygraniczne (BER + PRG)"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .all: return "Wszystkie"
+        case .poland: return "Cała Polska"
+        case .crossBorder: return "Przygraniczne"
+        }
+    }
+}
+
 enum HolidayDestinationGroup: String, CaseIterable, Identifiable, Sendable {
     case popular = "Popularne"
     case exotic = "Egzotyka"
@@ -84,6 +108,45 @@ enum HolidayCatalog: Sendable {
     )
 
     static let knownOriginCodes: Set<String> = Set(defaultAirports.map(\.code))
+    static let polishOriginCodes: Set<String> = Set(defaultAirports.filter { !$0.isCrossBorder }.map(\.code))
+    static let crossBorderOriginCodes: Set<String> = Set(defaultAirports.filter(\.isCrossBorder).map(\.code))
+
+    static func originCodes(for preset: HolidayAirportPreset) -> Set<String> {
+        switch preset {
+        case .all: return []
+        case .poland: return polishOriginCodes
+        case .crossBorder: return crossBorderOriginCodes
+        }
+    }
+
+    static func normalizedOriginSelection(_ codes: Set<String>) -> Set<String> {
+        let valid = Set(
+            codes
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() }
+                .filter { $0 != allOriginCode && APIClient.isValidHolidayOriginCode($0) }
+        )
+        return valid == knownOriginCodes ? [] : valid
+    }
+
+    static func fetchOriginCodes(
+        for selectedCodes: Set<String>,
+        in options: [HolidayAirportOption]
+    ) -> [String] {
+        let normalized = normalizedOriginSelection(selectedCodes)
+        if normalized.isEmpty || normalized == polishOriginCodes {
+            return [allOriginCode]
+        }
+        let ordered = orderedOriginCodes(normalized, in: options)
+        return ordered.isEmpty ? [allOriginCode] : ordered
+    }
+
+    static func activeAirportPreset(for codes: Set<String>) -> HolidayAirportPreset? {
+        let normalized = normalizedOriginSelection(codes)
+        if normalized.isEmpty { return .all }
+        if normalized == polishOriginCodes { return .poland }
+        if normalized == crossBorderOriginCodes { return .crossBorder }
+        return nil
+    }
 
     private static let cityIdToOriginCode: [String: String] = [
         "warszawa": "WAW",
@@ -152,6 +215,9 @@ enum HolidayCatalog: Sendable {
         for codes: Set<String>,
         in options: [HolidayAirportOption]
     ) -> String {
+        if let preset = activeAirportPreset(for: codes) {
+            return preset.shortLabel
+        }
         let ordered = orderedOriginCodes(codes, in: options)
         guard let first = ordered.first else { return "Wszystkie" }
         let firstCity = displayCity(for: first, in: options)

@@ -18,17 +18,27 @@ struct HolidayAirportPickerSheet: View {
         self.options = options
         self.selectedCodes = selectedCodes
         self.onApply = onApply
-        _draft = State(initialValue: selectedCodes)
+        _draft = State(initialValue: HolidayCatalog.normalizedOriginSelection(selectedCodes))
+    }
+
+    private var normalizedQuery: String {
+        PolishFuzzyMatcher.normalize(query).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private var filteredOptions: [HolidayAirportOption] {
-        let normalized = PolishFuzzyMatcher.normalize(query).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalized.isEmpty else { return options }
-        return options.filter { matchesOption($0, query: normalized) }
+        guard !normalizedQuery.isEmpty else { return options }
+        return options.filter { matchesOption($0, query: normalizedQuery) }
     }
 
-    private var allAirportsOption: HolidayAirportOption? {
-        filteredOptions.first(where: \.isAllAirports)
+    private var visiblePresets: [HolidayAirportPreset] {
+        guard !normalizedQuery.isEmpty else { return HolidayAirportPreset.allCases }
+        return HolidayAirportPreset.allCases.filter { preset in
+            PolishFuzzyMatcher.normalize(preset.title).contains(normalizedQuery)
+        }
+    }
+
+    private var activePreset: HolidayAirportPreset? {
+        HolidayCatalog.activeAirportPreset(for: draft)
     }
 
     private var polishAirports: [HolidayAirportOption] {
@@ -43,7 +53,7 @@ struct HolidayAirportPickerSheet: View {
         SheetShell(detent: $detent) {
             NavigationStack {
                 List {
-                    allSection
+                    presetsSection
                     polishSection
                     crossBorderSection
                 }
@@ -58,7 +68,7 @@ struct HolidayAirportPickerSheet: View {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("Gotowe") {
                             Haptics.selection()
-                            onApply(draft)
+                            onApply(HolidayCatalog.normalizedOriginSelection(draft))
                             dismiss()
                         }
                         .fontWeight(.bold)
@@ -69,10 +79,12 @@ struct HolidayAirportPickerSheet: View {
     }
 
     @ViewBuilder
-    private var allSection: some View {
-        if let option = allAirportsOption {
-            Section {
-                airportRow(option)
+    private var presetsSection: some View {
+        if !visiblePresets.isEmpty {
+            Section("Szybki wybór") {
+                ForEach(visiblePresets) { preset in
+                    presetRow(preset)
+                }
             }
         }
     }
@@ -97,6 +109,23 @@ struct HolidayAirportPickerSheet: View {
                 }
             }
         }
+    }
+
+    private func presetRow(_ preset: HolidayAirportPreset) -> some View {
+        let selected = activePreset == preset
+        return Button {
+            selectPreset(preset)
+        } label: {
+            HStack(spacing: Theme.Spacing.m) {
+                Text(preset.title)
+                    .font(.body.weight(selected ? .semibold : .regular))
+                    .foregroundStyle(.primary)
+                Spacer(minLength: 8)
+                selectionCheckmark(isSelected: selected)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private func airportRow(_ option: HolidayAirportOption) -> some View {
@@ -139,6 +168,14 @@ struct HolidayAirportPickerSheet: View {
         }
     }
 
+    private func selectPreset(_ preset: HolidayAirportPreset) {
+        Haptics.selection()
+        let next = HolidayCatalog.originCodes(for: preset)
+        draft = next
+        onApply(next)
+        dismiss()
+    }
+
     private func isOptionSelected(_ option: HolidayAirportOption) -> Bool {
         if option.isAllAirports { return draft.isEmpty }
         return draft.contains(option.code.uppercased())
@@ -155,6 +192,7 @@ struct HolidayAirportPickerSheet: View {
         } else {
             draft.insert(code)
         }
+        draft = HolidayCatalog.normalizedOriginSelection(draft)
     }
 
     private func matchesOption(_ option: HolidayAirportOption, query: String) -> Bool {

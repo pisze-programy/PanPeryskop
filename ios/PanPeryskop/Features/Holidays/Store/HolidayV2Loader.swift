@@ -171,13 +171,28 @@ enum HolidayV2Loader: Sendable {
         dateWindow: HolidayDateWindow,
         manifest: HolidayV2Manifest
     ) -> [TermShardRequest] {
-        let requests = origins.flatMap { origin in
+        let perOrigin = origins.map { origin in
             termShardRequests(forOrigin: origin, dateWindow: dateWindow, manifest: manifest)
         }
-        if dateWindow.toIso == nil {
-            return Array(requests.prefix(HolidayV2ShardCache.maxInMemoryTermShards))
+        guard dateWindow.toIso == nil else {
+            return perOrigin.flatMap { $0 }
         }
-        return requests
+        return interleaveTermShardRequests(
+            perOrigin,
+            limit: HolidayV2ShardCache.maxInMemoryTermShards
+        )
+    }
+
+    private static func interleaveTermShardRequests(
+        _ perOrigin: [[TermShardRequest]],
+        limit: Int
+    ) -> [TermShardRequest] {
+        let maxDepth = perOrigin.map(\.count).max() ?? 0
+        guard maxDepth > 0, limit > 0 else { return [] }
+        let interleaved = (0..<maxDepth).flatMap { slot in
+            perOrigin.compactMap { $0.indices.contains(slot) ? $0[slot] : nil }
+        }
+        return Array(interleaved.prefix(limit))
     }
 
     private static func termShardRequests(
@@ -250,9 +265,7 @@ enum HolidayV2Loader: Sendable {
                 using: client
             )
             guard let shard = response.shard else { return nil }
-            if let rawData = response.rawData {
-                await cache.storeCalendarPayload(rawData, origin: origin, gen: gen, now: now)
-            }
+            await cache.storeCalendarPayload(response.rawData, origin: origin, gen: gen, now: now)
             return shard
         } catch {
             return nil
@@ -282,9 +295,7 @@ enum HolidayV2Loader: Sendable {
                 return SingleLoadResult(offers: [], succeeded: false, isCancelled: false)
             }
             let decoded = HolidayV2ShardDecoder.decode(browseShard: shard, catalog: catalog)
-            if let rawData = response.rawData {
-                await cache.storeBrowsePayload(rawData, origin: origin, gen: gen, now: now)
-            }
+            await cache.storeBrowsePayload(response.rawData, origin: origin, gen: gen, now: now)
             return SingleLoadResult(offers: decoded, succeeded: true, isCancelled: false)
         } catch {
             return SingleLoadResult(offers: [], succeeded: false, isCancelled: isCancellationError(error))

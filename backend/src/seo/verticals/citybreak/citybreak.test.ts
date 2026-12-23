@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { CITY_ENTRIES, type CityView } from '../../../travel/cities';
+import type { HolidayV2SeoSummary } from '../../../config/holidays';
 import type { TravelEventRow } from '../../../travel/reachability';
 import { resolveOutputFilePath } from '../../domain/paths';
 import type { GeneratedPage, LiveSiteData } from '../../domain/types';
@@ -82,6 +83,7 @@ test('generateCityBreakPages offline builds hub, all 322 unique city guides, and
   assert.ok(hub.html.includes('href="/city-break.md"'));
   assert.ok(hub.html.includes('href="/tanie-loty"'));
   assert.ok(hub.html.includes('href="/wakacje"'));
+  assert.ok(hub.html.includes('Fly.pl, Rainbow, Dreamtours.pl i Wakacje.pl'));
   assert.ok(hub.html.includes('ct=seo_citybreak&amp;mt=8'));
   assert.ok(hub.html.includes('Słoneczne kierunki południowej Europy'));
 
@@ -234,4 +236,33 @@ test('buildCityBreakSnapshot excludes distant cross-city airports and uses Polis
   const varna = snapshot.cityById.get('varna-bulgaria');
   assert.ok(varna);
   assert.equal(varna.namePl, 'Warna');
+});
+
+test('generateCityBreakPages reflects dynamic holidaySummary activeSources on Wakacje cross-link card', () => {
+  const holidaySummary: HolidayV2SeoSummary = {
+    v: 2,
+    gen: 'g-cb',
+    updatedAt: Date.parse('2026-06-15T05:00:00Z'),
+    totalOffers: 420_000,
+    totalHotels: 19_000,
+    activeOrigins: 17,
+    activeSources: ['fly.pl', 'r.pl'],
+    overall: {
+      offerCount: 420_000,
+      hotelCount: 19_000,
+      minPricePln: 1299,
+      maxPricePln: 14_000,
+      allInclusiveMinPricePln: 1599,
+      topRating: 4.8,
+      months: [],
+      topOffers: [],
+    },
+    byOrigin: {},
+    byCountry: {},
+    byTheme: {},
+  };
+  const pages = generateCityBreakPages({ ...makeOfflineData(), mode: 'live', holidaySummary });
+  const hub = pages.find((page) => page.path === '/city-break');
+  assert.ok(hub?.html?.includes('Fly.pl i Rainbow'));
+  assert.ok(!hub?.html?.includes('Dreamtours.pl'));
 });

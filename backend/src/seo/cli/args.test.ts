@@ -4,14 +4,24 @@ import { parseBuildArgs } from './buildSiteCli';
 import { parseIndexNowArgs } from './indexnowCli';
 
 test('parseBuildArgs accepts valid flags and rejects unknown or incomplete flags', () => {
-  const parsed = parseBuildArgs(['--offline', '--out', './tmp-dist', '--api', 'https://api.example.test']);
+  const parsed = parseBuildArgs([
+    '--offline',
+    '--out',
+    './tmp-dist',
+    '--api',
+    'https://api.example.test',
+    '--holidays-cdn',
+    'https://cdn.example.test',
+  ]);
   assert.equal(parsed.offline, true);
   assert.equal(parsed.apiBase, 'https://api.example.test');
+  assert.equal(parsed.holidaysCdnBase, 'https://cdn.example.test');
   assert.ok(parsed.outDir.endsWith('/tmp-dist'));
 
   assert.throws(() => parseBuildArgs(['--ofline']), /Unknown option/);
   assert.throws(() => parseBuildArgs(['--out']), /Missing value for --out/);
   assert.throws(() => parseBuildArgs(['--out', '--offline']), /Missing value for --out/);
+  assert.throws(() => parseBuildArgs(['--holidays-cdn']), /Missing value for --holidays-cdn/);
   assert.throws(() => parseBuildArgs(['--prev-manifest']), /Missing value for --prev-manifest/);
 });
 

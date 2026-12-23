@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { FLIGHT_AIRPORT_LINKS } from '../../../config/seo';
+import type { HolidayV2SeoSummary } from '../../../config/holidays';
 import { destinationsFrom } from '../../../travel/airports';
 import { CITY_ENTRIES, type CityView } from '../../../travel/cities';
 import { resolveOutputFilePath } from '../../domain/paths';
@@ -75,6 +76,7 @@ test('generateLotyPages offline covers hub, all 14 airports, all 14 connections 
   assert.ok(hub?.html);
   assert.ok(hub.html.includes('https://panperyskop.app/tanie-loty'));
   assert.ok(hub.html.includes('href="/wakacje"'));
+  assert.ok(hub.html.includes('Fly.pl, Rainbow, Dreamtours.pl i Wakacje.pl'));
   assert.ok(hub.html.includes('href="/city-break"'));
   assert.ok(hub.html.includes('href="/tanie-loty.md"'));
   assert.ok(hub.html.includes('ct=seo_loty&amp;mt=8'));
@@ -225,4 +227,33 @@ test('buildLotySnapshot maps every destination airport to its own city in the sa
   const krakowConnHtml = byPath.get('/tanie-loty-z-krakowa/polaczenia')?.html ?? '';
   assert.ok(krakowConnHtml.includes('Warna'));
   assert.ok(!krakowConnHtml.includes('>Varna<'));
+});
+
+test('generateLotyPages reflects dynamic holidaySummary activeSources on Wakacje cross-link card', () => {
+  const holidaySummary: HolidayV2SeoSummary = {
+    v: 2,
+    gen: 'g-loty',
+    updatedAt: Date.parse('2026-06-15T05:00:00Z'),
+    totalOffers: 420_000,
+    totalHotels: 19_000,
+    activeOrigins: 17,
+    activeSources: ['fly.pl', 'dreamtours.pl'],
+    overall: {
+      offerCount: 420_000,
+      hotelCount: 19_000,
+      minPricePln: 1299,
+      maxPricePln: 14_000,
+      allInclusiveMinPricePln: 1599,
+      topRating: 4.8,
+      months: [],
+      topOffers: [],
+    },
+    byOrigin: {},
+    byCountry: {},
+    byTheme: {},
+  };
+  const pages = generateLotyPages({ ...makeOfflineData(), mode: 'live', holidaySummary });
+  const hub = pages.find((page) => page.path === '/tanie-loty');
+  assert.ok(hub?.html?.includes('Fly.pl i Dreamtours.pl'));
+  assert.ok(!hub?.html?.includes('Rainbow'));
 });

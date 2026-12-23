@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { FLIGHT_AIRPORT_LINKS } from '../../../config/seo';
-import { HOLIDAY_AIRPORTS, type HolidayOfferWire } from '../../../config/holidays';
+import {
+  HOLIDAY_AIRPORTS,
+  type HolidayOfferWire,
+  type HolidayV2SeoSummary,
+} from '../../../config/holidays';
 import {
   HOLIDAY_SIGNAL_HIST_DROP,
   HOLIDAY_SIGNAL_LOWEST_30D,
@@ -95,7 +100,8 @@ function extractInternalWakacjeHrefs(html: string): string[] {
 
 function extractOutboundAnchors(html: string): Array<{ href: string; tag: string }> {
   const anchors: Array<{ href: string; tag: string }> = [];
-  const regex = /<a\s+([^>]*href="(https:\/\/www\.(?:wakacje|tui)\.pl[^"]*)"[^>]*)>/g;
+  const regex =
+    /<a\s+([^>]*href="(https:\/\/(?:www\.)?(?:fly|dreamtours|r|wakacje|urlop|tui)\.pl[^"]*)"[^>]*)>/g;
   let match = regex.exec(html);
   while (match !== null) {
     anchors.push({ href: match[2], tag: match[1] });
@@ -729,4 +735,287 @@ test('integrates cleanly with buildSite to emit flat HTML, wakacje.md, sitemap-w
   } finally {
     rmSync(outDir, { recursive: true, force: true });
   }
+});
+
+function buildSampleV2Summary(
+  activeSources: HolidayV2SeoSummary['activeSources'] = ['fly.pl', 'r.pl', 'dreamtours.pl', 'wakacje.pl'],
+): HolidayV2SeoSummary {
+  const flyOffer = makeOffer({
+    id: 'fly:1001',
+    h: 'Titanic Palace Resort',
+    c: 'Egipt',
+    r: 'Hurghada',
+    o: 'Coral Travel',
+    or: 'WAW',
+    d: '2026-06-08',
+    z: 1499,
+    dp: 18,
+    pp: 1829,
+    u: 'https://fly.pl/wycieczka/egipt-hurghada/titanic-palace-resort/ABC1234567890123456/',
+    im: 'https://cdn-1.fly.pl/hotels/titanic.jpg',
+    sh: 'fly.pl',
+    sc: 96,
+  });
+  const rainbowOffer = makeOffer({
+    id: 'rpl:2002',
+    h: 'Rainbow Grecja Club',
+    c: 'Grecja',
+    r: 'Kreta',
+    o: 'Rainbow',
+    or: 'POZ',
+    d: '2026-06-11',
+    z: 1799,
+    u: 'https://r.pl/grecja-kreta/rainbow-grecja-club',
+    im: 'https://static.r.pl/hotels/kreta.jpg',
+    sh: 'r.pl',
+    sc: 92,
+  });
+  const dreamtoursOffer = makeOffer({
+    id: 'dt:3003',
+    h: 'Dream Lara Beach',
+    c: 'Turcja',
+    r: 'Riwiera Turecka',
+    o: 'Itaka',
+    or: 'BER',
+    d: '2026-07-04',
+    z: 2099,
+    u: 'https://dreamtours.pl/wakacje/turcja/dream-lara-beach/offer-99',
+    im: 'https://cdn.dreamtours.pl/hotels/lara.jpg',
+    sh: 'dreamtours.pl',
+    sc: 90,
+  });
+  const blockedFlyOffer = makeOffer({
+    id: 'fly:blocked',
+    h: 'Tester Blocked Hotel',
+    c: 'Egipt',
+    r: 'Hurghada',
+    o: 'TestOp',
+    or: 'WAW',
+    d: '2026-07-10',
+    z: 1599,
+    u: 'https://fbsmaster.fly.pl/tester/egipt/hotel/ABC1234567890123456/',
+    im: 'https://cdn-1.fly.pl/hotels/test.jpg',
+    sh: 'fly.pl',
+    sc: 85,
+  });
+  const wakacjeOffer = makeOffer({
+    id: 'wk:4004',
+    h: 'Sunrise Royal Makadi',
+    c: 'Egipt',
+    r: 'Hurghada',
+    o: 'TUI',
+    or: 'WAW',
+    d: '2026-06-14',
+    z: 2199,
+    sh: 'wakacje.pl',
+    sc: 88,
+  });
+  const allSample = [flyOffer, rainbowOffer, dreamtoursOffer, blockedFlyOffer, wakacjeOffer];
+  return {
+    v: 2,
+    gen: 'gen-v2-seo',
+    updatedAt: FIXED_UPDATED_MS,
+    totalOffers: 562_400,
+    totalHotels: 21_500,
+    activeOrigins: 17,
+    activeSources,
+    overall: {
+      offerCount: 562_400,
+      hotelCount: 21_500,
+      minPricePln: 1299,
+      maxPricePln: 19_900,
+      allInclusiveMinPricePln: 1499,
+      topRating: 4.9,
+      months: [
+        { yearMonth: '2026-11', offerCount: 18_400, minPricePln: 1299, minAiPricePln: 1499 },
+        { yearMonth: '2026-07', offerCount: 95_000, minPricePln: 2199, minAiPricePln: 2499 },
+      ],
+      topOffers: allSample,
+    },
+    byOrigin: {
+      WAW: {
+        offerCount: 171_870,
+        hotelCount: 15_200,
+        minPricePln: 1299,
+        maxPricePln: 18_000,
+        allInclusiveMinPricePln: 1499,
+        topRating: 4.9,
+        months: [{ yearMonth: '2026-11', offerCount: 12_000, minPricePln: 1299, minAiPricePln: 1499 }],
+        topOffers: [flyOffer, wakacjeOffer, blockedFlyOffer],
+      },
+      POZ: {
+        offerCount: 54_200,
+        hotelCount: 8345,
+        minPricePln: 1599,
+        maxPricePln: 14_500,
+        allInclusiveMinPricePln: 1799,
+        topRating: 4.8,
+        months: [{ yearMonth: '2026-10', offerCount: 4100, minPricePln: 1599, minAiPricePln: 1799 }],
+        topOffers: [rainbowOffer],
+      },
+    },
+    byCountry: {
+      egipt: {
+        offerCount: 128_500,
+        hotelCount: 2400,
+        minPricePln: 1399,
+        maxPricePln: 12_000,
+        allInclusiveMinPricePln: 1499,
+        topRating: 4.9,
+        months: [{ yearMonth: '2026-11', offerCount: 14_500, minPricePln: 1399, minAiPricePln: 1499 }],
+        topOffers: [flyOffer, wakacjeOffer],
+      },
+      grecja: {
+        offerCount: 98_200,
+        hotelCount: 3100,
+        minPricePln: 1599,
+        maxPricePln: 15_000,
+        allInclusiveMinPricePln: 1799,
+        topRating: 4.8,
+        months: [{ yearMonth: '2026-10', offerCount: 9200, minPricePln: 1599, minAiPricePln: 1799 }],
+        topOffers: [rainbowOffer],
+      },
+      turcja: {
+        offerCount: 141_000,
+        hotelCount: 2900,
+        minPricePln: 1450,
+        maxPricePln: 16_500,
+        allInclusiveMinPricePln: 1590,
+        topRating: 4.9,
+        months: [{ yearMonth: '2026-10', offerCount: 13_400, minPricePln: 1450, minAiPricePln: 1590 }],
+        topOffers: [dreamtoursOffer],
+      },
+    },
+    byTheme: {
+      'all-inclusive': {
+        offerCount: 312_000,
+        hotelCount: 11_200,
+        minPricePln: 1499,
+        maxPricePln: 18_500,
+        allInclusiveMinPricePln: 1499,
+        topRating: 4.9,
+        months: [{ yearMonth: '2026-11', offerCount: 22_000, minPricePln: 1499, minAiPricePln: 1499 }],
+        topOffers: [flyOffer, rainbowOffer, dreamtoursOffer],
+      },
+      'last-minute': {
+        offerCount: 44_800,
+        hotelCount: 4100,
+        minPricePln: 1399,
+        maxPricePln: 9800,
+        allInclusiveMinPricePln: 1499,
+        topRating: 4.8,
+        months: [{ yearMonth: '2026-06', offerCount: 44_800, minPricePln: 1399, minAiPricePln: 1499 }],
+        topOffers: [flyOffer, rainbowOffer],
+      },
+    },
+  };
+}
+
+test('v2 holidaySummary drives full-catalog counts, prices, months, multi-provider links, and dynamic source labels', () => {
+  const data: LiveSiteData = {
+    ...makeBaseSiteData('live'),
+    holidaySummary: buildSampleV2Summary(),
+  };
+  const pages = generateWakacjePages(data);
+  assertUniqueFlatOutputPaths(pages);
+  assertAllInternalWakacjeLinksValid(pages);
+  pages.forEach(assertHtmlPageSchemaAndCta);
+
+  const byPath = new Map(pages.map((page) => [page.path, page]));
+
+  const hubHtml = byPath.get('/wakacje')?.html ?? '';
+  assert.ok(hubHtml.includes('562\u00a0400 ofert wakacyjnych'));
+  assert.ok(hubHtml.includes('1\u00a0299\u00a0zł'));
+  assert.ok(hubHtml.includes('listopad 2026'));
+  assert.ok(hubHtml.includes('Fly.pl, Rainbow, Dreamtours.pl i Wakacje.pl'));
+  assert.ok(hubHtml.includes('Coral Travel · Fly.pl'));
+  assert.ok(hubHtml.includes('Rainbow · Rainbow'));
+  assert.ok(hubHtml.includes('Itaka · Dreamtours.pl'));
+  assert.ok(!hubHtml.includes('fbsmaster.fly.pl'), 'Blocked fbsmaster URL must never render as link');
+
+  const outbound = extractOutboundAnchors(hubHtml);
+  assert.ok(outbound.some((a) => a.href.startsWith('https://fly.pl/wycieczka/')));
+  assert.ok(outbound.some((a) => a.href.startsWith('https://r.pl/grecja-kreta/')));
+  assert.ok(outbound.some((a) => a.href.startsWith('https://dreamtours.pl/wakacje/')));
+  assert.ok(outbound.some((a) => a.href.startsWith('https://www.wakacje.pl/oferty/')));
+
+  const hubSchemas = extractJsonLdBlocks(hubHtml);
+  const agg = hubSchemas.find((node) => node['@type'] === 'AggregateOffer');
+  const trip = hubSchemas.find((node) => node['@type'] === 'TouristTrip');
+  assert.equal(agg?.offerCount, 562_400);
+  assert.equal(agg?.lowPrice, 1299);
+  assert.equal(
+    (trip?.provider as Record<string, unknown> | undefined)?.name,
+    'Pan Peryskop (Fly.pl, Rainbow, Dreamtours.pl, Wakacje.pl)',
+  );
+
+  const aiHtml = byPath.get('/wakacje/all-inclusive')?.html ?? '';
+  assert.ok(aiHtml.includes('312\u00a0000 ofert'));
+  assert.ok(aiHtml.includes('1\u00a0499\u00a0zł'));
+  assert.ok(aiHtml.includes('listopad 2026'));
+
+  const wawHtml = byPath.get('/wakacje/z-warszawy')?.html ?? '';
+  assert.ok(wawHtml.includes('171\u00a0870 ofert'));
+  assert.ok(wawHtml.includes('1\u00a0299\u00a0zł'));
+
+  const egiptHtml = byPath.get('/wakacje/egipt')?.html ?? '';
+  assert.ok(egiptHtml.includes('128\u00a0500 ofert'));
+  assert.ok(egiptHtml.includes('1\u00a0399\u00a0zł'));
+  assert.ok(egiptHtml.includes('listopad 2026'));
+
+  const mdText = byPath.get('/wakacje.md')?.text ?? '';
+  assert.ok(mdText.includes('562\u00a0400 ofert wakacyjnych'));
+  assert.ok(mdText.includes('Fly.pl, Rainbow, Dreamtours.pl i Wakacje.pl'));
+
+  const customData: LiveSiteData = {
+    ...makeBaseSiteData('live'),
+    holidaySummary: buildSampleV2Summary(['fly.pl', 'r.pl']),
+  };
+  const customPages = generateWakacjePages(customData);
+  const customHub = customPages.find((p) => p.path === '/wakacje')?.html ?? '';
+  assert.ok(customHub.includes('Wakacje z biur podróży · Fly.pl i Rainbow'));
+  assert.ok(customHub.includes('Dane z Fly.pl i Rainbow'));
+  assert.ok(customHub.includes('Najtańsze pakiety z Fly.pl i Rainbow'));
+  assert.ok(customHub.includes('Pan Peryskop (Fly.pl, Rainbow)'));
+  assert.ok(!customHub.includes('Fly.pl, Rainbow, Dreamtours.pl i Wakacje.pl'));
+});
+
+function collectEntryTsFiles(fullPath: string): string[] {
+  if (statSync(fullPath).isDirectory()) return walkTsFiles(fullPath);
+  return fullPath.endsWith('.ts') ? [fullPath] : [];
+}
+
+function walkTsFiles(dir: string): string[] {
+  return readdirSync(dir).flatMap((entry) => collectEntryTsFiles(join(dir, entry)));
+}
+
+const HOLIDAYS_IMPORT_RE = /from\s+['"][^'"]*holidays\//;
+const NODE_IMPORT_RE = /from\s+['"]node:/;
+const LEGACY_SOURCE_PAIR_RE = /Wakacje\.pl\s*(?:i|oraz|,)\s*TUI/i;
+const SIBLING_VERTICAL_IMPORT_RE = /from\s+['"]\.\.\/(wakacje|citybreak|loty|sport|michelin|wydarzenia)\b/;
+
+function assertSeoFileGuardrails(filePath: string): void {
+  const content = readFileSync(filePath, 'utf8');
+  assert.ok(!HOLIDAYS_IMPORT_RE.test(content), `Forbidden seo -> holidays import in ${filePath}`);
+  if (filePath.endsWith('.test.ts')) return;
+  const isPureLayer =
+    filePath.includes('/domain/') ||
+    filePath.includes('/render/') ||
+    filePath.includes('/usecases/') ||
+    filePath.includes('/verticals/');
+  assert.ok(!isPureLayer || !NODE_IMPORT_RE.test(content), `Forbidden node:* import in pure SEO file ${filePath}`);
+  const isCopyLayer = filePath.includes('/verticals/') || filePath.includes('/render/');
+  assert.ok(!isCopyLayer || !LEGACY_SOURCE_PAIR_RE.test(content), `Hardcoded legacy provider label in ${filePath}`);
+  assert.ok(
+    !filePath.includes('/verticals/') || !SIBLING_VERTICAL_IMPORT_RE.test(content),
+    `Forbidden cross-vertical import in ${filePath}`,
+  );
+}
+
+test('SEO architecture guardrails: zero seo->holidays imports, zero node:* in pure layers, zero hardcoded legacy source labels', () => {
+  const testDir = dirname(fileURLToPath(import.meta.url));
+  const seoRoot = resolve(testDir, '..', '..');
+  const allTsFiles = walkTsFiles(seoRoot);
+  assert.ok(allTsFiles.length > 30);
+  allTsFiles.forEach(assertSeoFileGuardrails);
 });

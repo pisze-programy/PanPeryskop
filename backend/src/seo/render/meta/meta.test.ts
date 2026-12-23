@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { FLIGHT_AIRPORT_LINKS } from '../../../config/seo';
+import type { HolidayV2SeoSummary } from '../../../config/holidays';
 import type { GeneratedPage, LiveSiteData } from '../../domain/types';
 import { sha256Short } from '../../infra/hash';
 import {
@@ -15,6 +16,7 @@ import {
   renderRobotsTxt,
   resolvePageManifest,
 } from './index';
+import { countLiveHolidayOffers, countLiveHolidayOrigins } from './llms';
 
 function sampleData(): LiveSiteData {
   return {
@@ -269,4 +271,56 @@ test('resolvePageManifest ignores daily build date stamps when semantic content 
   );
   assert.deepEqual(run2Changed.changedUrls, ['https://panperyskop.app/wakacje']);
   assert.equal(run2Changed.lastmodByUrl['https://panperyskop.app/wakacje'], '2026-12-11');
+});
+
+test('llms.ts and coverage.json report full-catalog v2 holidaySummary totals and dynamic sources', () => {
+  const holidaySummary: HolidayV2SeoSummary = {
+    v: 2,
+    gen: 'gen-v2',
+    updatedAt: Date.parse('2026-12-23T05:00:00Z'),
+    totalOffers: 554_321,
+    totalHotels: 21_400,
+    activeOrigins: 17,
+    activeSources: ['fly.pl', 'r.pl', 'dreamtours.pl', 'wakacje.pl'],
+    overall: {
+      offerCount: 554_321,
+      hotelCount: 21_400,
+      minPricePln: 1299,
+      maxPricePln: 18_500,
+      allInclusiveMinPricePln: 1699,
+      topRating: 4.9,
+      months: [],
+      topOffers: [],
+    },
+    byOrigin: {},
+    byCountry: {},
+    byTheme: {},
+  };
+  const v2Data: LiveSiteData = {
+    ...sampleData(),
+    mode: 'live',
+    holidaySummary,
+  };
+
+  assert.equal(countLiveHolidayOffers(v2Data), 554_321);
+  assert.equal(countLiveHolidayOrigins(v2Data), 17);
+
+  const llms = renderLlmsTxt(samplePages(), v2Data);
+  assert.ok(llms.includes('554\u00a0321 ofert w aktywnym przeglądzie'));
+  assert.ok(llms.includes('Fly.pl, Rainbow, Dreamtours.pl i Wakacje.pl'));
+
+  const llmsFull = renderLlmsFullTxt(samplePages(), v2Data);
+  assert.ok(llmsFull.includes('17 lotnisk, 554\u00a0321 ofert w głównym widoku (Fly.pl, Rainbow, Dreamtours.pl i Wakacje.pl)'));
+
+  const coverage = JSON.parse(renderCoverageJson(samplePages(), v2Data)) as {
+    liveCounts: { holidaysOrigins: number; holidaysOffers: number };
+  };
+  assert.equal(coverage.liveCounts.holidaysOrigins, 17);
+  assert.equal(coverage.liveCounts.holidaysOffers, 554_321);
+
+  const customSourcesData: LiveSiteData = {
+    ...v2Data,
+    holidaySummary: { ...holidaySummary, activeSources: ['fly.pl', 'r.pl'] },
+  };
+  assert.ok(renderLlmsTxt(samplePages(), customSourcesData).includes('(Fly.pl i Rainbow)'));
 });

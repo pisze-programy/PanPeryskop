@@ -3,9 +3,15 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import type { HolidayV2Manifest, HolidayV2SeoSummary } from '../../config/holidays';
 import { resolveOutputFilePath } from '../domain/paths';
 import type { GeneratedPage, SeoManifest, VerticalGenerator } from '../domain/types';
-import { loadSiteData } from '../infra/apiClient';
+import {
+  DEFAULT_HOLIDAYS_CDN_BASE,
+  fetchHolidayV2SeoSummary,
+  loadSiteData,
+  resolveHolidaysCdnBase,
+} from '../infra/apiClient';
 import { createDefaultBuildDeps, createDefaultIndexNowDeps } from '../infra/defaultDeps';
 import { renderMarkdownDoc, renderSeoPage } from '../render/layout';
 import { diffManifestUrls } from '../render/meta';
@@ -110,8 +116,172 @@ test('loadSiteData offline mode performs zero network calls and live mode handle
   assert.equal(live.mode, 'live');
   assert.ok(live.holidaysManifest?.enabled);
   assert.ok(live.holidaysByOrigin.ALL);
+  assert.equal(live.holidaySummary, null);
   assert.equal(live.travelCities.length, 1);
   assert.ok(live.fetchWarnings.length > 0);
+});
+
+function sampleV2Manifest(overrides: Partial<HolidayV2Manifest> = {}): HolidayV2Manifest {
+  return {
+    v: 2,
+    enabled: true,
+    disabledMessage: null,
+    gen: 'gen20261223',
+    updatedAt: Date.parse('2026-12-23T05:00:00Z'),
+    catalogPath: 'v2/hotels/catalog.gen20261223.json',
+    catalogEtag: '"cat-1"',
+    seoSummaryPath: 'v2/seo/summary.gen20261223.json',
+    totalOffers: 562_400,
+    totalHotels: 21_500,
+    activeSources: ['fly.pl', 'r.pl', 'dreamtours.pl', 'wakacje.pl'],
+    origins: [],
+    ...overrides,
+  };
+}
+
+function sampleV2Summary(overrides: Partial<HolidayV2SeoSummary> = {}): HolidayV2SeoSummary {
+  return {
+    v: 2,
+    gen: 'gen20261223',
+    updatedAt: Date.parse('2026-12-23T05:00:00Z'),
+    totalOffers: 562_400,
+    totalHotels: 21_500,
+    activeOrigins: 17,
+    activeSources: ['fly.pl', 'r.pl', 'dreamtours.pl', 'wakacje.pl'],
+    overall: {
+      offerCount: 562_400,
+      hotelCount: 21_500,
+      minPricePln: 1299,
+      maxPricePln: 18_900,
+      allInclusiveMinPricePln: 1699,
+      topRating: 4.9,
+      months: [{ yearMonth: '2027-01', offerCount: 42_000, minPricePln: 1299, minAiPricePln: 1699 }],
+      topOffers: [],
+    },
+    byOrigin: {},
+    byCountry: {},
+    byTheme: {},
+    ...overrides,
+  };
+}
+
+test('loadSiteData loads single v2/seo/summary from holidays CDN with zero v1 holiday requests', async () => {
+  const requestedUrls: string[] = [];
+  const manifest = sampleV2Manifest();
+  const summary = sampleV2Summary();
+  const mockFetch = (async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    requestedUrls.push(url);
+    if (url === 'https://cdn.example.test/manifest.json') {
+      return new Response(JSON.stringify(manifest));
+    }
+    if (url === 'https://cdn.example.test/v2/seo/summary.gen20261223.json') {
+      return new Response(JSON.stringify(summary));
+    }
+    if (url.includes('/travel/cities')) {
+      return new Response(JSON.stringify({ cities: [] }));
+    }
+    if (url.includes('/travel/events')) {
+      return new Response(JSON.stringify({ events: [], has_more: false, next_cursor: null }));
+    }
+    if (url.includes('/stories/')) {
+      return new Response(JSON.stringify({ city: 'warszawa', featured: [], newest: [], items: [], count: 0, v: 1, generatedAt: 1 }));
+    }
+    return new Response('unexpected', { status: 404 });
+  }) as typeof fetch;
+
+  const live = await loadSiteData({
+    apiBase: 'https://api.example.test',
+    holidaysCdnBase: 'https://cdn.example.test/',
+    offline: false,
+    today: '2026-12-23',
+    fetchImpl: mockFetch,
+  });
+
+  assert.equal(live.holidaySummary?.totalOffers, 562_400);
+  assert.equal(live.holidaysManifest, null);
+  assert.deepEqual(live.holidaysByOrigin, {});
+  const holidayCalls = requestedUrls.filter((u) => u.startsWith('https://cdn.example.test/') || u.includes('/holidays/'));
+  assert.deepEqual(holidayCalls, [
+    'https://cdn.example.test/manifest.json',
+    'https://cdn.example.test/v2/seo/summary.gen20261223.json',
+  ]);
+});
+
+test('fetchHolidayV2SeoSummary respects HOLIDAYS_CDN_BASE_URL, sanitizes summary path, and falls back when disabled', async () => {
+  const prevEnv = process.env.HOLIDAYS_CDN_BASE_URL;
+  try {
+    delete process.env.HOLIDAYS_CDN_BASE_URL;
+    assert.equal(resolveHolidaysCdnBase(), DEFAULT_HOLIDAYS_CDN_BASE);
+    process.env.HOLIDAYS_CDN_BASE_URL = 'https://env-cdn.example.test/';
+    assert.equal(resolveHolidaysCdnBase(), 'https://env-cdn.example.test');
+    assert.equal(resolveHolidaysCdnBase(''), '');
+  } finally {
+    if (prevEnv === undefined) delete process.env.HOLIDAYS_CDN_BASE_URL;
+    else process.env.HOLIDAYS_CDN_BASE_URL = prevEnv;
+  }
+
+  let disabledCalls = 0;
+  const disabledResult = await fetchHolidayV2SeoSummary({
+    cdnBase: '',
+    fetchImpl: (async () => {
+      disabledCalls += 1;
+      return new Response('{}');
+    }) as typeof fetch,
+  });
+  assert.equal(disabledResult, null);
+  assert.equal(disabledCalls, 0);
+
+  const requestedUrls: string[] = [];
+  const warnings: string[] = [];
+  const manifestUnsafePath = sampleV2Manifest({ seoSummaryPath: '../secret.json' });
+  const summary = sampleV2Summary();
+  const safeFallback = await fetchHolidayV2SeoSummary({
+    cdnBase: 'https://cdn.example.test',
+    warnings,
+    fetchImpl: (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      requestedUrls.push(url);
+      if (url.endsWith('/manifest.json')) return new Response(JSON.stringify(manifestUnsafePath));
+      return new Response(JSON.stringify(summary));
+    }) as typeof fetch,
+  });
+  assert.equal(safeFallback?.gen, 'gen20261223');
+  assert.deepEqual(requestedUrls, [
+    'https://cdn.example.test/manifest.json',
+    'https://cdn.example.test/v2/seo/summary.gen20261223.json',
+  ]);
+
+  const v2DisabledFallback = await loadSiteData({
+    apiBase: 'https://api.example.test',
+    holidaysCdnBase: 'https://cdn.example.test',
+    today: '2026-12-23',
+    fetchImpl: (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === 'https://cdn.example.test/manifest.json') {
+        return new Response(JSON.stringify(sampleV2Manifest({ enabled: false })));
+      }
+      if (url.endsWith('/holidays/manifest')) {
+        return new Response(
+          JSON.stringify({
+            v: 1,
+            enabled: true,
+            disabledMessage: null,
+            updatedAt: 1,
+            origins: [{ code: 'ALL', city: 'Wszystkie', name: 'Wszystkie', country: 'ALL', tier: 0, gen: 'g1', etag: '"g1"', offerCount: 1, updatedAt: 1 }],
+          }),
+        );
+      }
+      if (url.includes('/holidays/origins/ALL')) {
+        return new Response(JSON.stringify({ v: 1, origin: 'ALL', gen: 'g1', updatedAt: 1, offers: [] }));
+      }
+      return new Response('unavailable', { status: 503 });
+    }) as typeof fetch,
+  });
+  assert.equal(v2DisabledFallback.holidaySummary, null);
+  assert.ok(v2DisabledFallback.holidaysManifest?.enabled);
+  assert.ok(v2DisabledFallback.holidaysByOrigin.ALL);
+  assert.ok(v2DisabledFallback.fetchWarnings.some((w) => w.includes('Holidays v2 CDN disabled')));
 });
 
 test('buildSite offline builds a complete Cloudflare Pages dist directory and supports incremental IndexNow', async () => {

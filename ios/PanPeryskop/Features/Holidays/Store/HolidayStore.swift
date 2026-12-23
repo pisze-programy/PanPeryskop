@@ -47,6 +47,14 @@ final class HolidayStore {
         await syncCachedOriginsIndex()
     }
 
+    func saveManifestEnabled(_ enabled: Bool) {
+        defaults.set(enabled, forKey: Self.manifestEnabledPrefsKey)
+    }
+
+    func refreshCachedOriginsIndex() async {
+        await syncCachedOriginsIndex()
+    }
+
     func loadLastKnownManifestEnabled() -> Bool {
         defaults.bool(forKey: Self.manifestEnabledPrefsKey)
     }

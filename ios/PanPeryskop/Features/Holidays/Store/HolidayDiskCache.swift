@@ -16,6 +16,7 @@ actor HolidayDiskCache {
     static let defaultMaxBytes = 10 * 1024 * 1024
     static let defaultTTLSeconds: TimeInterval = 30 * 24 * 60 * 60
     static let manifestFileName = "manifest.json"
+    static let v2ManifestFileName = "v2_manifest.json"
 
     private struct CacheFileEntry {
         let url: URL
@@ -57,9 +58,25 @@ actor HolidayDiskCache {
     }
 
     nonisolated static func originCode(fromSnapshotFileName fileName: String) -> String? {
-        guard fileName.hasPrefix("origin_"), fileName.hasSuffix(".json") else { return nil }
-        let code = String(fileName.dropFirst(7).dropLast(5))
-        return code.isEmpty ? nil : code
+        if fileName.hasPrefix("origin_"), fileName.hasSuffix(".json") {
+            let code = String(fileName.dropFirst(7).dropLast(5))
+            return code.isEmpty ? nil : code
+        }
+        return v2BrowseOriginCode(fromFileName: fileName)
+    }
+
+    nonisolated static func v2BrowseOriginCode(fromFileName fileName: String) -> String? {
+        guard fileName.hasPrefix("v2_browse_"), fileName.hasSuffix(".json") else { return nil }
+        let body = String(fileName.dropFirst(10).dropLast(5))
+        guard let originPart = body.split(separator: "_").first, !originPart.isEmpty else {
+            return nil
+        }
+        return String(originPart)
+    }
+
+    nonisolated static func v2PayloadFileName(for key: String) -> String {
+        let safe = key.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }
+        return "v2_\(safe.isEmpty ? "payload" : safe).json"
     }
 
     nonisolated static func snapshotURL(for originCode: String, in directoryURL: URL) -> URL {
@@ -112,6 +129,47 @@ actor HolidayDiskCache {
         writeJSON(entry, fileName: Self.snapshotFileName(for: originCode), now: now)
     }
 
+    func loadV2Manifest(now: Date = Date()) -> CachedHolidayV2Manifest? {
+        guard let entry: CachedHolidayV2Manifest = readJSON(
+            CachedHolidayV2Manifest.self,
+            fileName: Self.v2ManifestFileName,
+            now: now
+        ) else {
+            return nil
+        }
+        guard !isExpired(entry.savedAt, now: now) else {
+            removeFile(named: Self.v2ManifestFileName)
+            return nil
+        }
+        return entry
+    }
+
+    func saveV2Manifest(_ manifest: HolidayV2Manifest, etag: String?, now: Date = Date()) {
+        let entry = CachedHolidayV2Manifest(manifest: manifest, etag: etag, savedAt: now)
+        writeJSON(entry, fileName: Self.v2ManifestFileName, now: now)
+    }
+
+    func loadV2Payload(key: String, now: Date = Date()) -> Data? {
+        let fileName = Self.v2PayloadFileName(for: key)
+        let url = directoryURL.appendingPathComponent(fileName)
+        guard !isFileModificationExpired(at: url, now: now) else {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        touchFile(at: url, date: now)
+        return data
+    }
+
+    func saveV2Payload(_ data: Data, key: String, now: Date = Date()) {
+        let fileName = Self.v2PayloadFileName(for: key)
+        writeRawData(data, fileName: fileName, now: now)
+    }
+
+    func removeV2Payload(key: String) {
+        removeFile(named: Self.v2PayloadFileName(for: key))
+    }
+
     func prune(now: Date = Date()) {
         enforceLimits(now: now, protectedFileName: nil)
     }
@@ -142,8 +200,12 @@ actor HolidayDiskCache {
     }
 
     private func writeJSON<T: Encodable>(_ value: T, fileName: String, now: Date) {
-        try? FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
         guard let data = try? JSONEncoder().encode(value) else { return }
+        writeRawData(data, fileName: fileName, now: now)
+    }
+
+    private func writeRawData(_ data: Data, fileName: String, now: Date) {
+        try? FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
         let url = directoryURL.appendingPathComponent(fileName)
         do {
             try data.write(to: url, options: [.atomic])

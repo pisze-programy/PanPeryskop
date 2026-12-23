@@ -797,6 +797,312 @@ final class HolidaysV2Tests: XCTestCase {
         XCTAssertEqual(vm.currentOriginOffers.map(\.id), ["v1:1"])
     }
 
+    func testStaleDiskV2ManifestDoesNotResurrectAfterV1Fallback() async {
+        let store = makeStore()
+        let staleManifest = HolidayV2Manifest(
+            v: 2,
+            enabled: true,
+            disabledMessage: nil,
+            gen: "20270501",
+            updatedAt: 1_809_129_600_000,
+            catalogPath: "v2/hotels/catalog.20270501.json",
+            catalogEtag: "\"cat1\"",
+            seoSummaryPath: "v2/seo/summary.20270501.json",
+            totalOffers: 1000,
+            totalHotels: 100,
+            activeSources: ["fly.pl"],
+            origins: [
+                HolidayV2OriginManifestEntry(
+                    code: "POZ",
+                    city: "Poznań",
+                    name: "Poznań",
+                    country: "PL",
+                    tier: 1,
+                    offerCount: 500,
+                    hotelCount: 50,
+                    minPricePln: 1500,
+                    browsePath: "v2/browse/POZ.20270501.json",
+                    calendarPath: "v2/calendar/POZ.20270501.json",
+                    termShards: ["2027-06"]
+                ),
+            ]
+        )
+        await store.diskCache.saveV2Manifest(staleManifest, etag: "\"stale\"", now: Date(timeIntervalSince1970: 1_809_129_600))
+
+        let requestedURLs = LockedList<String>()
+        StubURLProtocol.handler = { request in
+            let host = request.url?.host ?? ""
+            let path = request.url?.path ?? ""
+            requestedURLs.append("\(host)\(path)")
+            if host == "cdn.test.local" {
+                return (HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            if path == "/holidays/manifest" {
+                let body = """
+                {"v":1,"enabled":true,"disabledMessage":null,"updatedAt":1700000000000,"origins":[
+                  {"code":"POZ","city":"Poznań","name":"Poznań","country":"PL","tier":1,"gen":"v1g1","etag":"\\"e1\\"","offerCount":1,"updatedAt":1700000000000},
+                  {"code":"WAW","city":"Warszawa","name":"Warszawa","country":"PL","tier":1,"gen":"v1g1","etag":"\\"e2\\"","offerCount":1,"updatedAt":1700000000000}
+                ]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            let origin = path.hasSuffix("/WAW") ? "WAW" : "POZ"
+            let body = """
+            {"v":1,"origin":"\(origin)","gen":"v1g1","updatedAt":1700000000000,"offers":[
+              {"id":"v1:\(origin)","h":"Legacy \(origin)","c":"Egipt","r":"Hurghada","o":"Itaka","s":5,"or":"\(origin)","d":"2027-06-10","n":7,"b":"all_inclusive","bd":"All Inclusive","z":2199,"im":"https://i.wakacje.pl/no-index/hotel/a-570-428.jpg","u":"https://www.wakacje.pl/oferty/egipt/hurghada/hurghada/legacy-1.html","sh":"wakacje.pl","sc":75.0}
+            ]}
+            """.data(using: .utf8)!
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+        }
+
+        let vm = makeViewModel(store: store, defaultCityId: "poznan")
+        await vm.refreshManifestIfNeeded(region: .europePoland, preferredCityId: "poznan", force: true)
+        XCTAssertFalse(vm.isV2Active)
+
+        await vm.loadCurrentOriginIfNeeded()
+        await vm.waitForPlanForTesting()
+        XCTAssertFalse(vm.isV2Active)
+        XCTAssertEqual(vm.currentOriginOffers.map(\.id), ["v1:POZ"])
+
+        vm.selectOrigin("WAW")
+        await vm.waitForOriginFetchForTesting()
+        await vm.waitForPlanForTesting()
+        XCTAssertFalse(vm.isV2Active)
+        XCTAssertEqual(vm.currentOriginOffers.map(\.id), ["v1:WAW"])
+        XCTAssertFalse(requestedURLs.values.contains { $0.hasPrefix("cdn.test.local/v2/") })
+    }
+
+    func testColdLaunchWithPersistedDateWindowFallsBackToV1WhenV2TermsFail() async {
+        let store = makeStore()
+        store.saveDateWindow(HolidayDateWindow(fromIso: "2027-06-01", toIso: "2027-06-14"))
+        let catalogData = makeSampleCatalogJSON()
+
+        StubURLProtocol.handler = { request in
+            let host = request.url?.host ?? ""
+            let path = request.url?.path ?? ""
+            if host == "cdn.test.local" && path == "/manifest.json" {
+                let body = """
+                {
+                  "v": 2, "enabled": true, "disabledMessage": null, "gen": "20270501",
+                  "updatedAt": 1809129600000,
+                  "catalogPath": "v2/hotels/catalog.20270501.json",
+                  "catalogEtag": "\\"cat1\\"",
+                  "seoSummaryPath": "v2/seo/summary.20270501.json",
+                  "totalOffers": 500, "totalHotels": 50, "activeSources": ["fly.pl"],
+                  "origins": [
+                    {"code":"POZ","city":"Poznań","name":"Poznań","country":"PL","tier":1,"offerCount":500,"hotelCount":50,"minPricePln":1500,"browsePath":"v2/browse/POZ.20270501.json","calendarPath":"v2/calendar/POZ.20270501.json","termShards":["2027-06"]}
+                  ]
+                }
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if host == "cdn.test.local" && path == "/v2/hotels/catalog.20270501.json" {
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, catalogData)
+            }
+            if host == "cdn.test.local" {
+                return (HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            if path == "/holidays/manifest" {
+                let body = """
+                {"v":1,"enabled":true,"disabledMessage":null,"updatedAt":1700000000000,"origins":[
+                  {"code":"POZ","city":"Poznań","name":"Poznań","country":"PL","tier":1,"gen":"v1g1","etag":"\\"e1\\"","offerCount":2,"updatedAt":1700000000000}
+                ]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            let body = """
+            {"v":1,"origin":"POZ","gen":"v1g1","updatedAt":1700000000000,"offers":[
+              {"id":"v1:fit","h":"Fits Range","c":"Egipt","r":"Hurghada","o":"Itaka","s":5,"or":"POZ","d":"2027-06-02","n":7,"b":"all_inclusive","bd":"All Inclusive","z":2199,"im":"https://i.wakacje.pl/no-index/hotel/a-570-428.jpg","u":"https://www.wakacje.pl/oferty/egipt/hurghada/hurghada/fit-1.html","sh":"wakacje.pl","sc":75.0},
+              {"id":"v1:overflow","h":"Overflows Range","c":"Egipt","r":"Hurghada","o":"Itaka","s":5,"or":"POZ","d":"2027-06-12","n":7,"b":"all_inclusive","bd":"All Inclusive","z":1999,"im":"https://i.wakacje.pl/no-index/hotel/b-570-428.jpg","u":"https://www.wakacje.pl/oferty/egipt/hurghada/hurghada/overflow-2.html","sh":"wakacje.pl","sc":75.0}
+            ]}
+            """.data(using: .utf8)!
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+        }
+
+        let vm = makeViewModel(store: store, defaultCityId: "poznan")
+        await vm.refreshManifestIfNeeded(region: .europePoland, preferredCityId: "poznan", force: true)
+        await vm.loadCurrentOriginIfNeeded()
+        await vm.waitForPlanForTesting()
+
+        XCTAssertFalse(vm.isV2Active)
+        XCTAssertNil(vm.errorMessage)
+        XCTAssertEqual(vm.feedPlan.filteredOffers.map(\.id), ["v1:fit"])
+    }
+
+    func testPullRefreshOnPolandPresetSurvivesV2ToV1AndV1ToV2Transitions() async {
+        let catalogData = makeSampleCatalogJSON()
+        let v2Available = LockedList<Bool>()
+        v2Available.append(true)
+
+        StubURLProtocol.handler = { request in
+            let host = request.url?.host ?? ""
+            let path = request.url?.path ?? ""
+            let isV2Online = v2Available.values.last ?? true
+
+            if host == "cdn.test.local" {
+                guard isV2Online else {
+                    return (HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+                }
+                if path == "/manifest.json" {
+                    let body = """
+                    {
+                      "v": 2, "enabled": true, "disabledMessage": null, "gen": "20270501",
+                      "updatedAt": 1809129600000,
+                      "catalogPath": "v2/hotels/catalog.20270501.json",
+                      "catalogEtag": "\\"cat1\\"",
+                      "seoSummaryPath": "v2/seo/summary.20270501.json",
+                      "totalOffers": 500, "totalHotels": 50, "activeSources": ["fly.pl"],
+                      "origins": [
+                        {"code":"PL15","city":"Cała Polska","name":"Cała Polska","country":"PL","tier":0,"offerCount":500,"hotelCount":50,"minPricePln":1500,"browsePath":"v2/browse/PL15.20270501.json","calendarPath":"v2/calendar/PL15.20270501.json","termShards":["2027-06-d1"]}
+                      ]
+                    }
+                    """.data(using: .utf8)!
+                    return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+                }
+                if path == "/v2/hotels/catalog.20270501.json" {
+                    return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, catalogData)
+                }
+                if path == "/v2/calendar/PL15.20270501.json" {
+                    let body = """
+                    {"v":2,"gen":"20270501","origin":"PL15","updatedAt":1809129600000,"days":{"2027-06-05":{"count":100,"minPrice":1999,"minAiPrice":2100}}}
+                    """.data(using: .utf8)!
+                    return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+                }
+                let body = """
+                {"v":2,"gen":"20270501","origin":"PL15","baseDay":"2027-05-01","count":1,
+                  "h":[0],"or":[1],"src":[0],"d":[35],"ni":[7],"b":[0],"op":[0],
+                  "z":[1999],"r":[0],"u":["pl15PullToken1234567890"],"fl":[0],"oc":[1],"sc":[88.0],"tc":[5]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+
+            if path == "/holidays/manifest" {
+                let body = """
+                {"v":1,"enabled":true,"disabledMessage":null,"updatedAt":1700000000000,"origins":[
+                  {"code":"ALL","city":"Wszystkie","name":"Wszystkie","country":"ALL","tier":0,"gen":"v1g1","etag":"\\"ea\\"","offerCount":2,"updatedAt":1700000000000}
+                ]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            let body = """
+            {"v":1,"origin":"ALL","gen":"v1g1","updatedAt":1700000000000,"offers":[
+              {"id":"v1:waw","h":"Warsaw Legacy","c":"Egipt","r":"Hurghada","o":"Itaka","s":5,"or":"WAW","d":"2027-06-10","n":7,"b":"all_inclusive","bd":"All Inclusive","z":2199,"im":"https://i.wakacje.pl/no-index/hotel/a-570-428.jpg","u":"https://www.wakacje.pl/oferty/egipt/hurghada/hurghada/waw-1.html","sh":"wakacje.pl","sc":75.0},
+              {"id":"v1:ber","h":"Berlin Legacy","c":"Egipt","r":"Hurghada","o":"Itaka","s":5,"or":"BER","d":"2027-06-10","n":7,"b":"all_inclusive","bd":"All Inclusive","z":1999,"im":"https://i.wakacje.pl/no-index/hotel/b-570-428.jpg","u":"https://www.wakacje.pl/oferty/egipt/hurghada/hurghada/ber-2.html","sh":"wakacje.pl","sc":75.0}
+            ]}
+            """.data(using: .utf8)!
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+        }
+
+        var currentNow = Date(timeIntervalSince1970: 1_809_129_600)
+        let vm = makeViewModel(nowProvider: { currentNow })
+        await vm.refreshManifestIfNeeded(region: .europePoland, force: true)
+        vm.selectAirportPreset(.poland)
+        await vm.waitForOriginFetchForTesting()
+        await vm.waitForPlanForTesting()
+        XCTAssertTrue(vm.isV2Active)
+        XCTAssertEqual(vm.currentOriginOffers.map(\.originCode), ["POZ"])
+
+        v2Available.append(false)
+        currentNow = currentNow.addingTimeInterval(120)
+        await vm.refreshByPull()
+        await vm.waitForPlanForTesting()
+        XCTAssertFalse(vm.isV2Active)
+        XCTAssertEqual(vm.currentOriginOffers.map(\.id), ["v1:waw"])
+
+        v2Available.append(true)
+        currentNow = currentNow.addingTimeInterval(120)
+        await vm.refreshByPull()
+        await vm.waitForPlanForTesting()
+        XCTAssertTrue(vm.isV2Active)
+        XCTAssertEqual(vm.currentOriginOffers.map(\.originCode), ["POZ"])
+    }
+
+    func testOpenEndedDateWindowInterleavesMultiOriginTermShardsFairly() async throws {
+        let catalog = try JSONDecoder().decode(HolidayV2Catalog.self, from: makeSampleCatalogJSON())
+        let months = ["2027-06", "2027-07", "2027-08", "2027-09", "2027-10", "2027-11"]
+        let manifest = HolidayV2Manifest(
+            v: 2,
+            enabled: true,
+            disabledMessage: nil,
+            gen: "20270501",
+            updatedAt: 1_809_129_600_000,
+            catalogPath: "v2/hotels/catalog.20270501.json",
+            catalogEtag: "\"cat1\"",
+            seoSummaryPath: "v2/seo/summary.20270501.json",
+            totalOffers: 1000,
+            totalHotels: 100,
+            activeSources: ["fly.pl", "r.pl"],
+            origins: [
+                HolidayV2OriginManifestEntry(
+                    code: "BER",
+                    city: "Berlin",
+                    name: "Berlin",
+                    country: "DE",
+                    tier: 2,
+                    offerCount: 500,
+                    hotelCount: 50,
+                    minPricePln: 1500,
+                    browsePath: "v2/browse/BER.20270501.json",
+                    calendarPath: "v2/calendar/BER.20270501.json",
+                    termShards: months
+                ),
+                HolidayV2OriginManifestEntry(
+                    code: "PRG",
+                    city: "Praga",
+                    name: "Praga",
+                    country: "CZ",
+                    tier: 2,
+                    offerCount: 500,
+                    hotelCount: 50,
+                    minPricePln: 1500,
+                    browsePath: "v2/browse/PRG.20270501.json",
+                    calendarPath: "v2/calendar/PRG.20270501.json",
+                    termShards: months
+                ),
+            ]
+        )
+
+        let requestedPaths = LockedList<String>()
+        StubURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            requestedPaths.append(path)
+            let isPrg = path.contains("/PRG/")
+            let origin = isPrg ? "PRG" : "BER"
+            let month = path.contains("2027-07") ? "2027-07" : "2027-06"
+            let hotelIdx = isPrg ? 2 : 0
+            let srcIdx = isPrg ? 2 : 0
+            let token = isPrg ? "/turcja-antalya/delphin-imperial" : "openEndedBerToken12345678"
+            let body = """
+            {"v":2,"gen":"20270501","origin":"\(origin)","shardKey":"\(month)","baseDay":"\(month)-01","count":1,
+              "h":[\(hotelIdx)],"src":[\(srcIdx)],"d":[4],"ni":[7],"b":[0],"op":[0],
+              "z":[2000],"r":[0],"u":["\(token)"],"fl":[0],"oc":[1]}
+            """.data(using: .utf8)!
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+        }
+
+        let cache = HolidayV2ShardCache(diskCache: HolidayDiskCache(directoryURL: tempDir))
+        let outcome = await HolidayV2Loader.loadTermsOffers(
+            origins: ["BER", "PRG"],
+            dateWindow: HolidayDateWindow(fromIso: "2027-06-01", toIso: nil),
+            manifest: manifest,
+            catalog: catalog,
+            client: makeHTTPClient(baseURL: "https://cdn.test.local"),
+            cache: cache,
+            now: Date(timeIntervalSince1970: 1_809_129_600)
+        )
+
+        XCTAssertTrue(outcome.succeeded)
+        let fetched = Set(requestedPaths.values)
+        XCTAssertEqual(fetched, [
+            "/v2/terms/BER/2027-06.20270501.json",
+            "/v2/terms/PRG/2027-06.20270501.json",
+            "/v2/terms/BER/2027-07.20270501.json",
+            "/v2/terms/PRG/2027-07.20270501.json",
+        ])
+        XCTAssertEqual(Set(outcome.offers.map(\.originCode)), ["BER", "PRG"])
+        XCTAssertEqual(outcome.offers.count, 4)
+    }
+
     func testConfigurableBaseURLAndPathValidation() async {
         XCTAssertEqual(
             APIClient.resolvedHolidaysV2BaseURL(environment: [:], infoDictionary: nil),

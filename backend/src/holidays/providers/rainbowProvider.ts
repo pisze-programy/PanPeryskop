@@ -434,14 +434,22 @@ function countRainbowSlicesPerOrigin(slices: readonly RainbowSliceSpec[]): Map<s
   return counts;
 }
 
+function appendCachedOffer(
+  entry: RainbowParsedSearchEntry,
+  meta: RainbowHotelMeta | null | undefined,
+  readyOffers: HolidayRawOffer[],
+): void {
+  if (!meta) return;
+  readyOffers.push(buildRainbowOffer(entry, meta));
+}
+
 function partitionSingleSearchEntry(
   entry: RainbowParsedSearchEntry,
   state: RainbowRunState,
   readyOffers: HolidayRawOffer[],
 ): void {
   if (state.hydratedByHotelKey.has(entry.hotelKey)) {
-    const meta = state.hydratedByHotelKey.get(entry.hotelKey);
-    if (meta) readyOffers.push(buildRainbowOffer(entry, meta));
+    appendCachedOffer(entry, state.hydratedByHotelKey.get(entry.hotelKey), readyOffers);
     return;
   }
   if (!state.pendingTokensByHotelKey.has(entry.hotelKey)) {
@@ -467,12 +475,12 @@ function registerSingleBloczek(
 ): void {
   const meta = extractRainbowHotelMeta(bloczek);
   const key =
-    meta?.hotelKey ??
+    tokenToHotelKey.get((bloczek.UnikalnyKluczOferty ?? '').trim()) ??
     extractRainbowHotelKey(bloczek.Klucz) ??
-    tokenToHotelKey.get((bloczek.UnikalnyKluczOferty ?? '').trim());
+    meta?.hotelKey;
   if (!key) return;
   seenKeys.add(key);
-  state.hydratedByHotelKey.set(key, meta);
+  state.hydratedByHotelKey.set(key, meta ? { ...meta, hotelKey: key } : null);
 }
 
 function registerHydratedBatch(

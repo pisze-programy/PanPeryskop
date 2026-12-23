@@ -7,16 +7,19 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 echo "== build holidays bundle =="
 node "$ROOT/admin/vps/build.mjs"
 
-echo "== push holidays job to $HOST =="
+echo "== push holidays job and cdn scripts to $HOST =="
 scp -q \
   "$ROOT/backend/dist/holidays-job.mjs" \
   "$ROOT/admin/vps/holidays-run.sh" \
+  "$ROOT/admin/vps/holidays-cdn-server.mjs" \
+  "$ROOT/admin/vps/setup-holidays-cdn.sh" \
   "$HOST:/tmp/"
 
 echo "== install holidays job on $HOST (isolated from frog and ecp services) =="
 ssh "$HOST" 'sh -eu' <<'REMOTE'
 REPO_DIR=/opt/panperyskop
 STATE_DIR=/var/lib/panperyskop
+CDN_DIR="$STATE_DIR/holidays-cdn"
 LOGS_DIR="$REPO_DIR/admin/vps/logs"
 
 [ "$(id -u)" = 0 ] || { echo "Run as root on eve."; exit 1; }
@@ -26,13 +29,21 @@ command -v node >/dev/null 2>&1 || { echo "Missing node binary on host."; exit 1
 command -v flock >/dev/null 2>&1 || { echo "Missing flock binary on host."; exit 1; }
 command -v timeout >/dev/null 2>&1 || { echo "Missing timeout binary on host."; exit 1; }
 
-mkdir -p "$REPO_DIR/backend/dist" "$REPO_DIR/admin/vps" "$LOGS_DIR" "$STATE_DIR" /var/lock
+mkdir -p "$REPO_DIR/backend/dist" "$REPO_DIR/admin/vps" "$LOGS_DIR" "$STATE_DIR" "$CDN_DIR" /var/lock
 
 install -m 0644 /tmp/holidays-job.mjs "$REPO_DIR/backend/dist/holidays-job.mjs"
 install -m 0755 /tmp/holidays-run.sh "$REPO_DIR/admin/vps/holidays-run.sh"
-rm -f /tmp/holidays-job.mjs /tmp/holidays-run.sh
+install -m 0755 /tmp/holidays-cdn-server.mjs "$REPO_DIR/admin/vps/holidays-cdn-server.mjs"
+install -m 0755 /tmp/setup-holidays-cdn.sh "$REPO_DIR/admin/vps/setup-holidays-cdn.sh"
+rm -f /tmp/holidays-job.mjs /tmp/holidays-run.sh /tmp/holidays-cdn-server.mjs /tmp/setup-holidays-cdn.sh
 
 sh -n "$REPO_DIR/admin/vps/holidays-run.sh"
+sh -n "$REPO_DIR/admin/vps/setup-holidays-cdn.sh"
+node --check "$REPO_DIR/admin/vps/holidays-cdn-server.mjs"
+
+if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet panperyskop-holidays-cdn 2>/dev/null; then
+  systemctl restart panperyskop-holidays-cdn
+fi
 
 cat >/etc/logrotate.d/panperyskop-holidays <<'LOGROTATE'
 /opt/panperyskop/admin/vps/logs/holidays.log {
@@ -55,6 +66,9 @@ crontab "$TMP_CRON"
 rm -f "$TMP_CRON"
 
 echo "holidays-job installed on $(hostname) (node=$(node -v))"
+if [ ! -f /etc/systemd/system/panperyskop-holidays-cdn.service ]; then
+  echo "INFO: run $REPO_DIR/admin/vps/setup-holidays-cdn.sh on $(hostname) to enable the local CDN service"
+fi
 if [ ! -f "$REPO_DIR/admin/vps/.env.holidays" ]; then
   echo "WARN: create $REPO_DIR/admin/vps/.env.holidays with BASE_URL, HOLIDAYS_VPS_TOKEN, and optional SNITCH_URL/SNITCH_TOKEN"
 fi

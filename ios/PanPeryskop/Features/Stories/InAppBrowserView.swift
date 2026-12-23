@@ -25,8 +25,16 @@ enum AllowedWebDomains {
 
     static func isAllowed(_ host: String) -> Bool {
         let host = host.lowercased()
-        guard !blockedHosts.contains(host) else { return false }
-        return registrableDomains.contains { host == $0 || host.hasSuffix("." + $0) }
+        guard !isBlocked(host) else { return false }
+        return registrableDomains.contains { matchesDomain(host, domain: $0) }
+    }
+
+    private static func isBlocked(_ host: String) -> Bool {
+        blockedHosts.contains { matchesDomain(host, domain: $0) }
+    }
+
+    private static func matchesDomain(_ host: String, domain: String) -> Bool {
+        host == domain || host.hasSuffix("." + domain)
     }
 }
 

@@ -193,6 +193,7 @@ final class HolidaysTests: XCTestCase {
         let rejectedOfferURLs = [
             "https://fbsmaster.fly.pl/tester/4/offer/TOPT/2/0/p2So6T6ezedU40vs",
             "https://fbsmaster.fly.pl/wycieczka/egipt/sunrise/abc",
+            "https://sub.fbsmaster.fly.pl/wycieczka/egipt/sunrise/abc",
             "https://fly.pl/tester/4/offer/TOPT/2/0/abc",
             "https://fly.pl/wycieczka/egipt/sunrise/abc?operator=BVBX",
             "https://fly.pl/",
@@ -225,6 +226,7 @@ final class HolidaysTests: XCTestCase {
         let rejectedImageURLs = [
             "https://fbsmaster.fly.pl/tester/4/image/a.jpg",
             "https://fbsmaster.fly.pl/img/a.jpg",
+            "https://sub.fbsmaster.fly.pl/img/a.jpg",
             "https://fly.pl/tester/img/a.jpg",
             "http://cdn-1.fly.pl/img/a.jpg",
             "https://evil.example.com/hotel.jpg",
@@ -239,6 +241,7 @@ final class HolidaysTests: XCTestCase {
         XCTAssertTrue(AllowedWebDomains.isAllowed("urlop.pl"))
         XCTAssertTrue(AllowedWebDomains.isAllowed("panperyskop.app"))
         XCTAssertFalse(AllowedWebDomains.isAllowed("fbsmaster.fly.pl"))
+        XCTAssertFalse(AllowedWebDomains.isAllowed("sub.fbsmaster.fly.pl"))
     }
 
     func testDefaultSortIsCheapestAndCitySyncCoversAllCities() {

@@ -127,7 +127,7 @@ enum HolidayURLValidator: Sendable {
         guard let components = parseSafeHTTPSComponents(raw),
               let host = components.host?.lowercased(),
               components.fragment == nil,
-              !blockedHosts.contains(host),
+              !isBlockedHost(host),
               !hasBlockedPath(components.path)
         else {
             return nil
@@ -158,8 +158,12 @@ enum HolidayURLValidator: Sendable {
         return components.url ?? url
     }
 
+    private static func isBlockedHost(_ host: String) -> Bool {
+        blockedHosts.contains { matchesDomain(host, suffix: $0) }
+    }
+
     private static func isAllowedImageHost(_ host: String) -> Bool {
-        guard !blockedHosts.contains(host) else { return false }
+        guard !isBlockedHost(host) else { return false }
         if allowedImageHosts.contains(host) { return true }
         if isFlyCDNHost(host) || isRainbowCDNHost(host) { return true }
         return allowedImageDomainSuffixes.contains { matchesDomain(host, suffix: $0) }

@@ -93,6 +93,10 @@ enum MetaTaxonomy {
         ("radicalstorage.com", .luggage),
         ("tp.media", .luggage),
         ("wakacje.pl", .holiday),
-        ("tui.pl", .holiday)
+        ("tui.pl", .holiday),
+        ("fly.pl", .holiday),
+        ("dreamtours.pl", .holiday),
+        ("r.pl", .holiday),
+        ("urlop.pl", .holiday)
     ]
 }

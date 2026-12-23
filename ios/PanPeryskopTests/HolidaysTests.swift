@@ -171,6 +171,76 @@ final class HolidaysTests: XCTestCase {
         XCTAssertThrowsError(try JSONDecoder().decode(HolidayOffer.self, from: evilImageJSON))
     }
 
+    func testURLValidatorAllowsVerifiedPolishProvidersAndRejectsFlyTesterHost() {
+        let validOfferURLs = [
+            "https://fly.pl/wycieczka/malta,wyspa-malta,st-julians/the-district/pcIXoyTq4",
+            "https://www.fly.pl/wycieczka/egipt,hurghada/sunrise/abc123",
+            "https://dreamtours.pl/wakacje/egipt/hurghada/sunrise-102051",
+            "https://www.dreamtours.pl/wakacje/grecja/kreta/hotel-42",
+            "https://r.pl/egipt-hurghada/sunrise-resort",
+            "https://www.r.pl/grecja-kreta/blue-bay",
+            "https://www.wakacje.pl/oferty/egipt/hurghada/sunrise-441850.html",
+            "https://www.tui.pl/wypoczynek/egipt/hotel/OfferCodeWS/ABC12345678901234",
+            "https://urlop.pl/wakacje/malta/mellieha/solana/ftr-510538-123",
+            "https://www.urlop.pl/wakacje/grecja/kreta/hotel/ftr-12345",
+            "https://panperyskop.app/r/s?k=holiday&u=abc&sig=123",
+            "https://api.panperyskop.app/r/s?k=holiday&u=abc&sig=123",
+        ]
+        for raw in validOfferURLs {
+            XCTAssertNotNil(HolidayURLValidator.validatedOfferURL(raw), "Expected valid offer URL: \(raw)")
+        }
+
+        let rejectedOfferURLs = [
+            "https://fbsmaster.fly.pl/tester/4/offer/TOPT/2/0/p2So6T6ezedU40vs",
+            "https://fbsmaster.fly.pl/wycieczka/egipt/sunrise/abc",
+            "https://fly.pl/tester/4/offer/TOPT/2/0/abc",
+            "https://fly.pl/wycieczka/egipt/sunrise/abc?operator=BVBX",
+            "https://fly.pl/",
+            "https://panperyskop.app/privacy",
+            "https://evil.example.com/wycieczka/egipt/sunrise",
+            "http://fly.pl/wycieczka/egipt/sunrise/abc",
+        ]
+        for raw in rejectedOfferURLs {
+            XCTAssertNil(HolidayURLValidator.validatedOfferURL(raw), "Expected rejected offer URL: \(raw)")
+        }
+
+        let validImageURLs = [
+            "https://cdn-1.fly.pl/_/rs:fill:400:300/plain/TOPT/IMG/MLA14/67f4ece6",
+            "https://static.fly.pl/images/hotel.jpg",
+            "https://cdn.dreamtours.pl/img/hotels/giata/102051/hotel.jpg",
+            "https://media.dreamtours.pl/hotels/102051.jpg",
+            "https://img.r.pl/hotels/2516.jpg",
+            "https://cdn.media.r.pl/hotels/2516.webp",
+            "https://grafiki.r.pl/hotels/2516.jpg",
+            "https://i.wakacje.pl/no-index/hotel/sample-570-428.jpg",
+            "https://r.cdn.redgalaxy.com/scale/o2/TUI/hotels/a.jpg?dstw=360&dsth=270&type=1&quality=80",
+            "https://cdn.urlop.pl/hotels/510538.jpg",
+            "https://img.merlinx.pl/hotels/12345.jpg",
+            "https://media.giata.com/images/102051.jpg",
+        ]
+        for raw in validImageURLs {
+            XCTAssertNotNil(HolidayURLValidator.validatedImageURL(raw), "Expected valid image URL: \(raw)")
+        }
+
+        let rejectedImageURLs = [
+            "https://fbsmaster.fly.pl/tester/4/image/a.jpg",
+            "https://fbsmaster.fly.pl/img/a.jpg",
+            "https://fly.pl/tester/img/a.jpg",
+            "http://cdn-1.fly.pl/img/a.jpg",
+            "https://evil.example.com/hotel.jpg",
+        ]
+        for raw in rejectedImageURLs {
+            XCTAssertNil(HolidayURLValidator.validatedImageURL(raw), "Expected rejected image URL: \(raw)")
+        }
+
+        XCTAssertTrue(AllowedWebDomains.isAllowed("fly.pl"))
+        XCTAssertTrue(AllowedWebDomains.isAllowed("dreamtours.pl"))
+        XCTAssertTrue(AllowedWebDomains.isAllowed("r.pl"))
+        XCTAssertTrue(AllowedWebDomains.isAllowed("urlop.pl"))
+        XCTAssertTrue(AllowedWebDomains.isAllowed("panperyskop.app"))
+        XCTAssertFalse(AllowedWebDomains.isAllowed("fbsmaster.fly.pl"))
+    }
+
     func testDefaultSortIsCheapestAndCitySyncCoversAllCities() {
         XCTAssertEqual(HolidayFilterState().sort, .cheapest)
 

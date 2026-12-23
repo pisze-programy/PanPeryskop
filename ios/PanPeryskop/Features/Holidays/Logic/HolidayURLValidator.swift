@@ -6,21 +6,76 @@ enum HolidayURLValidator: Sendable {
         "wakacje.pl",
         "www.tui.pl",
         "tui.pl",
+        "www.fly.pl",
+        "fly.pl",
+        "www.dreamtours.pl",
+        "dreamtours.pl",
+        "www.r.pl",
+        "r.pl",
+        "www.urlop.pl",
+        "urlop.pl",
+    ]
+
+    private static let allowedRedirectHosts: Set<String> = [
+        "panperyskop.app",
+        "www.panperyskop.app",
+        "api.panperyskop.app",
+    ]
+
+    private static let blockedHosts: Set<String> = [
+        "fbsmaster.fly.pl",
     ]
 
     private static let allowedImageHosts: Set<String> = [
         "i.wakacje.pl",
+        "wakacje.pl",
+        "www.wakacje.pl",
         "r.cdn.redgalaxy.com",
+        "r.dcs.redcdn.pl",
+        "tui.pl",
+        "www.tui.pl",
+        "fly.pl",
+        "www.fly.pl",
+        "cdn.fly.pl",
+        "static.fly.pl",
+        "dreamtours.pl",
+        "www.dreamtours.pl",
+        "cdn.dreamtours.pl",
+        "media.dreamtours.pl",
+        "r.pl",
+        "www.r.pl",
+        "img.r.pl",
+        "media.r.pl",
+        "static.r.pl",
+        "grafiki.r.pl",
+        "dist-cdn.r.pl",
+        "ir.r.pl",
+        "urlop.pl",
+        "www.urlop.pl",
+        "cdn.urlop.pl",
+        "img.urlop.pl",
+        "static.urlop.pl",
     ]
 
+    private static let allowedImageDomainSuffixes: [String] = [
+        "merlinx.pl",
+        "merlinx.eu",
+        "giata.com",
+        "giata.de",
+        "giata-xml.com",
+    ]
+
+    private static let redirectPath = "/r/s"
+
     static func validatedImageURL(_ raw: String) -> URL? {
-        guard let url = parseHTTPS(raw),
-              let host = url.host?.lowercased(),
-              allowedImageHosts.contains(host)
+        guard let components = parseSafeHTTPSComponents(raw),
+              let host = components.host?.lowercased(),
+              !hasBlockedPath(components.path),
+              isAllowedImageHost(host)
         else {
             return nil
         }
-        return url
+        return components.url
     }
 
     private static let wakacjeAirportTokens: [String: String] = [
@@ -69,16 +124,24 @@ enum HolidayURLValidator: Sendable {
     }
 
     static func validatedOfferURL(_ raw: String) -> URL? {
-        guard let url = parseHTTPS(raw),
-              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+        guard let components = parseSafeHTTPSComponents(raw),
               let host = components.host?.lowercased(),
-              allowedOfferHosts.contains(host),
-              components.query == nil,
-              components.fragment == nil
+              components.fragment == nil,
+              !blockedHosts.contains(host),
+              !hasBlockedPath(components.path)
         else {
             return nil
         }
-        return url
+        if allowedRedirectHosts.contains(host) {
+            return components.path == Self.redirectPath ? components.url : nil
+        }
+        guard allowedOfferHosts.contains(host),
+              components.query == nil,
+              hasNonRootPath(components.path)
+        else {
+            return nil
+        }
+        return components.url
     }
 
     static func heroBannerImageURL(from url: URL) -> URL {
@@ -95,17 +158,60 @@ enum HolidayURLValidator: Sendable {
         return components.url ?? url
     }
 
-    private static func parseHTTPS(_ raw: String) -> URL? {
+    private static func isAllowedImageHost(_ host: String) -> Bool {
+        guard !blockedHosts.contains(host) else { return false }
+        if allowedImageHosts.contains(host) { return true }
+        if isFlyCDNHost(host) || isRainbowCDNHost(host) { return true }
+        return allowedImageDomainSuffixes.contains { matchesDomain(host, suffix: $0) }
+    }
+
+    private static func isFlyCDNHost(_ host: String) -> Bool {
+        guard host.hasPrefix("cdn-"), host.hasSuffix(".fly.pl") else { return false }
+        let label = host.dropFirst(4).dropLast(7)
+        return !label.isEmpty && label.allSatisfy(\.isNumber)
+    }
+
+    private static func isRainbowCDNHost(_ host: String) -> Bool {
+        guard host.hasSuffix(".r.pl") else { return false }
+        let prefix = host.dropLast(5)
+        if prefix.hasPrefix("cdn.") { return prefix.count > 4 }
+        if prefix.hasPrefix("cdn-") {
+            let suffix = prefix.dropFirst(4)
+            return !suffix.isEmpty && suffix.allSatisfy(\.isNumber)
+        }
+        guard prefix.hasPrefix("cdn") else { return false }
+        let digits = prefix.dropFirst(3)
+        return digits.isEmpty || digits.allSatisfy(\.isNumber)
+    }
+
+    private static func matchesDomain(_ host: String, suffix: String) -> Bool {
+        host == suffix || host.hasSuffix(".\(suffix)")
+    }
+
+    private static func hasBlockedPath(_ path: String) -> Bool {
+        let lower = path.lowercased()
+        return lower.contains("/tester/") || lower.hasSuffix("/tester")
+    }
+
+    private static func hasNonRootPath(_ path: String) -> Bool {
+        !path.isEmpty && path != "/"
+    }
+
+    private static func parseSafeHTTPSComponents(_ raw: String) -> URLComponents? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               let url = URL(string: trimmed),
-              url.scheme?.lowercased() == "https",
-              let host = url.host,
-              !host.isEmpty
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == "https",
+              let host = components.host,
+              !host.isEmpty,
+              components.user == nil,
+              components.password == nil,
+              components.port == nil
         else {
             return nil
         }
-        return url
+        return components
     }
 
     private static func replacingQueryItem(

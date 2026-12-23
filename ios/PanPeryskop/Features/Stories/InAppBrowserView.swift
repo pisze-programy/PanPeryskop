@@ -15,10 +15,17 @@ enum AllowedWebDomains {
         "viator.com",
         "ticketmaster.pl", "ra.co",
         "wakacje.pl", "tui.pl",
+        "fly.pl", "dreamtours.pl", "r.pl", "urlop.pl",
+        "panperyskop.app",
+    ]
+
+    private static let blockedHosts: Set<String> = [
+        "fbsmaster.fly.pl",
     ]
 
     static func isAllowed(_ host: String) -> Bool {
         let host = host.lowercased()
+        guard !blockedHosts.contains(host) else { return false }
         return registrableDomains.contains { host == $0 || host.hasSuffix("." + $0) }
     }
 }

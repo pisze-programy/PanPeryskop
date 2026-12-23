@@ -1,5 +1,5 @@
 import { API_HOSTNAME } from '../../config/seo';
-import type { HolidayManifestResponse } from '../../holidays/types';
+import type { HolidayManifestResponse } from '../../config/holidays';
 import { addDaysWarsaw, todayWarsaw } from '../../seed/core/dates';
 import { buildCatalogue } from '../../travel/catalogue';
 import type { CityView } from '../../travel/cities';

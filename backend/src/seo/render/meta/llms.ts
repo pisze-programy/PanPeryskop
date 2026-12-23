@@ -1,5 +1,5 @@
 import { CONTACT_EMAIL, FLIGHT_AIRPORT_LINKS } from '../../../config/seo';
-import { HOLIDAY_AIRPORTS } from '../../../holidays/airports';
+import { HOLIDAY_AIRPORTS } from '../../../config/holidays';
 import { buildCatalogue } from '../../../travel/catalogue';
 import { PUBLIC_BASE } from '../../../travel/webpage';
 import { appStoreCampaignUrl, canonicalPath, canonicalUrl } from '../../domain/paths';

@@ -1,5 +1,5 @@
 import { FLIGHT_AIRPORT_LINKS } from '../../../config/seo';
-import { HOLIDAY_AIRPORTS, type HolidayAirportSpec } from '../../../holidays/airports';
+import { HOLIDAY_AIRPORTS, type HolidayAirportSpec } from '../../../config/holidays';
 import { slugifyPl } from '../../domain/polish';
 
 export interface WakacjeAirportMeta {

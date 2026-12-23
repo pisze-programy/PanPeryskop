@@ -1,4 +1,4 @@
-import type { HolidayOfferWire } from '../../../holidays/types';
+import type { HolidayOfferWire } from '../../../config/holidays';
 import { formatPlDate, formatPln, formatPlNumber, slugifyPl } from '../../domain/polish';
 import type { FeedItem, GeneratedPage, SeoLinkCard, SeoStat, SeoTable } from '../../domain/types';
 import { esc } from '../../render/escape';

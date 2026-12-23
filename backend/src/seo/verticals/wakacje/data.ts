@@ -1,4 +1,4 @@
-import { isExoticCountry, KNOWN_ORIGIN_IATAS } from '../../../holidays/airports';
+import { isAllowedHolidayOfferUrl } from '../../../config/holidayProviders';
 import {
   computeDaysUntilDeparture,
   HOLIDAY_SIGNAL_HIST_DROP,
@@ -6,9 +6,13 @@ import {
   TG_EXOTIC,
   TG_FAMILY,
   TG_ROUND_TRIP,
-} from '../../../holidays/signals';
-import type { BoardGroup, HolidayOfferWire } from '../../../holidays/types';
-import { isAllowedOfferUrl } from '../../../holidays/urlSanitizer';
+} from '../../../config/holidaySignals';
+import {
+  isExoticCountry,
+  KNOWN_ORIGIN_IATAS,
+  type BoardGroup,
+  type HolidayOfferWire,
+} from '../../../config/holidays';
 import { slugifyPl } from '../../domain/polish';
 import type { HolidayOriginSnapshot, LiveSiteData } from '../../domain/types';
 import {
@@ -167,7 +171,7 @@ function latestSnapshotTimestamp(data: LiveSiteData): string {
 }
 
 export function safeOfferLaunchUrl(offer: HolidayOfferWire): string | null {
-  if (!isAllowedOfferUrl(offer.u, offer.sh)) return null;
+  if (!isAllowedHolidayOfferUrl(offer.u, offer.sh)) return null;
   if (offer.sh !== 'wakacje.pl') return offer.u;
   if (!ISO_DATE_RE.test(offer.d) || offer.n <= 0) return offer.u;
   const airport = WAKACJE_AIRPORT_BY_CODE.get(offer.or);

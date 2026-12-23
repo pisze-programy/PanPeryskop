@@ -1,4 +1,4 @@
-import type { HolidayManifestResponse, HolidayOfferWire } from '../../holidays/types';
+import type { HolidayManifestResponse, HolidayOfferWire } from '../../config/holidays';
 import type { CityView } from '../../travel/cities';
 import type { TravelEventRow } from '../../travel/reachability';
 

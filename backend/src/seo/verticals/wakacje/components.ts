@@ -1,5 +1,6 @@
-import { HOLIDAY_SIGNAL_LOWEST_30D } from '../../../holidays/signals';
-import type { HolidayOfferWire } from '../../../holidays/types';
+import { holidayProviderDisplayName } from '../../../config/holidayProviders';
+import { HOLIDAY_SIGNAL_LOWEST_30D } from '../../../config/holidaySignals';
+import type { HolidayOfferWire } from '../../../config/holidays';
 import { formatPlDateShort, formatPln, formatPlNumber, pluralPl, slugifyPl } from '../../domain/polish';
 import type { SeoCtaConfig, SeoLinkCard, SeoTable, SeoTableCell } from '../../domain/types';
 import { esc } from '../../render/escape';
@@ -77,7 +78,7 @@ function renderHotelCell(offer: HolidayOfferWire): string {
   const nameHtml = launchUrl
     ? `<a href="${esc(launchUrl)}" rel="${OUTBOUND_LINK_REL}" target="_blank">${esc(offer.h)}</a>`
     : `<span>${esc(offer.h)}</span>`;
-  const sourceLabel = offer.sh === 'tui.pl' ? 'TUI' : 'Wakacje.pl';
+  const sourceLabel = holidayProviderDisplayName(offer.sh);
   const meta = offer.o ? `${offer.o} · ${sourceLabel}` : sourceLabel;
   return `${nameHtml}<br /><span class="muted">${esc(meta)}</span>`;
 }

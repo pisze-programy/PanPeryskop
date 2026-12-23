@@ -1,5 +1,5 @@
-import { isUltraOr24hAllInclusive, TG_ULTRA_OR_24H_ALL_INCLUSIVE } from '../../../holidays/signals';
-import type { BoardGroup, HolidayOfferWire } from '../../../holidays/types';
+import { isUltraOr24hAllInclusive, TG_ULTRA_OR_24H_ALL_INCLUSIVE } from '../../../config/holidaySignals';
+import type { BoardGroup, HolidayOfferWire } from '../../../config/holidays';
 
 export type WakacjeThemeId =
   | 'all-inclusive'

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { FLIGHT_AIRPORT_LINKS } from '../../../config/seo';
-import { HOLIDAY_AIRPORTS } from '../../../holidays/airports';
+import { HOLIDAY_AIRPORTS, type HolidayOfferWire } from '../../../config/holidays';
 import {
   HOLIDAY_SIGNAL_HIST_DROP,
   HOLIDAY_SIGNAL_LOWEST_30D,
@@ -12,8 +12,7 @@ import {
   TG_FAMILY,
   TG_ROUND_TRIP,
   TG_ULTRA_OR_24H_ALL_INCLUSIVE,
-} from '../../../holidays/signals';
-import type { HolidayOfferWire } from '../../../holidays/types';
+} from '../../../config/holidaySignals';
 import { canonicalPath, resolveOutputFilePath } from '../../domain/paths';
 import type { GeneratedPage, LiveSiteData } from '../../domain/types';
 import { createDefaultBuildDeps } from '../../infra/defaultDeps';

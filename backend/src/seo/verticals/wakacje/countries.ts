@@ -1,4 +1,4 @@
-import { stripDiacriticsLower } from '../../../holidays/airports';
+import { stripDiacriticsLower } from '../../../config/holidays';
 import { slugifyPl } from '../../domain/polish';
 
 export interface WakacjeCountryGrammar {

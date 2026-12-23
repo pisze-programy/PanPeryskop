@@ -292,10 +292,13 @@ export function compareHighestRated(a: HolidayScoredOffer, b: HolidayScoredOffer
   return compareStringAsc(wireOfferId(a), wireOfferId(b));
 }
 
-function windowIndexForOffer(offer: HolidayScoredOffer, todayIso: string): number {
+export function windowIndexForOffer(
+  offer: Pick<HolidayScoredOffer, 'departureDate'>,
+  todayIso: string,
+): number {
   const days = computeDaysUntilDeparture(offer.departureDate, todayIso);
-  if (days < 0) return -1;
-  return Math.min(5, Math.floor(days / 60));
+  if (days <= 0) return -1;
+  return Math.min(5, Math.floor((days - 1) / 60));
 }
 
 export interface SnapshotDiversityLimits {

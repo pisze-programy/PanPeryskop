@@ -10,10 +10,16 @@ struct HolidaysScreen: View {
     @State private var showDateSheet = false
     @State private var showDestinationSheet = false
     @State private var showFilterSheet = false
+    private enum PendingTermsAction {
+        case openBrowser(HolidayOffer)
+        case share(HolidayOffer)
+    }
+
     @State private var scrollRootToTopToken = 0
     @State private var browserOffer: HolidayOffer? = nil
     @State private var shareOffer: HolidayOffer? = nil
     @State private var termsSheetGroup: HolidayHotelGroup? = nil
+    @State private var pendingTermsAction: PendingTermsAction? = nil
 
     private static let topAnchorID = "holidays-top"
     private static let bottomContentInset: CGFloat = 140
@@ -90,14 +96,14 @@ struct HolidaysScreen: View {
             .sheet(item: $shareOffer) { offer in
                 ActivityViewController(items: [HolidayURLValidator.launchURL(for: offer)])
             }
-            .sheet(item: $termsSheetGroup) { group in
+            .sheet(item: $termsSheetGroup, onDismiss: performPendingTermsAction) { group in
                 HolidayHotelTermsSheet(
                     group: group,
                     originCityByCode: viewModel.originCityByCode,
                     referenceYear: viewModel.referenceYear,
-                    onSelectOffer: openOfferInBrowser,
+                    onSelectOffer: { pendingTermsAction = .openBrowser($0) },
                     onOpenInSafari: openOfferInSafari,
-                    onShare: { presentShareOffer($0, surface: "holidays_terms") }
+                    onShare: { pendingTermsAction = .share($0) }
                 )
             }
     }
@@ -272,6 +278,17 @@ struct HolidaysScreen: View {
         viewModel.recordOfferOpened(offer, launchURL: launchURL)
         MetaSignals.outbound(url: launchURL)
         UIApplication.shared.open(launchURL)
+    }
+
+    private func performPendingTermsAction() {
+        guard let action = pendingTermsAction else { return }
+        pendingTermsAction = nil
+        switch action {
+        case .openBrowser(let offer):
+            openOfferInBrowser(offer)
+        case .share(let offer):
+            presentShareOffer(offer, surface: "holidays_terms")
+        }
     }
 
     private func presentShareOffer(_ offer: HolidayOffer, surface: String) {

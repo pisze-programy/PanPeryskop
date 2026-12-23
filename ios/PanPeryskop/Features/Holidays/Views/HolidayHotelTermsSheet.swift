@@ -61,6 +61,22 @@ struct HolidayHotelTermsSheet: View {
         return "\(city) (\(upper))"
     }
 
+    static func headerMetaDisplayText(
+        for offer: HolidayOffer,
+        termsCount: Int,
+        region: Region
+    ) -> String {
+        var parts: [String] = []
+        if offer.stars > 0 {
+            parts.append(HolidayFormatters.starsText(offer.stars))
+        }
+        if let rating = HolidayScoring.bayesianRating(for: offer) {
+            parts.append(region.hotelScoreLabel(rating))
+        }
+        parts.append(HolidayFormatters.offersCountText(termsCount))
+        return parts.joined(separator: " · ")
+    }
+
     var body: some View {
         SheetShell(detent: $detent) {
             NavigationStack {
@@ -120,9 +136,13 @@ struct HolidayHotelTermsSheet: View {
     }
 
     private var hotelMetaLine: some View {
-        HStack(spacing: 6) {
-            starsTextView
-            ratingTextView
+        let starsText = primaryOffer.stars > 0 ? HolidayFormatters.starsText(primaryOffer.stars) : nil
+        let ratingText = HolidayScoring.bayesianRating(for: primaryOffer).map { region.hotelScoreLabel($0) }
+        return HStack(spacing: 5) {
+            starsTextView(starsText)
+            metaSeparator(visible: starsText != nil && ratingText != nil)
+            ratingTextView(ratingText)
+            metaSeparator(visible: starsText != nil || ratingText != nil)
             Text(HolidayFormatters.offersCountText(group.terms.count))
                 .font(.caption.weight(.semibold))
                 .monospacedDigit()
@@ -132,20 +152,30 @@ struct HolidayHotelTermsSheet: View {
     }
 
     @ViewBuilder
-    private var starsTextView: some View {
-        if primaryOffer.stars > 0 {
-            Text(HolidayFormatters.starsText(primaryOffer.stars))
+    private func starsTextView(_ text: String?) -> some View {
+        if let text {
+            Text(text)
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(starColor)
         }
     }
 
     @ViewBuilder
-    private var ratingTextView: some View {
-        if let rating = HolidayScoring.bayesianRating(for: primaryOffer) {
-            Text("· \(region.hotelScoreLabel(rating)) ·")
+    private func ratingTextView(_ text: String?) -> some View {
+        if let text {
+            Text(text)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private func metaSeparator(visible: Bool) -> some View {
+        if visible {
+            Text("·")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
         }
     }
 
@@ -185,7 +215,7 @@ struct HolidayHotelTermsSheet: View {
             onOpenInSafari(term)
         }
         .accessibilityAction(named: "Udostępnij link") {
-            onShare(term)
+            shareTerm(term)
         }
     }
 
@@ -306,8 +336,14 @@ struct HolidayHotelTermsSheet: View {
 
     private func selectTerm(_ term: HolidayOffer) {
         Haptics.selection()
-        dismiss()
         onSelectOffer(term)
+        dismiss()
+    }
+
+    private func shareTerm(_ term: HolidayOffer) {
+        Haptics.selection()
+        onShare(term)
+        dismiss()
     }
 
     private func termAccessibilityLabel(for term: HolidayOffer) -> String {

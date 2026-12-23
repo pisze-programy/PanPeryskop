@@ -1828,6 +1828,27 @@ final class HolidaysTests: XCTestCase {
             HolidayHotelTermsSheet.airportLabel(for: "POZ", originCityByCode: ["POZ": "Poznań"]),
             "Poznań (POZ)"
         )
+
+        let ratedStarOffer = makeOffer(stars: 5, rating: 4.85, reviewsCount: 800)
+        let ratedNoStarOffer = makeOffer(stars: 0, rating: 4.85, reviewsCount: 800)
+        let unratedStarOffer = makeOffer(stars: 5, rating: nil, reviewsCount: nil)
+        let bareOffer = makeOffer(stars: 0, rating: nil, reviewsCount: nil)
+        XCTAssertEqual(
+            HolidayHotelTermsSheet.headerMetaDisplayText(for: ratedStarOffer, termsCount: 7, region: .europePoland),
+            "★★★★★ · Wyjątkowy · 7 ofert"
+        )
+        XCTAssertEqual(
+            HolidayHotelTermsSheet.headerMetaDisplayText(for: ratedNoStarOffer, termsCount: 7, region: .europePoland),
+            "Wyjątkowy · 7 ofert"
+        )
+        XCTAssertEqual(
+            HolidayHotelTermsSheet.headerMetaDisplayText(for: unratedStarOffer, termsCount: 7, region: .europePoland),
+            "★★★★★ · 7 ofert"
+        )
+        XCTAssertEqual(
+            HolidayHotelTermsSheet.headerMetaDisplayText(for: bareOffer, termsCount: 7, region: .europePoland),
+            "7 ofert"
+        )
     }
 
     func testMainFeedDynamicQuickChipPruningAndProgramBoardFilter() {

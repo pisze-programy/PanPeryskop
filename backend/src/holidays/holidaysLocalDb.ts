@@ -160,6 +160,45 @@ export function loadStagedOffersForOrigin(sqlite: DatabaseSync, originIata: stri
   return rows.map((row) => JSON.parse(row.payload) as HolidayRawOffer);
 }
 
+export function countStagedOffers(sqlite: DatabaseSync, originIata?: string): number {
+  if (originIata) {
+    const row = sqlite
+      .prepare('SELECT COUNT(*) AS cnt FROM stage_raw_offers WHERE origin_iata = ?')
+      .get(originIata) as { cnt: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+  const row = sqlite.prepare('SELECT COUNT(*) AS cnt FROM stage_raw_offers').get() as
+    | { cnt: number }
+    | undefined;
+  return Number(row?.cnt ?? 0);
+}
+
+export function* iterateStagedOffersForOrigin(
+  sqlite: DatabaseSync,
+  originIata: string,
+  batchSize = 1000,
+): Generator<HolidayRawOffer[]> {
+  const limit = Math.max(1, Math.floor(batchSize));
+  const stmt = sqlite.prepare(
+    `SELECT rowid, payload
+     FROM stage_raw_offers
+     WHERE origin_iata = ? AND rowid > ?
+     ORDER BY rowid ASC
+     LIMIT ?`,
+  );
+  let lastRowId = 0;
+  while (true) {
+    const rows = stmt.all(originIata, lastRowId, limit) as Array<{
+      rowid: number;
+      payload: string;
+    }>;
+    if (rows.length === 0) return;
+    lastRowId = Number(rows[rows.length - 1].rowid);
+    yield rows.map((row) => JSON.parse(row.payload) as HolidayRawOffer);
+    if (rows.length < limit) return;
+  }
+}
+
 export function getCachedImageCheck(
   sqlite: DatabaseSync,
   url: string,

@@ -1,8 +1,9 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { HOLIDAY_PL15_ORIGIN_CODES, type HolidayV2DecadeBucket } from '../config/holidays';
 import { dedupStage1ExactSource, mergeRawOffers } from './dedup';
-import type { HolidayRawOffer } from './types';
+import type { HolidayRawOffer, HolidayScoredOffer } from './types';
 
 export const DEFAULT_HOLIDAYS_DB_PATH = '/var/lib/panperyskop/holidays.sqlite';
 export const DEFAULT_HISTORY_RETENTION_DAYS = 35;
@@ -10,6 +11,8 @@ export const DEFAULT_BASELINE_RETENTION_DAYS = 180;
 export const IMAGE_CACHE_TTL_MS = 30 * 86_400_000;
 export const IMAGE_CACHE_PERMANENT_FAIL_TTL_MS = 14 * 86_400_000;
 export const IMAGE_CACHE_TRANSIENT_FAIL_TTL_MS = 6 * 3_600_000;
+
+const PL15_ORIGIN_SET: ReadonlySet<string> = new Set(HOLIDAY_PL15_ORIGIN_CODES);
 
 const HOLIDAYS_LOCAL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS local_offer_keys (
@@ -51,10 +54,26 @@ CREATE TABLE IF NOT EXISTS stage_raw_offers (
   source_host TEXT NOT NULL,
   source_offer_id TEXT NOT NULL,
   origin_iata TEXT NOT NULL,
+  year_month TEXT NOT NULL DEFAULT '',
   payload TEXT NOT NULL,
   PRIMARY KEY (source_host, source_offer_id)
 );
 CREATE INDEX IF NOT EXISTS idx_stage_raw_origin ON stage_raw_offers(origin_iata);
+
+CREATE TABLE IF NOT EXISTS stage_scored_offers (
+  rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+  origin_iata TEXT NOT NULL,
+  year_month TEXT NOT NULL,
+  day_of_month INTEGER NOT NULL,
+  is_pl15 INTEGER NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_stage_scored_origin_month
+  ON stage_scored_offers(origin_iata, year_month);
+CREATE INDEX IF NOT EXISTS idx_stage_scored_month_day
+  ON stage_scored_offers(year_month, day_of_month);
+CREATE INDEX IF NOT EXISTS idx_stage_scored_pl15_month_day
+  ON stage_scored_offers(is_pl15, year_month, day_of_month);
 `;
 
 export interface HolidaysLocalDb {
@@ -63,12 +82,40 @@ export interface HolidaysLocalDb {
   close: () => void;
 }
 
-function ensureImageExpiresColumn(sqlite: DatabaseSync): void {
-  const columns = sqlite.prepare('PRAGMA table_info(local_holiday_images)').all() as Array<{
+export interface StagedAggregateDecadeKey {
+  yearMonth: string;
+  decade: HolidayV2DecadeBucket;
+}
+
+function ensureColumnExists(
+  sqlite: DatabaseSync,
+  tableName: string,
+  columnName: string,
+  alterSql: string,
+): void {
+  const columns = sqlite.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{
     name: string;
   }>;
-  if (columns.some((col) => col.name === 'expires_at')) return;
-  sqlite.exec('ALTER TABLE local_holiday_images ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0;');
+  if (columns.some((col) => col.name === columnName)) return;
+  sqlite.exec(alterSql);
+}
+
+function ensureHolidaysSchemaUpgrades(sqlite: DatabaseSync): void {
+  ensureColumnExists(
+    sqlite,
+    'local_holiday_images',
+    'expires_at',
+    'ALTER TABLE local_holiday_images ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0;',
+  );
+  ensureColumnExists(
+    sqlite,
+    'stage_raw_offers',
+    'year_month',
+    "ALTER TABLE stage_raw_offers ADD COLUMN year_month TEXT NOT NULL DEFAULT '';",
+  );
+  sqlite.exec(
+    'CREATE INDEX IF NOT EXISTS idx_stage_raw_origin_month ON stage_raw_offers(origin_iata, year_month);',
+  );
 }
 
 export function openHolidaysLocalDb(dbPath = DEFAULT_HOLIDAYS_DB_PATH): HolidaysLocalDb {
@@ -82,7 +129,7 @@ export function openHolidaysLocalDb(dbPath = DEFAULT_HOLIDAYS_DB_PATH): Holidays
   sqlite.exec('PRAGMA temp_store = FILE;');
   sqlite.exec('PRAGMA busy_timeout = 5000;');
   sqlite.exec(HOLIDAYS_LOCAL_SCHEMA);
-  ensureImageExpiresColumn(sqlite);
+  ensureHolidaysSchemaUpgrades(sqlite);
   return {
     sqlite,
     path: dbPath,
@@ -92,6 +139,10 @@ export function openHolidaysLocalDb(dbPath = DEFAULT_HOLIDAYS_DB_PATH): Holidays
 
 export function clearStagedRawOffers(sqlite: DatabaseSync): void {
   sqlite.exec('DELETE FROM stage_raw_offers;');
+}
+
+export function clearStagedScoredOffers(sqlite: DatabaseSync): void {
+  sqlite.exec('DELETE FROM stage_scored_offers;');
 }
 
 function resolveMergedStagedOffer(
@@ -117,6 +168,7 @@ function upsertStagedRows(
       merged.sourceHost,
       merged.sourceOfferId,
       merged.originIata,
+      merged.departureDate.slice(0, 7),
       JSON.stringify(merged),
     );
   }
@@ -129,10 +181,11 @@ export function stageRawOfferBatch(sqlite: DatabaseSync, offers: readonly Holida
     'SELECT payload FROM stage_raw_offers WHERE source_host = ? AND source_offer_id = ?',
   );
   const upsertStmt = sqlite.prepare(
-    `INSERT INTO stage_raw_offers (source_host, source_offer_id, origin_iata, payload)
-     VALUES (?, ?, ?, ?)
+    `INSERT INTO stage_raw_offers (source_host, source_offer_id, origin_iata, year_month, payload)
+     VALUES (?, ?, ?, ?, ?)
      ON CONFLICT(source_host, source_offer_id) DO UPDATE SET
        origin_iata = excluded.origin_iata,
+       year_month = excluded.year_month,
        payload = excluded.payload`,
   );
   sqlite.exec('BEGIN');
@@ -153,11 +206,41 @@ export function listStagedOrigins(sqlite: DatabaseSync): string[] {
   return rows.map((row) => row.origin_iata);
 }
 
+export function listStagedRawMonthsForOrigin(sqlite: DatabaseSync, originIata: string): string[] {
+  const rows = sqlite
+    .prepare(
+      'SELECT DISTINCT year_month FROM stage_raw_offers WHERE origin_iata = ? ORDER BY year_month ASC',
+    )
+    .all(originIata) as Array<{ year_month: string }>;
+  return rows.map((row) => row.year_month);
+}
+
 export function loadStagedOffersForOrigin(sqlite: DatabaseSync, originIata: string): HolidayRawOffer[] {
   const rows = sqlite
     .prepare('SELECT payload FROM stage_raw_offers WHERE origin_iata = ?')
     .all(originIata) as Array<{ payload: string }>;
   return rows.map((row) => JSON.parse(row.payload) as HolidayRawOffer);
+}
+
+export function loadStagedRawOffersForOriginMonth(
+  sqlite: DatabaseSync,
+  originIata: string,
+  yearMonth: string,
+): HolidayRawOffer[] {
+  const rows = sqlite
+    .prepare('SELECT payload FROM stage_raw_offers WHERE origin_iata = ? AND year_month = ?')
+    .all(originIata, yearMonth) as Array<{ payload: string }>;
+  return rows.map((row) => JSON.parse(row.payload) as HolidayRawOffer);
+}
+
+export function deleteStagedRawOffersForOriginMonth(
+  sqlite: DatabaseSync,
+  originIata: string,
+  yearMonth: string,
+): void {
+  sqlite
+    .prepare('DELETE FROM stage_raw_offers WHERE origin_iata = ? AND year_month = ?')
+    .run(originIata, yearMonth);
 }
 
 export function countStagedOffers(sqlite: DatabaseSync, originIata?: string): number {
@@ -206,6 +289,136 @@ export function* iterateStagedOffersForOrigin(
     yield rows.map((row) => JSON.parse(row.payload) as HolidayRawOffer);
     rows = rows.length === limit ? readNextStagedBatch(stmt, originIata, lastRowId, limit) : [];
   }
+}
+
+function insertScoredOfferRows(
+  insertStmt: ReturnType<DatabaseSync['prepare']>,
+  offers: readonly HolidayScoredOffer[],
+): void {
+  for (const offer of offers) {
+    const yearMonth = offer.departureDate.slice(0, 7);
+    const dayOfMonth = Number(offer.departureDate.slice(8, 10)) || 0;
+    const isPl15 = PL15_ORIGIN_SET.has(offer.originIata) ? 1 : 0;
+    insertStmt.run(offer.originIata, yearMonth, dayOfMonth, isPl15, JSON.stringify(offer));
+  }
+}
+
+export function stageScoredOfferBatch(
+  sqlite: DatabaseSync,
+  offers: readonly HolidayScoredOffer[],
+): number {
+  if (offers.length === 0) return 0;
+  const insertStmt = sqlite.prepare(
+    `INSERT INTO stage_scored_offers (origin_iata, year_month, day_of_month, is_pl15, payload)
+     VALUES (?, ?, ?, ?, ?)`,
+  );
+  sqlite.exec('BEGIN');
+  try {
+    insertScoredOfferRows(insertStmt, offers);
+    sqlite.exec('COMMIT');
+    return offers.length;
+  } catch (err) {
+    sqlite.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+export function countStagedScoredOffers(sqlite: DatabaseSync): number {
+  const row = sqlite.prepare('SELECT COUNT(*) AS cnt FROM stage_scored_offers').get() as
+    | { cnt: number }
+    | undefined;
+  return Number(row?.cnt ?? 0);
+}
+
+function readNextScoredBatch(
+  stmt: ReturnType<DatabaseSync['prepare']>,
+  lastRowId: number,
+  limit: number,
+): StagedBatchRow[] {
+  return stmt.all(lastRowId, limit) as unknown as StagedBatchRow[];
+}
+
+export function* iterateStagedScoredOffers(
+  sqlite: DatabaseSync,
+  batchSize = 2000,
+): Generator<HolidayScoredOffer[]> {
+  const limit = Math.max(1, Math.floor(batchSize));
+  const stmt = sqlite.prepare(
+    `SELECT rowid, payload
+     FROM stage_scored_offers
+     WHERE rowid > ?
+     ORDER BY rowid ASC
+     LIMIT ?`,
+  );
+  let rows = readNextScoredBatch(stmt, 0, limit);
+  while (rows.length > 0) {
+    const lastRowId = Number(rows[rows.length - 1].rowid);
+    yield rows.map((row) => JSON.parse(row.payload) as HolidayScoredOffer);
+    rows = rows.length === limit ? readNextScoredBatch(stmt, lastRowId, limit) : [];
+  }
+}
+
+export function listStagedScoredOriginMonths(sqlite: DatabaseSync, originIata: string): string[] {
+  const rows = sqlite
+    .prepare(
+      'SELECT DISTINCT year_month FROM stage_scored_offers WHERE origin_iata = ? ORDER BY year_month ASC',
+    )
+    .all(originIata) as Array<{ year_month: string }>;
+  return rows.map((row) => row.year_month);
+}
+
+export function loadStagedScoredOriginMonth(
+  sqlite: DatabaseSync,
+  originIata: string,
+  yearMonth: string,
+): HolidayScoredOffer[] {
+  const rows = sqlite
+    .prepare('SELECT payload FROM stage_scored_offers WHERE origin_iata = ? AND year_month = ?')
+    .all(originIata, yearMonth) as Array<{ payload: string }>;
+  return rows.map((row) => JSON.parse(row.payload) as HolidayScoredOffer);
+}
+
+export function listStagedScoredAggregateDecades(
+  sqlite: DatabaseSync,
+  pl15Only: boolean,
+): StagedAggregateDecadeKey[] {
+  const whereClause = pl15Only ? 'WHERE is_pl15 = 1' : '';
+  const rows = sqlite
+    .prepare(
+      `SELECT DISTINCT
+         year_month,
+         CASE WHEN day_of_month <= 10 THEN 1 WHEN day_of_month <= 20 THEN 2 ELSE 3 END AS decade
+       FROM stage_scored_offers
+       ${whereClause}
+       ORDER BY year_month ASC, decade ASC`,
+    )
+    .all() as Array<{ year_month: string; decade: number }>;
+  return rows.map((row) => ({
+    yearMonth: row.year_month,
+    decade: row.decade as HolidayV2DecadeBucket,
+  }));
+}
+
+function decadeDayRange(decade: HolidayV2DecadeBucket): readonly [number, number] {
+  if (decade === 1) return [1, 10];
+  if (decade === 2) return [11, 20];
+  return [21, 31];
+}
+
+export function loadStagedScoredAggregateDecade(
+  sqlite: DatabaseSync,
+  yearMonth: string,
+  decade: HolidayV2DecadeBucket,
+  pl15Only: boolean,
+): HolidayScoredOffer[] {
+  const [fromDay, toDay] = decadeDayRange(decade);
+  const sql = pl15Only
+    ? `SELECT payload FROM stage_scored_offers
+       WHERE is_pl15 = 1 AND year_month = ? AND day_of_month >= ? AND day_of_month <= ?`
+    : `SELECT payload FROM stage_scored_offers
+       WHERE year_month = ? AND day_of_month >= ? AND day_of_month <= ?`;
+  const rows = sqlite.prepare(sql).all(yearMonth, fromDay, toDay) as Array<{ payload: string }>;
+  return rows.map((row) => JSON.parse(row.payload) as HolidayScoredOffer);
 }
 
 export function getCachedImageCheck(
@@ -279,6 +492,7 @@ export function pruneAndCheckpointHolidaysDb(
       .run(nowMs, legacyImgCutoff).changes ?? 0,
   );
   clearStagedRawOffers(sqlite);
+  clearStagedScoredOffers(sqlite);
   sqlite.exec('PRAGMA wal_checkpoint(TRUNCATE);');
   sqlite.exec('PRAGMA optimize;');
   return { historyDeleted, keysDeleted, baselinesDeleted, imagesDeleted };

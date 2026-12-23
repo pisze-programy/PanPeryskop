@@ -146,6 +146,13 @@ function toPosixRelative(rootDir: string, fullPath: string): string {
   return relative(rootDir, fullPath).split(sep).join('/');
 }
 
+interface LocalPublishState {
+  filesPublished: number;
+  rawBytes: number;
+  gzipBytes: number;
+  deferredManifest: string | null;
+}
+
 export class LocalStaticCdnPublisher implements HolidayCdnPublisher {
   private readonly cdnDir: string;
   private readonly gzipLevel: number;
@@ -174,38 +181,51 @@ export class LocalStaticCdnPublisher implements HolidayCdnPublisher {
     return { rawBytes: rawBuf.byteLength, gzipBytes: gzBuf.byteLength };
   }
 
+  private processEntry(state: LocalPublishState, objectPath: string, jsonString: string): void {
+    assertSafeCdnObjectPath(objectPath);
+    if (objectPath === MANIFEST_OBJECT_PATH) {
+      state.deferredManifest = jsonString;
+      return;
+    }
+    const written = this.writeImmutableArtifact(objectPath, jsonString);
+    state.filesPublished += 1;
+    state.rawBytes += written.rawBytes;
+    state.gzipBytes += written.gzipBytes;
+  }
+
+  private finalizeManifest(state: LocalPublishState): boolean {
+    if (state.deferredManifest === null) return false;
+    const written = this.writeManifestArtifacts(state.deferredManifest);
+    state.filesPublished += 1;
+    state.rawBytes += written.rawBytes;
+    state.gzipBytes += written.gzipBytes;
+    return true;
+  }
+
   async publishGeneration(
     gen: string,
     entries: Iterable<HolidayCdnArtifactEntry> | AsyncIterable<HolidayCdnArtifactEntry>,
   ): Promise<HolidayCdnPublishResult> {
     mkdirSync(this.cdnDir, { recursive: true });
-    let filesPublished = 0;
-    let rawBytes = 0;
-    let gzipBytes = 0;
-    let deferredManifest: string | null = null;
+    const state: LocalPublishState = {
+      filesPublished: 0,
+      rawBytes: 0,
+      gzipBytes: 0,
+      deferredManifest: null,
+    };
 
     for await (const [objectPath, jsonString] of entries) {
-      assertSafeCdnObjectPath(objectPath);
-      if (objectPath === MANIFEST_OBJECT_PATH) {
-        deferredManifest = jsonString;
-        continue;
-      }
-      const written = this.writeImmutableArtifact(objectPath, jsonString);
-      filesPublished += 1;
-      rawBytes += written.rawBytes;
-      gzipBytes += written.gzipBytes;
+      this.processEntry(state, objectPath, jsonString);
     }
 
-    let manifestPublished = false;
-    if (deferredManifest !== null) {
-      const written = this.writeManifestArtifacts(deferredManifest);
-      filesPublished += 1;
-      rawBytes += written.rawBytes;
-      gzipBytes += written.gzipBytes;
-      manifestPublished = true;
-    }
-
-    return { generation: gen, filesPublished, rawBytes, gzipBytes, manifestPublished };
+    const manifestPublished = this.finalizeManifest(state);
+    return {
+      generation: gen,
+      filesPublished: state.filesPublished,
+      rawBytes: state.rawBytes,
+      gzipBytes: state.gzipBytes,
+      manifestPublished,
+    };
   }
 
   async pruneOldGenerations(keepGens: readonly string[]): Promise<HolidayCdnPruneResult> {
@@ -339,26 +359,58 @@ function parseListObjectsV2Xml(xml: string): {
   return { keys, nextContinuationToken };
 }
 
+interface BoundedTaskPool {
+  readonly concurrency: number;
+  readonly active: Set<Promise<void>>;
+  firstError: unknown;
+  hasError: boolean;
+}
+
+function createBoundedTaskPool(concurrency: number): BoundedTaskPool {
+  return {
+    concurrency: Math.max(1, concurrency),
+    active: new Set<Promise<void>>(),
+    firstError: undefined,
+    hasError: false,
+  };
+}
+
+function recordPoolFailure(pool: BoundedTaskPool, err: unknown): void {
+  if (pool.hasError) return;
+  pool.hasError = true;
+  pool.firstError = err;
+}
+
+async function enqueuePoolTask(pool: BoundedTaskPool, run: () => Promise<void>): Promise<void> {
+  if (pool.hasError) return;
+  const task = run()
+    .catch((err) => {
+      recordPoolFailure(pool, err);
+    })
+    .finally(() => {
+      pool.active.delete(task);
+    });
+  pool.active.add(task);
+  if (pool.active.size >= pool.concurrency) {
+    await Promise.race(pool.active);
+  }
+}
+
+async function drainTaskPool(pool: BoundedTaskPool): Promise<void> {
+  await Promise.allSettled(pool.active);
+  if (pool.hasError) throw pool.firstError;
+}
+
 async function runWithBoundedConcurrency<T>(
   items: readonly T[],
   limit: number,
   worker: (item: T) => Promise<void>,
 ): Promise<void> {
-  const concurrency = Math.max(1, limit);
-  const active = new Set<Promise<void>>();
-  try {
-    for (const item of items) {
-      const task = worker(item).finally(() => {
-        active.delete(task);
-      });
-      active.add(task);
-      if (active.size >= concurrency) await Promise.race(active);
-    }
-    await Promise.all(active);
-  } catch (err) {
-    await Promise.allSettled(active);
-    throw err;
+  const pool = createBoundedTaskPool(limit);
+  for (const item of items) {
+    await enqueuePoolTask(pool, () => worker(item));
   }
+  await drainTaskPool(pool);
 }
 
 export class R2SigV4CdnPublisher implements HolidayCdnPublisher {
@@ -472,61 +524,62 @@ export class R2SigV4CdnPublisher implements HolidayCdnPublisher {
 
   private async listV2Keys(): Promise<string[]> {
     const allKeys: string[] = [];
-    let token: string | null = null;
-    while (true) {
-      const page = await this.fetchListV2Page(token);
+    let token: string | null = '';
+    while (token !== null) {
+      const page = await this.fetchListV2Page(token || null);
       allKeys.push(...page.keys);
-      if (!page.nextContinuationToken) return allKeys;
       token = page.nextContinuationToken;
     }
+    return allKeys;
   }
 
   private async queueImmutableUpload(
     objectPath: string,
     jsonString: string,
-    inFlight: Set<Promise<void>>,
-    totals: { filesPublished: number; rawBytes: number; gzipBytes: number },
+    pool: BoundedTaskPool,
+    state: LocalPublishState,
   ): Promise<void> {
+    if (pool.hasError) return;
     const rawBuf = Buffer.from(jsonString, 'utf8');
     const gzBuf = gzipSync(rawBuf, { level: this.gzipLevel });
-    totals.filesPublished += 1;
-    totals.rawBytes += rawBuf.byteLength;
-    totals.gzipBytes += gzBuf.byteLength;
-    const upload = this.putGzipObject(objectPath, gzBuf).finally(() => {
-      inFlight.delete(upload);
-    });
-    inFlight.add(upload);
-    if (inFlight.size >= this.concurrency) await Promise.race(inFlight);
+    state.filesPublished += 1;
+    state.rawBytes += rawBuf.byteLength;
+    state.gzipBytes += gzBuf.byteLength;
+    await enqueuePoolTask(pool, () => this.putGzipObject(objectPath, gzBuf));
+  }
+
+  private async processEntry(
+    state: LocalPublishState,
+    pool: BoundedTaskPool,
+    objectPath: string,
+    jsonString: string,
+  ): Promise<void> {
+    assertSafeCdnObjectPath(objectPath);
+    if (objectPath === MANIFEST_OBJECT_PATH) {
+      state.deferredManifest = jsonString;
+      return;
+    }
+    await this.queueImmutableUpload(objectPath, jsonString, pool, state);
   }
 
   private async publishStreamedEntries(
     entries: Iterable<HolidayCdnArtifactEntry> | AsyncIterable<HolidayCdnArtifactEntry>,
-    inFlight: Set<Promise<void>>,
-    totals: { filesPublished: number; rawBytes: number; gzipBytes: number },
-  ): Promise<string | null> {
-    let deferredManifest: string | null = null;
+    pool: BoundedTaskPool,
+    state: LocalPublishState,
+  ): Promise<void> {
     for await (const [objectPath, jsonString] of entries) {
-      assertSafeCdnObjectPath(objectPath);
-      if (objectPath === MANIFEST_OBJECT_PATH) {
-        deferredManifest = jsonString;
-        continue;
-      }
-      await this.queueImmutableUpload(objectPath, jsonString, inFlight, totals);
+      await this.processEntry(state, pool, objectPath, jsonString);
     }
-    return deferredManifest;
   }
 
-  private async publishDeferredManifest(
-    manifestJson: string | null,
-    totals: { filesPublished: number; rawBytes: number; gzipBytes: number },
-  ): Promise<boolean> {
-    if (manifestJson === null) return false;
-    const rawBuf = Buffer.from(manifestJson, 'utf8');
+  private async publishDeferredManifest(state: LocalPublishState): Promise<boolean> {
+    if (state.deferredManifest === null) return false;
+    const rawBuf = Buffer.from(state.deferredManifest, 'utf8');
     const gzBuf = gzipSync(rawBuf, { level: this.gzipLevel });
     await this.putGzipObject(MANIFEST_OBJECT_PATH, gzBuf);
-    totals.filesPublished += 1;
-    totals.rawBytes += rawBuf.byteLength;
-    totals.gzipBytes += gzBuf.byteLength;
+    state.filesPublished += 1;
+    state.rawBytes += rawBuf.byteLength;
+    state.gzipBytes += gzBuf.byteLength;
     return true;
   }
 
@@ -534,20 +587,30 @@ export class R2SigV4CdnPublisher implements HolidayCdnPublisher {
     gen: string,
     entries: Iterable<HolidayCdnArtifactEntry> | AsyncIterable<HolidayCdnArtifactEntry>,
   ): Promise<HolidayCdnPublishResult> {
-    const totals = { filesPublished: 0, rawBytes: 0, gzipBytes: 0 };
-    const inFlight = new Set<Promise<void>>();
-    let deferredManifest: string | null = null;
+    const state: LocalPublishState = {
+      filesPublished: 0,
+      rawBytes: 0,
+      gzipBytes: 0,
+      deferredManifest: null,
+    };
+    const pool = createBoundedTaskPool(this.concurrency);
 
     try {
-      deferredManifest = await this.publishStreamedEntries(entries, inFlight, totals);
-      await Promise.all(inFlight);
+      await this.publishStreamedEntries(entries, pool, state);
     } catch (err) {
-      await Promise.allSettled(inFlight);
+      await Promise.allSettled(pool.active);
       throw err;
     }
+    await drainTaskPool(pool);
 
-    const manifestPublished = await this.publishDeferredManifest(deferredManifest, totals);
-    return { generation: gen, ...totals, manifestPublished };
+    const manifestPublished = await this.publishDeferredManifest(state);
+    return {
+      generation: gen,
+      filesPublished: state.filesPublished,
+      rawBytes: state.rawBytes,
+      gzipBytes: state.gzipBytes,
+      manifestPublished,
+    };
   }
 
   async pruneOldGenerations(keepGens: readonly string[]): Promise<HolidayCdnPruneResult> {

@@ -158,7 +158,14 @@ export function toV2BoardIndex(
   return 4;
 }
 
+function hasNonEmptyText(value: string): boolean {
+  return value.trim().length > 0;
+}
+
 export function isEligibleV2Offer(offer: HolidayScoredOffer): boolean {
+  if (!hasNonEmptyText(offer.hotelKey) || !hasNonEmptyText(offer.hotelName)) return false;
+  if (!hasNonEmptyText(offer.country) || !hasNonEmptyText(offer.region)) return false;
+  if (!hasNonEmptyText(offer.tourOperator)) return false;
   if (!KNOWN_ORIGIN_IATAS.has(offer.originIata)) return false;
   if (!ISO_DATE_RE.test(offer.departureDate)) return false;
   if (!Number.isInteger(offer.nights) || offer.nights < 1 || offer.nights > 60) return false;

@@ -12,7 +12,9 @@ struct DayListSheet: View {
     let showsYearWhenDifferent: Bool
     let offsets: [Int]
     let availableDayCounts: [String: Int]?
+    let dayMinPrices: [String: Int]?
     let maxCountedIsoDay: String?
+    let countUnit: CalendarCountUnit
 
     private let mode: Mode
     private let referenceDate: Date
@@ -30,13 +32,16 @@ struct DayListSheet: View {
         offsets: [Int],
         selected: Int,
         availableDayCounts: [String: Int]? = nil,
+        dayMinPrices: [String: Int]? = nil,
         maxCountedIsoDay: String? = nil,
+        countUnit: CalendarCountUnit = .events,
         onSelect: @escaping (Int) -> Void
     ) {
         let now = Date()
         let builtMonths = Self.resolveMonths(
             offsets: offsets,
             availableDayCounts: availableDayCounts,
+            dayMinPrices: dayMinPrices,
             maxCountedIsoDay: maxCountedIsoDay,
             now: now
         )
@@ -46,7 +51,9 @@ struct DayListSheet: View {
         self.showsYearWhenDifferent = false
         self.offsets = offsets
         self.availableDayCounts = availableDayCounts
+        self.dayMinPrices = dayMinPrices
         self.maxCountedIsoDay = maxCountedIsoDay
+        self.countUnit = countUnit
         self.mode = .single(selected: selected, onSelect: onSelect)
         self.referenceDate = now
         self._months = State(initialValue: builtMonths)
@@ -61,7 +68,9 @@ struct DayListSheet: View {
         offsets: [Int],
         selectedRange: DayRange,
         availableDayCounts: [String: Int]? = nil,
+        dayMinPrices: [String: Int]? = nil,
         maxCountedIsoDay: String? = nil,
+        countUnit: CalendarCountUnit = .events,
         onSelectRange: @escaping (DayRange) -> Void
     ) {
         let now = Date()
@@ -70,6 +79,7 @@ struct DayListSheet: View {
         let builtMonths = Self.resolveMonths(
             offsets: offsets,
             availableDayCounts: availableDayCounts,
+            dayMinPrices: dayMinPrices,
             maxCountedIsoDay: maxCountedIsoDay,
             now: now
         )
@@ -79,7 +89,9 @@ struct DayListSheet: View {
         self.showsYearWhenDifferent = showsYearWhenDifferent
         self.offsets = offsets
         self.availableDayCounts = availableDayCounts
+        self.dayMinPrices = dayMinPrices
         self.maxCountedIsoDay = maxCountedIsoDay
+        self.countUnit = countUnit
         self.mode = .range(onSelectRange: onSelectRange)
         self.referenceDate = now
         self._months = State(initialValue: builtMonths)
@@ -112,13 +124,15 @@ struct DayListSheet: View {
     private static func resolveMonths(
         offsets: [Int],
         availableDayCounts: [String: Int]?,
+        dayMinPrices: [String: Int]?,
         maxCountedIsoDay: String?,
         now: Date
     ) -> [CalendarMonthModel] {
-        guard availableDayCounts == nil else {
+        guard availableDayCounts == nil, dayMinPrices == nil else {
             return CalendarMonthGrid.buildMonths(
                 offsets: offsets,
                 availableDayCounts: availableDayCounts,
+                dayMinPrices: dayMinPrices,
                 maxCountedIsoDay: maxCountedIsoDay,
                 now: now
             )
@@ -131,6 +145,7 @@ struct DayListSheet: View {
         let built = CalendarMonthGrid.buildMonths(
             offsets: offsets,
             availableDayCounts: nil,
+            dayMinPrices: nil,
             maxCountedIsoDay: nil,
             now: now
         )
@@ -195,6 +210,9 @@ struct DayListSheet: View {
         .onChange(of: availableDayCounts) { _, _ in
             refreshMonths()
         }
+        .onChange(of: dayMinPrices) { _, _ in
+            refreshMonths()
+        }
         .onChange(of: maxCountedIsoDay) { _, _ in
             refreshMonths()
         }
@@ -249,6 +267,7 @@ struct DayListSheet: View {
                         CalendarMonthGrid(
                             month: month,
                             selection: currentSelection,
+                            countUnit: countUnit,
                             onSelectDay: handleSelectDay
                         )
                         .id(month.id)
@@ -328,6 +347,7 @@ struct DayListSheet: View {
         months = Self.resolveMonths(
             offsets: offsets,
             availableDayCounts: availableDayCounts,
+            dayMinPrices: dayMinPrices,
             maxCountedIsoDay: maxCountedIsoDay,
             now: referenceDate
         )

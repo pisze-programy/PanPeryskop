@@ -115,7 +115,13 @@ final class HolidaysViewModel {
     private var lastManifestFetchAt: Date? = nil
     private var lastOriginRefreshAt: [String: Date] = [:]
     private var offersByOrigin: [String: [HolidayOffer]] = [:]
-    private var mergedCurrentOffers: [HolidayOffer] = []
+    private var mergedCurrentOffers: [HolidayOffer] = [] {
+        didSet {
+            rebuildCalendarMetrics()
+        }
+    }
+    private(set) var calendarDayCounts: [String: Int]? = nil
+    private(set) var calendarDayMinPrices: [String: Int]? = nil
     private var preparedSearchDocuments: [PreparedHolidaySearchDocument] = []
     private var searchDocumentsGeneration = 0
     private var etagByOrigin: [String: String] = [:]
@@ -667,6 +673,23 @@ final class HolidaysViewModel {
     private static func resolveInitialOriginCode(from cityId: String?) -> String {
         guard let cityId, !cityId.isEmpty else { return HolidayCatalog.allOriginCode }
         return HolidayCatalog.resolvedOriginCode(forCityId: cityId)
+    }
+
+    private func rebuildCalendarMetrics() {
+        guard !mergedCurrentOffers.isEmpty else {
+            calendarDayCounts = nil
+            calendarDayMinPrices = nil
+            return
+        }
+        var counts: [String: Int] = [:]
+        var minPrices: [String: Int] = [:]
+        for offer in mergedCurrentOffers {
+            let day = offer.departureDate
+            counts[day, default: 0] += 1
+            minPrices[day] = min(minPrices[day] ?? offer.pricePerPerson, offer.pricePerPerson)
+        }
+        calendarDayCounts = counts
+        calendarDayMinPrices = minPrices
     }
 
     private func refreshTodayCache() {

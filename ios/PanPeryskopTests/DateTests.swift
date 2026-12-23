@@ -347,6 +347,34 @@ final class DateTests: XCTestCase {
         XCTAssertEqual(CalendarMonthGrid.eventsCountLabel(21), "21 wydarzeń")
         XCTAssertEqual(CalendarMonthGrid.eventsCountLabel(22), "22 wydarzenia")
         XCTAssertEqual(CalendarMonthGrid.eventsCountLabel(661), "661 wydarzeń")
+
+        XCTAssertEqual(CalendarMonthGrid.countLabel(0, unit: .offers), "0 ofert")
+        XCTAssertEqual(CalendarMonthGrid.countLabel(1, unit: .offers), "1 oferta")
+        XCTAssertEqual(CalendarMonthGrid.countLabel(2, unit: .offers), "2 oferty")
+        XCTAssertEqual(CalendarMonthGrid.countLabel(4, unit: .offers), "4 oferty")
+        XCTAssertEqual(CalendarMonthGrid.countLabel(5, unit: .offers), "5 ofert")
+        XCTAssertEqual(CalendarMonthGrid.countLabel(12, unit: .offers), "12 ofert")
+        XCTAssertEqual(CalendarMonthGrid.countLabel(14, unit: .offers), "14 ofert")
+        XCTAssertEqual(CalendarMonthGrid.countLabel(21, unit: .offers), "21 ofert")
+        XCTAssertEqual(CalendarMonthGrid.countLabel(22, unit: .offers), "22 oferty")
+        XCTAssertEqual(CalendarMonthGrid.countLabel(101, unit: .offers), "101 ofert")
+
+        let pricedMonths = CalendarMonthGrid.buildMonths(
+            offsets: Array(0..<31),
+            availableDayCounts: ["2026-12-05": 12],
+            dayMinPrices: ["2026-12-05": 1899, "2026-12-06": 0, "2026-12-20": 2499],
+            maxCountedIsoDay: "2026-12-10",
+            now: decNow
+        )
+        XCTAssertTrue(pricedMonths[0].hasAnyMinPrice)
+        XCTAssertEqual(pricedMonths[0].days[4].minPricePLN, 1899)
+        XCTAssertEqual(pricedMonths[0].days[4].eventCount, 12)
+        XCTAssertNil(pricedMonths[0].days[5].minPricePLN)
+        XCTAssertNil(pricedMonths[0].days[19].minPricePLN)
+        XCTAssertEqual(
+            CalendarMonthGrid.compactPriceText(1899, region: .europePoland),
+            Region.europePoland.localPrice(1899)
+        )
     }
 
     func testPostValidForTodayMapAllowsSameWarsawDayBeforeSixAM() throws {

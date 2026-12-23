@@ -56,7 +56,9 @@ struct HolidaysScreen: View {
                     showsYearWhenDifferent: true,
                     offsets: Array(0...HolidayCatalog.maxHorizonOffset),
                     selectedRange: viewModel.currentDayRangeForCalendar,
-                    availableDayCounts: nil,
+                    availableDayCounts: viewModel.calendarDayCounts,
+                    dayMinPrices: viewModel.calendarDayMinPrices,
+                    countUnit: .offers,
                     onSelectRange: { viewModel.updateDateRange($0) }
                 )
             }

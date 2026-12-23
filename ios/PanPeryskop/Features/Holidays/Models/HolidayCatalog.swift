@@ -48,6 +48,7 @@ enum HolidayDestinationGroup: String, CaseIterable, Identifiable, Sendable {
 
 enum HolidayCatalog: Sendable {
     static let allOriginCode = "ALL"
+    static let polandOriginCode = "PL15"
     static let maxHorizonOffset = 365
     static let budgetStepsPLN: [Int] = Array(stride(from: 1_000, through: 12_000, by: 1_000))
 
@@ -135,6 +136,21 @@ enum HolidayCatalog: Sendable {
         let normalized = normalizedOriginSelection(selectedCodes)
         if normalized.isEmpty || normalized == polishOriginCodes {
             return [allOriginCode]
+        }
+        let ordered = orderedOriginCodes(normalized, in: options)
+        return ordered.isEmpty ? [allOriginCode] : ordered
+    }
+
+    static func v2OriginCodes(
+        for selectedCodes: Set<String>,
+        in options: [HolidayAirportOption]
+    ) -> [String] {
+        let normalized = normalizedOriginSelection(selectedCodes)
+        if normalized.isEmpty {
+            return [allOriginCode]
+        }
+        if normalized == polishOriginCodes {
+            return [polandOriginCode]
         }
         let ordered = orderedOriginCodes(normalized, in: options)
         return ordered.isEmpty ? [allOriginCode] : ordered
@@ -263,7 +279,7 @@ enum HolidayCatalog: Sendable {
             offerCount: allCount
         )
         let specific = manifestOrigins
-            .filter { $0.code.uppercased() != allOriginCode }
+            .filter { !isAggregateOriginCode($0.code) }
             .map { meta in
                 HolidayAirportOption(
                     code: meta.code.uppercased(),
@@ -276,6 +292,43 @@ enum HolidayCatalog: Sendable {
             }
         guard !specific.isEmpty else { return [allOption] + defaultAirports }
         return [allOption] + specific
+    }
+
+    static func airportOptions(from manifestOrigins: [HolidayV2OriginManifestEntry]) -> [HolidayAirportOption] {
+        guard !manifestOrigins.isEmpty else {
+            return [allAirportsOption] + defaultAirports
+        }
+        let byCode = Dictionary(
+            manifestOrigins.map { ($0.code.uppercased(), $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let allOption = HolidayAirportOption(
+            code: allOriginCode,
+            city: "Wszystkie lotniska",
+            name: "Wszystkie lotniska",
+            country: "ALL",
+            tier: 0,
+            offerCount: byCode[allOriginCode]?.offerCount
+        )
+        let specific = manifestOrigins
+            .filter { !isAggregateOriginCode($0.code) }
+            .map { entry in
+                HolidayAirportOption(
+                    code: entry.code.uppercased(),
+                    city: entry.city,
+                    name: entry.name,
+                    country: entry.country,
+                    tier: entry.tier,
+                    offerCount: entry.offerCount
+                )
+            }
+        guard !specific.isEmpty else { return [allOption] + defaultAirports }
+        return [allOption] + specific
+    }
+
+    private static func isAggregateOriginCode(_ code: String) -> Bool {
+        let upper = code.uppercased()
+        return upper == allOriginCode || upper == polandOriginCode
     }
 
     static func displayCity(for originCode: String, in options: [HolidayAirportOption]) -> String {

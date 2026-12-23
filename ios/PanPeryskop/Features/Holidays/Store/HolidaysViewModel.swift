@@ -346,10 +346,7 @@ final class HolidaysViewModel {
         }
         guard force || shouldFetchManifest else { return }
         lastManifestFetchAt = nowProvider()
-        if let v2Client {
-            let loadedV2 = await refreshV2Manifest(using: v2Client)
-            if loadedV2 { return }
-        }
+        if await refreshV2ManifestIfConfigured() { return }
         await refreshLegacyV1Manifest()
     }
 
@@ -358,10 +355,7 @@ final class HolidaysViewModel {
             await hydrateV2ManifestFromDiskIfNeeded()
         }
         if isV2Active {
-            guard isHolidaysTabEnabled else { return }
-            refreshTodayCache()
-            if isCurrentV2SelectionAlreadyLoaded() { return }
-            _ = await loadV2ActiveSelection(preservePagination: false)
+            await loadCurrentV2OriginIfNeeded()
             return
         }
         await hydrateManifestFromDiskIfNeeded()
@@ -404,29 +398,28 @@ final class HolidaysViewModel {
     func refreshByPull() async {
         guard isHolidaysTabEnabled else { return }
         refreshTodayCache()
-        let codes = isV2Active ? effectiveV2OriginCodes : effectiveFetchOriginCodes
-        let refreshKey = originSelectionKey(for: codes)
+        let selectedSnapshot = selectedOriginCodes
+        let refreshKey = originSelectionKey(for: selectedSnapshot.sorted())
         guard canPullRefresh(selectionKey: refreshKey) else { return }
         isRefreshing = true
         defer { isRefreshing = false }
         await refreshManifestIfNeeded(region: activeRegion, force: true)
-        guard isHolidaysTabEnabled else { return }
+        guard isHolidaysTabEnabled, selectedSnapshot == selectedOriginCodes else { return }
         originFetchTask?.cancel()
-        if isV2Active {
-            guard codes == effectiveV2OriginCodes else { return }
-            v2CalendarSelectionKey = nil
-            loadedV2SelectionSignature = nil
-            let succeeded = await loadV2ActiveSelection(preservePagination: true)
-            if succeeded {
-                lastOriginRefreshAt[refreshKey] = nowProvider()
-            }
-            return
-        }
-        guard codes == effectiveFetchOriginCodes else { return }
-        let succeeded = await fetchOriginSnapshots(codes: codes, allSelectedCodes: codes, force: true)
+        let succeeded = await performPullRefreshReload()
         if succeeded {
             lastOriginRefreshAt[refreshKey] = nowProvider()
         }
+    }
+
+    private func performPullRefreshReload() async -> Bool {
+        if isV2Active {
+            v2CalendarSelectionKey = nil
+            loadedV2SelectionSignature = nil
+            return await loadV2ActiveSelection(preservePagination: true)
+        }
+        let codes = effectiveFetchOriginCodes
+        return await fetchOriginSnapshots(codes: codes, allSelectedCodes: codes, force: true)
     }
 
     func retryLoad() {
@@ -891,6 +884,18 @@ final class HolidaysViewModel {
         return nowProvider().timeIntervalSince(last) >= Self.refreshCooldownSeconds
     }
 
+    private func refreshV2ManifestIfConfigured() async -> Bool {
+        guard let v2Client else { return false }
+        return await refreshV2Manifest(using: v2Client)
+    }
+
+    private func loadCurrentV2OriginIfNeeded() async {
+        guard isHolidaysTabEnabled else { return }
+        refreshTodayCache()
+        guard !isCurrentV2SelectionAlreadyLoaded() else { return }
+        _ = await loadV2ActiveSelection(preservePagination: false)
+    }
+
     private func refreshV2Manifest(using client: HTTPClient) async -> Bool {
         await hydrateV2ManifestFromDiskIfNeeded()
         do {
@@ -928,11 +933,12 @@ final class HolidaysViewModel {
 
     private func hydrateV2ManifestFromDiskIfNeeded() async {
         guard v2Manifest == nil,
+              manifest == nil,
               let cached = await v2ShardCache.loadCachedManifest(now: nowProvider())
         else {
             return
         }
-        guard v2Manifest == nil else { return }
+        guard v2Manifest == nil, manifest == nil else { return }
         v2Manifest = cached.manifest
         v2ManifestEtag = cached.etag
         manifest = cached.manifest.asLegacyManifest()
@@ -956,18 +962,28 @@ final class HolidaysViewModel {
                 ifNoneMatch: manifestEtag,
                 using: httpClient
             )
-            v2Manifest = nil
-            v2ManifestEtag = nil
-            v2CalendarSelectionKey = nil
-            loadedV2SelectionSignature = nil
+            await clearV2StateForLegacyFallback()
             await handleManifestResponse(response.manifest, etag: response.etag)
         } catch {
-            if let cachedV2 = v2Manifest {
-                applyEnabledState(cachedV2.enabled && activeRegion.id == Region.europePoland.id)
-                return
-            }
-            applyEnabledState(store.loadLastKnownManifestEnabled() && activeRegion.id == Region.europePoland.id)
+            applyOfflineManifestFallback()
         }
+    }
+
+    private func clearV2StateForLegacyFallback() async {
+        v2Manifest = nil
+        v2ManifestEtag = nil
+        v2CalendarSelectionKey = nil
+        loadedV2SelectionSignature = nil
+        await v2ShardCache.clearMemory()
+        await v2ShardCache.clearCachedManifest()
+    }
+
+    private func applyOfflineManifestFallback() {
+        if let cachedV2 = v2Manifest {
+            applyEnabledState(cachedV2.enabled && activeRegion.id == Region.europePoland.id)
+            return
+        }
+        applyEnabledState(store.loadLastKnownManifestEnabled() && activeRegion.id == Region.europePoland.id)
     }
 
     private func handleManifestResponse(_ fetched: HolidayManifest?, etag: String?) async {
@@ -1180,14 +1196,26 @@ final class HolidaysViewModel {
                 now: nowProvider()
             )
         } catch {
-            if Self.isCancellationErrorStatic(error) { return nil }
-            if !hasLoadedV2OffersOnce && !hasExisting {
-                _ = await fallbackToLegacyV1AfterV2Failure(preservePagination: preservePagination)
-                return nil
-            }
-            handleV2LoadFailure(hasExisting: hasExisting)
+            await handleV2CatalogError(
+                error,
+                hasExisting: hasExisting,
+                preservePagination: preservePagination
+            )
             return nil
         }
+    }
+
+    private func handleV2CatalogError(
+        _ error: Error,
+        hasExisting: Bool,
+        preservePagination: Bool
+    ) async {
+        guard !Self.isCancellationErrorStatic(error) else { return }
+        guard !hasLoadedV2OffersOnce, !hasExisting else {
+            handleV2LoadFailure(hasExisting: hasExisting)
+            return
+        }
+        _ = await fallbackToLegacyV1AfterV2Failure(preservePagination: preservePagination)
     }
 
     private func fetchV2CalendarAndOffers(
@@ -1255,12 +1283,11 @@ final class HolidaysViewModel {
         hasExisting: Bool
     ) async -> Bool {
         guard outcome.succeeded else {
-            guard !outcome.isCancelled else { return false }
-            if !hasExisting && activeWindow == nil && !hasLoadedV2OffersOnce {
-                return await fallbackToLegacyV1AfterV2Failure(preservePagination: preservePagination)
-            }
-            handleV2LoadFailure(hasExisting: hasExisting)
-            return false
+            return await handleFailedV2Outcome(
+                outcome,
+                preservePagination: preservePagination,
+                hasExisting: hasExisting
+            )
         }
 
         hasLoadedV2OffersOnce = true
@@ -1277,6 +1304,19 @@ final class HolidaysViewModel {
         schedulePlanRebuild()
         refreshSearchIndexIfPresented()
         return true
+    }
+
+    private func handleFailedV2Outcome(
+        _ outcome: HolidayV2LoadOutcome,
+        preservePagination: Bool,
+        hasExisting: Bool
+    ) async -> Bool {
+        guard !outcome.isCancelled else { return false }
+        guard !hasExisting, !hasLoadedV2OffersOnce else {
+            handleV2LoadFailure(hasExisting: hasExisting)
+            return false
+        }
+        return await fallbackToLegacyV1AfterV2Failure(preservePagination: preservePagination)
     }
 
     private func fallbackToLegacyV1AfterV2Failure(preservePagination: Bool) async -> Bool {

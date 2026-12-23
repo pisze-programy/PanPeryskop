@@ -8,7 +8,7 @@ LOCK_FILE="${LOCK_FILE:-/var/lock/panperyskop-holidays.lock}"
 STATE_DIR="${VPS_STATE_DIR:-/var/lib/panperyskop}"
 MAX_OLD_SPACE_MB="${MAX_OLD_SPACE_MB:-192}"
 MIN_MEM_MB="${MIN_MEM_MB:-320}"
-TIMEOUT_SEC="${TIMEOUT_SEC:-7200}"
+TIMEOUT_SEC="${TIMEOUT_SEC:-10800}"
 
 if [ ! -r "$ENV_FILE" ]; then
   echo "ERROR: $ENV_FILE is missing or not readable" >&2

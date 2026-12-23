@@ -47,8 +47,19 @@ actor HolidayDiskCache {
     }
 
     nonisolated static func snapshotFileName(for originCode: String) -> String {
+        let safe = normalizedOriginCode(originCode)
+        return "origin_\(safe).json"
+    }
+
+    nonisolated static func normalizedOriginCode(_ originCode: String) -> String {
         let safe = originCode.uppercased().filter { $0.isLetter || $0.isNumber }
-        return "origin_\(safe.isEmpty ? HolidayCatalog.allOriginCode : safe).json"
+        return safe.isEmpty ? HolidayCatalog.allOriginCode : safe
+    }
+
+    nonisolated static func originCode(fromSnapshotFileName fileName: String) -> String? {
+        guard fileName.hasPrefix("origin_"), fileName.hasSuffix(".json") else { return nil }
+        let code = String(fileName.dropFirst(7).dropLast(5))
+        return code.isEmpty ? nil : code
     }
 
     nonisolated static func snapshotURL(for originCode: String, in directoryURL: URL) -> URL {

@@ -1329,6 +1329,28 @@ final class HolidaysTests: XCTestCase {
         XCTAssertNil(expiredPoz)
         let filesAfterExpiry = await cache.cachedFileNames()
         XCTAssertFalse(filesAfterExpiry.contains("origin_POZ.json"))
+
+        let indexedStore = HolidayStore(
+            directoryURL: tempDir.appendingPathComponent("indexed-store", isDirectory: true),
+            defaultsSuiteName: defaultsSuiteName,
+            maxCacheBytes: capBytes,
+            cacheTTLSeconds: HolidayDiskCache.defaultTTLSeconds
+        )
+        XCTAssertFalse(indexedStore.hasCachedSnapshot(for: "POZ"))
+        await indexedStore.saveSnapshot(pozSnap, originCode: "POZ", etag: "\"p\"", now: baseDate)
+        await indexedStore.saveSnapshot(ktwSnap, originCode: "KTW", etag: "\"k\"", now: baseDate.addingTimeInterval(10))
+        XCTAssertTrue(indexedStore.hasCachedSnapshot(for: "POZ"))
+        XCTAssertTrue(indexedStore.hasCachedSnapshot(for: "KTW"))
+
+        _ = await indexedStore.loadSnapshot(for: "POZ", now: baseDate.addingTimeInterval(20))
+        await indexedStore.saveSnapshot(gdnSnap, originCode: "GDN", etag: "\"g\"", now: baseDate.addingTimeInterval(30))
+        XCTAssertTrue(indexedStore.hasCachedSnapshot(for: "POZ"))
+        XCTAssertTrue(indexedStore.hasCachedSnapshot(for: "GDN"))
+        XCTAssertFalse(indexedStore.hasCachedSnapshot(for: "KTW"))
+
+        let expiredFromStore = await indexedStore.loadSnapshot(for: "POZ", now: pastTTL)
+        XCTAssertNil(expiredFromStore)
+        XCTAssertFalse(indexedStore.hasCachedSnapshot(for: "POZ"))
     }
 
     func testLaunchURLMapsAllAirportsAndBoardsAndPassesThroughTuiAndUnknown() {

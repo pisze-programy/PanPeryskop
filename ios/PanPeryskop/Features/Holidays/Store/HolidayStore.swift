@@ -5,13 +5,13 @@ final class HolidayStore {
     static let shared = HolidayStore()
 
     let diskCache: HolidayDiskCache
-    private let directoryURL: URL
     private let defaultsSuiteName: String?
 
     static let originPrefsKey = "holidays.origin"
     static let originsPrefsKey = "holidays.origins"
     static let dateRangePrefsKey = "holidays.dateRange"
     static let manifestEnabledPrefsKey = "holidays.manifestEnabled"
+    static let cachedOriginsPrefsKey = "holidays.cachedOrigins"
 
     private static let fromKey = "from"
     private static let toKey = "to"
@@ -22,10 +22,8 @@ final class HolidayStore {
         maxCacheBytes: Int = HolidayDiskCache.defaultMaxBytes,
         cacheTTLSeconds: TimeInterval = HolidayDiskCache.defaultTTLSeconds
     ) {
-        let resolvedDirectory = directoryURL ?? HolidayDiskCache.defaultDirectoryURL()
-        self.directoryURL = resolvedDirectory
         self.diskCache = HolidayDiskCache(
-            directoryURL: resolvedDirectory,
+            directoryURL: directoryURL,
             maxBytes: maxCacheBytes,
             ttlSeconds: cacheTTLSeconds
         )
@@ -46,6 +44,7 @@ final class HolidayStore {
     func saveManifest(_ manifest: HolidayManifest, etag: String?, now: Date = Date()) async {
         defaults.set(manifest.enabled, forKey: Self.manifestEnabledPrefsKey)
         await diskCache.saveManifest(manifest, etag: etag, now: now)
+        await syncCachedOriginsIndex()
     }
 
     func loadLastKnownManifestEnabled() -> Bool {
@@ -53,12 +52,15 @@ final class HolidayStore {
     }
 
     func hasCachedSnapshot(for originCode: String) -> Bool {
-        let url = HolidayDiskCache.snapshotURL(for: originCode, in: directoryURL)
-        return FileManager.default.fileExists(atPath: url.path)
+        cachedOriginsIndex().contains(HolidayDiskCache.normalizedOriginCode(originCode))
     }
 
     func loadSnapshot(for originCode: String, now: Date = Date()) async -> CachedHolidaySnapshot? {
-        await diskCache.loadSnapshot(for: originCode, now: now)
+        let loaded = await diskCache.loadSnapshot(for: originCode, now: now)
+        if loaded == nil {
+            removeOriginFromCachedIndex(originCode)
+        }
+        return loaded
     }
 
     func saveSnapshot(
@@ -68,6 +70,27 @@ final class HolidayStore {
         now: Date = Date()
     ) async {
         await diskCache.saveSnapshot(snapshot, originCode: originCode, etag: etag, now: now)
+        await syncCachedOriginsIndex()
+    }
+
+    private func cachedOriginsIndex() -> Set<String> {
+        guard let stored = defaults.array(forKey: Self.cachedOriginsPrefsKey) as? [String] else {
+            return []
+        }
+        return Set(stored)
+    }
+
+    private func syncCachedOriginsIndex() async {
+        let fileNames = await diskCache.cachedFileNames()
+        let origins = fileNames.compactMap(HolidayDiskCache.originCode(fromSnapshotFileName:)).sorted()
+        defaults.set(origins, forKey: Self.cachedOriginsPrefsKey)
+    }
+
+    private func removeOriginFromCachedIndex(_ originCode: String) {
+        let key = HolidayDiskCache.normalizedOriginCode(originCode)
+        var current = cachedOriginsIndex()
+        guard current.remove(key) != nil else { return }
+        defaults.set(Array(current).sorted(), forKey: Self.cachedOriginsPrefsKey)
     }
 
     func loadSavedOriginCodes() -> Set<String>? {

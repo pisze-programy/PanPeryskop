@@ -1,6 +1,7 @@
 import {
   getHolidayProvider,
   HOLIDAY_PROVIDERS,
+  holidayWireOfferId,
   type HolidaySourceHost,
   type HolidaySourceIndex,
 } from '../../config/holidayProviders';
@@ -42,15 +43,14 @@ import {
   TG_FAMILY,
   TG_ROUND_TRIP,
 } from '../../config/holidaySignals';
-import { compareByScoreDesc, toWireOffer } from '../scoring';
+import { bayesianRating, toWireOffer } from '../scoring';
 import type { HolidayScoredOffer } from '../types';
 import {
-  buildHolidayV2Catalog,
   canonicalHotelIdForOffer,
+  createHolidayV2CatalogAccumulator,
   encodeV2OfferToken,
   isEligibleV2Offer,
   toV2BoardIndex,
-  type HolidayV2CatalogBuildResult,
 } from './catalogBuilder';
 
 export type HolidayV2ArtifactEntry = readonly [objectPath: string, jsonString: string];
@@ -62,6 +62,31 @@ export interface HolidayV2BuildOptions {
   enabled?: boolean;
   disabledMessage?: string | null;
   computeEtag?: (jsonString: string) => string;
+}
+
+export interface HolidayV2AggregateDecadeKey {
+  yearMonth: string;
+  decade: HolidayV2DecadeBucket;
+}
+
+export interface HolidayV2OfferSource {
+  iterateAllBatches(): Iterable<readonly HolidayScoredOffer[]>;
+  listOriginMonths(origin: string): readonly string[];
+  loadOriginMonth(origin: string, yearMonth: string): readonly HolidayScoredOffer[];
+  listAggregateDecades(pl15Only: boolean): readonly HolidayV2AggregateDecadeKey[];
+  loadAggregateDecade(
+    yearMonth: string,
+    decade: HolidayV2DecadeBucket,
+    pl15Only: boolean,
+  ): readonly HolidayScoredOffer[];
+}
+
+interface CatalogLookup {
+  hotelIndexByKey: ReadonlyMap<string, number>;
+  hotelSlugByIndex: readonly string[];
+  operatorIndexByName: ReadonlyMap<string, number>;
+  originIndexByCode: ReadonlyMap<string, number>;
+  totalHotels: number;
 }
 
 interface EncodedOfferRow {
@@ -80,6 +105,37 @@ interface EncodedOfferRow {
   flagsMask: number;
   operatorCount: number;
   score: number;
+  bayesRating: number;
+  wireId: string;
+}
+
+interface CompactBrowseRow {
+  hotelIdx: number;
+  originIdx: number;
+  srcIdx: HolidaySourceIndex;
+  dayOffsetFromToday: number;
+  nights: number;
+  boardIdx: HolidayV2BoardIndex;
+  operatorIdx: number;
+  pricePln: number;
+  refPricePln: number;
+  token: string;
+  flagsMask: number;
+  operatorCount: number;
+  score: number;
+  bayesRating: number;
+  wireId: string;
+}
+
+interface CompactBestHotelEntry {
+  best: CompactBrowseRow;
+  termCount: number;
+}
+
+interface MutableDayStat {
+  count: number;
+  minPrice: number;
+  minAiPrice: number | null;
 }
 
 interface OriginShardStats {
@@ -87,6 +143,52 @@ interface OriginShardStats {
   hotelCount: number;
   minPricePln: number | null;
   termShards: string[];
+}
+
+interface OriginStreamAccumulator {
+  offerCount: number;
+  minPricePln: number | null;
+  browseByHotel: Map<number, CompactBestHotelEntry>;
+  calendarByDay: Map<string, MutableDayStat>;
+}
+
+interface SeoRankKey {
+  primaryRank: number;
+  secondaryRank: number;
+  score: number;
+  bayesRating: number;
+  pricePln: number;
+  wireId: string;
+}
+
+interface SeoTopCandidate {
+  hotelIdx: number;
+  countryKey: string;
+  rank: SeoRankKey;
+  wire: HolidayOfferWire;
+}
+
+type SeoRankingMode = 'default' | 'family' | 'deals';
+
+interface SeoSliceStreamAccumulator {
+  readonly maxPerCountry: number;
+  readonly rankingMode: SeoRankingMode;
+  offerCount: number;
+  hotels: Set<number>;
+  minPricePln: number | null;
+  maxPricePln: number | null;
+  allInclusiveMinPricePln: number | null;
+  topRating: number | null;
+  months: Map<string, MutableDayStat>;
+  globalTop: SeoTopCandidate[];
+  perCountryTop: Map<string, SeoTopCandidate[]>;
+}
+
+interface SeoSummaryStreamAccumulator {
+  overall: SeoSliceStreamAccumulator;
+  byOrigin: Record<string, HolidayV2SeoSliceSummary>;
+  byCountry: Map<string, SeoSliceStreamAccumulator>;
+  byTheme: Map<SeoThemeId, SeoSliceStreamAccumulator>;
 }
 
 const PL15_ORIGIN_SET: ReadonlySet<string> = new Set(HOLIDAY_PL15_ORIGIN_CODES);
@@ -133,19 +235,24 @@ function resolveReferencePrice(offer: HolidayScoredOffer): number {
   return Math.round(offer.previousPricePln);
 }
 
+function isActiveV2Offer(offer: HolidayScoredOffer, todayIso: string): boolean {
+  if (!isEligibleV2Offer(offer)) return false;
+  return computeDaysUntilDeparture(offer.departureDate, todayIso) >= 0;
+}
+
 function encodeOfferRow(
   offer: HolidayScoredOffer,
-  catalogResult: HolidayV2CatalogBuildResult,
+  lookup: CatalogLookup,
   todayIso: string,
 ): EncodedOfferRow | null {
   if (!isEligibleV2Offer(offer)) return null;
   const dayOffsetFromToday = computeDaysUntilDeparture(offer.departureDate, todayIso);
   if (dayOffsetFromToday < 0) return null;
-  const hotelIdx = catalogResult.hotelIndexByKey.get(canonicalHotelIdForOffer(offer));
-  const originIdx = catalogResult.originIndexByCode.get(offer.originIata);
-  const operatorIdx = catalogResult.operatorIndexByName.get(offer.tourOperator.trim());
+  const hotelIdx = lookup.hotelIndexByKey.get(canonicalHotelIdForOffer(offer));
+  const originIdx = lookup.originIndexByCode.get(offer.originIata);
+  const operatorIdx = lookup.operatorIndexByName.get(offer.tourOperator.trim());
   if (hotelIdx === undefined || originIdx === undefined || operatorIdx === undefined) return null;
-  const hotelSlug = catalogResult.hotelSlugByIndex[hotelIdx] ?? '';
+  const hotelSlug = lookup.hotelSlugByIndex[hotelIdx] ?? '';
   const token = encodeV2OfferToken(offer, hotelSlug);
   if (!token) return null;
   return {
@@ -164,16 +271,46 @@ function encodeOfferRow(
     flagsMask: offer.flagsMask,
     operatorCount: Math.max(1, Math.round(offer.operatorCount)),
     score: offer.score,
+    bayesRating: bayesianRating(offer.rating5, offer.reviewsCount) ?? -1,
+    wireId: holidayWireOfferId(offer.sourceHost, offer.sourceOfferId),
   };
 }
 
-function pushGrouped<T>(map: Map<string, T[]>, key: string, value: T): void {
-  const existing = map.get(key);
-  if (existing) {
-    existing.push(value);
-    return;
-  }
-  map.set(key, [value]);
+function encodeOfferBatch(
+  offers: readonly HolidayScoredOffer[],
+  lookup: CatalogLookup,
+  todayIso: string,
+): EncodedOfferRow[] {
+  return offers
+    .map((offer) => encodeOfferRow(offer, lookup, todayIso))
+    .filter((row): row is EncodedOfferRow => row !== null);
+}
+
+function toCompactBrowseRow(row: EncodedOfferRow): CompactBrowseRow {
+  return {
+    hotelIdx: row.hotelIdx,
+    originIdx: row.originIdx,
+    srcIdx: row.srcIdx,
+    dayOffsetFromToday: row.dayOffsetFromToday,
+    nights: row.offer.nights,
+    boardIdx: row.boardIdx,
+    operatorIdx: row.operatorIdx,
+    pricePln: row.pricePln,
+    refPricePln: row.refPricePln,
+    token: row.token,
+    flagsMask: row.flagsMask,
+    operatorCount: row.operatorCount,
+    score: row.score,
+    bayesRating: row.bayesRating,
+    wireId: row.wireId,
+  };
+}
+
+function compareCompactBrowseDesc(a: CompactBrowseRow, b: CompactBrowseRow): number {
+  if (b.score !== a.score) return b.score - a.score;
+  if (b.bayesRating !== a.bayesRating) return b.bayesRating - a.bayesRating;
+  if (a.pricePln !== b.pricePln) return a.pricePln - b.pricePln;
+  return compareAscii(a.wireId, b.wireId);
 }
 
 function compareRowsByPriceAsc(a: EncodedOfferRow, b: EncodedOfferRow): number {
@@ -185,34 +322,30 @@ function compareRowsByPriceAsc(a: EncodedOfferRow, b: EncodedOfferRow): number {
   return compareAscii(a.token, b.token);
 }
 
-interface BestHotelEntry {
-  best: EncodedOfferRow;
-  termCount: number;
-}
-
-function updateBestHotelRow(byHotel: Map<number, BestHotelEntry>, row: EncodedOfferRow): void {
+function updateCompactBestHotel(
+  byHotel: Map<number, CompactBestHotelEntry>,
+  row: EncodedOfferRow,
+): void {
   const current = byHotel.get(row.hotelIdx);
   if (!current) {
-    byHotel.set(row.hotelIdx, { best: row, termCount: 1 });
+    byHotel.set(row.hotelIdx, { best: toCompactBrowseRow(row), termCount: 1 });
     return;
   }
   current.termCount += 1;
-  if (compareByScoreDesc(row.offer, current.best.offer) < 0) {
-    current.best = row;
+  const candidate = toCompactBrowseRow(row);
+  if (compareCompactBrowseDesc(candidate, current.best) < 0) {
+    current.best = candidate;
   }
 }
 
-function buildBrowseShard(
+function buildBrowseShardFromMap(
   origin: string,
-  rows: readonly EncodedOfferRow[],
+  byHotel: ReadonlyMap<number, CompactBestHotelEntry>,
   gen: string,
   todayIso: string,
   includeOrigin: boolean,
 ): HolidayV2BrowseShard {
-  const byHotel = new Map<number, BestHotelEntry>();
-  rows.forEach((row) => updateBestHotelRow(byHotel, row));
-  const winners = [...byHotel.values()].sort((a, b) => compareByScoreDesc(a.best.offer, b.best.offer));
-
+  const winners = [...byHotel.values()].sort((a, b) => compareCompactBrowseDesc(a.best, b.best));
   const shard: HolidayV2BrowseShard = {
     v: 2,
     gen,
@@ -222,7 +355,7 @@ function buildBrowseShard(
     h: winners.map((item) => item.best.hotelIdx),
     src: winners.map((item) => item.best.srcIdx),
     d: winners.map((item) => item.best.dayOffsetFromToday),
-    ni: winners.map((item) => item.best.offer.nights),
+    ni: winners.map((item) => item.best.nights),
     b: winners.map((item) => item.best.boardIdx),
     op: winners.map((item) => item.best.operatorIdx),
     z: winners.map((item) => item.best.pricePln),
@@ -239,39 +372,34 @@ function buildBrowseShard(
   return shard;
 }
 
-interface MutableDayStat {
-  count: number;
-  minPrice: number;
-  minAiPrice: number | null;
-}
-
-function recordCalendarRow(byDay: Map<string, MutableDayStat>, row: EncodedOfferRow): void {
-  const day = row.offer.departureDate;
-  const isAi = row.offer.boardGroup === 'all_inclusive';
-  const prev = byDay.get(day);
+function recordDayStat(
+  byKey: Map<string, MutableDayStat>,
+  key: string,
+  pricePln: number,
+  isAi: boolean,
+): void {
+  const prev = byKey.get(key);
   if (!prev) {
-    byDay.set(day, {
+    byKey.set(key, {
       count: 1,
-      minPrice: row.pricePln,
-      minAiPrice: isAi ? row.pricePln : null,
+      minPrice: pricePln,
+      minAiPrice: isAi ? pricePln : null,
     });
     return;
   }
   prev.count += 1;
-  if (row.pricePln < prev.minPrice) prev.minPrice = row.pricePln;
-  if (isAi && (prev.minAiPrice === null || row.pricePln < prev.minAiPrice)) {
-    prev.minAiPrice = row.pricePln;
+  if (pricePln < prev.minPrice) prev.minPrice = pricePln;
+  if (isAi && (prev.minAiPrice === null || pricePln < prev.minAiPrice)) {
+    prev.minAiPrice = pricePln;
   }
 }
 
-function buildCalendarShard(
+function buildCalendarShardFromMap(
   origin: string,
-  rows: readonly EncodedOfferRow[],
+  byDay: ReadonlyMap<string, MutableDayStat>,
   gen: string,
   updatedAt: number,
 ): HolidayV2CalendarShard {
-  const byDay = new Map<string, MutableDayStat>();
-  rows.forEach((row) => recordCalendarRow(byDay, row));
   const sortedDays = [...byDay.entries()].sort((a, b) => compareAscii(a[0], b[0]));
   const days: Record<string, HolidayV2CalendarDayEntry> = {};
   for (const [day, entry] of sortedDays) {
@@ -318,129 +446,27 @@ function buildTermsShard(
   return shard;
 }
 
-function collectOriginStats(
-  rows: readonly EncodedOfferRow[],
-  termShards: string[],
-): OriginShardStats {
-  const hotels = new Set(rows.map((row) => row.hotelIdx));
-  const minPricePln = rows.reduce<number | null>(
-    (min, row) => (min === null || row.pricePln < min ? row.pricePln : min),
-    null,
-  );
+function createOriginStreamAccumulator(): OriginStreamAccumulator {
   return {
-    offerCount: rows.length,
-    hotelCount: hotels.size,
-    minPricePln,
-    termShards,
+    offerCount: 0,
+    minPricePln: null,
+    browseByHotel: new Map(),
+    calendarByDay: new Map(),
   };
 }
 
-function* emitSingleOriginShards(
-  origin: string,
-  rows: readonly EncodedOfferRow[],
-  options: HolidayV2BuildOptions,
-  statsOut: Map<string, OriginShardStats>,
-): Generator<HolidayV2ArtifactEntry> {
-  yield [
-    v2BrowsePath(origin, options.gen),
-    JSON.stringify(buildBrowseShard(origin, rows, options.gen, options.todayIso, false)),
-  ];
-  yield [
-    v2CalendarPath(origin, options.gen),
-    JSON.stringify(buildCalendarShard(origin, rows, options.gen, options.updatedAt)),
-  ];
-  const byMonth = new Map<string, EncodedOfferRow[]>();
-  rows.forEach((row) => pushGrouped(byMonth, row.yearMonth, row));
-  const sortedMonths = [...byMonth.keys()].sort(compareAscii);
-  for (const yearMonth of sortedMonths) {
-    const monthRows = byMonth.get(yearMonth) ?? [];
-    const shard = buildTermsShard(origin, yearMonth, yearMonth, monthRows, options.gen, false);
-    yield [v2SingleOriginTermsPath(origin, yearMonth, options.gen), JSON.stringify(shard)];
+function addRowToOriginStream(acc: OriginStreamAccumulator, row: EncodedOfferRow): void {
+  acc.offerCount += 1;
+  if (acc.minPricePln === null || row.pricePln < acc.minPricePln) {
+    acc.minPricePln = row.pricePln;
   }
-  statsOut.set(origin, collectOriginStats(rows, sortedMonths));
-}
-
-function* emitAggregateOriginShards(
-  origin: HolidayV2AggregateOrigin,
-  rows: readonly EncodedOfferRow[],
-  options: HolidayV2BuildOptions,
-  statsOut: Map<string, OriginShardStats>,
-): Generator<HolidayV2ArtifactEntry> {
-  yield [
-    v2BrowsePath(origin, options.gen),
-    JSON.stringify(buildBrowseShard(origin, rows, options.gen, options.todayIso, true)),
-  ];
-  yield [
-    v2CalendarPath(origin, options.gen),
-    JSON.stringify(buildCalendarShard(origin, rows, options.gen, options.updatedAt)),
-  ];
-  const byShard = new Map<string, { yearMonth: string; decade: HolidayV2DecadeBucket; rows: EncodedOfferRow[] }>();
-  for (const row of rows) {
-    const decade = decadeBucketForDay(row.dayOfMonth);
-    const key = formatAggregateTermShardKey(row.yearMonth, decade);
-    addAggregateShardRow(byShard, key, row.yearMonth, decade, row);
-  }
-  const sortedBuckets = [...byShard.entries()].sort((a, b) => compareAscii(a[0], b[0]));
-  for (const [key, bucket] of sortedBuckets) {
-    const shard = buildTermsShard(origin, key, bucket.yearMonth, bucket.rows, options.gen, true);
-    yield [
-      v2AggregateTermsPath(origin, bucket.yearMonth, bucket.decade, options.gen),
-      JSON.stringify(shard),
-    ];
-  }
-  statsOut.set(
-    origin,
-    collectOriginStats(
-      rows,
-      sortedBuckets.map(([key]) => key),
-    ),
+  updateCompactBestHotel(acc.browseByHotel, row);
+  recordDayStat(
+    acc.calendarByDay,
+    row.offer.departureDate,
+    row.pricePln,
+    row.offer.boardGroup === 'all_inclusive',
   );
-}
-
-function addAggregateShardRow(
-  byShard: Map<string, { yearMonth: string; decade: HolidayV2DecadeBucket; rows: EncodedOfferRow[] }>,
-  key: string,
-  yearMonth: string,
-  decade: HolidayV2DecadeBucket,
-  row: EncodedOfferRow,
-): void {
-  const existing = byShard.get(key);
-  if (existing) {
-    existing.rows.push(row);
-    return;
-  }
-  byShard.set(key, { yearMonth, decade, rows: [row] });
-}
-
-function recordMonthStat(byMonth: Map<string, MutableDayStat>, row: EncodedOfferRow): void {
-  const isAi = row.offer.boardGroup === 'all_inclusive';
-  const prev = byMonth.get(row.yearMonth);
-  if (!prev) {
-    byMonth.set(row.yearMonth, {
-      count: 1,
-      minPrice: row.pricePln,
-      minAiPrice: isAi ? row.pricePln : null,
-    });
-    return;
-  }
-  prev.count += 1;
-  if (row.pricePln < prev.minPrice) prev.minPrice = row.pricePln;
-  if (isAi && (prev.minAiPrice === null || row.pricePln < prev.minAiPrice)) {
-    prev.minAiPrice = row.pricePln;
-  }
-}
-
-function buildSeoMonthStats(rows: readonly EncodedOfferRow[]): HolidayV2SeoMonthStat[] {
-  const byMonth = new Map<string, MutableDayStat>();
-  rows.forEach((row) => recordMonthStat(byMonth, row));
-  return [...byMonth.entries()]
-    .sort((a, b) => compareAscii(a[0], b[0]))
-    .map(([yearMonth, stat]) => ({
-      yearMonth,
-      offerCount: stat.count,
-      minPricePln: stat.minPrice,
-      minAiPricePln: stat.minAiPrice,
-    }));
 }
 
 function offerArbitrageSaving(offer: HolidayScoredOffer): number {
@@ -457,74 +483,124 @@ function dealStrength(offer: HolidayScoredOffer): number {
   return (offer.flagsMask & HOLIDAY_SIGNAL_LOWEST_30D) !== 0 ? 9 : 0;
 }
 
-function compareSeoDealRows(a: EncodedOfferRow, b: EncodedOfferRow): number {
-  const strengthDiff = dealStrength(b.offer) - dealStrength(a.offer);
-  if (strengthDiff !== 0) return strengthDiff;
-  const savingDiff = offerArbitrageSaving(b.offer) - offerArbitrageSaving(a.offer);
-  if (savingDiff !== 0) return savingDiff;
-  return compareByScoreDesc(a.offer, b.offer);
-}
-
-function compareSeoFamilyRows(a: EncodedOfferRow, b: EncodedOfferRow): number {
-  const aExplicit = (a.offer.tagsMask & TG_FAMILY) !== 0 ? 1 : 0;
-  const bExplicit = (b.offer.tagsMask & TG_FAMILY) !== 0 ? 1 : 0;
-  if (bExplicit !== aExplicit) return bExplicit - aExplicit;
-  return compareByScoreDesc(a.offer, b.offer);
-}
-
-function tryPickTopRow(
-  row: EncodedOfferRow,
-  limit: number,
-  maxPerCountry: number,
-  seenHotels: Set<number>,
-  countryCounts: Map<string, number>,
-  picked: EncodedOfferRow[],
-): void {
-  if (picked.length >= limit) return;
-  if (seenHotels.has(row.hotelIdx)) return;
-  const countryKey = stripDiacriticsLower(row.offer.country);
-  if ((countryCounts.get(countryKey) ?? 0) >= maxPerCountry) return;
-  seenHotels.add(row.hotelIdx);
-  countryCounts.set(countryKey, (countryCounts.get(countryKey) ?? 0) + 1);
-  picked.push(row);
-}
-
-function selectSeoTopOffers(
-  rows: readonly EncodedOfferRow[],
-  limit: number,
-  maxPerCountry: number,
-  comparator: (a: EncodedOfferRow, b: EncodedOfferRow) => number,
-): HolidayOfferWire[] {
-  const sorted = [...rows].sort(comparator);
-  const seenHotels = new Set<number>();
-  const countryCounts = new Map<string, number>();
-  const picked: EncodedOfferRow[] = [];
-  sorted.forEach((row) => tryPickTopRow(row, limit, maxPerCountry, seenHotels, countryCounts, picked));
-  if (picked.length < limit && maxPerCountry < limit) {
-    sorted.forEach((row) => tryPickTopRow(row, limit, limit, seenHotels, countryCounts, picked));
+function buildSeoRankKey(row: EncodedOfferRow, mode: SeoRankingMode): SeoRankKey {
+  if (mode === 'deals') {
+    return {
+      primaryRank: dealStrength(row.offer),
+      secondaryRank: offerArbitrageSaving(row.offer),
+      score: row.score,
+      bayesRating: row.bayesRating,
+      pricePln: row.pricePln,
+      wireId: row.wireId,
+    };
   }
-  return picked.map((row) => toWireOffer(row.offer));
+  if (mode === 'family') {
+    return {
+      primaryRank: (row.offer.tagsMask & TG_FAMILY) !== 0 ? 1 : 0,
+      secondaryRank: 0,
+      score: row.score,
+      bayesRating: row.bayesRating,
+      pricePln: row.pricePln,
+      wireId: row.wireId,
+    };
+  }
+  return {
+    primaryRank: 0,
+    secondaryRank: 0,
+    score: row.score,
+    bayesRating: row.bayesRating,
+    pricePln: row.pricePln,
+    wireId: row.wireId,
+  };
+}
+
+function compareSeoRankDesc(a: SeoRankKey, b: SeoRankKey): number {
+  if (b.primaryRank !== a.primaryRank) return b.primaryRank - a.primaryRank;
+  if (b.secondaryRank !== a.secondaryRank) return b.secondaryRank - a.secondaryRank;
+  if (b.score !== a.score) return b.score - a.score;
+  if (b.bayesRating !== a.bayesRating) return b.bayesRating - a.bayesRating;
+  if (a.pricePln !== b.pricePln) return a.pricePln - b.pricePln;
+  return compareAscii(a.wireId, b.wireId);
+}
+
+function replaceExistingTopCandidate(
+  list: SeoTopCandidate[],
+  existingIdx: number,
+  row: EncodedOfferRow,
+  countryKey: string,
+  rank: SeoRankKey,
+  lazyWire: { value: HolidayOfferWire | null },
+): void {
+  if (compareSeoRankDesc(rank, list[existingIdx].rank) >= 0) return;
+  lazyWire.value = lazyWire.value ?? toWireOffer(row.offer);
+  list[existingIdx] = { hotelIdx: row.hotelIdx, countryKey, rank, wire: lazyWire.value };
+  list.sort((a, b) => compareSeoRankDesc(a.rank, b.rank));
+}
+
+function insertIntoBoundedTop(
+  list: SeoTopCandidate[],
+  limit: number,
+  row: EncodedOfferRow,
+  countryKey: string,
+  rank: SeoRankKey,
+  lazyWire: { value: HolidayOfferWire | null },
+): void {
+  const existingIdx = list.findIndex((item) => item.hotelIdx === row.hotelIdx);
+  if (existingIdx >= 0) {
+    replaceExistingTopCandidate(list, existingIdx, row, countryKey, rank, lazyWire);
+    return;
+  }
+  if (list.length >= limit && compareSeoRankDesc(rank, list[list.length - 1].rank) >= 0) {
+    return;
+  }
+  lazyWire.value = lazyWire.value ?? toWireOffer(row.offer);
+  list.push({ hotelIdx: row.hotelIdx, countryKey, rank, wire: lazyWire.value });
+  list.sort((a, b) => compareSeoRankDesc(a.rank, b.rank));
+  if (list.length > limit) list.pop();
+}
+
+function getOrCreateCountryTopList(
+  map: Map<string, SeoTopCandidate[]>,
+  countryKey: string,
+): SeoTopCandidate[] {
+  const existing = map.get(countryKey);
+  if (existing) return existing;
+  const created: SeoTopCandidate[] = [];
+  map.set(countryKey, created);
+  return created;
+}
+
+function createSeoSliceStreamAccumulator(
+  maxPerCountry: number,
+  rankingMode: SeoRankingMode,
+): SeoSliceStreamAccumulator {
+  return {
+    maxPerCountry,
+    rankingMode,
+    offerCount: 0,
+    hotels: new Set<number>(),
+    minPricePln: null,
+    maxPricePln: null,
+    allInclusiveMinPricePln: null,
+    topRating: null,
+    months: new Map<string, MutableDayStat>(),
+    globalTop: [],
+    perCountryTop: new Map<string, SeoTopCandidate[]>(),
+  };
 }
 
 function roundRating2(value: number): number {
   return Math.round(value * 100) / 100;
 }
 
-interface SeoSliceAccumulator {
-  hotels: Set<number>;
-  minPricePln: number | null;
-  maxPricePln: number | null;
-  allInclusiveMinPricePln: number | null;
-  topRating: number | null;
-}
-
-function updateSeoRating(acc: SeoSliceAccumulator, rating5: number | null): void {
+function updateStreamSeoRating(acc: SeoSliceStreamAccumulator, rating5: number | null): void {
   if (rating5 === null || rating5 <= 0) return;
   const rounded = roundRating2(rating5);
   if (acc.topRating === null || rounded > acc.topRating) acc.topRating = rounded;
 }
 
-function accumulateSeoRow(acc: SeoSliceAccumulator, row: EncodedOfferRow): void {
+function addRowToSeoSliceStream(acc: SeoSliceStreamAccumulator, row: EncodedOfferRow): void {
+  acc.offerCount += 1;
   acc.hotels.add(row.hotelIdx);
   if (acc.minPricePln === null || row.pricePln < acc.minPricePln) acc.minPricePln = row.pricePln;
   if (acc.maxPricePln === null || row.pricePln > acc.maxPricePln) acc.maxPricePln = row.pricePln;
@@ -532,32 +608,101 @@ function accumulateSeoRow(acc: SeoSliceAccumulator, row: EncodedOfferRow): void 
   if (isAi && (acc.allInclusiveMinPricePln === null || row.pricePln < acc.allInclusiveMinPricePln)) {
     acc.allInclusiveMinPricePln = row.pricePln;
   }
-  updateSeoRating(acc, row.offer.rating5);
+  updateStreamSeoRating(acc, row.offer.rating5);
+  recordDayStat(acc.months, row.yearMonth, row.pricePln, isAi);
+
+  const countryKey = stripDiacriticsLower(row.offer.country);
+  const rank = buildSeoRankKey(row, acc.rankingMode);
+  const lazyWire: { value: HolidayOfferWire | null } = { value: null };
+  insertIntoBoundedTop(acc.globalTop, SEO_TOP_OFFERS_LIMIT, row, countryKey, rank, lazyWire);
+  if (acc.maxPerCountry < SEO_TOP_OFFERS_LIMIT) {
+    const countryList = getOrCreateCountryTopList(acc.perCountryTop, countryKey);
+    insertIntoBoundedTop(countryList, acc.maxPerCountry, row, countryKey, rank, lazyWire);
+  }
 }
 
-function summarizeSeoSlice(
-  rows: readonly EncodedOfferRow[],
-  maxPerCountry = 3,
-  comparator: (a: EncodedOfferRow, b: EncodedOfferRow) => number = (a, b) =>
-    compareByScoreDesc(a.offer, b.offer),
-): HolidayV2SeoSliceSummary {
-  const acc: SeoSliceAccumulator = {
-    hotels: new Set<number>(),
-    minPricePln: null,
-    maxPricePln: null,
-    allInclusiveMinPricePln: null,
-    topRating: null,
-  };
-  rows.forEach((row) => accumulateSeoRow(acc, row));
+function mergeBestCandidate(
+  byHotel: Map<number, SeoTopCandidate>,
+  candidate: SeoTopCandidate,
+): void {
+  const existing = byHotel.get(candidate.hotelIdx);
+  if (!existing || compareSeoRankDesc(candidate.rank, existing.rank) < 0) {
+    byHotel.set(candidate.hotelIdx, candidate);
+  }
+}
+
+function tryPickTopCandidate(
+  candidate: SeoTopCandidate,
+  limit: number,
+  maxPerCountry: number,
+  seenHotels: Set<number>,
+  countryCounts: Map<string, number>,
+  picked: SeoTopCandidate[],
+): void {
+  if (picked.length >= limit) return;
+  if (seenHotels.has(candidate.hotelIdx)) return;
+  if ((countryCounts.get(candidate.countryKey) ?? 0) >= maxPerCountry) return;
+  seenHotels.add(candidate.hotelIdx);
+  countryCounts.set(candidate.countryKey, (countryCounts.get(candidate.countryKey) ?? 0) + 1);
+  picked.push(candidate);
+}
+
+function finalizeBoundedTopOffers(acc: SeoSliceStreamAccumulator): HolidayOfferWire[] {
+  const byHotel = new Map<number, SeoTopCandidate>();
+  acc.globalTop.forEach((candidate) => mergeBestCandidate(byHotel, candidate));
+  acc.perCountryTop.forEach((list) =>
+    list.forEach((candidate) => mergeBestCandidate(byHotel, candidate)),
+  );
+  const sorted = [...byHotel.values()].sort((a, b) => compareSeoRankDesc(a.rank, b.rank));
+  const seenHotels = new Set<number>();
+  const countryCounts = new Map<string, number>();
+  const picked: SeoTopCandidate[] = [];
+  sorted.forEach((candidate) =>
+    tryPickTopCandidate(
+      candidate,
+      SEO_TOP_OFFERS_LIMIT,
+      acc.maxPerCountry,
+      seenHotels,
+      countryCounts,
+      picked,
+    ),
+  );
+  if (picked.length < SEO_TOP_OFFERS_LIMIT && acc.maxPerCountry < SEO_TOP_OFFERS_LIMIT) {
+    sorted.forEach((candidate) =>
+      tryPickTopCandidate(
+        candidate,
+        SEO_TOP_OFFERS_LIMIT,
+        SEO_TOP_OFFERS_LIMIT,
+        seenHotels,
+        countryCounts,
+        picked,
+      ),
+    );
+  }
+  return picked.map((candidate) => candidate.wire);
+}
+
+function finalizeSeoMonthStats(months: ReadonlyMap<string, MutableDayStat>): HolidayV2SeoMonthStat[] {
+  return [...months.entries()]
+    .sort((a, b) => compareAscii(a[0], b[0]))
+    .map(([yearMonth, stat]) => ({
+      yearMonth,
+      offerCount: stat.count,
+      minPricePln: stat.minPrice,
+      minAiPricePln: stat.minAiPrice,
+    }));
+}
+
+function finalizeSeoSliceStream(acc: SeoSliceStreamAccumulator): HolidayV2SeoSliceSummary {
   return {
-    offerCount: rows.length,
+    offerCount: acc.offerCount,
     hotelCount: acc.hotels.size,
     minPricePln: acc.minPricePln,
     maxPricePln: acc.maxPricePln,
     allInclusiveMinPricePln: acc.allInclusiveMinPricePln,
     topRating: acc.topRating,
-    months: buildSeoMonthStats(rows),
-    topOffers: selectSeoTopOffers(rows, SEO_TOP_OFFERS_LIMIT, maxPerCountry, comparator),
+    months: finalizeSeoMonthStats(acc.months),
+    topOffers: finalizeBoundedTopOffers(acc),
   };
 }
 
@@ -565,6 +710,12 @@ function isFamilyRow(offer: HolidayScoredOffer): boolean {
   if ((offer.tagsMask & TG_FAMILY) !== 0) return true;
   if ((offer.tagsMask & TG_ROUND_TRIP) !== 0) return false;
   return offer.boardGroup === 'all_inclusive' && offer.stars >= 4;
+}
+
+function isDealOffer(offer: HolidayScoredOffer): boolean {
+  if (offer.discountPercent !== null && offer.discountPercent >= 10) return true;
+  if ((offer.flagsMask & (HOLIDAY_SIGNAL_LOWEST_30D | HOLIDAY_SIGNAL_HIST_DROP)) !== 0) return true;
+  return offerArbitrageSaving(offer) > 0;
 }
 
 function matchesSeoTheme(row: EncodedOfferRow, theme: SeoThemeId): boolean {
@@ -579,85 +730,85 @@ function matchesSeoTheme(row: EncodedOfferRow, theme: SeoThemeId): boolean {
   return isDealOffer(offer);
 }
 
-function isDealOffer(offer: HolidayScoredOffer): boolean {
-  if (offer.discountPercent !== null && offer.discountPercent >= 10) return true;
-  if ((offer.flagsMask & (HOLIDAY_SIGNAL_LOWEST_30D | HOLIDAY_SIGNAL_HIST_DROP)) !== 0) return true;
-  return offerArbitrageSaving(offer) > 0;
+function rankingModeForTheme(theme: SeoThemeId): SeoRankingMode {
+  if (theme === 'okazje') return 'deals';
+  if (theme === 'dla-rodzin') return 'family';
+  return 'default';
 }
 
-function comparatorForTheme(
-  theme: SeoThemeId,
-): (a: EncodedOfferRow, b: EncodedOfferRow) => number {
-  if (theme === 'okazje') return compareSeoDealRows;
-  if (theme === 'dla-rodzin') return compareSeoFamilyRows;
-  return (a, b) => compareByScoreDesc(a.offer, b.offer);
-}
-
-function collectActiveSources(rows: readonly EncodedOfferRow[]): HolidaySourceHost[] {
-  const seen = new Set<HolidaySourceHost>(rows.map((row) => row.offer.sourceHost));
-  return HOLIDAY_PROVIDERS.map((provider) => provider.host).filter((host) => seen.has(host));
-}
-
-function buildSeoByOrigin(
-  rowsByOrigin: ReadonlyMap<string, EncodedOfferRow[]>,
-): Record<string, HolidayV2SeoSliceSummary> {
-  const byOrigin: Record<string, HolidayV2SeoSliceSummary> = {};
-  const activeAirports = HOLIDAY_AIRPORTS.filter(
-    (airport) => (rowsByOrigin.get(airport.code)?.length ?? 0) > 0,
+function createSeoSummaryStreamAccumulator(): SeoSummaryStreamAccumulator {
+  const byTheme = new Map<SeoThemeId, SeoSliceStreamAccumulator>();
+  SEO_THEME_IDS.forEach((theme) =>
+    byTheme.set(theme, createSeoSliceStreamAccumulator(3, rankingModeForTheme(theme))),
   );
-  for (const airport of activeAirports) {
-    byOrigin[airport.code] = summarizeSeoSlice(rowsByOrigin.get(airport.code) ?? []);
-  }
-  return byOrigin;
+  return {
+    overall: createSeoSliceStreamAccumulator(3, 'default'),
+    byOrigin: {},
+    byCountry: new Map(),
+    byTheme,
+  };
 }
 
-function recordCountryRow(grouped: Map<string, EncodedOfferRow[]>, row: EncodedOfferRow): void {
+function addRowToCountrySeo(acc: SeoSummaryStreamAccumulator, row: EncodedOfferRow): void {
   const slug = slugifyCountry(row.offer.country);
   if (!slug) return;
-  pushGrouped(grouped, slug, row);
-}
-
-function buildSeoByCountry(rows: readonly EncodedOfferRow[]): Record<string, HolidayV2SeoSliceSummary> {
-  const grouped = new Map<string, EncodedOfferRow[]>();
-  rows.forEach((row) => recordCountryRow(grouped, row));
-  const byCountry: Record<string, HolidayV2SeoSliceSummary> = {};
-  const sortedSlugs = [...grouped.keys()].sort(compareAscii);
-  for (const slug of sortedSlugs) {
-    byCountry[slug] = summarizeSeoSlice(grouped.get(slug) ?? [], SEO_TOP_OFFERS_LIMIT);
+  let countryAcc = acc.byCountry.get(slug);
+  if (!countryAcc) {
+    countryAcc = createSeoSliceStreamAccumulator(SEO_TOP_OFFERS_LIMIT, 'default');
+    acc.byCountry.set(slug, countryAcc);
   }
-  return byCountry;
+  addRowToSeoSliceStream(countryAcc, row);
 }
 
-function buildSeoByTheme(rows: readonly EncodedOfferRow[]): Record<string, HolidayV2SeoSliceSummary> {
-  const byTheme: Record<string, HolidayV2SeoSliceSummary> = {};
-  for (const theme of SEO_THEME_IDS) {
-    const matching = rows.filter((row) => matchesSeoTheme(row, theme));
-    byTheme[theme] = summarizeSeoSlice(matching, 3, comparatorForTheme(theme));
-  }
-  return byTheme;
+function addRowToThemeSeo(
+  acc: SeoSummaryStreamAccumulator,
+  theme: SeoThemeId,
+  row: EncodedOfferRow,
+): void {
+  if (!matchesSeoTheme(row, theme)) return;
+  const themeAcc = acc.byTheme.get(theme);
+  if (themeAcc) addRowToSeoSliceStream(themeAcc, row);
 }
 
-function buildSeoSummary(
-  rows: readonly EncodedOfferRow[],
-  rowsByOrigin: ReadonlyMap<string, EncodedOfferRow[]>,
+function addRowToSeoSummaryStream(acc: SeoSummaryStreamAccumulator, row: EncodedOfferRow): void {
+  addRowToSeoSliceStream(acc.overall, row);
+  addRowToCountrySeo(acc, row);
+  SEO_THEME_IDS.forEach((theme) => addRowToThemeSeo(acc, theme, row));
+}
+
+function finalizeSeoSummaryStream(
+  acc: SeoSummaryStreamAccumulator,
+  totalOffers: number,
   totalHotels: number,
   activeSources: readonly HolidaySourceHost[],
   options: HolidayV2BuildOptions,
 ): HolidayV2SeoSummary {
-  const byOrigin = buildSeoByOrigin(rowsByOrigin);
+  const byCountry: Record<string, HolidayV2SeoSliceSummary> = {};
+  const sortedSlugs = [...acc.byCountry.keys()].sort(compareAscii);
+  for (const slug of sortedSlugs) {
+    byCountry[slug] = finalizeSeoSliceStream(acc.byCountry.get(slug)!);
+  }
+  const byTheme: Record<string, HolidayV2SeoSliceSummary> = {};
+  for (const theme of SEO_THEME_IDS) {
+    byTheme[theme] = finalizeSeoSliceStream(acc.byTheme.get(theme)!);
+  }
   return {
     v: 2,
     gen: options.gen,
     updatedAt: options.updatedAt,
-    totalOffers: rows.length,
+    totalOffers,
     totalHotels,
-    activeOrigins: Object.keys(byOrigin).length,
+    activeOrigins: Object.keys(acc.byOrigin).length,
     activeSources,
-    overall: summarizeSeoSlice(rows),
-    byOrigin,
-    byCountry: buildSeoByCountry(rows),
-    byTheme: buildSeoByTheme(rows),
+    overall: finalizeSeoSliceStream(acc.overall),
+    byOrigin: acc.byOrigin,
+    byCountry,
+    byTheme,
   };
+}
+
+function orderedActiveSources(seen: ReadonlySet<HolidaySourceHost>): HolidaySourceHost[] {
+  return HOLIDAY_PROVIDERS.map((provider) => provider.host).filter((host) => seen.has(host));
 }
 
 function toOriginManifestEntry(
@@ -712,66 +863,345 @@ function buildManifest(
   };
 }
 
-function isActiveV2Offer(offer: HolidayScoredOffer, todayIso: string): boolean {
-  if (!isEligibleV2Offer(offer)) return false;
-  return computeDaysUntilDeparture(offer.departureDate, todayIso) >= 0;
+interface StreamBuildContext {
+  readonly source: HolidayV2OfferSource;
+  readonly lookup: CatalogLookup;
+  readonly options: HolidayV2BuildOptions;
+  readonly allAcc: OriginStreamAccumulator;
+  readonly pl15Acc: OriginStreamAccumulator;
+  readonly activeSourcesSet: Set<HolidaySourceHost>;
+  readonly seoAcc: SeoSummaryStreamAccumulator;
+  readonly statsByOrigin: Map<string, OriginShardStats>;
 }
 
-function encodeAndRegisterOffer(
-  offer: HolidayScoredOffer,
-  catalogResult: HolidayV2CatalogBuildResult,
+function ingestBatchIntoCatalog(
+  catalogAcc: ReturnType<typeof createHolidayV2CatalogAccumulator>,
+  batch: readonly HolidayScoredOffer[],
   todayIso: string,
-  rows: EncodedOfferRow[],
-  rowsByOrigin: Map<string, EncodedOfferRow[]>,
-  pl15Rows: EncodedOfferRow[],
 ): void {
-  const encoded = encodeOfferRow(offer, catalogResult, todayIso);
-  if (!encoded) return;
-  rows.push(encoded);
-  pushGrouped(rowsByOrigin, encoded.offer.originIata, encoded);
-  if (PL15_ORIGIN_SET.has(encoded.offer.originIata)) pl15Rows.push(encoded);
+  batch
+    .filter((offer) => isActiveV2Offer(offer, todayIso))
+    .forEach((offer) => catalogAcc.addOffer(offer));
+}
+
+function buildCatalogFromSource(
+  source: HolidayV2OfferSource,
+  options: HolidayV2BuildOptions,
+): { catalogJson: string; catalogEtag: string; lookup: CatalogLookup } {
+  const catalogAcc = createHolidayV2CatalogAccumulator();
+  for (const batch of source.iterateAllBatches()) {
+    ingestBatchIntoCatalog(catalogAcc, batch, options.todayIso);
+  }
+  const built = catalogAcc.finalize(options.gen, options.updatedAt);
+  const catalogJson = JSON.stringify(built.catalog);
+  const catalogEtag = (options.computeEtag ?? computePureEtag)(catalogJson);
+  const lookup: CatalogLookup = {
+    hotelIndexByKey: built.hotelIndexByKey,
+    hotelSlugByIndex: built.hotelSlugByIndex,
+    operatorIndexByName: built.operatorIndexByName,
+    originIndexByCode: built.originIndexByCode,
+    totalHotels: built.catalog.hotels.length,
+  };
+  return { catalogJson, catalogEtag, lookup };
+}
+
+function recordSingleMonthRow(
+  row: EncodedOfferRow,
+  isPl15: boolean,
+  originAcc: OriginStreamAccumulator,
+  originSeo: SeoSliceStreamAccumulator,
+  ctx: StreamBuildContext,
+): void {
+  addRowToOriginStream(originAcc, row);
+  addRowToSeoSliceStream(originSeo, row);
+  addRowToOriginStream(ctx.allAcc, row);
+  if (isPl15) addRowToOriginStream(ctx.pl15Acc, row);
+  ctx.activeSourcesSet.add(row.offer.sourceHost);
+  addRowToSeoSummaryStream(ctx.seoAcc, row);
+}
+
+function recordMonthRowsIntoAccumulators(
+  rows: readonly EncodedOfferRow[],
+  isPl15: boolean,
+  originAcc: OriginStreamAccumulator,
+  originSeo: SeoSliceStreamAccumulator,
+  ctx: StreamBuildContext,
+): void {
+  rows.forEach((row) => recordSingleMonthRow(row, isPl15, originAcc, originSeo, ctx));
+}
+
+function* emitSingleOriginMonthIfNonEmpty(
+  airportCode: string,
+  yearMonth: string,
+  isPl15: boolean,
+  originAcc: OriginStreamAccumulator,
+  originSeo: SeoSliceStreamAccumulator,
+  emittedMonths: string[],
+  ctx: StreamBuildContext,
+): Generator<HolidayV2ArtifactEntry> {
+  const rawOffers = ctx.source.loadOriginMonth(airportCode, yearMonth);
+  const encodedRows = encodeOfferBatch(rawOffers, ctx.lookup, ctx.options.todayIso);
+  if (encodedRows.length === 0) return;
+  emittedMonths.push(yearMonth);
+  recordMonthRowsIntoAccumulators(encodedRows, isPl15, originAcc, originSeo, ctx);
+  const shard = buildTermsShard(
+    airportCode,
+    yearMonth,
+    yearMonth,
+    encodedRows,
+    ctx.options.gen,
+    false,
+  );
+  yield [v2SingleOriginTermsPath(airportCode, yearMonth, ctx.options.gen), JSON.stringify(shard)];
+}
+
+function* emitStreamedSingleOrigin(
+  airport: HolidayAirportSpec,
+  ctx: StreamBuildContext,
+): Generator<HolidayV2ArtifactEntry> {
+  const originAcc = createOriginStreamAccumulator();
+  const originSeo = createSeoSliceStreamAccumulator(3, 'default');
+  const isPl15 = PL15_ORIGIN_SET.has(airport.code);
+  const months = [...ctx.source.listOriginMonths(airport.code)].sort(compareAscii);
+  const emittedMonths: string[] = [];
+
+  for (const yearMonth of months) {
+    yield* emitSingleOriginMonthIfNonEmpty(
+      airport.code,
+      yearMonth,
+      isPl15,
+      originAcc,
+      originSeo,
+      emittedMonths,
+      ctx,
+    );
+  }
+
+  const hotelCount = originAcc.browseByHotel.size;
+  yield [
+    v2BrowsePath(airport.code, ctx.options.gen),
+    JSON.stringify(
+      buildBrowseShardFromMap(
+        airport.code,
+        originAcc.browseByHotel,
+        ctx.options.gen,
+        ctx.options.todayIso,
+        false,
+      ),
+    ),
+  ];
+  yield [
+    v2CalendarPath(airport.code, ctx.options.gen),
+    JSON.stringify(
+      buildCalendarShardFromMap(
+        airport.code,
+        originAcc.calendarByDay,
+        ctx.options.gen,
+        ctx.options.updatedAt,
+      ),
+    ),
+  ];
+  ctx.statsByOrigin.set(airport.code, {
+    offerCount: originAcc.offerCount,
+    hotelCount,
+    minPricePln: originAcc.minPricePln,
+    termShards: emittedMonths,
+  });
+  if (originSeo.offerCount > 0) {
+    ctx.seoAcc.byOrigin[airport.code] = finalizeSeoSliceStream(originSeo);
+  }
+}
+
+function compareDecadeKeyAsc(a: HolidayV2AggregateDecadeKey, b: HolidayV2AggregateDecadeKey): number {
+  const monthDiff = compareAscii(a.yearMonth, b.yearMonth);
+  if (monthDiff !== 0) return monthDiff;
+  return a.decade - b.decade;
+}
+
+function* emitAggregateDecadeIfNonEmpty(
+  origin: HolidayV2AggregateOrigin,
+  bucket: HolidayV2AggregateDecadeKey,
+  pl15Only: boolean,
+  termShards: string[],
+  ctx: StreamBuildContext,
+): Generator<HolidayV2ArtifactEntry> {
+  const rawOffers = ctx.source.loadAggregateDecade(bucket.yearMonth, bucket.decade, pl15Only);
+  const encodedRows = encodeOfferBatch(rawOffers, ctx.lookup, ctx.options.todayIso);
+  if (encodedRows.length === 0) return;
+  const shardKey = formatAggregateTermShardKey(bucket.yearMonth, bucket.decade);
+  termShards.push(shardKey);
+  const shard = buildTermsShard(
+    origin,
+    shardKey,
+    bucket.yearMonth,
+    encodedRows,
+    ctx.options.gen,
+    true,
+  );
+  yield [
+    v2AggregateTermsPath(origin, bucket.yearMonth, bucket.decade, ctx.options.gen),
+    JSON.stringify(shard),
+  ];
+}
+
+function* emitStreamedAggregateOrigin(
+  origin: HolidayV2AggregateOrigin,
+  pl15Only: boolean,
+  acc: OriginStreamAccumulator,
+  ctx: StreamBuildContext,
+): Generator<HolidayV2ArtifactEntry> {
+  const hotelCount = acc.browseByHotel.size;
+  yield [
+    v2BrowsePath(origin, ctx.options.gen),
+    JSON.stringify(
+      buildBrowseShardFromMap(origin, acc.browseByHotel, ctx.options.gen, ctx.options.todayIso, true),
+    ),
+  ];
+  acc.browseByHotel.clear();
+
+  yield [
+    v2CalendarPath(origin, ctx.options.gen),
+    JSON.stringify(
+      buildCalendarShardFromMap(origin, acc.calendarByDay, ctx.options.gen, ctx.options.updatedAt),
+    ),
+  ];
+  acc.calendarByDay.clear();
+
+  const decades = [...ctx.source.listAggregateDecades(pl15Only)].sort(compareDecadeKeyAsc);
+  const termShards: string[] = [];
+  for (const bucket of decades) {
+    yield* emitAggregateDecadeIfNonEmpty(origin, bucket, pl15Only, termShards, ctx);
+  }
+
+  ctx.statsByOrigin.set(origin, {
+    offerCount: acc.offerCount,
+    hotelCount,
+    minPricePln: acc.minPricePln,
+    termShards,
+  });
+}
+
+export function* iterateHolidayV2ArtifactsFromSource(
+  source: HolidayV2OfferSource,
+  options: HolidayV2BuildOptions,
+): Generator<HolidayV2ArtifactEntry> {
+  const { catalogJson, catalogEtag, lookup } = buildCatalogFromSource(source, options);
+  yield [v2CatalogPath(options.gen), catalogJson];
+
+  const ctx: StreamBuildContext = {
+    source,
+    lookup,
+    options,
+    allAcc: createOriginStreamAccumulator(),
+    pl15Acc: createOriginStreamAccumulator(),
+    activeSourcesSet: new Set(),
+    seoAcc: createSeoSummaryStreamAccumulator(),
+    statsByOrigin: new Map(),
+  };
+
+  for (const airport of HOLIDAY_AIRPORTS) {
+    yield* emitStreamedSingleOrigin(airport, ctx);
+  }
+  yield* emitStreamedAggregateOrigin('PL15', true, ctx.pl15Acc, ctx);
+  yield* emitStreamedAggregateOrigin('ALL', false, ctx.allAcc, ctx);
+
+  const activeSources = orderedActiveSources(ctx.activeSourcesSet);
+  const seoSummary = finalizeSeoSummaryStream(
+    ctx.seoAcc,
+    ctx.allAcc.offerCount,
+    lookup.totalHotels,
+    activeSources,
+    options,
+  );
+  yield [v2SeoSummaryPath(options.gen), JSON.stringify(seoSummary)];
+
+  const manifest = buildManifest(
+    ctx.statsByOrigin,
+    ctx.allAcc.offerCount,
+    lookup.totalHotels,
+    activeSources,
+    catalogEtag,
+    options,
+  );
+  yield ['manifest.json', JSON.stringify(manifest)];
+}
+
+function pushGroupedOffer(
+  map: Map<string, HolidayScoredOffer[]>,
+  key: string,
+  offer: HolidayScoredOffer,
+): void {
+  const existing = map.get(key);
+  if (existing) {
+    existing.push(offer);
+    return;
+  }
+  map.set(key, [offer]);
+}
+
+function registerMemorySourceOffer(
+  offer: HolidayScoredOffer,
+  byOriginMonth: Map<string, Map<string, HolidayScoredOffer[]>>,
+  allDecades: Map<string, HolidayScoredOffer[]>,
+  pl15Decades: Map<string, HolidayScoredOffer[]>,
+): void {
+  const yearMonth = offer.departureDate.slice(0, 7);
+  const day = Number(offer.departureDate.slice(8, 10));
+  const decade = decadeBucketForDay(day);
+  const decadeKey = formatAggregateTermShardKey(yearMonth, decade);
+
+  let originMap = byOriginMonth.get(offer.originIata);
+  if (!originMap) {
+    originMap = new Map();
+    byOriginMonth.set(offer.originIata, originMap);
+  }
+  pushGroupedOffer(originMap, yearMonth, offer);
+  pushGroupedOffer(allDecades, decadeKey, offer);
+  if (PL15_ORIGIN_SET.has(offer.originIata)) {
+    pushGroupedOffer(pl15Decades, decadeKey, offer);
+  }
+}
+
+function parseAggregateDecadeKey(key: string): HolidayV2AggregateDecadeKey {
+  return {
+    yearMonth: key.slice(0, 7),
+    decade: Number(key.slice(-1)) as HolidayV2DecadeBucket,
+  };
+}
+
+function createInMemoryOfferSource(
+  offers: readonly HolidayScoredOffer[],
+  todayIso: string,
+): HolidayV2OfferSource {
+  const activeOffers = offers.filter((offer) => isActiveV2Offer(offer, todayIso));
+  const byOriginMonth = new Map<string, Map<string, HolidayScoredOffer[]>>();
+  const allDecades = new Map<string, HolidayScoredOffer[]>();
+  const pl15Decades = new Map<string, HolidayScoredOffer[]>();
+
+  for (const offer of activeOffers) {
+    registerMemorySourceOffer(offer, byOriginMonth, allDecades, pl15Decades);
+  }
+
+  return {
+    iterateAllBatches: () => (activeOffers.length > 0 ? [activeOffers] : []),
+    listOriginMonths: (origin) => [...(byOriginMonth.get(origin)?.keys() ?? [])].sort(compareAscii),
+    loadOriginMonth: (origin, yearMonth) => byOriginMonth.get(origin)?.get(yearMonth) ?? [],
+    listAggregateDecades: (pl15Only) =>
+      [...(pl15Only ? pl15Decades : allDecades).keys()]
+        .sort(compareAscii)
+        .map(parseAggregateDecadeKey),
+    loadAggregateDecade: (yearMonth, decade, pl15Only) =>
+      (pl15Only ? pl15Decades : allDecades).get(formatAggregateTermShardKey(yearMonth, decade)) ??
+      [],
+  };
 }
 
 export function* iterateHolidayV2Artifacts(
   offers: readonly HolidayScoredOffer[],
   options: HolidayV2BuildOptions,
 ): Generator<HolidayV2ArtifactEntry> {
-  const activeOffers = offers.filter((offer) => isActiveV2Offer(offer, options.todayIso));
-  const catalogResult = buildHolidayV2Catalog(activeOffers, options.gen, options.updatedAt);
-  const catalogJson = JSON.stringify(catalogResult.catalog);
-  const catalogEtag = (options.computeEtag ?? computePureEtag)(catalogJson);
-  yield [v2CatalogPath(options.gen), catalogJson];
-
-  const rows: EncodedOfferRow[] = [];
-  const rowsByOrigin = new Map<string, EncodedOfferRow[]>();
-  const pl15Rows: EncodedOfferRow[] = [];
-
-  for (const offer of activeOffers) {
-    encodeAndRegisterOffer(offer, catalogResult, options.todayIso, rows, rowsByOrigin, pl15Rows);
-  }
-
-  const statsByOrigin = new Map<string, OriginShardStats>();
-  for (const airport of HOLIDAY_AIRPORTS) {
-    const originRows = rowsByOrigin.get(airport.code) ?? [];
-    yield* emitSingleOriginShards(airport.code, originRows, options, statsByOrigin);
-  }
-  yield* emitAggregateOriginShards('PL15', pl15Rows, options, statsByOrigin);
-  yield* emitAggregateOriginShards('ALL', rows, options, statsByOrigin);
-
-  const activeSources = collectActiveSources(rows);
-  const totalHotels = catalogResult.catalog.hotels.length;
-  const seoSummary = buildSeoSummary(rows, rowsByOrigin, totalHotels, activeSources, options);
-  yield [v2SeoSummaryPath(options.gen), JSON.stringify(seoSummary)];
-
-  const manifest = buildManifest(
-    statsByOrigin,
-    rows.length,
-    totalHotels,
-    activeSources,
-    catalogEtag,
-    options,
-  );
-  yield ['manifest.json', JSON.stringify(manifest)];
+  const source = createInMemoryOfferSource(offers, options.todayIso);
+  yield* iterateHolidayV2ArtifactsFromSource(source, options);
 }
 
 export function collectHolidayV2Artifacts(

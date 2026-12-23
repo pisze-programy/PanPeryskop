@@ -58,6 +58,12 @@ export interface HolidayV2CatalogBuildResult {
   originIndexByCode: ReadonlyMap<string, number>;
 }
 
+export interface HolidayV2CatalogAccumulator {
+  addOffer(offer: HolidayScoredOffer): void;
+  addBatch(offers: readonly HolidayScoredOffer[]): void;
+  finalize(gen: string, updatedAt: number): HolidayV2CatalogBuildResult;
+}
+
 interface HotelAccumulator {
   hotelId: string;
   name: string;
@@ -297,55 +303,72 @@ function toHotelTuple(
   ];
 }
 
-export function buildHolidayV2Catalog(
-  offers: readonly HolidayScoredOffer[],
-  gen: string,
-  updatedAt: number,
-): HolidayV2CatalogBuildResult {
+export function createHolidayV2CatalogAccumulator(): HolidayV2CatalogAccumulator {
   const hotelsByKey = new Map<string, HotelAccumulator>();
   const countryCounts = new Map<string, number>();
   const regionCounts = new Map<string, number>();
   const operatorCounts = new Map<string, number>();
 
-  for (const offer of offers.filter(isEligibleV2Offer)) {
+  const addOffer = (offer: HolidayScoredOffer): void => {
+    if (!isEligibleV2Offer(offer)) return;
     accumulateHotelOffer(hotelsByKey, offer);
     countLabel(countryCounts, offer.country);
     countLabel(regionCounts, offer.region);
     countLabel(operatorCounts, offer.tourOperator);
-  }
-
-  const countries = buildRankedLookup(countryCounts);
-  const regions = buildRankedLookup(regionCounts);
-  const operators = buildRankedLookup(operatorCounts);
-  const origins = HOLIDAY_AIRPORTS.map((airport) => airport.code);
-  const sources = HOLIDAY_PROVIDERS.map((provider) => provider.host);
-
-  const tuples = [...hotelsByKey.values()]
-    .map((acc) => toHotelTuple(acc, countries.indexByValue, regions.indexByValue))
-    .sort(compareHotelTuples);
-
-  const hotelIndexByKey = new Map(tuples.map((tuple, idx) => [tuple[0], idx]));
-  const hotelSlugByIndex = tuples.map((tuple) => tuple[8]);
-  const originIndexByCode = new Map(origins.map((code, idx) => [code, idx]));
-
-  const catalog: HolidayV2Catalog = {
-    v: 2,
-    gen,
-    updatedAt,
-    countries: countries.values,
-    regions: regions.values,
-    operators: operators.values,
-    boards: [...HOLIDAY_V2_BOARDS],
-    origins,
-    sources,
-    hotels: tuples,
   };
 
-  return {
-    catalog,
-    hotelIndexByKey,
-    hotelSlugByIndex,
-    operatorIndexByName: operators.indexByValue,
-    originIndexByCode,
+  const addBatch = (offers: readonly HolidayScoredOffer[]): void => {
+    for (const offer of offers) {
+      addOffer(offer);
+    }
   };
+
+  const finalize = (gen: string, updatedAt: number): HolidayV2CatalogBuildResult => {
+    const countries = buildRankedLookup(countryCounts);
+    const regions = buildRankedLookup(regionCounts);
+    const operators = buildRankedLookup(operatorCounts);
+    const origins = HOLIDAY_AIRPORTS.map((airport) => airport.code);
+    const sources = HOLIDAY_PROVIDERS.map((provider) => provider.host);
+
+    const tuples = [...hotelsByKey.values()]
+      .map((acc) => toHotelTuple(acc, countries.indexByValue, regions.indexByValue))
+      .sort(compareHotelTuples);
+
+    const hotelIndexByKey = new Map(tuples.map((tuple, idx) => [tuple[0], idx]));
+    const hotelSlugByIndex = tuples.map((tuple) => tuple[8]);
+    const originIndexByCode = new Map(origins.map((code, idx) => [code, idx]));
+
+    const catalog: HolidayV2Catalog = {
+      v: 2,
+      gen,
+      updatedAt,
+      countries: countries.values,
+      regions: regions.values,
+      operators: operators.values,
+      boards: [...HOLIDAY_V2_BOARDS],
+      origins,
+      sources,
+      hotels: tuples,
+    };
+
+    return {
+      catalog,
+      hotelIndexByKey,
+      hotelSlugByIndex,
+      operatorIndexByName: operators.indexByValue,
+      originIndexByCode,
+    };
+  };
+
+  return { addOffer, addBatch, finalize };
+}
+
+export function buildHolidayV2Catalog(
+  offers: readonly HolidayScoredOffer[],
+  gen: string,
+  updatedAt: number,
+): HolidayV2CatalogBuildResult {
+  const acc = createHolidayV2CatalogAccumulator();
+  acc.addBatch(offers);
+  return acc.finalize(gen, updatedAt);
 }

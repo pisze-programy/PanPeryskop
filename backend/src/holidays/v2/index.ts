@@ -1,19 +1,24 @@
 export {
   buildHolidayV2Catalog,
   canonicalHotelIdForOffer,
+  createHolidayV2CatalogAccumulator,
   decodeV2OfferUrl,
   encodeV2OfferToken,
   extractFlyHotelSlug,
   isEligibleV2Offer,
   toV2BoardIndex,
+  type HolidayV2CatalogAccumulator,
   type HolidayV2CatalogBuildResult,
 } from './catalogBuilder';
 
 export {
   collectHolidayV2Artifacts,
   iterateHolidayV2Artifacts,
+  iterateHolidayV2ArtifactsFromSource,
+  type HolidayV2AggregateDecadeKey,
   type HolidayV2ArtifactEntry,
   type HolidayV2BuildOptions,
+  type HolidayV2OfferSource,
 } from './shardBuilder';
 
 export {

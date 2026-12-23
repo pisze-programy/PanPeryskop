@@ -4,6 +4,7 @@ import { normalizeSnapshotOrigin } from '../holidays/airports';
 import {
   clearHolidaysCache,
   deleteFromHolidaysEdgeCache,
+  HOLIDAYS_KILL_SWITCH_EDGE_PATH,
   invalidateHolidaysOrigin,
 } from '../holidays/cache';
 import { D1HolidaySnapshotStore, utcDayOf } from '../holidays/snapshotStore';
@@ -183,5 +184,6 @@ holidaysAdminRoutes.post('/holidays/status', async (c) => {
   });
   clearHolidaysCache();
   await deleteFromHolidaysEdgeCache(c, c.req.url, '/holidays/manifest');
+  await deleteFromHolidaysEdgeCache(c, c.req.url, HOLIDAYS_KILL_SWITCH_EDGE_PATH);
   return c.json({ ok: true, enabled: body.enabled, disabledMessage });
 });

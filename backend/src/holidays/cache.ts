@@ -1,4 +1,6 @@
 export const HOLIDAYS_ISOLATE_TTL_MS = 15 * 60 * 1000;
+export const HOLIDAYS_KILL_SWITCH_TTL_MS = 60_000;
+export const HOLIDAYS_KILL_SWITCH_EDGE_PATH = '/holidays/__status';
 const MAX_ISOLATE_ENTRIES = 24;
 
 export interface CachedHolidayEntry {
@@ -8,13 +10,25 @@ export interface CachedHolidayEntry {
   expiresAt: number;
 }
 
+export interface CachedKillSwitchStatus {
+  enabled: boolean;
+  disabledMessage: string | null;
+  updatedAt: number;
+}
+
 interface ActiveGenEntry {
   generation: string;
   expiresAt: number;
 }
 
+interface KillSwitchEntry {
+  status: CachedKillSwitchStatus;
+  expiresAt: number;
+}
+
 const isolateCache = new Map<string, CachedHolidayEntry>();
 const activeGenByOrigin = new Map<string, ActiveGenEntry>();
+let isolateKillSwitch: KillSwitchEntry | null = null;
 
 export function getIsolateHolidayEntry(key: string, nowMs = Date.now()): CachedHolidayEntry | null {
   const entry = isolateCache.get(key);
@@ -65,9 +79,27 @@ export function setActiveOriginGeneration(
   activeGenByOrigin.set(originCode, { generation, expiresAt: nowMs + ttlMs });
 }
 
+export function getIsolateKillSwitchStatus(nowMs = Date.now()): CachedKillSwitchStatus | null {
+  if (!isolateKillSwitch) return null;
+  if (nowMs >= isolateKillSwitch.expiresAt) {
+    isolateKillSwitch = null;
+    return null;
+  }
+  return isolateKillSwitch.status;
+}
+
+export function setIsolateKillSwitchStatus(
+  status: CachedKillSwitchStatus,
+  ttlMs = HOLIDAYS_KILL_SWITCH_TTL_MS,
+  nowMs = Date.now(),
+): void {
+  isolateKillSwitch = { status, expiresAt: nowMs + ttlMs };
+}
+
 export function clearHolidaysCache(): void {
   isolateCache.clear();
   activeGenByOrigin.clear();
+  isolateKillSwitch = null;
 }
 
 export function invalidateHolidaysOrigin(originCode: string): void {

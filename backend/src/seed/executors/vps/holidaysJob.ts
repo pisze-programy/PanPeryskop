@@ -7,6 +7,7 @@ import process from 'node:process';
 import {
   HOLIDAY_AIRPORTS,
   HOLIDAY_ALL_ORIGIN,
+  HOLIDAY_TIER1_ORIGIN_CODES,
   type HolidayAirportSpec,
 } from '../../../holidays/airports';
 import {
@@ -18,6 +19,9 @@ import {
   clearStagedRawOffers,
   DEFAULT_HOLIDAYS_DB_PATH,
   getCachedImageCheck,
+  IMAGE_CACHE_PERMANENT_FAIL_TTL_MS,
+  IMAGE_CACHE_TRANSIENT_FAIL_TTL_MS,
+  IMAGE_CACHE_TTL_MS,
   loadStagedOffersForOrigin,
   openHolidaysLocalDb,
   pruneAndCheckpointHolidaysDb,
@@ -30,7 +34,6 @@ import {
   recordAndEvaluateBatch,
   type OfferHistoryEvaluation,
 } from '../../../holidays/priceHistory';
-import { TuiSsrProvider } from '../../../holidays/providers/tuiSsrProvider';
 import { WakacjeProvider } from '../../../holidays/providers/wakacjeProvider';
 import {
   scoreHolidayOffers,
@@ -155,15 +158,31 @@ function attachHistoryEvaluation(
   };
 }
 
-async function probeImageHead(url: string, fetchImpl: typeof fetch): Promise<boolean> {
+export interface ImageProbeResult {
+  ok: boolean;
+  ttlMs: number;
+}
+
+export function classifyImageProbeStatus(status: number): ImageProbeResult {
+  if (status === 200) return { ok: true, ttlMs: IMAGE_CACHE_TTL_MS };
+  if (status === 404 || status === 410) {
+    return { ok: false, ttlMs: IMAGE_CACHE_PERMANENT_FAIL_TTL_MS };
+  }
+  return { ok: false, ttlMs: IMAGE_CACHE_TRANSIENT_FAIL_TTL_MS };
+}
+
+export async function probeImageHead(
+  url: string,
+  fetchImpl: typeof fetch,
+): Promise<ImageProbeResult> {
   try {
     const res = await fetchImpl(url, {
       method: 'HEAD',
       signal: AbortSignal.timeout(IMAGE_HEAD_TIMEOUT_MS),
     });
-    return res.status === 200;
+    return classifyImageProbeStatus(res.status);
   } catch {
-    return false;
+    return { ok: false, ttlMs: IMAGE_CACHE_TRANSIENT_FAIL_TTL_MS };
   }
 }
 
@@ -195,13 +214,13 @@ function classifyImageUrl(
   toProbe.push(url);
 }
 
-async function verifyOfferImages(
+export async function verifyOfferImages<T extends { imageUrl: string }>(
   db: HolidaysLocalDb,
-  offers: readonly HolidayScoredOffer[],
+  offers: readonly T[],
   nowMs: number,
   skipHead: boolean,
   fetchImpl: typeof fetch,
-): Promise<HolidayScoredOffer[]> {
+): Promise<T[]> {
   if (skipHead) return [...offers];
   const uniqueUrls = [...new Set(offers.map((offer) => offer.imageUrl))];
   const statusMap = new Map<string, boolean>();
@@ -219,13 +238,13 @@ async function verifyOfferImages(
 function recordImageProbeBatch(
   db: HolidaysLocalDb,
   urls: readonly string[],
-  results: readonly boolean[],
+  results: readonly ImageProbeResult[],
   nowMs: number,
   statusMap: Map<string, boolean>,
 ): void {
   for (let i = 0; i < urls.length; i++) {
-    statusMap.set(urls[i], results[i]);
-    saveImageCheck(db.sqlite, urls[i], results[i], nowMs);
+    statusMap.set(urls[i], results[i].ok);
+    saveImageCheck(db.sqlite, urls[i], results[i].ok, nowMs, results[i].ttlMs);
   }
 }
 
@@ -368,7 +387,7 @@ function recordOriginCount(
   if (Number.isFinite(count) && count >= 0) counts.set(originCode, count);
 }
 
-async function processOrigin(
+export async function processOrigin(
   db: HolidaysLocalDb,
   airport: HolidayAirportSpec,
   runDay: number,
@@ -377,28 +396,28 @@ async function processOrigin(
   opts: HolidaysJobOptions,
 ): Promise<{ selected: HolidayScoredOffer[]; upload: OriginUploadSummary | null; skippedReason: string | null }> {
   const staged = loadStagedOffersForOrigin(db.sqlite, airport.code);
-  if (staged.length === 0) return { selected: [], upload: null, skippedReason: null };
   const stage1 = dedupStage1ExactSource(staged);
-  const evalMap = recordAndEvaluateBatch(db.sqlite, stage1, runDay, opts.nowMs);
-  const withHistory = stage1
-    .map((offer) => attachHistoryEvaluation(offer, evalMap))
-    .filter((offer): offer is HolidayScoredOffer => offer !== null);
-  const stage2 = dedupStage2MultiOperator(withHistory);
-  const stage3 = dedupStage3CrossSource(stage2);
   const verified = await verifyOfferImages(
     db,
-    stage3,
+    stage1,
     opts.nowMs,
     opts.skipImageHead,
     opts.fetchImpl ?? fetch,
   );
-  const scored = scoreHolidayOffers(verified, opts.todayIso);
+  const evalMap = recordAndEvaluateBatch(db.sqlite, verified, runDay, opts.nowMs);
+  const withHistory = verified
+    .map((offer) => attachHistoryEvaluation(offer, evalMap))
+    .filter((offer): offer is HolidayScoredOffer => offer !== null);
+  const stage2 = dedupStage2MultiOperator(withHistory);
+  const stage3 = dedupStage3CrossSource(stage2);
+  const scored = scoreHolidayOffers(stage3, opts.todayIso);
   const selected = selectStratifiedSnapshot(scored, airport.snapshotCap, airport.fetchTier, opts.todayIso);
   const skipReason = shouldSkipThinOriginCommit(sliceErrors, previousOfferCount, selected.length);
   if (skipReason) {
     log(`skipping commit for ${airport.code}: ${skipReason}`);
     return { selected: [], upload: null, skippedReason: skipReason };
   }
+  if (selected.length === 0) return { selected: [], upload: null, skippedReason: null };
   const wireOffers = selected.map(toWireOffer);
   const upload = await uploadOriginSnapshot(airport.code, wireOffers, opts);
   return { selected, upload, skippedReason: null };
@@ -431,9 +450,33 @@ async function commitManifestSummary(
 }
 
 const MIN_TIER1_FOR_ALL_AND_META = 6;
+const MIN_PREVIOUS_ALL_FOR_GUARD = 20;
 const ALL_CANDIDATES_PER_ORIGIN = 140;
 const ALL_MAX_PER_COUNTRY = 120;
 const ALL_MAX_PER_HOTEL_MONTH = 1;
+
+export interface AllCommitGuardInput {
+  committedOrigins: ReadonlySet<string>;
+  previousAllOfferCount: number;
+  nextAllOfferCount: number;
+}
+
+export function shouldSkipAllCommit(input: AllCommitGuardInput): string | null {
+  const missingTier1 = HOLIDAY_TIER1_ORIGIN_CODES.filter(
+    (code) => !input.committedOrigins.has(code),
+  );
+  if (missingTier1.length > 0) {
+    return `missing Tier-1 origin(s): ${missingTier1.join(', ')}`;
+  }
+  if (
+    input.previousAllOfferCount >= MIN_PREVIOUS_ALL_FOR_GUARD &&
+    input.nextAllOfferCount * 10 < input.previousAllOfferCount * 7
+  ) {
+    const minAllowed = Math.ceil(input.previousAllOfferCount * 0.7);
+    return `ALL dropped >30% (${input.nextAllOfferCount} < ${minAllowed}, prev=${input.previousAllOfferCount})`;
+  }
+  return null;
+}
 
 export function selectAirportsForCommit(
   wafBlocked: boolean,
@@ -476,12 +519,23 @@ export function selectAllOriginSnapshot(
   );
 }
 
-async function uploadAllAndCommitManifest(
+export async function uploadAllAndCommitManifest(
   allCandidates: readonly HolidayScoredOffer[],
   uploads: OriginUploadSummary[],
+  committedOrigins: ReadonlySet<string>,
+  previousAllOfferCount: number,
   opts: HolidaysJobOptions,
-): Promise<void> {
+): Promise<{ committed: boolean; skippedReason: string | null }> {
   const allSelected = selectAllOriginSnapshot(allCandidates, opts.todayIso);
+  const skipReason = shouldSkipAllCommit({
+    committedOrigins,
+    previousAllOfferCount,
+    nextAllOfferCount: allSelected.length,
+  });
+  if (skipReason) {
+    log(`aborting ALL commit: ${skipReason}`);
+    return { committed: false, skippedReason: skipReason };
+  }
   const allUpload = await uploadOriginSnapshot(
     HOLIDAY_ALL_ORIGIN.code,
     allSelected.map(toWireOffer),
@@ -489,6 +543,31 @@ async function uploadAllAndCommitManifest(
   );
   if (allUpload) uploads.push(allUpload);
   await commitManifestSummary(uploads, opts);
+  return { committed: true, skippedReason: null };
+}
+
+interface OriginRunAccumulator {
+  uploads: OriginUploadSummary[];
+  allCandidates: HolidayScoredOffer[];
+  originErrors: string[];
+  skippedOrigins: string[];
+  committedOrigins: Set<string>;
+}
+
+function recordOriginRunResult(
+  airport: HolidayAirportSpec,
+  result: { selected: HolidayScoredOffer[]; upload: OriginUploadSummary | null; skippedReason: string | null },
+  todayIso: string,
+  acc: OriginRunAccumulator,
+): void {
+  if (result.skippedReason) {
+    acc.skippedOrigins.push(`${airport.code}: ${result.skippedReason}`);
+    return;
+  }
+  acc.allCandidates.push(...sampleOriginCandidatesForAll(result.selected, todayIso));
+  if (!result.upload) return;
+  acc.uploads.push(result.upload);
+  acc.committedOrigins.add(airport.code);
 }
 
 async function runOriginSafely(
@@ -498,12 +577,10 @@ async function runOriginSafely(
   sliceErrors: number,
   previousOfferCount: number,
   opts: HolidaysJobOptions,
-  uploads: OriginUploadSummary[],
-  allCandidates: HolidayScoredOffer[],
-  originErrors: string[],
+  acc: OriginRunAccumulator,
 ): Promise<void> {
   try {
-    const { selected, upload } = await processOrigin(
+    const result = await processOrigin(
       db,
       airport,
       runDay,
@@ -511,12 +588,11 @@ async function runOriginSafely(
       previousOfferCount,
       opts,
     );
-    allCandidates.push(...sampleOriginCandidatesForAll(selected, opts.todayIso));
-    if (upload) uploads.push(upload);
+    recordOriginRunResult(airport, result, opts.todayIso, acc);
   } catch (err) {
     const message = `${airport.code}: ${(err as Error).message}`;
     log(`ERROR origin commit failed (${message}); continuing remaining origins`);
-    originErrors.push(message);
+    acc.originErrors.push(message);
   }
 }
 
@@ -527,14 +603,14 @@ async function processEligibleOrigins(
   sliceErrorsByOrigin: ReadonlyMap<string, number>,
   previousOfferCounts: ReadonlyMap<string, number>,
   opts: HolidaysJobOptions,
-): Promise<{
-  uploads: OriginUploadSummary[];
-  allCandidates: HolidayScoredOffer[];
-  originErrors: string[];
-}> {
-  const uploads: OriginUploadSummary[] = [];
-  const allCandidates: HolidayScoredOffer[] = [];
-  const originErrors: string[] = [];
+): Promise<OriginRunAccumulator> {
+  const acc: OriginRunAccumulator = {
+    uploads: [],
+    allCandidates: [],
+    originErrors: [],
+    skippedOrigins: [],
+    committedOrigins: new Set(),
+  };
   for (const airport of airports) {
     await runOriginSafely(
       db,
@@ -543,12 +619,10 @@ async function processEligibleOrigins(
       sliceErrorsByOrigin.get(airport.code) ?? 0,
       previousOfferCounts.get(airport.code) ?? 0,
       opts,
-      uploads,
-      allCandidates,
-      originErrors,
+      acc,
     );
   }
-  return { uploads, allCandidates, originErrors };
+  return acc;
 }
 
 export async function runHolidaysJob(opts: HolidaysJobOptions): Promise<{
@@ -572,7 +646,6 @@ async function executeHolidaysPipeline(
   const previousOfferCounts = await fetchPreviousOriginCounts(opts);
   clearStagedRawOffers(db.sqlite);
   const wakacje = new WakacjeProvider();
-  const tui = new TuiSsrProvider();
   const wkRes = await wakacje.fetchOffers({
     todayIso: opts.todayIso,
     fetchImpl,
@@ -603,22 +676,9 @@ async function executeHolidaysPipeline(
   if (eligibleAirports.length === 0) {
     return { wafBlocked: wkRes.wafBlocked, uploads: [], originErrors: [] };
   }
-  const tuiRes = await tui.fetchOffers({
-    todayIso: opts.todayIso,
-    fetchImpl,
-    onOfferBatch: (batch) => {
-      stageRawOfferBatch(db.sqlite, batch);
-    },
-    onWafBlock: (host, status) => {
-      log(`WAF block detected on ${host} (status=${status}); continuing with wakacje.pl`);
-    },
-  });
-  log(
-    `tui.pl done: reqs=${tuiRes.requestsSent} offers=${tuiRes.offersEmitted} waf=${tuiRes.wafBlocked} errors=${tuiRes.errors.length}`,
-  );
 
   const runDay = epochDayFromIso(opts.todayIso);
-  const { uploads, allCandidates, originErrors } = await processEligibleOrigins(
+  const { uploads, allCandidates, originErrors, committedOrigins } = await processEligibleOrigins(
     db,
     eligibleAirports,
     runDay,
@@ -627,7 +687,8 @@ async function executeHolidaysPipeline(
     opts,
   );
   if (shouldCommitAllAndMeta(wkRes.wafBlocked, eligibleAirports)) {
-    await uploadAllAndCommitManifest(allCandidates, uploads, opts);
+    const previousAllCount = previousOfferCounts.get(HOLIDAY_ALL_ORIGIN.code) ?? 0;
+    await uploadAllAndCommitManifest(allCandidates, uploads, committedOrigins, previousAllCount, opts);
   }
   if (originErrors.length > 0) {
     await snitchReport(opts.snitchEnv, 'panperyskop/holidays/origin-error', 'failed', {

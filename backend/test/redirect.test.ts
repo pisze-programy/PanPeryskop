@@ -377,6 +377,19 @@ test('holiday redirect kind allows wakacje.pl and tui.pl and rejects untrusted l
   assert.equal(await signRedirect(env, 'holiday', lookalike, futureExp), lookalike);
   const insecure = 'http://www.tui.pl/offer';
   assert.equal(await signRedirect(env, 'holiday', insecure, futureExp), insecure);
+
+  const flyValid = 'https://fly.pl/wycieczka/malta,wyspa-malta/the-district/pcIXoyTq4bfBwUAX_BLGwcAA/';
+  const dreamValid = 'https://dreamtours.pl/wakacje/malta,the-district/648529';
+  const rplValid = 'https://r.pl/grecja-wycieczki/olympic-bay/2516_13520';
+  const urlopValid = 'https://www.urlop.pl/wakacje/malta/wyspa-malta/sliema/mr-todd/ftr-123/';
+  for (const validUrl of [flyValid, dreamValid, rplValid, urlopValid]) {
+    assert.equal(new URL(await signRedirect(env, 'holiday', validUrl, futureExp)).pathname, '/r/s');
+  }
+
+  const fbsmaster = 'https://fbsmaster.fly.pl/tester/4/offer/VITX/2/0/pQUVzL0bho4VE63RnNG6KKAA';
+  const testerPath = 'https://fly.pl/tester/4/offer/VITX';
+  assert.equal(await signRedirect(env, 'holiday', fbsmaster, futureExp), fbsmaster);
+  assert.equal(await signRedirect(env, 'holiday', testerPath, futureExp), testerPath);
 });
 
 async function withCapturedGa4(

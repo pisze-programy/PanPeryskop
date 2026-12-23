@@ -12,8 +12,10 @@ import { mapWakacjeOffer } from '../src/holidays/providers/wakacjeProvider';
 import {
   HOLIDAY_SIGNAL_MULTI_SOURCE,
   TG_CHARTER_DIRECT,
+  TG_FAMILY,
   TG_ROUND_TRIP,
   TG_TOP_10,
+  TG_ULTRA_OR_24H_ALL_INCLUSIVE,
 } from '../src/holidays/signals';
 import type { HolidayScoredOffer } from '../src/holidays/types';
 
@@ -278,4 +280,131 @@ test('Stage 1 and Stage 3 fall back atomically to loser (rating5, reviewsCount) 
   const mergedReliableWinner = dedupStage3CrossSource([wkRated, tuiReliableWinner]);
   assert.equal(mergedReliableWinner[0].rating5, 4.5);
   assert.equal(mergedReliableWinner[0].reviewsCount, 1200);
+});
+
+test('B11: Stage 2 bitwise-ORs all tags and recovers atomic rating pair when cheapest operator is unrated', () => {
+  const cheaperUnrated = makeOffer({
+    sourceHost: 'fly.pl',
+    sourceOfferId: 'f-1',
+    hotelKey: 'h-stage2',
+    operatorCode: 'CORAL',
+    stars: 5,
+    pricePln: 2100,
+    rating5: null,
+    reviewsCount: null,
+    tagsMask: TG_FAMILY,
+  });
+  const pricierRated = makeOffer({
+    sourceHost: 'fly.pl',
+    sourceOfferId: 'f-2',
+    hotelKey: 'h-stage2',
+    operatorCode: 'ITAK',
+    stars: 5,
+    pricePln: 2450,
+    rating5: 4.75,
+    reviewsCount: 410,
+    tagsMask: TG_TOP_10 | TG_ULTRA_OR_24H_ALL_INCLUSIVE | TG_ROUND_TRIP,
+  });
+  const out = dedupStage2MultiOperator([cheaperUnrated, pricierRated]);
+  assert.equal(out.length, 1);
+  assert.equal(out[0].pricePln, 2100);
+  assert.equal(out[0].rating5, 4.75);
+  assert.equal(out[0].reviewsCount, 410);
+  assert.equal(
+    out[0].tagsMask,
+    TG_FAMILY | TG_TOP_10 | TG_ULTRA_OR_24H_ALL_INCLUSIVE | TG_ROUND_TRIP,
+  );
+  assert.equal(out[0].operatorCount, 2);
+  assert.equal(out[0].maxOperatorPricePln, 2450);
+});
+
+test('B12 & I6: Stage 3 clusters N sources by GIATA first then Jaccard and preserves union operator spread', () => {
+  const flyOffer = makeOffer({
+    sourceHost: 'fly.pl',
+    sourceOfferId: 'fly-1',
+    hotelKey: 'fly-648529',
+    hotelName: 'The District Hotel',
+    country: 'Malta',
+    regionCluster: 'Wyspa Malta',
+    giataCode: '648529',
+    operatorCode: 'EXIM',
+    operatorCodes: ['EXIM', 'CORAL'],
+    operatorCount: 2,
+    maxOperatorPricePln: 2850,
+    stars: 3,
+    boardGroup: 'all_inclusive',
+    pricePln: 2300,
+    tagsMask: TG_TOP_10,
+    firstSeenAt: 300,
+  });
+  const dreamOffer = makeOffer({
+    sourceHost: 'dreamtours.pl',
+    sourceOfferId: 'dt-1',
+    hotelKey: 'dt-648529',
+    hotelName: 'District Boutique',
+    country: 'Malta',
+    regionCluster: 'St Julian S',
+    giataCode: '648529',
+    operatorCode: 'ITAK',
+    operatorCount: 1,
+    maxOperatorPricePln: null,
+    stars: 3,
+    boardGroup: 'all_inclusive',
+    pricePln: 2200,
+    rating5: 4.4,
+    reviewsCount: 180,
+    tagsMask: TG_FAMILY,
+    firstSeenAt: 400,
+  });
+  const rainbowOffer = makeOffer({
+    sourceHost: 'r.pl',
+    sourceOfferId: 'rpl-1',
+    hotelKey: 'rpl-district',
+    hotelName: 'The District',
+    country: 'Malta',
+    regionCluster: 'Wyspa Malta',
+    giataCode: null,
+    operatorCode: 'RAIN',
+    operatorCount: 1,
+    maxOperatorPricePln: null,
+    stars: 3,
+    boardGroup: 'all_inclusive',
+    pricePln: 2050,
+    rating5: null,
+    reviewsCount: null,
+    tagsMask: TG_CHARTER_DIRECT,
+    firstSeenAt: 500,
+  });
+  const differentGiataSameName = makeOffer({
+    sourceHost: 'wakacje.pl',
+    sourceOfferId: 'wk-other',
+    hotelKey: 'wk-999',
+    hotelName: 'The District Hotel',
+    country: 'Malta',
+    regionCluster: 'Wyspa Malta',
+    giataCode: '999999',
+    operatorCode: 'CORAL',
+    stars: 3,
+    boardGroup: 'all_inclusive',
+    pricePln: 1999,
+  });
+
+  const merged = dedupStage3CrossSource([flyOffer, dreamOffer, rainbowOffer, differentGiataSameName]);
+  assert.equal(merged.length, 2);
+
+  const giataMerged = merged.find((o) => o.giataCode === '648529')!;
+  assert.ok(giataMerged);
+  assert.equal(giataMerged.sourceHost, 'r.pl');
+  assert.equal(giataMerged.pricePln, 2050);
+  assert.equal(giataMerged.operatorCount, 4);
+  assert.equal(giataMerged.maxOperatorPricePln, 2850);
+  assert.equal(giataMerged.rating5, 4.4);
+  assert.equal(giataMerged.reviewsCount, 180);
+  assert.equal(giataMerged.firstSeenAt, 300);
+  assert.equal((giataMerged.flagsMask & HOLIDAY_SIGNAL_MULTI_SOURCE) !== 0, true);
+  assert.equal(giataMerged.tagsMask, TG_TOP_10 | TG_FAMILY | TG_CHARTER_DIRECT);
+
+  const separateHotel = merged.find((o) => o.giataCode === '999999')!;
+  assert.ok(separateHotel);
+  assert.equal(separateHotel.sourceHost, 'wakacje.pl');
 });

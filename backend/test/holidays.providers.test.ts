@@ -13,16 +13,26 @@ import {
   WakacjeProvider,
 } from '../src/holidays/providers/wakacjeProvider';
 import {
+  classifyImageProbeStatus,
   countWakacjeErrorsByOrigin,
+  probeImageHead,
+  processOrigin,
+  runHolidaysJob,
   selectAirportsForCommit,
   shouldCommitAllAndMeta,
+  shouldSkipAllCommit,
   shouldSkipThinOriginCommit,
+  uploadAllAndCommitManifest,
 } from '../src/seed/executors/vps/holidaysJob';
 import {
+  IMAGE_CACHE_PERMANENT_FAIL_TTL_MS,
+  IMAGE_CACHE_TRANSIENT_FAIL_TTL_MS,
+  IMAGE_CACHE_TTL_MS,
   loadStagedOffersForOrigin,
   openHolidaysLocalDb,
   stageRawOfferBatch,
 } from '../src/holidays/holidaysLocalDb';
+import { epochDayFromIso } from '../src/holidays/priceHistory';
 import {
   extractTuiOffersFromHtml,
   mapTuiOffer,
@@ -717,4 +727,233 @@ test('mapWakacjeOffer and mapTuiOffer preserve 2-decimal rating5 precision witho
   );
   assert.equal(tuiPrecise?.rating5, 4.75);
   assert.equal(tuiPrecise?.reviewsCount, 420);
+});
+
+test('B3: runHolidaysJob does not invoke TuiSsrProvider (zero requests to tui.pl)', async () => {
+  const requestedUrls: string[] = [];
+  const result = await runHolidaysJob({
+    baseUrl: 'https://api.panperyskop.app',
+    token: 'test-token',
+    dbPath: ':memory:',
+    todayIso: '2026-12-09',
+    nowMs: Date.parse('2026-12-09T04:00:00Z'),
+    dryRun: true,
+    skipImageHead: true,
+    snitchEnv: {},
+    fetchImpl: async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      requestedUrls.push(url);
+      return new Response('blocked', { status: 403, headers: { 'x-is-bot': '1' } });
+    },
+  });
+  assert.equal(result.wafBlocked, true);
+  assert.ok(requestedUrls.some((u) => u.includes('wakacje.pl')));
+  assert.equal(requestedUrls.some((u) => u.includes('tui.pl')), false);
+});
+
+test('B14: probeImageHead differentiates 200/404/5xx/timeout TTLs and processOrigin verifies images before history', async () => {
+  assert.deepEqual(classifyImageProbeStatus(200), { ok: true, ttlMs: IMAGE_CACHE_TTL_MS });
+  assert.deepEqual(classifyImageProbeStatus(404), { ok: false, ttlMs: IMAGE_CACHE_PERMANENT_FAIL_TTL_MS });
+  assert.deepEqual(classifyImageProbeStatus(410), { ok: false, ttlMs: IMAGE_CACHE_PERMANENT_FAIL_TTL_MS });
+  assert.deepEqual(classifyImageProbeStatus(503), { ok: false, ttlMs: IMAGE_CACHE_TRANSIENT_FAIL_TTL_MS });
+
+  const timeoutProbe = await probeImageHead('https://i.wakacje.pl/slow.jpg', async () => {
+    throw new Error('AbortError: timeout');
+  });
+  assert.deepEqual(timeoutProbe, { ok: false, ttlMs: IMAGE_CACHE_TRANSIENT_FAIL_TTL_MS });
+
+  const db = openHolidaysLocalDb(':memory:');
+  try {
+    const goodRaw = mapWakacjeOffer(
+      {
+        id: 8001,
+        hotelId: 801,
+        name: 'Hotel Good Image',
+        urlName: 'hotel-good-image',
+        tourOperatorName: 'Itaka',
+        tourOpCode: 'ITAK',
+        price: 2200,
+        durationNights: 7,
+        departureDate: '2027-03-10',
+        departureType: 1,
+        departurePlaceCode: 'POZ',
+        service: 1,
+        serviceDesc: 'All Inclusive',
+        category: 4,
+        place: {
+          country: { name: 'Egipt', urlName: 'egipt' },
+          region: { name: 'Hurghada', urlName: 'hurghada' },
+        },
+        photos: { '570,428': ['/no-index/hotel/good-570-428.jpg'] },
+      },
+      'POZ',
+      '2026-12-09',
+    )!;
+    const brokenRaw = mapWakacjeOffer(
+      {
+        id: 8002,
+        hotelId: 802,
+        name: 'Hotel Broken Image',
+        urlName: 'hotel-broken-image',
+        tourOperatorName: 'Itaka',
+        tourOpCode: 'ITAK',
+        price: 1999,
+        durationNights: 7,
+        departureDate: '2027-03-10',
+        departureType: 1,
+        departurePlaceCode: 'POZ',
+        service: 1,
+        serviceDesc: 'All Inclusive',
+        category: 4,
+        place: {
+          country: { name: 'Egipt', urlName: 'egipt' },
+          region: { name: 'Hurghada', urlName: 'hurghada' },
+        },
+        photos: { '570,428': ['/no-index/hotel/broken-570-428.jpg'] },
+      },
+      'POZ',
+      '2026-12-09',
+    )!;
+    stageRawOfferBatch(db.sqlite, [goodRaw, brokenRaw]);
+
+    const pozAirport = AIRPORT_BY_CODE.get('POZ')!;
+    const out = await processOrigin(
+      db,
+      pozAirport,
+      epochDayFromIso('2026-12-09'),
+      0,
+      0,
+      {
+        baseUrl: 'https://api.panperyskop.app',
+        token: 'test-token',
+        dbPath: ':memory:',
+        todayIso: '2026-12-09',
+        nowMs: Date.parse('2026-12-09T04:00:00Z'),
+        dryRun: true,
+        skipImageHead: false,
+        snitchEnv: {},
+        fetchImpl: async (input) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          if (url.includes('good-570-428.jpg')) return new Response(null, { status: 200 });
+          return new Response(null, { status: 404 });
+        },
+      },
+    );
+    assert.equal(out.selected.length, 1);
+    assert.equal(out.selected[0].hotelName, 'Hotel Good Image');
+
+    const histRows = db.sqlite
+      .prepare('SELECT offer_key FROM local_offer_keys')
+      .all() as Array<{ offer_key: string }>;
+    assert.equal(histRows.length, 1);
+    assert.ok(histRows[0].offer_key.includes(goodRaw.hotelKey));
+
+    const baselineRows = db.sqlite
+      .prepare('SELECT route_month_key FROM hotel_route_baseline')
+      .all() as Array<{ route_month_key: string }>;
+    assert.equal(baselineRows.length, 1);
+    assert.ok(baselineRows[0].route_month_key.includes(goodRaw.hotelKey));
+  } finally {
+    db.close();
+  }
+});
+
+test('B15: shouldSkipAllCommit and uploadAllAndCommitManifest abort on missing Tier-1 or >30% ALL drop', async () => {
+  const allTier1 = new Set(['WAW', 'KTW', 'GDN', 'KRK', 'WRO', 'POZ']);
+  const missingPoz = new Set(['WAW', 'KTW', 'GDN', 'KRK', 'WRO']);
+
+  assert.ok(
+    shouldSkipAllCommit({
+      committedOrigins: missingPoz,
+      previousAllOfferCount: 1000,
+      nextAllOfferCount: 1000,
+    }),
+  );
+  assert.ok(
+    shouldSkipAllCommit({
+      committedOrigins: allTier1,
+      previousAllOfferCount: 1000,
+      nextAllOfferCount: 699,
+    }),
+  );
+  assert.equal(
+    shouldSkipAllCommit({
+      committedOrigins: allTier1,
+      previousAllOfferCount: 1000,
+      nextAllOfferCount: 700,
+    }),
+    null,
+  );
+  assert.equal(
+    shouldSkipAllCommit({
+      committedOrigins: allTier1,
+      previousAllOfferCount: 0,
+      nextAllOfferCount: 10,
+    }),
+    null,
+  );
+
+  let workerPosts = 0;
+  const candidate: HolidayScoredOffer = {
+    sourceHost: 'wakacje.pl',
+    sourceOfferId: '1',
+    hotelKey: 'h-1',
+    hotelName: 'Hotel Guard',
+    country: 'Egipt',
+    region: 'Hurghada',
+    city: 'Hurghada',
+    tourOperator: 'Itaka',
+    operatorCode: 'ITAK',
+    stars: 4,
+    rating5: 4.5,
+    reviewsCount: 100,
+    originIata: 'WAW',
+    departureDate: '2027-02-01',
+    nights: 7,
+    boardGroup: 'all_inclusive',
+    boardDesc: 'All Inclusive',
+    pricePln: 2100,
+    operatorRefPln: null,
+    imageUrl: 'https://i.wakacje.pl/no-index/hotel/a-570-428.jpg',
+    offerUrl: 'https://www.wakacje.pl/oferty/egipt/hurghada/hotel-1.html',
+    tagsMask: 0,
+    flagsMask: 0,
+    giataCode: null,
+    regionCluster: 'Hurghada',
+    offerKey: 'k-1',
+    routeMonthKey: 'rm-1',
+    firstSeenAt: 1,
+    discountPercent: null,
+    previousPricePln: null,
+    discountSource: null,
+    cornerBadge: null,
+    operatorCount: 1,
+    maxOperatorPricePln: null,
+    score: 80,
+  };
+  const uploads: Array<{ originCode: string; generation: string; offerCount: number; chunkCount: number; rawBytes: number }> = [];
+  const aborted = await uploadAllAndCommitManifest(
+    [candidate],
+    uploads,
+    missingPoz,
+    1000,
+    {
+      baseUrl: 'https://api.panperyskop.app',
+      token: 'test-token',
+      dbPath: ':memory:',
+      todayIso: '2026-12-09',
+      nowMs: Date.parse('2026-12-09T04:00:00Z'),
+      dryRun: false,
+      skipImageHead: true,
+      snitchEnv: {},
+      fetchImpl: async () => {
+        workerPosts += 1;
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    },
+  );
+  assert.equal(aborted.committed, false);
+  assert.ok(aborted.skippedReason?.includes('POZ'));
+  assert.equal(workerPosts, 0);
+  assert.equal(uploads.length, 0);
 });

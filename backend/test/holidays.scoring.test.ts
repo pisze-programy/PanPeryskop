@@ -16,6 +16,7 @@ import {
   selectDiverse,
   selectStratifiedSnapshot,
   toWireOffer,
+  windowIndexForOffer,
 } from '../src/holidays/scoring';
 import { HOLIDAY_ALL_ORIGIN, quotaForTier } from '../src/holidays/airports';
 import {
@@ -775,4 +776,32 @@ test('roundTripMin quotas are enforced for T1, T1.5, T2, Micro, ALL, and per-ori
 
   const allSelected = selectAllOriginSnapshot(pool, todayIso);
   assert.ok(countRoundTrips(allSelected) >= 40);
+});
+
+test('B8: windowIndexForOffer rejects days <= 0 and places exact 60-day boundaries into the ending window', () => {
+  const todayIso = '2026-12-09';
+  const addDays = (days: number): string =>
+    new Date(Date.parse(`${todayIso}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
+
+  assert.equal(windowIndexForOffer({ departureDate: addDays(-3) }, todayIso), -1);
+  assert.equal(windowIndexForOffer({ departureDate: addDays(0) }, todayIso), -1);
+  assert.equal(windowIndexForOffer({ departureDate: addDays(1) }, todayIso), 0);
+  assert.equal(windowIndexForOffer({ departureDate: addDays(60) }, todayIso), 0);
+  assert.equal(windowIndexForOffer({ departureDate: addDays(61) }, todayIso), 1);
+  assert.equal(windowIndexForOffer({ departureDate: addDays(120) }, todayIso), 1);
+  assert.equal(windowIndexForOffer({ departureDate: addDays(121) }, todayIso), 2);
+  assert.equal(windowIndexForOffer({ departureDate: addDays(180) }, todayIso), 2);
+  assert.equal(windowIndexForOffer({ departureDate: addDays(240) }, todayIso), 3);
+  assert.equal(windowIndexForOffer({ departureDate: addDays(300) }, todayIso), 4);
+  assert.equal(windowIndexForOffer({ departureDate: addDays(301) }, todayIso), 5);
+  assert.equal(windowIndexForOffer({ departureDate: addDays(365) }, todayIso), 5);
+});
+
+test('B13: toWireOffer derives provider wire prefixes from config/holidayProviders without binary fallthrough', () => {
+  assert.equal(toWireOffer(makeOffer(1, { sourceHost: 'fly.pl', sourceOfferId: 'f1' })).id, 'fly:f1');
+  assert.equal(toWireOffer(makeOffer(2, { sourceHost: 'dreamtours.pl', sourceOfferId: 'd2' })).id, 'dt:d2');
+  assert.equal(toWireOffer(makeOffer(3, { sourceHost: 'r.pl', sourceOfferId: 'r3' })).id, 'rpl:r3');
+  assert.equal(toWireOffer(makeOffer(4, { sourceHost: 'wakacje.pl', sourceOfferId: 'w4' })).id, 'wk:w4');
+  assert.equal(toWireOffer(makeOffer(5, { sourceHost: 'urlop.pl', sourceOfferId: 'u5' })).id, 'urlop:u5');
+  assert.equal(toWireOffer(makeOffer(6, { sourceHost: 'tui.pl', sourceOfferId: 't6' })).id, 'tui:t6');
 });

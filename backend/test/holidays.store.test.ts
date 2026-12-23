@@ -496,3 +496,80 @@ test('resolveHolidaysEnvFile fails closed to .env.holidays (never falls back to 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('B10 & B6: GET /holidays/origins/:iata enforces cached D1 META.enabled kill-switch and ALL uses country ALL', async () => {
+  const edge = installMockEdgeCache();
+  try {
+    const h = createHarness({ HOLIDAYS_ENABLED: 'true' });
+    assert.equal((await uploadAndCommit(h, 'ALL', '1111aaaa', [[makeWireOffer('wk:1')]])).status, 200);
+    assert.equal((await uploadAndCommit(h, 'POZ', '2222bbbb', [[makeWireOffer('wk:2')]])).status, 200);
+
+    const manifestRes = await h.app.request('https://api.panperyskop.app/holidays/manifest', {}, h.env);
+    assert.equal(manifestRes.status, 200);
+    const manifestBody = (await manifestRes.json()) as HolidayManifestResponse;
+    const allEntry = manifestBody.origins.find((item) => item.code === 'ALL');
+    assert.equal(allEntry?.country, 'ALL');
+
+    const beforeDisable = await h.app.request(
+      'https://api.panperyskop.app/holidays/origins/POZ?gen=2222bbbb',
+      {},
+      h.env,
+    );
+    assert.equal(beforeDisable.status, 200);
+
+    const disableRes = await h.app.request(
+      'https://api.panperyskop.app/admin/holidays/status',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer vps-secret-token',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ enabled: false, disabledMessage: 'Przerwa serwisowa' }),
+      },
+      h.env,
+    );
+    assert.equal(disableRes.status, 200);
+
+    const blockedPinned = await h.app.request(
+      'https://api.panperyskop.app/holidays/origins/POZ?gen=2222bbbb',
+      {},
+      h.env,
+    );
+    assert.equal(blockedPinned.status, 503);
+    assert.equal(blockedPinned.headers.get('Cache-Control'), 'no-store');
+    assert.deepEqual(await blockedPinned.json(), { error: 'Przerwa serwisowa' });
+
+    h.resetQueries();
+    const blockedCached = await h.app.request(
+      'https://api.panperyskop.app/holidays/origins/POZ',
+      {},
+      h.env,
+    );
+    assert.equal(blockedCached.status, 503);
+    assert.equal(h.queries.length, 0);
+
+    const reenableRes = await h.app.request(
+      'https://api.panperyskop.app/admin/holidays/status',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer vps-secret-token',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ enabled: true, disabledMessage: null }),
+      },
+      h.env,
+    );
+    assert.equal(reenableRes.status, 200);
+
+    const restored = await h.app.request(
+      'https://api.panperyskop.app/holidays/origins/POZ?gen=2222bbbb',
+      {},
+      h.env,
+    );
+    assert.equal(restored.status, 200);
+  } finally {
+    edge.restore();
+  }
+});

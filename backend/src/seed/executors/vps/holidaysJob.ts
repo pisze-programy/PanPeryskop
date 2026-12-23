@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 import { createHash } from 'node:crypto';
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import process from 'node:process';
+import type { DatabaseSync } from 'node:sqlite';
+import { isAllowedHolidayImageUrl, isAllowedHolidayOfferUrl } from '../../../config/holidayProviders';
 import {
   HOLIDAY_AIRPORTS,
   HOLIDAY_ALL_ORIGIN,
@@ -34,7 +36,16 @@ import {
   recordAndEvaluateBatch,
   type OfferHistoryEvaluation,
 } from '../../../holidays/priceHistory';
-import { WakacjeProvider } from '../../../holidays/providers/wakacjeProvider';
+import type {
+  HolidayProvider,
+  HolidayProviderContext,
+  HolidayProviderResult,
+} from '../../../holidays/provider';
+import { DreamtoursProvider } from '../../../holidays/providers/dreamtoursProvider';
+import { FLY_DEFAULT_PAGE_SIZE, FlyProvider } from '../../../holidays/providers/flyProvider';
+import type { HolidayPlanMode } from '../../../holidays/providers/providerUtils';
+import { RainbowProvider } from '../../../holidays/providers/rainbowProvider';
+import { WakacjeTuiProvider } from '../../../holidays/providers/wakacjeTuiProvider';
 import {
   scoreHolidayOffers,
   selectStratifiedSnapshot,
@@ -42,6 +53,16 @@ import {
 } from '../../../holidays/scoring';
 import type { HolidayOfferWire, HolidayRawOffer, HolidayScoredOffer } from '../../../holidays/types';
 import { MAX_CHUNK_BYTES, MAX_CHUNK_OFFERS } from '../../../holidays/urlSanitizer';
+import {
+  createHolidayCdnPublisher,
+  DEFAULT_HOLIDAYS_CDN_DIR,
+  iterateHolidayV2Artifacts,
+  LEGACY_V1_ALLOWED_HOSTS,
+  selectLegacyV1Offers,
+  type HolidayCdnPruneResult,
+  type HolidayCdnPublisher,
+  type HolidayCdnPublishResult,
+} from '../../../holidays/v2';
 import { snitchReport, type SnitchEnv } from '../../alert';
 import { todayWarsaw } from '../../core/dates';
 import { loadVpsEnv } from './localDb';
@@ -51,6 +72,9 @@ import { findRepoDir } from './runtime';
 const IMAGE_HEAD_TIMEOUT_MS = 8_000;
 const WORKER_TIMEOUT_MS = 30_000;
 const IMAGE_CHECK_CONCURRENCY = 4;
+const VALID_GENERATION_RE = /^[A-Za-z0-9_-]+$/;
+const META_V2_GEN_HISTORY_KEY = 'v2_gen_history';
+const V2_KEPT_GENERATIONS = 2;
 
 export interface OfferChunk {
   idx: number;
@@ -66,6 +90,11 @@ export interface OriginUploadSummary {
   rawBytes: number;
 }
 
+export interface HolidaysProviderLanes {
+  laneA: readonly HolidayProvider[];
+  laneB: readonly HolidayProvider[];
+}
+
 export interface HolidaysJobOptions {
   baseUrl: string;
   token: string;
@@ -76,10 +105,75 @@ export interface HolidaysJobOptions {
   skipImageHead: boolean;
   snitchEnv: SnitchEnv;
   fetchImpl?: typeof fetch;
+  sleepMs?: (ms: number) => Promise<void>;
+  planMode?: HolidayPlanMode;
+  providers?: readonly HolidayProvider[] | HolidaysProviderLanes;
+  cdnPublisher?: HolidayCdnPublisher;
+  cdnEnv?: Readonly<Record<string, string | undefined>>;
+  v2Generation?: string;
+}
+
+export interface OriginProcessResult {
+  scored: HolidayScoredOffer[];
+  selected: HolidayScoredOffer[];
+  upload: OriginUploadSummary | null;
+  skippedReason: string | null;
+}
+
+export interface HolidaysJobResult {
+  wafBlocked: boolean;
+  uploads: OriginUploadSummary[];
+  originErrors: string[];
+  providerResults: HolidayProviderResult[];
+  v2Publish: HolidayCdnPublishResult | null;
+  v2Prune: HolidayCdnPruneResult | null;
 }
 
 function log(message: string): void {
   console.log(`[holidays-job] ${new Date().toISOString()} ${message}`);
+}
+
+export function resolvePlanMode(raw: string | undefined): HolidayPlanMode {
+  return raw?.trim().toLowerCase() === 'plan_a' ? 'plan_a' : 'plan_b';
+}
+
+export function createPlanBProviderLanes(
+  planMode: HolidayPlanMode = 'plan_b',
+): HolidaysProviderLanes {
+  return {
+    laneA: [new FlyProvider({ planMode, pageSize: FLY_DEFAULT_PAGE_SIZE })],
+    laneB: [
+      new RainbowProvider(),
+      new DreamtoursProvider(),
+      new WakacjeTuiProvider(),
+    ],
+  };
+}
+
+export function resolveProviderLanes(opts: HolidaysJobOptions): HolidaysProviderLanes {
+  if (!opts.providers) {
+    return createPlanBProviderLanes(opts.planMode ?? 'plan_b');
+  }
+  if (Array.isArray(opts.providers)) {
+    return {
+      laneA: opts.providers.slice(0, 1),
+      laneB: opts.providers.slice(1),
+    };
+  }
+  return opts.providers as HolidaysProviderLanes;
+}
+
+function isValidRawOfferUrl(offer: HolidayRawOffer): boolean {
+  return (
+    isAllowedHolidayOfferUrl(offer.offerUrl, offer.sourceHost) &&
+    isAllowedHolidayImageUrl(offer.imageUrl)
+  );
+}
+
+function stageValidOfferBatch(sqlite: DatabaseSync, batch: readonly HolidayRawOffer[]): void {
+  const valid = batch.filter(isValidRawOfferUrl);
+  if (valid.length === 0) return;
+  stageRawOfferBatch(sqlite, valid);
 }
 
 interface ChunkBuilderState {
@@ -186,19 +280,6 @@ export async function probeImageHead(
   }
 }
 
-function partitionCachedImages(
-  db: HolidaysLocalDb,
-  uniqueUrls: readonly string[],
-  nowMs: number,
-  statusMap: Map<string, boolean>,
-): string[] {
-  const toProbe: string[] = [];
-  for (const url of uniqueUrls) {
-    classifyImageUrl(db, url, nowMs, statusMap, toProbe);
-  }
-  return toProbe;
-}
-
 function classifyImageUrl(
   db: HolidaysLocalDb,
   url: string,
@@ -212,6 +293,32 @@ function classifyImageUrl(
     return;
   }
   toProbe.push(url);
+}
+
+function partitionCachedImages(
+  db: HolidaysLocalDb,
+  uniqueUrls: readonly string[],
+  nowMs: number,
+  statusMap: Map<string, boolean>,
+): string[] {
+  const toProbe: string[] = [];
+  for (const url of uniqueUrls) {
+    classifyImageUrl(db, url, nowMs, statusMap, toProbe);
+  }
+  return toProbe;
+}
+
+function recordImageProbeBatch(
+  db: HolidaysLocalDb,
+  urls: readonly string[],
+  results: readonly ImageProbeResult[],
+  nowMs: number,
+  statusMap: Map<string, boolean>,
+): void {
+  for (let i = 0; i < urls.length; i++) {
+    statusMap.set(urls[i], results[i].ok);
+    saveImageCheck(db.sqlite, urls[i], results[i].ok, nowMs, results[i].ttlMs);
+  }
 }
 
 export async function verifyOfferImages<T extends { imageUrl: string }>(
@@ -235,19 +342,6 @@ export async function verifyOfferImages<T extends { imageUrl: string }>(
   return offers.filter((offer) => statusMap.get(offer.imageUrl) === true);
 }
 
-function recordImageProbeBatch(
-  db: HolidaysLocalDb,
-  urls: readonly string[],
-  results: readonly ImageProbeResult[],
-  nowMs: number,
-  statusMap: Map<string, boolean>,
-): void {
-  for (let i = 0; i < urls.length; i++) {
-    statusMap.set(urls[i], results[i].ok);
-    saveImageCheck(db.sqlite, urls[i], results[i].ok, nowMs, results[i].ttlMs);
-  }
-}
-
 async function postWorkerJson(
   url: string,
   token: string,
@@ -266,6 +360,23 @@ async function postWorkerJson(
   if (!res.ok) {
     const text = (await res.text()).slice(0, 200);
     throw new Error(`Worker POST ${url} failed (${res.status}): ${text}`);
+  }
+}
+
+async function uploadOriginChunks(
+  originCode: string,
+  generation: string,
+  chunks: readonly OfferChunk[],
+  opts: HolidaysJobOptions,
+  fetchImpl: typeof fetch,
+): Promise<void> {
+  for (const chunk of chunks) {
+    await postWorkerJson(
+      `${opts.baseUrl}/admin/holidays/origins/${originCode}/chunks/${chunk.idx}`,
+      opts.token,
+      { generation, offers: chunk.offers },
+      fetchImpl,
+    );
   }
 }
 
@@ -288,14 +399,7 @@ async function uploadOriginSnapshot(
       rawBytes: totalBytes,
     };
   }
-  for (const chunk of chunks) {
-    await postWorkerJson(
-      `${opts.baseUrl}/admin/holidays/origins/${originCode}/chunks/${chunk.idx}`,
-      opts.token,
-      { generation, offers: chunk.offers },
-      fetchImpl,
-    );
-  }
+  await uploadOriginChunks(originCode, generation, chunks, opts, fetchImpl);
   await postWorkerJson(
     `${opts.baseUrl}/admin/holidays/origins/${originCode}/commit`,
     opts.token,
@@ -315,6 +419,10 @@ async function uploadOriginSnapshot(
     chunkCount: chunks.length,
     rawBytes: totalBytes,
   };
+}
+
+export function isLegacyV1UploadEnabled(opts: Pick<HolidaysJobOptions, 'baseUrl' | 'token'>): boolean {
+  return opts.baseUrl.trim().length > 0 && opts.token.trim().length > 0;
 }
 
 export function countWakacjeErrorsByOrigin(errors: readonly string[]): Map<string, number> {
@@ -343,6 +451,16 @@ export function shouldSkipThinOriginCommit(
   return null;
 }
 
+function recordOriginCount(
+  counts: Map<string, number>,
+  originCode: string | undefined,
+  offerCount: number | undefined,
+): void {
+  if (typeof originCode !== 'string' || !originCode) return;
+  const count = Number(offerCount ?? 0);
+  if (Number.isFinite(count) && count >= 0) counts.set(originCode, count);
+}
+
 function parsePreviousOriginCounts(body: {
   origins?: Array<{ origin_code?: string; offer_count?: number }>;
 }): Map<string, number> {
@@ -354,8 +472,19 @@ function parsePreviousOriginCounts(body: {
   return counts;
 }
 
+async function parsePreviousStateResponse(res: Response): Promise<Map<string, number>> {
+  if (!res.ok) {
+    log(`WARN: state fetch returned ${res.status}; thin-snapshot guard has no baseline`);
+    return new Map();
+  }
+  const body = (await res.json()) as {
+    origins?: Array<{ origin_code?: string; offer_count?: number }>;
+  };
+  return parsePreviousOriginCounts(body);
+}
+
 async function fetchPreviousOriginCounts(opts: HolidaysJobOptions): Promise<Map<string, number>> {
-  if (opts.dryRun || !opts.token) return new Map();
+  if (opts.dryRun || !isLegacyV1UploadEnabled(opts)) return new Map();
   const fetchImpl = opts.fetchImpl ?? fetch;
   try {
     const res = await fetchImpl(`${opts.baseUrl}/admin/holidays/state`, {
@@ -363,28 +492,77 @@ async function fetchPreviousOriginCounts(opts: HolidaysJobOptions): Promise<Map<
       headers: { Authorization: `Bearer ${opts.token}` },
       signal: AbortSignal.timeout(WORKER_TIMEOUT_MS),
     });
-    if (!res.ok) {
-      log(`WARN: state fetch returned ${res.status}; thin-snapshot guard has no baseline`);
-      return new Map();
-    }
-    const body = (await res.json()) as {
-      origins?: Array<{ origin_code?: string; offer_count?: number }>;
-    };
-    return parsePreviousOriginCounts(body);
+    return await parsePreviousStateResponse(res);
   } catch (err) {
     log(`WARN: state fetch failed (${(err as Error).message}); thin-snapshot guard has no baseline`);
     return new Map();
   }
 }
 
-function recordOriginCount(
-  counts: Map<string, number>,
-  originCode: string | undefined,
-  offerCount: number | undefined,
-): void {
-  if (typeof originCode !== 'string' || !originCode) return;
-  const count = Number(offerCount ?? 0);
-  if (Number.isFinite(count) && count >= 0) counts.set(originCode, count);
+async function loadAndVerifyOriginOffers(
+  db: HolidaysLocalDb,
+  originCode: string,
+  opts: HolidaysJobOptions,
+): Promise<HolidayRawOffer[]> {
+  const staged = loadStagedOffersForOrigin(db.sqlite, originCode);
+  const stage1 = dedupStage1ExactSource(staged).filter(isValidRawOfferUrl);
+  return verifyOfferImages(
+    db,
+    stage1,
+    opts.nowMs,
+    opts.skipImageHead,
+    opts.fetchImpl ?? fetch,
+  );
+}
+
+function attachOriginPriceHistory(
+  db: HolidaysLocalDb,
+  verified: readonly HolidayRawOffer[],
+  runDay: number,
+  nowMs: number,
+): HolidayScoredOffer[] {
+  const evalMap = recordAndEvaluateBatch(db.sqlite, verified, runDay, nowMs);
+  return verified
+    .map((offer) => attachHistoryEvaluation(offer, evalMap))
+    .filter((offer): offer is HolidayScoredOffer => offer !== null);
+}
+
+export async function scoreOriginOffers(
+  db: HolidaysLocalDb,
+  airport: HolidayAirportSpec,
+  runDay: number,
+  opts: HolidaysJobOptions,
+): Promise<HolidayScoredOffer[]> {
+  const verified = await loadAndVerifyOriginOffers(db, airport.code, opts);
+  const withHistory = attachOriginPriceHistory(db, verified, runDay, opts.nowMs);
+  const deduped = dedupStage3CrossSource(dedupStage2MultiOperator(withHistory));
+  return scoreHolidayOffers(deduped, opts.todayIso);
+}
+
+async function commitLegacyOriginSnapshot(
+  airport: HolidayAirportSpec,
+  scored: readonly HolidayScoredOffer[],
+  sliceErrors: number,
+  previousOfferCount: number,
+  opts: HolidaysJobOptions,
+): Promise<Omit<OriginProcessResult, 'scored'>> {
+  const selected = selectLegacyV1Offers(scored, {
+    todayIso: opts.todayIso,
+    snapshotCap: airport.snapshotCap,
+    v1CompatibleOnly: true,
+  });
+  if (!isLegacyV1UploadEnabled(opts)) {
+    return { selected, upload: null, skippedReason: null };
+  }
+  const skipReason = shouldSkipThinOriginCommit(sliceErrors, previousOfferCount, selected.length);
+  if (skipReason) {
+    log(`skipping legacy v1 commit for ${airport.code}: ${skipReason}`);
+    return { selected: [], upload: null, skippedReason: skipReason };
+  }
+  if (selected.length === 0) return { selected: [], upload: null, skippedReason: null };
+  const wireOffers = selected.map(toWireOffer);
+  const upload = await uploadOriginSnapshot(airport.code, wireOffers, opts);
+  return { selected, upload, skippedReason: null };
 }
 
 export async function processOrigin(
@@ -394,33 +572,16 @@ export async function processOrigin(
   sliceErrors: number,
   previousOfferCount: number,
   opts: HolidaysJobOptions,
-): Promise<{ selected: HolidayScoredOffer[]; upload: OriginUploadSummary | null; skippedReason: string | null }> {
-  const staged = loadStagedOffersForOrigin(db.sqlite, airport.code);
-  const stage1 = dedupStage1ExactSource(staged);
-  const verified = await verifyOfferImages(
-    db,
-    stage1,
-    opts.nowMs,
-    opts.skipImageHead,
-    opts.fetchImpl ?? fetch,
+): Promise<OriginProcessResult> {
+  const scored = await scoreOriginOffers(db, airport, runDay, opts);
+  const legacy = await commitLegacyOriginSnapshot(
+    airport,
+    scored,
+    sliceErrors,
+    previousOfferCount,
+    opts,
   );
-  const evalMap = recordAndEvaluateBatch(db.sqlite, verified, runDay, opts.nowMs);
-  const withHistory = verified
-    .map((offer) => attachHistoryEvaluation(offer, evalMap))
-    .filter((offer): offer is HolidayScoredOffer => offer !== null);
-  const stage2 = dedupStage2MultiOperator(withHistory);
-  const stage3 = dedupStage3CrossSource(stage2);
-  const scored = scoreHolidayOffers(stage3, opts.todayIso);
-  const selected = selectStratifiedSnapshot(scored, airport.snapshotCap, airport.fetchTier, opts.todayIso);
-  const skipReason = shouldSkipThinOriginCommit(sliceErrors, previousOfferCount, selected.length);
-  if (skipReason) {
-    log(`skipping commit for ${airport.code}: ${skipReason}`);
-    return { selected: [], upload: null, skippedReason: skipReason };
-  }
-  if (selected.length === 0) return { selected: [], upload: null, skippedReason: null };
-  const wireOffers = selected.map(toWireOffer);
-  const upload = await uploadOriginSnapshot(airport.code, wireOffers, opts);
-  return { selected, upload, skippedReason: null };
+  return { scored, ...legacy };
 }
 
 async function commitManifestSummary(
@@ -519,6 +680,18 @@ export function selectAllOriginSnapshot(
   );
 }
 
+function selectLegacyAllOriginOffers(
+  allCandidates: readonly HolidayScoredOffer[],
+  todayIso: string,
+): HolidayScoredOffer[] {
+  return selectLegacyV1Offers(allCandidates, {
+    todayIso,
+    snapshotCap: HOLIDAY_ALL_ORIGIN.snapshotCap,
+    v1CompatibleOnly: true,
+    maxPerHotelMonth: ALL_MAX_PER_HOTEL_MONTH,
+  });
+}
+
 export async function uploadAllAndCommitManifest(
   allCandidates: readonly HolidayScoredOffer[],
   uploads: OriginUploadSummary[],
@@ -526,7 +699,7 @@ export async function uploadAllAndCommitManifest(
   previousAllOfferCount: number,
   opts: HolidaysJobOptions,
 ): Promise<{ committed: boolean; skippedReason: string | null }> {
-  const allSelected = selectAllOriginSnapshot(allCandidates, opts.todayIso);
+  const allSelected = selectLegacyAllOriginOffers(allCandidates, opts.todayIso);
   const skipReason = shouldSkipAllCommit({
     committedOrigins,
     previousAllOfferCount,
@@ -547,6 +720,7 @@ export async function uploadAllAndCommitManifest(
 }
 
 interface OriginRunAccumulator {
+  v2Offers: HolidayScoredOffer[];
   uploads: OriginUploadSummary[];
   allCandidates: HolidayScoredOffer[];
   originErrors: string[];
@@ -554,9 +728,20 @@ interface OriginRunAccumulator {
   committedOrigins: Set<string>;
 }
 
-function recordOriginRunResult(
+function sampleLegacyOriginCandidates(
+  selected: readonly HolidayScoredOffer[],
+  todayIso: string,
+): HolidayScoredOffer[] {
+  return selectLegacyV1Offers(selected, {
+    todayIso,
+    snapshotCap: ALL_CANDIDATES_PER_ORIGIN,
+    v1CompatibleOnly: true,
+  });
+}
+
+function recordLegacyOriginResult(
   airport: HolidayAirportSpec,
-  result: { selected: HolidayScoredOffer[]; upload: OriginUploadSummary | null; skippedReason: string | null },
+  result: Omit<OriginProcessResult, 'scored'>,
   todayIso: string,
   acc: OriginRunAccumulator,
 ): void {
@@ -564,10 +749,34 @@ function recordOriginRunResult(
     acc.skippedOrigins.push(`${airport.code}: ${result.skippedReason}`);
     return;
   }
-  acc.allCandidates.push(...sampleOriginCandidatesForAll(result.selected, todayIso));
+  acc.allCandidates.push(...sampleLegacyOriginCandidates(result.selected, todayIso));
   if (!result.upload) return;
   acc.uploads.push(result.upload);
   acc.committedOrigins.add(airport.code);
+}
+
+async function runLegacyOriginCommitSafely(
+  airport: HolidayAirportSpec,
+  scored: readonly HolidayScoredOffer[],
+  sliceErrors: number,
+  previousOfferCount: number,
+  opts: HolidaysJobOptions,
+  acc: OriginRunAccumulator,
+): Promise<void> {
+  try {
+    const legacy = await commitLegacyOriginSnapshot(
+      airport,
+      scored,
+      sliceErrors,
+      previousOfferCount,
+      opts,
+    );
+    recordLegacyOriginResult(airport, legacy, opts.todayIso, acc);
+  } catch (err) {
+    const message = `${airport.code}: ${(err as Error).message}`;
+    log(`ERROR legacy origin commit failed (${message}); continuing remaining origins`);
+    acc.originErrors.push(message);
+  }
 }
 
 async function runOriginSafely(
@@ -579,21 +788,17 @@ async function runOriginSafely(
   opts: HolidaysJobOptions,
   acc: OriginRunAccumulator,
 ): Promise<void> {
+  let scored: HolidayScoredOffer[];
   try {
-    const result = await processOrigin(
-      db,
-      airport,
-      runDay,
-      sliceErrors,
-      previousOfferCount,
-      opts,
-    );
-    recordOriginRunResult(airport, result, opts.todayIso, acc);
+    scored = await scoreOriginOffers(db, airport, runDay, opts);
   } catch (err) {
     const message = `${airport.code}: ${(err as Error).message}`;
-    log(`ERROR origin commit failed (${message}); continuing remaining origins`);
+    log(`ERROR origin scoring failed (${message}); continuing remaining origins`);
     acc.originErrors.push(message);
+    return;
   }
+  acc.v2Offers.push(...scored);
+  await runLegacyOriginCommitSafely(airport, scored, sliceErrors, previousOfferCount, opts, acc);
 }
 
 async function processEligibleOrigins(
@@ -605,6 +810,7 @@ async function processEligibleOrigins(
   opts: HolidaysJobOptions,
 ): Promise<OriginRunAccumulator> {
   const acc: OriginRunAccumulator = {
+    v2Offers: [],
     uploads: [],
     allCandidates: [],
     originErrors: [],
@@ -625,11 +831,295 @@ async function processEligibleOrigins(
   return acc;
 }
 
-export async function runHolidaysJob(opts: HolidaysJobOptions): Promise<{
-  wafBlocked: boolean;
-  uploads: OriginUploadSummary[];
-  originErrors: string[];
-}> {
+function logProviderResult(result: HolidayProviderResult): void {
+  const completedCount = result.completedOrigins?.length ?? 0;
+  log(
+    `${result.host} done: reqs=${result.requestsSent} offers=${result.offersEmitted} waf=${result.wafBlocked} completedOrigins=${completedCount} errors=${result.errors.length}`,
+  );
+}
+
+async function runSingleProvider(
+  provider: HolidayProvider,
+  ctx: HolidayProviderContext,
+): Promise<HolidayProviderResult> {
+  try {
+    const result = await provider.fetchOffers(ctx);
+    logProviderResult(result);
+    return result;
+  } catch (err) {
+    const message = (err as Error).message;
+    log(`ERROR provider ${provider.host} threw: ${message}`);
+    return {
+      host: provider.host,
+      requestsSent: 0,
+      offersEmitted: 0,
+      wafBlocked: false,
+      errors: [message],
+      completedOrigins: [],
+    };
+  }
+}
+
+async function runProviderLane(
+  providers: readonly HolidayProvider[],
+  ctx: HolidayProviderContext,
+): Promise<HolidayProviderResult[]> {
+  const results: HolidayProviderResult[] = [];
+  for (const provider of providers) {
+    results.push(await runSingleProvider(provider, ctx));
+  }
+  return results;
+}
+
+async function runPlanBProviders(
+  db: HolidaysLocalDb,
+  opts: HolidaysJobOptions,
+): Promise<HolidayProviderResult[]> {
+  const lanes = resolveProviderLanes(opts);
+  const ctx: HolidayProviderContext = {
+    todayIso: opts.todayIso,
+    fetchImpl: opts.fetchImpl ?? fetch,
+    sleepMs: opts.sleepMs,
+    onOfferBatch: (batch) => {
+      stageValidOfferBatch(db.sqlite, batch);
+    },
+    onWafBlock: (host, status, xIsBot) => {
+      log(`WAF block detected on ${host} (status=${status}, x-is-bot=${xIsBot ?? 'none'})`);
+    },
+  };
+  const [laneAResults, laneBResults] = await Promise.all([
+    runProviderLane(lanes.laneA, ctx),
+    runProviderLane(lanes.laneB, ctx),
+  ]);
+  return [...laneAResults, ...laneBResults];
+}
+
+function collectUnionCompletedOrigins(results: readonly HolidayProviderResult[]): string[] {
+  return [...new Set(results.flatMap((res) => res.completedOrigins ?? []))];
+}
+
+function collectLegacyV1SliceErrors(
+  results: readonly HolidayProviderResult[],
+): Map<string, number> {
+  const v1Errors = results
+    .filter((res) => LEGACY_V1_ALLOWED_HOSTS.has(res.host))
+    .flatMap((res) => res.errors);
+  return countWakacjeErrorsByOrigin(v1Errors);
+}
+
+async function reportWafBlocksIfNeeded(
+  results: readonly HolidayProviderResult[],
+  completedOrigins: readonly string[],
+  snitchEnv: SnitchEnv,
+): Promise<boolean> {
+  const blocked = results.filter((res) => res.wafBlocked);
+  if (blocked.length === 0) return false;
+  const hosts = blocked.map((res) => res.host);
+  const requestsSent = blocked.reduce((sum, res) => sum + res.requestsSent, 0);
+  const errors = blocked.flatMap((res) => res.errors).slice(0, 10);
+  await snitchReport(snitchEnv, 'panperyskop/holidays/waf-block', 'failed', {
+    message: `WAF block detected on ${hosts.join(', ')}; committing completed origins only`,
+    data: { hosts, requestsSent, completedOrigins, errors },
+  });
+  return true;
+}
+
+function ensureHolidaysMetaTable(sqlite: DatabaseSync): void {
+  sqlite.exec(
+    `CREATE TABLE IF NOT EXISTS local_holidays_meta (
+       key TEXT PRIMARY KEY,
+       value TEXT NOT NULL,
+       updated_at INTEGER NOT NULL
+     );`,
+  );
+}
+
+function extractValidGenerations(parsed: unknown): string[] {
+  if (!Array.isArray(parsed)) return [];
+  return parsed.filter(
+    (item): item is string => typeof item === 'string' && VALID_GENERATION_RE.test(item),
+  );
+}
+
+function parseGenHistoryJson(raw: string | undefined): string[] {
+  if (!raw) return [];
+  try {
+    return extractValidGenerations(JSON.parse(raw) as unknown);
+  } catch {
+    return [];
+  }
+}
+
+function readStoredGenHistory(sqlite: DatabaseSync): string[] {
+  ensureHolidaysMetaTable(sqlite);
+  const row = sqlite
+    .prepare('SELECT value FROM local_holidays_meta WHERE key = ?')
+    .get(META_V2_GEN_HISTORY_KEY) as { value?: string } | undefined;
+  return parseGenHistoryJson(row?.value);
+}
+
+function saveStoredGenHistory(
+  sqlite: DatabaseSync,
+  history: readonly string[],
+  nowMs: number,
+): void {
+  ensureHolidaysMetaTable(sqlite);
+  sqlite
+    .prepare(
+      `INSERT INTO local_holidays_meta (key, value, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET
+         value = excluded.value,
+         updated_at = excluded.updated_at`,
+    )
+    .run(META_V2_GEN_HISTORY_KEY, JSON.stringify(history), nowMs);
+}
+
+function readLocalManifestGen(
+  cdnEnv: Readonly<Record<string, string | undefined>> | undefined,
+): string | null {
+  if (!cdnEnv) return null;
+  const mode = (cdnEnv.HOLIDAYS_CDN_MODE ?? 'local').trim().toLowerCase();
+  if (mode !== 'local') return null;
+  const cdnDir = cdnEnv.HOLIDAYS_CDN_DIR?.trim() || DEFAULT_HOLIDAYS_CDN_DIR;
+  const manifestPath = join(cdnDir, 'manifest.json');
+  if (!existsSync(manifestPath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(manifestPath, 'utf8')) as { gen?: unknown };
+    const gen = typeof parsed.gen === 'string' ? parsed.gen.trim() : '';
+    return VALID_GENERATION_RE.test(gen) ? gen : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolvePreviousGenerations(
+  sqlite: DatabaseSync,
+  cdnEnv: Readonly<Record<string, string | undefined>> | undefined,
+): string[] {
+  const stored = readStoredGenHistory(sqlite);
+  if (stored.length > 0) return stored;
+  const localGen = readLocalManifestGen(cdnEnv);
+  return localGen ? [localGen] : [];
+}
+
+export function computeKeptGenerations(
+  currentGen: string,
+  previousGens: readonly string[],
+): string[] {
+  return [currentGen, ...previousGens.filter((gen) => gen !== currentGen)].slice(
+    0,
+    V2_KEPT_GENERATIONS,
+  );
+}
+
+function formatUtcGenerationStamp(nowMs: number): string {
+  return new Date(nowMs)
+    .toISOString()
+    .replace(/[-:]/g, '')
+    .replace(/\.\d{3}Z$/, 'Z');
+}
+
+function computeV2ContentHash(offers: readonly HolidayScoredOffer[]): string {
+  const hash = createHash('sha256');
+  for (const offer of offers) {
+    hash.update(`${offer.sourceHost}:${offer.sourceOfferId}:${offer.pricePln}|`);
+  }
+  return hash.digest('hex').slice(0, 8);
+}
+
+function validateExplicitGeneration(explicit: string): string {
+  if (!VALID_GENERATION_RE.test(explicit)) {
+    throw new Error(`Invalid v2Generation value: ${explicit}`);
+  }
+  return explicit;
+}
+
+export function resolveV2Generation(
+  offers: readonly HolidayScoredOffer[],
+  opts: Pick<HolidaysJobOptions, 'nowMs' | 'v2Generation'>,
+): string {
+  const explicit = opts.v2Generation?.trim();
+  if (explicit) return validateExplicitGeneration(explicit);
+  return `${formatUtcGenerationStamp(opts.nowMs)}-${computeV2ContentHash(offers)}`;
+}
+
+function computeArtifactEtag(jsonString: string): string {
+  const digest = createHash('sha256').update(jsonString).digest('hex').slice(0, 16);
+  return `"${digest}"`;
+}
+
+function resolveCdnPublisher(opts: HolidaysJobOptions): HolidayCdnPublisher | null {
+  if (opts.dryRun) return null;
+  if (opts.cdnPublisher) return opts.cdnPublisher;
+  if (opts.cdnEnv) return createHolidayCdnPublisher(opts.cdnEnv);
+  if (process.env.HOLIDAYS_CDN_MODE || process.env.HOLIDAYS_CDN_DIR) {
+    return createHolidayCdnPublisher(process.env);
+  }
+  return null;
+}
+
+async function publishV2Shards(
+  db: HolidaysLocalDb,
+  v2Offers: readonly HolidayScoredOffer[],
+  opts: HolidaysJobOptions,
+): Promise<{ publish: HolidayCdnPublishResult | null; prune: HolidayCdnPruneResult | null }> {
+  const publisher = resolveCdnPublisher(opts);
+  if (!publisher || v2Offers.length === 0) {
+    return { publish: null, prune: null };
+  }
+  const gen = resolveV2Generation(v2Offers, opts);
+  const previousGens = resolvePreviousGenerations(db.sqlite, opts.cdnEnv);
+  const artifacts = iterateHolidayV2Artifacts(v2Offers, {
+    gen,
+    todayIso: opts.todayIso,
+    updatedAt: opts.nowMs,
+    computeEtag: computeArtifactEtag,
+  });
+  const publish = await publisher.publishGeneration(gen, artifacts);
+  const keepGens = computeKeptGenerations(gen, previousGens);
+  const prune = await publisher.pruneOldGenerations(keepGens);
+  saveStoredGenHistory(db.sqlite, keepGens, opts.nowMs);
+  log(
+    `v2 CDN published: gen=${publish.generation} files=${publish.filesPublished} rawBytes=${publish.rawBytes} gzipBytes=${publish.gzipBytes} pruned=${prune.deletedCount}`,
+  );
+  return { publish, prune };
+}
+
+async function maybeCommitLegacyAll(
+  wafBlocked: boolean,
+  eligibleAirports: readonly HolidayAirportSpec[],
+  allCandidates: readonly HolidayScoredOffer[],
+  uploads: OriginUploadSummary[],
+  committedOrigins: ReadonlySet<string>,
+  previousOfferCounts: ReadonlyMap<string, number>,
+  opts: HolidaysJobOptions,
+): Promise<void> {
+  if (!isLegacyV1UploadEnabled(opts)) return;
+  if (!shouldCommitAllAndMeta(wafBlocked, eligibleAirports)) return;
+  const previousAllCount = previousOfferCounts.get(HOLIDAY_ALL_ORIGIN.code) ?? 0;
+  await uploadAllAndCommitManifest(
+    allCandidates,
+    uploads,
+    committedOrigins,
+    previousAllCount,
+    opts,
+  );
+}
+
+async function reportOriginErrorsIfNeeded(
+  originErrors: readonly string[],
+  uploadedCount: number,
+  snitchEnv: SnitchEnv,
+): Promise<void> {
+  if (originErrors.length === 0) return;
+  await snitchReport(snitchEnv, 'panperyskop/holidays/origin-error', 'failed', {
+    message: `${originErrors.length} origin upload(s) failed; remaining origins committed`,
+    data: { originErrors: originErrors.slice(0, 10), uploadedCount },
+  });
+}
+
+export async function runHolidaysJob(opts: HolidaysJobOptions): Promise<HolidaysJobResult> {
   const db = openHolidaysLocalDb(opts.dbPath);
   try {
     return await executeHolidaysPipeline(db, opts);
@@ -641,66 +1131,59 @@ export async function runHolidaysJob(opts: HolidaysJobOptions): Promise<{
 async function executeHolidaysPipeline(
   db: HolidaysLocalDb,
   opts: HolidaysJobOptions,
-): Promise<{ wafBlocked: boolean; uploads: OriginUploadSummary[]; originErrors: string[] }> {
-  const fetchImpl = opts.fetchImpl ?? fetch;
+): Promise<HolidaysJobResult> {
   const previousOfferCounts = await fetchPreviousOriginCounts(opts);
   clearStagedRawOffers(db.sqlite);
-  const wakacje = new WakacjeProvider();
-  const wkRes = await wakacje.fetchOffers({
-    todayIso: opts.todayIso,
-    fetchImpl,
-    onOfferBatch: (batch) => {
-      stageRawOfferBatch(db.sqlite, batch);
-    },
-    onWafBlock: (host, status, xIsBot) => {
-      log(`WAF block detected on ${host} (status=${status}, x-is-bot=${xIsBot ?? 'none'})`);
-    },
-  });
-  const completedOrigins = wkRes.completedOrigins ?? [];
-  const sliceErrorsByOrigin = countWakacjeErrorsByOrigin(wkRes.errors);
-  log(
-    `wakacje.pl done: reqs=${wkRes.requestsSent} offers=${wkRes.offersEmitted} waf=${wkRes.wafBlocked} completedOrigins=${completedOrigins.length} errors=${wkRes.errors.length}`,
-  );
-  if (wkRes.wafBlocked) {
-    await snitchReport(opts.snitchEnv, 'panperyskop/holidays/waf-block', 'failed', {
-      message: 'WAF block detected on wakacje.pl; committing completed origins only',
-      data: {
-        host: 'wakacje.pl',
-        requestsSent: wkRes.requestsSent,
-        completedOrigins,
-        errors: wkRes.errors.slice(0, 5),
-      },
-    });
-  }
-  const eligibleAirports = selectAirportsForCommit(wkRes.wafBlocked, completedOrigins);
+  const providerResults = await runPlanBProviders(db, opts);
+  const completedOrigins = collectUnionCompletedOrigins(providerResults);
+  const v1SliceErrorsByOrigin = collectLegacyV1SliceErrors(providerResults);
+  const wafBlocked = await reportWafBlocksIfNeeded(providerResults, completedOrigins, opts.snitchEnv);
+  const eligibleAirports = selectAirportsForCommit(wafBlocked, completedOrigins);
   if (eligibleAirports.length === 0) {
-    return { wafBlocked: wkRes.wafBlocked, uploads: [], originErrors: [] };
+    return {
+      wafBlocked,
+      uploads: [],
+      originErrors: [],
+      providerResults,
+      v2Publish: null,
+      v2Prune: null,
+    };
   }
 
   const runDay = epochDayFromIso(opts.todayIso);
-  const { uploads, allCandidates, originErrors, committedOrigins } = await processEligibleOrigins(
+  const acc = await processEligibleOrigins(
     db,
     eligibleAirports,
     runDay,
-    sliceErrorsByOrigin,
+    v1SliceErrorsByOrigin,
     previousOfferCounts,
     opts,
   );
-  if (shouldCommitAllAndMeta(wkRes.wafBlocked, eligibleAirports)) {
-    const previousAllCount = previousOfferCounts.get(HOLIDAY_ALL_ORIGIN.code) ?? 0;
-    await uploadAllAndCommitManifest(allCandidates, uploads, committedOrigins, previousAllCount, opts);
-  }
-  if (originErrors.length > 0) {
-    await snitchReport(opts.snitchEnv, 'panperyskop/holidays/origin-error', 'failed', {
-      message: `${originErrors.length} origin upload(s) failed; remaining origins committed`,
-      data: { originErrors: originErrors.slice(0, 10), uploadedCount: uploads.length },
-    });
-  }
+  await maybeCommitLegacyAll(
+    wafBlocked,
+    eligibleAirports,
+    acc.allCandidates,
+    acc.uploads,
+    acc.committedOrigins,
+    previousOfferCounts,
+    opts,
+  );
+  acc.allCandidates.length = 0;
+  clearStagedRawOffers(db.sqlite);
+  const { publish: v2Publish, prune: v2Prune } = await publishV2Shards(db, acc.v2Offers, opts);
+  await reportOriginErrorsIfNeeded(acc.originErrors, acc.uploads.length, opts.snitchEnv);
   const pruned = pruneAndCheckpointHolidaysDb(db.sqlite, runDay, opts.nowMs);
   log(
-    `complete: origins=${uploads.length} originErrors=${originErrors.length} prunedHist=${pruned.historyDeleted} wafBlocked=${wkRes.wafBlocked}`,
+    `complete: origins=${acc.uploads.length} v2Offers=${acc.v2Offers.length} originErrors=${acc.originErrors.length} prunedHist=${pruned.historyDeleted} wafBlocked=${wafBlocked}`,
   );
-  return { wafBlocked: wkRes.wafBlocked, uploads, originErrors };
+  return {
+    wafBlocked,
+    uploads: acc.uploads,
+    originErrors: acc.originErrors,
+    providerResults,
+    v2Publish,
+    v2Prune,
+  };
 }
 
 export function resolveHolidaysEnvFile(
@@ -724,8 +1207,8 @@ async function main(): Promise<void> {
   const token = env.HOLIDAYS_VPS_TOKEN ?? '';
   const dryRun = process.argv.includes('--dry-run');
   const skipImageHead = process.argv.includes('--skip-image-head');
-  if (!dryRun && !token) {
-    throw new Error('HOLIDAYS_VPS_TOKEN is required');
+  if (!isLegacyV1UploadEnabled({ baseUrl, token })) {
+    log('legacy v1 D1 upload skipped (BASE_URL or HOLIDAYS_VPS_TOKEN not set)');
   }
   const result = await runHolidaysJob({
     baseUrl,
@@ -735,6 +1218,8 @@ async function main(): Promise<void> {
     nowMs: Date.now(),
     dryRun,
     skipImageHead,
+    planMode: resolvePlanMode(env.HOLIDAYS_PLAN_MODE),
+    cdnEnv: env,
     snitchEnv: {
       SNITCH_URL: env.SNITCH_URL,
       SNITCH_TOKEN: env.SNITCH_TOKEN,

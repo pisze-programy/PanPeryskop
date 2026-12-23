@@ -237,6 +237,31 @@ test('providerUtils generates 12-month ranges, Plan B 10-day hub splits, board e
   const wawPlanA = buildAirportDateWindows('WAW', '2026-12-31', 'plan_a');
   assert.equal(wawPlanA.length, 12);
 
+  const midMonthRanges = buildTwelveMonthRanges('2027-07-15');
+  assert.equal(midMonthRanges.length, 12);
+  assert.equal(midMonthRanges[0].fromIso, '2027-07-16');
+  assert.equal(midMonthRanges[0].toIso, '2027-07-31');
+  assert.equal(midMonthRanges[1].fromIso, '2027-08-01');
+
+  const midJulHubPlanB = buildAirportDateWindows('WAW', '2027-07-15', 'plan_b').filter(
+    (w) => w.yearMonth === '2027-07',
+  );
+  assert.deepEqual(
+    midJulHubPlanB.map((w) => [w.fromIso, w.toIso, w.label]),
+    [
+      ['2027-07-16', '2027-07-20', '2027-07_d11_20'],
+      ['2027-07-21', '2027-07-31', '2027-07_d21_31'],
+    ],
+  );
+
+  const lateJulHubPlanB = buildAirportDateWindows('WAW', '2027-07-25', 'plan_b').filter(
+    (w) => w.yearMonth === '2027-07',
+  );
+  assert.deepEqual(
+    lateJulHubPlanB.map((w) => [w.fromIso, w.toIso, w.label]),
+    [['2027-07-26', '2027-07-31', '2027-07_d21_31']],
+  );
+
   assert.equal(normalizeBoardGroup('all_inclusive'), 'all_inclusive');
   assert.equal(normalizeBoardGroup('all_inclusive_24h'), 'all_inclusive');
   assert.equal(normalizeBoardGroup('all_inclusive_ultra'), 'all_inclusive');
@@ -670,6 +695,84 @@ test('FlyProvider enforces default >= 1200ms pacing between sequential requests'
   assert.equal(res.requestsSent, 12);
   assert.equal(sleepCalls.length, 11);
   assert.ok(sleepCalls.every((ms) => ms >= 1_200));
+});
+
+test('FlyProvider scales default maxPagesPerSlice for low-RSS pageSize 500 without truncating 3500 cap', async () => {
+  const julyPages: number[] = [];
+  const provider = new FlyProvider({ planMode: 'plan_a', origins: ['SZY'], pageSize: 500, paceMs: 0 });
+  const res = await provider.fetchOffers({
+    todayIso: '2026-12-31',
+    sleepMs: async () => {},
+    onOfferBatch: () => {},
+    fetchImpl: async (url) => {
+      const parsed = new URL(String(url));
+      const min = parsed.searchParams.get('startDate[min]');
+      const page = Number(parsed.searchParams.get('pager[page]'));
+      if (min !== '2027-07-01') {
+        return new Response(JSON.stringify({ data: { count: 0, offers: [] } }), { status: 200 });
+      }
+      julyPages.push(page);
+      const batch = Array.from({ length: 500 }, (_, i) =>
+        makeFlyRaw({ id: `p${page}-${i}`, objectId: page * 1_000 + i }),
+      );
+      return new Response(JSON.stringify({ data: { count: 3_500, offers: batch } }), { status: 200 });
+    },
+  });
+  assert.deepEqual(julyPages, [1, 2, 3, 4, 5, 6, 7]);
+  assert.equal(res.offersEmitted, 3_500);
+  assert.deepEqual(res.completedOrigins, ['SZY']);
+});
+
+test('RainbowProvider binds hydrated bloczek back to queued key when KluczProduktHotel and Klucz are absent', async () => {
+  const emitted: HolidayRawOffer[] = [];
+  const provider = new RainbowProvider({ origins: ['WAW'], paceMs: 0 });
+  const res = await provider.fetchOffers({
+    todayIso: '2026-12-31',
+    sleepMs: async () => {},
+    onOfferBatch: (batch) => emitted.push(...batch),
+    fetchImpl: async (url, init) => {
+      const target = String(url);
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      if (target === RAINBOW_SEARCH_ENDPOINT) {
+        const attrs = body.Atrybuty as { TerminWyjazdu: [string, string] };
+        const month = attrs.TerminWyjazdu[0].slice(0, 7);
+        if (month !== '2027-06' && month !== '2027-07') {
+          return new Response(JSON.stringify({ Count: 0, CzyCenaZaOsobe: true, Wynik: [] }), {
+            status: 200,
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            Count: 1,
+            CzyCenaZaOsobe: true,
+            Wynik: [
+              makeRainbowSearchItem({
+                Id: '1335_13400:259404:10948477',
+                TerminWyjazdu: `${month}-10T00:00:00Z`,
+                UnikalnyKluczOferty: `TOK_FALLBACK_${month}`,
+              }),
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      const tokens = body.Parametry as string[];
+      const bloczekWithoutKeys = makeRainbowBloczek({
+        Klucz: undefined,
+        UnikalnyKluczOferty: tokens[0],
+        BazoweInformacje: {
+          ...makeRainbowBloczek().BazoweInformacje,
+          KluczProduktHotel: undefined,
+          HotelId: 1335,
+        },
+      });
+      return new Response(JSON.stringify([bloczekWithoutKeys]), { status: 200 });
+    },
+  });
+  assert.equal(res.wafBlocked, false);
+  assert.equal(emitted.length, 2);
+  assert.ok(emitted.every((offer) => offer.hotelKey === '1335_13400'));
+  assert.deepEqual(res.completedOrigins, ['WAW']);
 });
 
 test('DreamtoursProvider sends 27 PL TO codes, caps page at 2, extracts mappedGiataId, and supports dest slicing', async () => {

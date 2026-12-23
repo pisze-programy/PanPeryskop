@@ -1,11 +1,15 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { dedupStage1ExactSource, mergeRawOffers } from './dedup';
 import type { HolidayRawOffer } from './types';
 
 export const DEFAULT_HOLIDAYS_DB_PATH = '/var/lib/panperyskop/holidays.sqlite';
-export const DEFAULT_HISTORY_RETENTION_DAYS = 180;
+export const DEFAULT_HISTORY_RETENTION_DAYS = 35;
+export const DEFAULT_BASELINE_RETENTION_DAYS = 180;
 export const IMAGE_CACHE_TTL_MS = 30 * 86_400_000;
+export const IMAGE_CACHE_PERMANENT_FAIL_TTL_MS = 14 * 86_400_000;
+export const IMAGE_CACHE_TRANSIENT_FAIL_TTL_MS = 6 * 3_600_000;
 
 const HOLIDAYS_LOCAL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS local_offer_keys (
@@ -39,7 +43,8 @@ CREATE TABLE IF NOT EXISTS hotel_route_baseline (
 CREATE TABLE IF NOT EXISTS local_holiday_images (
   url TEXT PRIMARY KEY,
   ok INTEGER NOT NULL,
-  checked_at INTEGER NOT NULL
+  checked_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS stage_raw_offers (
@@ -58,6 +63,14 @@ export interface HolidaysLocalDb {
   close: () => void;
 }
 
+function ensureImageExpiresColumn(sqlite: DatabaseSync): void {
+  const columns = sqlite.prepare('PRAGMA table_info(local_holiday_images)').all() as Array<{
+    name: string;
+  }>;
+  if (columns.some((col) => col.name === 'expires_at')) return;
+  sqlite.exec('ALTER TABLE local_holiday_images ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0;');
+}
+
 export function openHolidaysLocalDb(dbPath = DEFAULT_HOLIDAYS_DB_PATH): HolidaysLocalDb {
   if (dbPath !== ':memory:') {
     mkdirSync(dirname(dbPath), { recursive: true });
@@ -69,6 +82,7 @@ export function openHolidaysLocalDb(dbPath = DEFAULT_HOLIDAYS_DB_PATH): Holidays
   sqlite.exec('PRAGMA temp_store = FILE;');
   sqlite.exec('PRAGMA busy_timeout = 5000;');
   sqlite.exec(HOLIDAYS_LOCAL_SCHEMA);
+  ensureImageExpiresColumn(sqlite);
   return {
     sqlite,
     path: dbPath,
@@ -80,9 +94,41 @@ export function clearStagedRawOffers(sqlite: DatabaseSync): void {
   sqlite.exec('DELETE FROM stage_raw_offers;');
 }
 
+function resolveMergedStagedOffer(
+  selectStmt: ReturnType<DatabaseSync['prepare']>,
+  incoming: HolidayRawOffer,
+): HolidayRawOffer {
+  const existingRow = selectStmt.get(incoming.sourceHost, incoming.sourceOfferId) as
+    | { payload: string }
+    | undefined;
+  if (!existingRow) return incoming;
+  const existing = JSON.parse(existingRow.payload) as HolidayRawOffer;
+  return mergeRawOffers(existing, incoming);
+}
+
+function upsertStagedRows(
+  selectStmt: ReturnType<DatabaseSync['prepare']>,
+  upsertStmt: ReturnType<DatabaseSync['prepare']>,
+  offers: readonly HolidayRawOffer[],
+): void {
+  for (const offer of offers) {
+    const merged = resolveMergedStagedOffer(selectStmt, offer);
+    upsertStmt.run(
+      merged.sourceHost,
+      merged.sourceOfferId,
+      merged.originIata,
+      JSON.stringify(merged),
+    );
+  }
+}
+
 export function stageRawOfferBatch(sqlite: DatabaseSync, offers: readonly HolidayRawOffer[]): number {
   if (offers.length === 0) return 0;
-  const stmt = sqlite.prepare(
+  const collapsed = dedupStage1ExactSource(offers);
+  const selectStmt = sqlite.prepare(
+    'SELECT payload FROM stage_raw_offers WHERE source_host = ? AND source_offer_id = ?',
+  );
+  const upsertStmt = sqlite.prepare(
     `INSERT INTO stage_raw_offers (source_host, source_offer_id, origin_iata, payload)
      VALUES (?, ?, ?, ?)
      ON CONFLICT(source_host, source_offer_id) DO UPDATE SET
@@ -91,21 +137,12 @@ export function stageRawOfferBatch(sqlite: DatabaseSync, offers: readonly Holida
   );
   sqlite.exec('BEGIN');
   try {
-    insertStagedRows(stmt, offers);
+    upsertStagedRows(selectStmt, upsertStmt, collapsed);
     sqlite.exec('COMMIT');
     return offers.length;
   } catch (err) {
     sqlite.exec('ROLLBACK');
     throw err;
-  }
-}
-
-function insertStagedRows(
-  stmt: ReturnType<DatabaseSync['prepare']>,
-  offers: readonly HolidayRawOffer[],
-): void {
-  for (const offer of offers) {
-    stmt.run(offer.sourceHost, offer.sourceOfferId, offer.originIata, JSON.stringify(offer));
   }
 }
 
@@ -129,10 +166,11 @@ export function getCachedImageCheck(
   nowMs: number,
 ): boolean | null {
   const row = sqlite
-    .prepare('SELECT ok, checked_at FROM local_holiday_images WHERE url = ?')
-    .get(url) as { ok: number; checked_at: number } | undefined;
+    .prepare('SELECT ok, checked_at, expires_at FROM local_holiday_images WHERE url = ?')
+    .get(url) as { ok: number; checked_at: number; expires_at: number } | undefined;
   if (!row) return null;
-  if (nowMs - row.checked_at > IMAGE_CACHE_TTL_MS) return null;
+  const expiresAt = row.expires_at > 0 ? row.expires_at : row.checked_at + IMAGE_CACHE_TTL_MS;
+  if (nowMs >= expiresAt) return null;
   return row.ok === 1;
 }
 
@@ -141,14 +179,20 @@ export function saveImageCheck(
   url: string,
   ok: boolean,
   nowMs: number,
+  ttlMs?: number,
 ): void {
+  const effectiveTtl = ttlMs ?? (ok ? IMAGE_CACHE_TTL_MS : IMAGE_CACHE_TRANSIENT_FAIL_TTL_MS);
+  const expiresAt = nowMs + effectiveTtl;
   sqlite
     .prepare(
-      `INSERT INTO local_holiday_images (url, ok, checked_at)
-       VALUES (?, ?, ?)
-       ON CONFLICT(url) DO UPDATE SET ok = excluded.ok, checked_at = excluded.checked_at`,
+      `INSERT INTO local_holiday_images (url, ok, checked_at, expires_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(url) DO UPDATE SET
+         ok = excluded.ok,
+         checked_at = excluded.checked_at,
+         expires_at = excluded.expires_at`,
     )
-    .run(url, ok ? 1 : 0, nowMs);
+    .run(url, ok ? 1 : 0, nowMs, expiresAt);
 }
 
 export interface HolidaysPruneSummary {
@@ -163,20 +207,28 @@ export function pruneAndCheckpointHolidaysDb(
   todayEpochDay: number,
   nowMs: number,
   retentionDays = DEFAULT_HISTORY_RETENTION_DAYS,
+  baselineRetentionDays = DEFAULT_BASELINE_RETENTION_DAYS,
 ): HolidaysPruneSummary {
-  const cutoffDay = todayEpochDay - retentionDays;
-  const imgCutoff = nowMs - IMAGE_CACHE_TTL_MS;
+  const historyCutoff = todayEpochDay - retentionDays;
+  const baselineCutoff = todayEpochDay - baselineRetentionDays;
+  const legacyImgCutoff = nowMs - IMAGE_CACHE_TTL_MS;
   const historyDeleted = Number(
-    sqlite.prepare('DELETE FROM local_price_history WHERE run_day < ?').run(cutoffDay).changes ?? 0,
+    sqlite.prepare('DELETE FROM local_price_history WHERE run_day < ?').run(historyCutoff).changes ?? 0,
   );
   const keysDeleted = Number(
-    sqlite.prepare('DELETE FROM local_offer_keys WHERE last_seen_day < ?').run(cutoffDay).changes ?? 0,
+    sqlite.prepare('DELETE FROM local_offer_keys WHERE last_seen_day < ?').run(historyCutoff).changes ?? 0,
   );
   const baselinesDeleted = Number(
-    sqlite.prepare('DELETE FROM hotel_route_baseline WHERE updated_day < ?').run(todayEpochDay - 30).changes ?? 0,
+    sqlite.prepare('DELETE FROM hotel_route_baseline WHERE updated_day < ?').run(baselineCutoff).changes ?? 0,
   );
   const imagesDeleted = Number(
-    sqlite.prepare('DELETE FROM local_holiday_images WHERE checked_at < ?').run(imgCutoff).changes ?? 0,
+    sqlite
+      .prepare(
+        `DELETE FROM local_holiday_images
+         WHERE (expires_at > 0 AND expires_at <= ?)
+            OR (expires_at = 0 AND checked_at < ?)`,
+      )
+      .run(nowMs, legacyImgCutoff).changes ?? 0,
   );
   clearStagedRawOffers(sqlite);
   sqlite.exec('PRAGMA wal_checkpoint(TRUNCATE);');

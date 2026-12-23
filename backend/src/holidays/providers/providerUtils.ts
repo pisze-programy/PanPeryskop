@@ -98,15 +98,21 @@ export function diffIsoDays(fromIso: string, toIso: string): number | null {
   return Math.round((toMs - fromMs) / 86_400_000);
 }
 
-function buildSingleMonthRange(startYear: number, startMonth: number, offset: number): DateRangeWindow {
+function buildSingleMonthRange(
+  startYear: number,
+  startMonth: number,
+  offset: number,
+  minFromIso: string,
+): DateRangeWindow {
   const anchor = new Date(Date.UTC(startYear, startMonth - 1 + offset, 1));
   const year = anchor.getUTCFullYear();
   const month = anchor.getUTCMonth() + 1;
   const lastDay = daysInMonth(year, month);
   const yearMonth = `${year}-${padTwo(month)}`;
+  const rawFrom = `${yearMonth}-01`;
   return {
     yearMonth,
-    fromIso: `${yearMonth}-01`,
+    fromIso: rawFrom < minFromIso ? minFromIso : rawFrom,
     toIso: `${yearMonth}-${padTwo(lastDay)}`,
     label: yearMonth,
   };
@@ -116,15 +122,27 @@ export function buildTwelveMonthRanges(todayIso: string): DateRangeWindow[] {
   const tomorrowIso = addDaysIso(todayIso, 1);
   const [startYear, startMonth] = tomorrowIso.split('-').map(Number);
   return Array.from({ length: 12 }, (_, offset) =>
-    buildSingleMonthRange(startYear, startMonth, offset),
+    buildSingleMonthRange(startYear, startMonth, offset, tomorrowIso),
   );
 }
 
-export function buildMonthTenDayWindows(yearMonth: string): DateRangeWindow[] {
+function clampWindowToMinDate(
+  window: DateRangeWindow,
+  minFromIso: string,
+): DateRangeWindow | null {
+  if (window.toIso < minFromIso) return null;
+  if (window.fromIso >= minFromIso) return window;
+  return { ...window, fromIso: minFromIso };
+}
+
+export function buildMonthTenDayWindows(
+  yearMonth: string,
+  minFromIso?: string,
+): DateRangeWindow[] {
   const [year, month] = yearMonth.split('-').map(Number);
   const lastDay = daysInMonth(year, month);
   const lastStr = padTwo(lastDay);
-  return [
+  const windows: DateRangeWindow[] = [
     { yearMonth, fromIso: `${yearMonth}-01`, toIso: `${yearMonth}-10`, label: `${yearMonth}_d1_10` },
     { yearMonth, fromIso: `${yearMonth}-11`, toIso: `${yearMonth}-20`, label: `${yearMonth}_d11_20` },
     {
@@ -134,6 +152,10 @@ export function buildMonthTenDayWindows(yearMonth: string): DateRangeWindow[] {
       label: `${yearMonth}_d21_${lastStr}`,
     },
   ];
+  if (!minFromIso) return windows;
+  return windows
+    .map((win) => clampWindowToMinDate(win, minFromIso))
+    .filter((win): win is DateRangeWindow => win !== null);
 }
 
 export function isPlanBSplitTarget(originIata: string, yearMonth: string): boolean {
@@ -146,10 +168,11 @@ function expandWindowForPlan(
   window: DateRangeWindow,
   originIata: string,
   planMode: HolidayPlanMode,
+  minFromIso: string,
 ): DateRangeWindow[] {
   if (planMode !== 'plan_b') return [window];
   if (!isPlanBSplitTarget(originIata, window.yearMonth)) return [window];
-  return buildMonthTenDayWindows(window.yearMonth);
+  return buildMonthTenDayWindows(window.yearMonth, minFromIso);
 }
 
 export function buildAirportDateWindows(
@@ -157,8 +180,9 @@ export function buildAirportDateWindows(
   todayIso: string,
   planMode: HolidayPlanMode = 'plan_b',
 ): DateRangeWindow[] {
+  const tomorrowIso = addDaysIso(todayIso, 1);
   return buildTwelveMonthRanges(todayIso).flatMap((win) =>
-    expandWindowForPlan(win, originIata, planMode),
+    expandWindowForPlan(win, originIata, planMode, tomorrowIso),
   );
 }
 

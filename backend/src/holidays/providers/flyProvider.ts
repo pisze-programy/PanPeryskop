@@ -29,6 +29,7 @@ import {
 
 export const FLY_SEARCH_ENDPOINT = 'https://fly.pl/api/fqs/v1/offers/search';
 export const FLY_DEFAULT_PAGE_SIZE = 1_000;
+export const FLY_MERLINX_SLICE_CAP = 3_500;
 export const FLY_MAX_PAGES_PER_SLICE = 5;
 
 export const FLY_DEPARTURE_LOCATION_BY_IATA: Readonly<Record<string, string>> = {
@@ -315,7 +316,11 @@ export class FlyProvider implements HolidayProvider {
   constructor(options: FlyProviderOptions = {}) {
     this.planMode = options.planMode ?? 'plan_b';
     this.pageSize = Math.max(1, options.pageSize ?? FLY_DEFAULT_PAGE_SIZE);
-    this.maxPagesPerSlice = Math.max(1, options.maxPagesPerSlice ?? FLY_MAX_PAGES_PER_SLICE);
+    const defaultMaxPages = Math.max(
+      FLY_MAX_PAGES_PER_SLICE,
+      Math.ceil(FLY_MERLINX_SLICE_CAP / this.pageSize) + 1,
+    );
+    this.maxPagesPerSlice = Math.max(1, options.maxPagesPerSlice ?? defaultMaxPages);
     this.paceMs = options.paceMs ?? DEFAULT_PROVIDER_PACE_MS;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.origins = options.origins;

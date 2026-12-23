@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { request as httpRequest, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -26,16 +26,32 @@ import { RainbowProvider } from '../src/holidays/providers/rainbowProvider';
 import { WakacjeTuiProvider } from '../src/holidays/providers/wakacjeTuiProvider';
 import type { HolidayRawOffer, HolidaySourceHost } from '../src/holidays/types';
 import {
+  collectHolidayV2Artifacts,
   decodeV2OfferUrl,
+  iterateHolidayV2ArtifactsFromSource,
   LEGACY_V1_ALLOWED_HOSTS,
+  LocalStaticCdnPublisher,
   R2SigV4CdnPublisher,
+  type HolidayCdnPublisher,
+  type HolidayV2OfferSource,
 } from '../src/holidays/v2';
+import {
+  iterateStagedScoredOffers,
+  listStagedScoredAggregateDecades,
+  listStagedScoredOriginMonths,
+  loadStagedScoredAggregateDecade,
+  loadStagedScoredOriginMonth,
+  openHolidaysLocalDb,
+  stageScoredOfferBatch,
+} from '../src/holidays/holidaysLocalDb';
+import type { HolidayScoredOffer } from '../src/holidays/types';
 import { fetchHolidayV2SeoSummary } from '../src/seo/infra/apiClient';
 import {
   createPlanBProviderLanes,
   resolvePlanMode,
   resolveProviderLanes,
   runHolidaysJob,
+  shouldSkipV2Publish,
   type HolidaysJobOptions,
 } from '../src/seed/executors/vps/holidaysJob';
 
@@ -809,5 +825,247 @@ test('holidaysJob respects legacy v1 ALL Tier-1 guard while still publishing v2 
     assert.equal(r2Objects.has('v2/hotels/catalog.r2g3.json'), true);
   } finally {
     rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+function buildBulkFlyOffers(count: number): HolidayRawOffer[] {
+  const dates = ['2027-05-05', '2027-06-15', '2027-07-25', '2027-08-12'];
+  const origins = ['WAW', 'KTW', 'POZ', 'BER'];
+  return Array.from({ length: count }, (_, idx) => {
+    const originIata = origins[idx % origins.length];
+    const departureDate = dates[idx % dates.length];
+    const token = `${FLY_TOKEN_PREFIX}_BULK_${String(idx).padStart(5, '0')}`;
+    return makeRawOffer({
+      sourceHost: 'fly.pl',
+      sourceOfferId: token,
+      hotelKey: `bulk-${idx}`,
+      hotelName: `Bulk Hotel ${idx}`,
+      country: idx % 2 === 0 ? 'Egipt' : 'Turcja',
+      region: idx % 2 === 0 ? 'Hurghada' : 'Antalya',
+      originIata,
+      departureDate,
+      pricePln: 2100 + (idx % 30) * 50,
+      offerUrl: `https://fly.pl/wycieczka/egipt,hurghada/bulk-hotel-${idx}/${token}/`,
+    });
+  });
+}
+
+function createWafBlockedProvider(host: HolidaySourceHost, errorMsg: string): HolidayProvider {
+  return {
+    host,
+    async fetchOffers(ctx: HolidayProviderContext): Promise<HolidayProviderResult> {
+      ctx.onWafBlock?.(host, 403, '1');
+      return {
+        host,
+        requestsSent: 1,
+        offersEmitted: 0,
+        wafBlocked: true,
+        errors: [errorMsg],
+        completedOrigins: [],
+      };
+    },
+  };
+}
+
+function readLocalManifest(cdnDir: string): HolidayV2Manifest {
+  return JSON.parse(readFileSync(join(cdnDir, 'manifest.json'), 'utf8')) as HolidayV2Manifest;
+}
+
+test('holidaysJob v2 publish guard preserves live manifest on primary fly.pl WAF block and >50% drop', async () => {
+  assert.ok(
+    shouldSkipV2Publish({
+      previousOfferCount: 500,
+      nextOfferCount: 249,
+      hasPreviousGeneration: true,
+      providerResults: [],
+    }),
+  );
+  assert.equal(
+    shouldSkipV2Publish({
+      previousOfferCount: 500,
+      nextOfferCount: 250,
+      hasPreviousGeneration: true,
+      providerResults: [],
+    }),
+    null,
+  );
+
+  const workDir = mkdtempSync(join(tmpdir(), 'holidays-job-guard-'));
+  const dbPath = join(workDir, 'holidays.sqlite');
+  const cdnDir = join(workDir, 'cdn');
+  const flyBulk120 = buildBulkFlyOffers(120);
+  const tuiOffers = buildWakacjeTuiCorpus(HOLIDAY_TIER1_ORIGIN_CODES);
+
+  try {
+    const run1 = await runHolidaysJob({
+      baseUrl: '',
+      token: '',
+      dbPath,
+      todayIso: TODAY_ISO,
+      nowMs: BASE_NOW_MS,
+      dryRun: false,
+      skipImageHead: true,
+      snitchEnv: {},
+      providers: {
+        laneA: [createStaticProvider('fly.pl', flyBulk120, ['WAW', 'KTW', 'POZ', 'BER'])],
+        laneB: [createStaticProvider('wakacje.pl', tuiOffers, HOLIDAY_TIER1_ORIGIN_CODES)],
+      },
+      cdnEnv: { HOLIDAYS_CDN_MODE: 'local', HOLIDAYS_CDN_DIR: cdnDir },
+      v2Generation: 'guard1',
+    });
+    assert.equal(run1.v2Publish?.generation, 'guard1');
+    assert.equal(readLocalManifest(cdnDir).gen, 'guard1');
+    assert.equal(readLocalManifest(cdnDir).totalOffers, 138);
+
+    const runFlyWaf = await runHolidaysJob({
+      baseUrl: '',
+      token: '',
+      dbPath,
+      todayIso: TODAY_ISO,
+      nowMs: BASE_NOW_MS + 3_600_000,
+      dryRun: false,
+      skipImageHead: true,
+      snitchEnv: {},
+      providers: {
+        laneA: [createWafBlockedProvider('fly.pl', 'WAW/2027-05: WAF block (403)')],
+        laneB: [createStaticProvider('wakacje.pl', tuiOffers, HOLIDAY_TIER1_ORIGIN_CODES)],
+      },
+      cdnEnv: { HOLIDAYS_CDN_MODE: 'local', HOLIDAYS_CDN_DIR: cdnDir },
+      v2Generation: 'guard2_waf',
+    });
+    assert.equal(runFlyWaf.wafBlocked, true);
+    assert.equal(runFlyWaf.v2Publish, null);
+    assert.equal(readLocalManifest(cdnDir).gen, 'guard1');
+    assert.equal(readLocalManifest(cdnDir).totalOffers, 138);
+
+    const runDrop = await runHolidaysJob({
+      baseUrl: '',
+      token: '',
+      dbPath,
+      todayIso: TODAY_ISO,
+      nowMs: BASE_NOW_MS + 7_200_000,
+      dryRun: false,
+      skipImageHead: true,
+      snitchEnv: {},
+      providers: {
+        laneA: [createStaticProvider('fly.pl', buildBulkFlyOffers(30), ['WAW', 'KTW', 'POZ', 'BER'])],
+        laneB: [createStaticProvider('wakacje.pl', tuiOffers, HOLIDAY_TIER1_ORIGIN_CODES)],
+      },
+      cdnEnv: { HOLIDAYS_CDN_MODE: 'local', HOLIDAYS_CDN_DIR: cdnDir },
+      v2Generation: 'guard3_drop',
+    });
+    assert.equal(runDrop.wafBlocked, false);
+    assert.equal(runDrop.v2Publish, null);
+    assert.equal(readLocalManifest(cdnDir).gen, 'guard1');
+    assert.equal(readLocalManifest(cdnDir).totalOffers, 138);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('holidaysJob persists v2 generation history before prune so transient prune errors never lose active gen tracking', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'holidays-job-prune-safe-'));
+  const dbPath = join(workDir, 'holidays.sqlite');
+  const cdnDir = join(workDir, 'cdn');
+  const inner = new LocalStaticCdnPublisher({ cdnDir });
+  let failNextPrune = false;
+  const flakyPublisher: HolidayCdnPublisher = {
+    publishGeneration: (gen, entries) => inner.publishGeneration(gen, entries),
+    async pruneOldGenerations(keepGens) {
+      if (failNextPrune) {
+        failNextPrune = false;
+        throw new Error('simulated transient prune error');
+      }
+      return inner.pruneOldGenerations(keepGens);
+    },
+  };
+
+  const providers = {
+    laneA: [createStaticProvider('fly.pl', buildFlyCorpus(), ['WAW', 'POZ', 'BER', 'PRG'])],
+    laneB: [],
+  };
+
+  try {
+    const optsBase: HolidaysJobOptions = {
+      baseUrl: '',
+      token: '',
+      dbPath,
+      todayIso: TODAY_ISO,
+      nowMs: BASE_NOW_MS,
+      dryRun: false,
+      skipImageHead: true,
+      snitchEnv: {},
+      providers,
+      cdnPublisher: flakyPublisher,
+    };
+
+    await runHolidaysJob({ ...optsBase, v2Generation: 'pg1' });
+    failNextPrune = true;
+    await assert.rejects(
+      runHolidaysJob({ ...optsBase, nowMs: BASE_NOW_MS + 3_600_000, v2Generation: 'pg2' }),
+      /simulated transient prune error/,
+    );
+    const run3 = await runHolidaysJob({
+      ...optsBase,
+      nowMs: BASE_NOW_MS + 7_200_000,
+      v2Generation: 'pg3',
+    });
+    assert.ok((run3.v2Prune?.deletedCount ?? 0) > 0);
+    assert.equal(existsSync(join(cdnDir, 'v2', 'hotels', 'catalog.pg1.json.gz')), false);
+    assert.equal(existsSync(join(cdnDir, 'v2', 'hotels', 'catalog.pg2.json.gz')), true);
+    assert.equal(existsSync(join(cdnDir, 'v2', 'hotels', 'catalog.pg3.json.gz')), true);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+function assertStreamedArtifactsMatch(
+  source: HolidayV2OfferSource,
+  scored: readonly HolidayScoredOffer[],
+): void {
+  const buildOpts = { gen: 'eq1', todayIso: TODAY_ISO, updatedAt: BASE_NOW_MS };
+  const expected = collectHolidayV2Artifacts(scored, buildOpts);
+  const streamed = new Map(iterateHolidayV2ArtifactsFromSource(source, buildOpts));
+  assert.deepEqual([...streamed.keys()].sort(), [...expected.keys()].sort());
+  expected.forEach((expectedJson, path) => {
+    assert.equal(streamed.get(path), expectedJson, `Mismatch on streamed artifact ${path}`);
+  });
+}
+
+test('SQLite streaming iterateHolidayV2ArtifactsFromSource matches in-memory collectHolidayV2Artifacts identically', () => {
+  const rawList = [
+    ...buildFlyCorpus().filter((offer) => !offer.offerUrl.includes('fbsmaster')),
+    ...buildRainbowCorpus(),
+    ...buildDreamtoursCorpus(),
+    ...buildWakacjeTuiCorpus(['WAW', 'POZ']),
+  ];
+  const scored: HolidayScoredOffer[] = rawList.map((raw, idx) => ({
+    ...raw,
+    offerKey: `${raw.sourceHost}:${raw.sourceOfferId}`,
+    routeMonthKey: `${raw.hotelKey}:${raw.originIata}:${raw.departureDate.slice(0, 7)}`,
+    firstSeenAt: BASE_NOW_MS - 86_400_000,
+    discountPercent: idx % 3 === 0 ? 15 : null,
+    previousPricePln: idx % 3 === 0 ? raw.pricePln + 400 : null,
+    discountSource: idx % 3 === 0 ? 'hist' : null,
+    cornerBadge: null,
+    operatorCount: idx % 4 === 0 ? 2 : 1,
+    maxOperatorPricePln: idx % 4 === 0 ? raw.pricePln + 300 : null,
+    score: 85 - idx * 1.25,
+  }));
+
+  const db = openHolidaysLocalDb(':memory:');
+  try {
+    stageScoredOfferBatch(db.sqlite, scored);
+    const source: HolidayV2OfferSource = {
+      iterateAllBatches: () => iterateStagedScoredOffers(db.sqlite, 3),
+      listOriginMonths: (origin) => listStagedScoredOriginMonths(db.sqlite, origin),
+      loadOriginMonth: (origin, ym) => loadStagedScoredOriginMonth(db.sqlite, origin, ym),
+      listAggregateDecades: (pl15Only) => listStagedScoredAggregateDecades(db.sqlite, pl15Only),
+      loadAggregateDecade: (ym, dec, pl15Only) =>
+        loadStagedScoredAggregateDecade(db.sqlite, ym, dec, pl15Only),
+    };
+    assertStreamedArtifactsMatch(source, scored);
+  } finally {
+    db.close();
   }
 });

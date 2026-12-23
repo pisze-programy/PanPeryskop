@@ -50,6 +50,7 @@ check_mem_headroom() {
 check_mem_headroom
 HOLIDAYS_CDN_MODE="${HOLIDAYS_CDN_MODE:-local}"
 HOLIDAYS_CDN_DIR="${HOLIDAYS_CDN_DIR:-/var/lib/panperyskop/holidays-cdn}"
+HOLIDAYS_SKIP_IMAGE_HEAD="${HOLIDAYS_SKIP_IMAGE_HEAD:-1}"
 export HOLIDAYS_CDN_MODE HOLIDAYS_CDN_DIR
 mkdir -p "$(dirname "$LOCK_FILE")" "$STATE_DIR"
 if [ "$HOLIDAYS_CDN_MODE" = "local" ]; then
@@ -62,10 +63,15 @@ if command -v choom >/dev/null 2>&1; then
   RUN_CMD="choom -n +500 -- $RUN_CMD"
 fi
 
+EXTRA_ARGS=""
+if [ "$HOLIDAYS_SKIP_IMAGE_HEAD" = "1" ]; then
+  EXTRA_ARGS="--skip-image-head"
+fi
+
 set +e
 flock -n "$LOCK_FILE" timeout "$TIMEOUT_SEC" $RUN_CMD \
   node --max-old-space-size="$MAX_OLD_SPACE_MB" \
-  "$REPO_DIR/backend/dist/holidays-job.mjs" "$@"
+  "$REPO_DIR/backend/dist/holidays-job.mjs" $EXTRA_ARGS "$@"
 status=$?
 set -e
 

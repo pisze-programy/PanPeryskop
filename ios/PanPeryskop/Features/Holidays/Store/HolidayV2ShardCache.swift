@@ -60,6 +60,10 @@ actor HolidayV2ShardCache {
         await diskCache.saveV2Manifest(manifest, etag: etag, now: now)
     }
 
+    func clearCachedManifest() async {
+        await diskCache.removeV2Manifest()
+    }
+
     func loadCatalog(forGen gen: String, now: Date = Date()) async -> HolidayV2Catalog? {
         if activeCatalogGen == gen, let activeCatalog {
             return activeCatalog
@@ -111,11 +115,12 @@ actor HolidayV2ShardCache {
     }
 
     func storeBrowsePayload(
-        _ rawData: Data,
+        _ rawData: Data?,
         origin: String,
         gen: String,
         now: Date = Date()
     ) async {
+        guard let rawData else { return }
         await diskCache.saveV2Payload(rawData, key: Self.browseDiskKey(origin: origin, gen: gen), now: now)
     }
 
@@ -139,11 +144,12 @@ actor HolidayV2ShardCache {
     }
 
     func storeCalendarPayload(
-        _ rawData: Data,
+        _ rawData: Data?,
         origin: String,
         gen: String,
         now: Date = Date()
     ) async {
+        guard let rawData else { return }
         await diskCache.saveV2Payload(rawData, key: Self.calendarDiskKey(origin: origin, gen: gen), now: now)
     }
 

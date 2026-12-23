@@ -13,7 +13,7 @@ struct CachedHolidaySnapshot: Codable, Sendable {
 }
 
 actor HolidayDiskCache {
-    static let defaultMaxBytes = 10 * 1024 * 1024
+    static let defaultMaxBytes = 32 * 1024 * 1024
     static let defaultTTLSeconds: TimeInterval = 30 * 24 * 60 * 60
     static let manifestFileName = "manifest.json"
     static let v2ManifestFileName = "v2_manifest.json"
@@ -147,6 +147,10 @@ actor HolidayDiskCache {
     func saveV2Manifest(_ manifest: HolidayV2Manifest, etag: String?, now: Date = Date()) {
         let entry = CachedHolidayV2Manifest(manifest: manifest, etag: etag, savedAt: now)
         writeJSON(entry, fileName: Self.v2ManifestFileName, now: now)
+    }
+
+    func removeV2Manifest() {
+        removeFile(named: Self.v2ManifestFileName)
     }
 
     func loadV2Payload(key: String, now: Date = Date()) -> Data? {

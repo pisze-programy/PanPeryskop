@@ -225,7 +225,7 @@ test('catalogBuilder stores hotelSlug only (NO per-offer URLs) and round-trips a
     }),
   );
 
-  // Add a blocked fbsmaster/tester offer to verify it is excluded completely.
+  // Add a blocked fbsmaster/tester offer and whitespace-only metadata offers to verify exclusion.
   offers.push(
     makeOffer({
       sourceHost: 'fly.pl',
@@ -233,6 +233,20 @@ test('catalogBuilder stores hotelSlug only (NO per-offer URLs) and round-trips a
       hotelKey: 'blocked-hotel',
       giataCode: '99999',
       offerUrl: 'https://fbsmaster.fly.pl/tester/4/offer/VITX/2/0/pQUVzL0bho4VE63RnNG6KKAA',
+    }),
+    makeOffer({
+      sourceHost: 'fly.pl',
+      sourceOfferId: 'blank-op-1',
+      hotelKey: 'orphan-hotel',
+      giataCode: '99997',
+      tourOperator: '   ',
+    }),
+    makeOffer({
+      sourceHost: 'fly.pl',
+      sourceOfferId: 'blank-name-1',
+      hotelKey: 'orphan-hotel-2',
+      hotelName: '  ',
+      giataCode: '99996',
     }),
   );
 
@@ -642,6 +656,72 @@ test('R2SigV4CdnPublisher computes valid AWS SigV4 signature, uploads manifest l
   assert.equal(deleteCalls.length, 2);
   assert.ok(deleteCalls.some((c) => c.url.endsWith('/panperyskop-holidays/v2/hotels/catalog.gen1.json')));
   assert.ok(deleteCalls.some((c) => c.url.endsWith('/panperyskop-holidays/v2/browse/ALL.gen1.json')));
+});
+
+test('R2SigV4CdnPublisher aborts without publishing manifest when immutable PUT fails and propagates DELETE errors', async () => {
+  const putUrls: string[] = [];
+  const failingPutPublisher = new R2SigV4CdnPublisher({
+    accountId: 'acc123',
+    bucket: 'panperyskop-holidays',
+    accessKeyId: 'KEYID',
+    secretAccessKey: 'SECRETKEY',
+    concurrency: 4,
+    fetchImpl: async (input, init) => {
+      const url = String(input);
+      if ((init?.method ?? 'GET') === 'PUT') putUrls.push(url);
+      if (url.includes('catalog.gen9.json')) {
+        return new Response('internal error', { status: 500 });
+      }
+      return new Response('', { status: 200 });
+    },
+    now: () => new Date('2027-06-01T08:00:00Z'),
+  });
+
+  await assert.rejects(
+    () =>
+      failingPutPublisher.publishGeneration('gen9', [
+        ['v2/hotels/catalog.gen9.json', JSON.stringify({ v: 2, gen: 'gen9' })],
+        ['v2/browse/ALL.gen9.json', JSON.stringify({ v: 2, gen: 'gen9' })],
+        ['manifest.json', JSON.stringify({ v: 2, gen: 'gen9' })],
+      ]),
+    /R2 PUT v2\/hotels\/catalog\.gen9\.json failed \(500\)/,
+  );
+  assert.equal(
+    putUrls.some((url) => url.endsWith('/manifest.json')),
+    false,
+    'manifest.json must NEVER be uploaded when an immutable PUT fails',
+  );
+
+  const failingDeletePublisher = new R2SigV4CdnPublisher({
+    accountId: 'acc123',
+    bucket: 'panperyskop-holidays',
+    accessKeyId: 'KEYID',
+    secretAccessKey: 'SECRETKEY',
+    concurrency: 4,
+    fetchImpl: async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (method === 'GET' && url.includes('list-type=2')) {
+        return new Response(
+          '<ListBucketResult><IsTruncated>false</IsTruncated>' +
+            '<Contents><Key>v2/hotels/catalog.old1.json</Key></Contents>' +
+            '<Contents><Key>v2/browse/ALL.old1.json</Key></Contents>' +
+            '</ListBucketResult>',
+          { status: 200 },
+        );
+      }
+      if (method === 'DELETE' && url.includes('catalog.old1.json')) {
+        return new Response('forbidden', { status: 403 });
+      }
+      return new Response('', { status: 200 });
+    },
+    now: () => new Date('2027-06-01T08:00:00Z'),
+  });
+
+  await assert.rejects(
+    () => failingDeletePublisher.pruneOldGenerations(['gen9']),
+    /R2 DELETE v2\/hotels\/catalog\.old1\.json failed \(403\)/,
+  );
 });
 
 test('legacyV1Stratifier distributes equally across 12 active months and filters to v1-compatible hosts', () => {

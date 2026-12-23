@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { nanoid } from 'nanoid';
+import { HOLIDAY_REDIRECT_HOSTS, isBlockedHolidayUrl } from '../config/holidayProviders';
 import { anonymousClientId, sendGa4Events } from './ga4';
 import {
   classifyClientSurface,
@@ -34,8 +35,7 @@ const ALLOWED_HOSTS = [
   'qeeq.com',
   'tp.media',
   'awin1.com',
-  'wakacje.pl',
-  'tui.pl',
+  ...HOLIDAY_REDIRECT_HOSTS,
 ];
 
 const REDIRECT_KINDS = [
@@ -64,6 +64,7 @@ function isAllowed(target: string): boolean {
   }
   if (url.protocol !== 'https:') return false;
   if (url.username !== '' || url.password !== '' || url.port !== '') return false;
+  if (isBlockedHolidayUrl(target)) return false;
   const host = url.host.toLowerCase();
   return ALLOWED_HOSTS.some((h) => host === h || host.endsWith(`.${h}`));
 }

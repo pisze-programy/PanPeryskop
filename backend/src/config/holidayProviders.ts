@@ -1,0 +1,260 @@
+export type HolidaySourceHost =
+  | 'fly.pl'
+  | 'dreamtours.pl'
+  | 'r.pl'
+  | 'wakacje.pl'
+  | 'urlop.pl'
+  | 'tui.pl';
+
+export type HolidaySourceIndex = 0 | 1 | 2 | 3 | 4 | 5;
+
+export interface HolidayProviderSpec {
+  readonly host: HolidaySourceHost;
+  readonly sourceIndex: HolidaySourceIndex;
+  readonly idPrefix: string;
+  readonly displayName: string;
+  readonly canonicalOrigin: string;
+  readonly offerUrlPattern: RegExp;
+  readonly imageCdnHosts: readonly string[];
+  readonly imageUrlPattern: RegExp;
+  readonly redirectHosts: readonly string[];
+  readonly buildOfferUrl: (hotelSlug: string, offerToken: string) => string | null;
+}
+
+const BLOCKED_HOLIDAY_HOSTS: ReadonlySet<string> = new Set(['fbsmaster.fly.pl']);
+const BLOCKED_HOLIDAY_PATH_RE = /(?:^|\/)tester(?:\/|$)/i;
+
+const FLY_OFFER_URL_RE =
+  /^https:\/\/(?:www\.)?fly\.pl\/wycieczka\/[a-z0-9,-]+\/[a-z0-9-]+\/[A-Za-z0-9_-]{16,320}\/?$/;
+const FLY_IMAGE_URL_RE =
+  /^https:\/\/cdn(?:-\d+)?\.fly\.pl\/[A-Za-z0-9/_.:,@-]+\.(?:jpg|jpeg|png|webp)(?:@webp)?$/i;
+
+const DREAMTOURS_OFFER_URL_RE =
+  /^https:\/\/(?:www\.)?dreamtours\.pl\/(?:wakacje|oferty|hotele)\/[a-z0-9,-]+(?:\/[a-z0-9,._-]+){0,4}\/?$/;
+const DREAMTOURS_IMAGE_URL_RE =
+  /^https:\/\/cdn\.dreamtours\.pl\/[A-Za-z0-9/_.-]+\.(?:jpg|jpeg|png|webp)$/i;
+
+const RAINBOW_OFFER_URL_RE =
+  /^https:\/\/(?:www\.)?r\.pl\/[a-z0-9-]+(?:\/[a-z0-9_.:-]+){1,4}\/?$/;
+const RAINBOW_IMAGE_URL_RE =
+  /^https:\/\/(?:(?:static|grafiki|media|ir|dist-cdn)\.)?r\.pl\/[A-Za-z0-9/_.,:-]+\.(?:jpg|jpeg|png|webp)$/i;
+
+const WAKACJE_OFFER_URL_RE =
+  /^https:\/\/www\.wakacje\.pl\/oferty\/[a-z0-9-]+(?:\/[a-z0-9-]+){0,2}\/[a-z0-9-]+-\d+\.html$/;
+const WAKACJE_IMAGE_URL_RE =
+  /^https:\/\/i\.wakacje\.pl\/[A-Za-z0-9/_.-]+\.(?:jpg|jpeg|png|webp)$/i;
+
+const URLOP_OFFER_URL_RE =
+  /^https:\/\/(?:www\.)?urlop\.pl\/wakacje\/[a-z0-9-]+(?:\/[a-z0-9-]+){1,4}\/?$/;
+const URLOP_IMAGE_URL_RE =
+  /^https:\/\/(?:(?:www|cdn|img|static)\.)?urlop\.pl\/[A-Za-z0-9/_.-]+\.(?:jpg|jpeg|png|webp)$/i;
+
+const TUI_OFFER_URL_RE =
+  /^https:\/\/www\.tui\.pl\/(?:wypoczynek|city-break)\/[a-z0-9-]+(?:\/[a-z0-9-]+){0,3}\/[a-z0-9-]+\/OfferCodeWS\/[A-Za-z0-9]{16,128}$/;
+const TUI_IMAGE_URL_RE =
+  /^https:\/\/r\.cdn\.redgalaxy\.com\/scale\/o2\/TUI\/hotels\/[A-Za-z0-9/_.-]+\.(?:jpg|jpeg|png|webp)\?dstw=\d+&dsth=\d+&type=1&quality=\d+$/i;
+
+function trimSlashes(value: string): string {
+  return value.trim().replace(/^\/+|\/+$/g, '');
+}
+
+function validateBuiltUrl(url: string, pattern: RegExp): string | null {
+  if (isBlockedHolidayUrl(url)) return null;
+  return pattern.test(url) ? url : null;
+}
+
+function buildFlyOfferUrl(hotelSlug: string, offerToken: string): string | null {
+  const slug = trimSlashes(hotelSlug).toLowerCase();
+  const token = trimSlashes(offerToken);
+  if (!slug || !token) return null;
+  return validateBuiltUrl(`https://fly.pl/wycieczka/${slug}/${token}/`, FLY_OFFER_URL_RE);
+}
+
+function buildDreamtoursOfferUrl(hotelSlug: string, offerToken: string): string | null {
+  const slug = trimSlashes(hotelSlug).toLowerCase();
+  const token = trimSlashes(offerToken);
+  if (!slug) return null;
+  const suffix = token ? `/${token}` : '';
+  return validateBuiltUrl(`https://dreamtours.pl/wakacje/${slug}${suffix}`, DREAMTOURS_OFFER_URL_RE);
+}
+
+function buildRainbowOfferUrl(hotelSlug: string, offerToken: string): string | null {
+  const slug = trimSlashes(hotelSlug).toLowerCase();
+  const token = trimSlashes(offerToken);
+  if (!slug) return null;
+  const suffix = token ? `/${token}` : '';
+  return validateBuiltUrl(`https://r.pl/${slug}${suffix}`, RAINBOW_OFFER_URL_RE);
+}
+
+function buildWakacjeCanonicalUrl(hotelSlug: string, offerToken: string): string | null {
+  const slug = trimSlashes(hotelSlug).toLowerCase();
+  const token = offerToken.trim();
+  if (!slug || !/^\d+$/.test(token)) return null;
+  return validateBuiltUrl(`https://www.wakacje.pl/oferty/${slug}-${token}.html`, WAKACJE_OFFER_URL_RE);
+}
+
+function buildUrlopOfferUrl(hotelSlug: string, offerToken: string): string | null {
+  const slug = trimSlashes(hotelSlug).toLowerCase();
+  const token = trimSlashes(offerToken).toLowerCase();
+  if (!slug || !token) return null;
+  return validateBuiltUrl(`https://www.urlop.pl/wakacje/${slug}/${token}/`, URLOP_OFFER_URL_RE);
+}
+
+function buildTuiCanonicalUrl(hotelSlug: string, offerToken: string): string | null {
+  const slug = trimSlashes(hotelSlug).toLowerCase();
+  const token = offerToken.trim();
+  if (!slug || !token) return null;
+  return validateBuiltUrl(`https://www.tui.pl/${slug}/OfferCodeWS/${token}`, TUI_OFFER_URL_RE);
+}
+
+export const HOLIDAY_PROVIDERS: readonly HolidayProviderSpec[] = [
+  {
+    host: 'fly.pl',
+    sourceIndex: 0,
+    idPrefix: 'fly',
+    displayName: 'Fly.pl',
+    canonicalOrigin: 'https://fly.pl',
+    offerUrlPattern: FLY_OFFER_URL_RE,
+    imageCdnHosts: ['cdn-1.fly.pl', 'cdn-2.fly.pl', 'cdn.fly.pl'],
+    imageUrlPattern: FLY_IMAGE_URL_RE,
+    redirectHosts: ['fly.pl'],
+    buildOfferUrl: buildFlyOfferUrl,
+  },
+  {
+    host: 'dreamtours.pl',
+    sourceIndex: 1,
+    idPrefix: 'dt',
+    displayName: 'Dreamtours.pl',
+    canonicalOrigin: 'https://dreamtours.pl',
+    offerUrlPattern: DREAMTOURS_OFFER_URL_RE,
+    imageCdnHosts: ['cdn.dreamtours.pl'],
+    imageUrlPattern: DREAMTOURS_IMAGE_URL_RE,
+    redirectHosts: ['dreamtours.pl'],
+    buildOfferUrl: buildDreamtoursOfferUrl,
+  },
+  {
+    host: 'r.pl',
+    sourceIndex: 2,
+    idPrefix: 'rpl',
+    displayName: 'Rainbow',
+    canonicalOrigin: 'https://r.pl',
+    offerUrlPattern: RAINBOW_OFFER_URL_RE,
+    imageCdnHosts: ['r.pl', 'static.r.pl', 'grafiki.r.pl', 'media.r.pl', 'ir.r.pl', 'dist-cdn.r.pl'],
+    imageUrlPattern: RAINBOW_IMAGE_URL_RE,
+    redirectHosts: ['r.pl'],
+    buildOfferUrl: buildRainbowOfferUrl,
+  },
+  {
+    host: 'wakacje.pl',
+    sourceIndex: 3,
+    idPrefix: 'wk',
+    displayName: 'Wakacje.pl',
+    canonicalOrigin: 'https://www.wakacje.pl',
+    offerUrlPattern: WAKACJE_OFFER_URL_RE,
+    imageCdnHosts: ['i.wakacje.pl'],
+    imageUrlPattern: WAKACJE_IMAGE_URL_RE,
+    redirectHosts: ['wakacje.pl'],
+    buildOfferUrl: buildWakacjeCanonicalUrl,
+  },
+  {
+    host: 'urlop.pl',
+    sourceIndex: 4,
+    idPrefix: 'urlop',
+    displayName: 'Urlop.pl',
+    canonicalOrigin: 'https://www.urlop.pl',
+    offerUrlPattern: URLOP_OFFER_URL_RE,
+    imageCdnHosts: ['www.urlop.pl', 'cdn.urlop.pl', 'img.urlop.pl', 'static.urlop.pl'],
+    imageUrlPattern: URLOP_IMAGE_URL_RE,
+    redirectHosts: ['urlop.pl'],
+    buildOfferUrl: buildUrlopOfferUrl,
+  },
+  {
+    host: 'tui.pl',
+    sourceIndex: 5,
+    idPrefix: 'tui',
+    displayName: 'TUI',
+    canonicalOrigin: 'https://www.tui.pl',
+    offerUrlPattern: TUI_OFFER_URL_RE,
+    imageCdnHosts: ['r.cdn.redgalaxy.com'],
+    imageUrlPattern: TUI_IMAGE_URL_RE,
+    redirectHosts: ['tui.pl'],
+    buildOfferUrl: buildTuiCanonicalUrl,
+  },
+];
+
+export const HOLIDAY_SOURCE_HOSTS: ReadonlySet<HolidaySourceHost> = new Set(
+  HOLIDAY_PROVIDERS.map((provider) => provider.host),
+);
+
+export const HOLIDAY_PROVIDER_BY_HOST: ReadonlyMap<HolidaySourceHost, HolidayProviderSpec> = new Map(
+  HOLIDAY_PROVIDERS.map((provider) => [provider.host, provider]),
+);
+
+export const HOLIDAY_PROVIDER_BY_INDEX: ReadonlyMap<HolidaySourceIndex, HolidayProviderSpec> = new Map(
+  HOLIDAY_PROVIDERS.map((provider) => [provider.sourceIndex, provider]),
+);
+
+export const HOLIDAY_ALLOWED_IMAGE_CDN_HOSTS: ReadonlySet<string> = new Set(
+  HOLIDAY_PROVIDERS.flatMap((provider) => provider.imageCdnHosts),
+);
+
+export const HOLIDAY_REDIRECT_HOSTS: readonly string[] = [
+  ...new Set(HOLIDAY_PROVIDERS.flatMap((provider) => provider.redirectHosts)),
+];
+
+export function isHolidaySourceHost(value: unknown): value is HolidaySourceHost {
+  return typeof value === 'string' && HOLIDAY_SOURCE_HOSTS.has(value as HolidaySourceHost);
+}
+
+export function getHolidayProvider(host: HolidaySourceHost): HolidayProviderSpec {
+  const provider = HOLIDAY_PROVIDER_BY_HOST.get(host);
+  if (!provider) throw new Error(`Unknown holiday provider host: ${host}`);
+  return provider;
+}
+
+export function getHolidayProviderByIndex(index: number): HolidayProviderSpec | null {
+  return HOLIDAY_PROVIDER_BY_INDEX.get(index as HolidaySourceIndex) ?? null;
+}
+
+export function holidayWireOfferId(host: HolidaySourceHost, sourceOfferId: string): string {
+  return `${getHolidayProvider(host).idPrefix}:${sourceOfferId}`;
+}
+
+export function holidayProviderDisplayName(host: HolidaySourceHost): string {
+  return getHolidayProvider(host).displayName;
+}
+
+function parseUrlSafe(raw: string): URL | null {
+  try {
+    return new URL(raw);
+  } catch {
+    return null;
+  }
+}
+
+export function isBlockedHolidayUrl(rawUrl: string): boolean {
+  const parsed = parseUrlSafe(rawUrl);
+  if (!parsed) return true;
+  const host = parsed.hostname.toLowerCase();
+  if (BLOCKED_HOLIDAY_HOSTS.has(host)) return true;
+  return BLOCKED_HOLIDAY_PATH_RE.test(parsed.pathname);
+}
+
+export function isAllowedHolidayOfferUrl(url: string, host: HolidaySourceHost): boolean {
+  if (url.includes('?') || url.includes('#')) return false;
+  if (isBlockedHolidayUrl(url)) return false;
+  return getHolidayProvider(host).offerUrlPattern.test(url);
+}
+
+export function isAllowedHolidayImageUrl(url: string): boolean {
+  if (isBlockedHolidayUrl(url)) return false;
+  return HOLIDAY_PROVIDERS.some((provider) => provider.imageUrlPattern.test(url));
+}
+
+export function buildHolidayOfferUrl(
+  host: HolidaySourceHost,
+  hotelSlug: string,
+  offerToken: string,
+): string | null {
+  return getHolidayProvider(host).buildOfferUrl(hotelSlug, offerToken);
+}

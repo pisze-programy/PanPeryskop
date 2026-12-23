@@ -1,3 +1,4 @@
+import { holidayWireOfferId } from '../config/holidayProviders';
 import { quotaForTier, stripDiacriticsLower, type HolidayQuotaTier } from './airports';
 import {
   computeDaysUntilDeparture,
@@ -478,8 +479,7 @@ export function selectDiverse(
 }
 
 function wireOfferId(offer: HolidayScoredOffer): string {
-  const prefix = offer.sourceHost === 'wakacje.pl' ? 'wk' : 'tui';
-  return `${prefix}:${offer.sourceOfferId}`;
+  return holidayWireOfferId(offer.sourceHost, offer.sourceOfferId);
 }
 
 export function toWireOffer(offer: HolidayScoredOffer): HolidayOfferWire {

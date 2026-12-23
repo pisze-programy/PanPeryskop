@@ -1,39 +1,24 @@
-export type BoardGroup = 'all_inclusive' | 'fb' | 'hb' | 'bb' | 'ro' | 'prog';
+import type { HolidaySourceHost } from '../config/holidayProviders';
+import type { BoardGroup, HolidayCornerBadge, HolidayDiscountSource } from '../config/holidays';
 
-export type HolidaySourceHost = 'wakacje.pl' | 'tui.pl';
+export {
+  HOLIDAY_SOURCE_HOSTS,
+  type HolidaySourceHost,
+  type HolidaySourceIndex,
+} from '../config/holidayProviders';
 
-export type HolidayDiscountSource = 'op' | 'hist';
-
-export type HolidayCornerBadge = 'drop' | 'hot' | 'all_inclusive';
-
-export interface HolidayOfferWire {
-  id: string;
-  h: string;
-  c: string;
-  r: string;
-  o: string;
-  s: number;
-  rt?: number;
-  rc?: number;
-  or: string;
-  d: string;
-  n: number;
-  b: BoardGroup;
-  bd: string;
-  z: number;
-  im: string;
-  u: string;
-  sh: HolidaySourceHost;
-  sc: number;
-  fl?: number;
-  tg?: number;
-  dp?: number;
-  pp?: number;
-  ds?: HolidayDiscountSource;
-  bg?: HolidayCornerBadge;
-  oc?: number;
-  mp?: number;
-}
+export {
+  BOARD_GROUPS,
+  HOLIDAY_CORNER_BADGES,
+  HOLIDAY_DISABLED_MESSAGE_DEFAULT,
+  HOLIDAY_DISCOUNT_SOURCES,
+  type BoardGroup,
+  type HolidayCornerBadge,
+  type HolidayDiscountSource,
+  type HolidayManifestResponse,
+  type HolidayOfferWire,
+  type HolidayOriginManifestItem,
+} from '../config/holidays';
 
 export interface HolidayRawOffer {
   sourceHost: HolidaySourceHost;
@@ -73,27 +58,8 @@ export interface HolidayScoredOffer extends HolidayRawOffer {
   cornerBadge: HolidayCornerBadge | null;
   operatorCount: number;
   maxOperatorPricePln: number | null;
+  operatorCodes?: readonly string[];
   score: number;
-}
-
-export interface HolidayOriginManifestItem {
-  code: string;
-  city: string;
-  name: string;
-  country: string;
-  tier: number;
-  gen: string;
-  etag: string;
-  offerCount: number;
-  updatedAt: number;
-}
-
-export interface HolidayManifestResponse {
-  v: number;
-  enabled: boolean;
-  disabledMessage: string | null;
-  updatedAt: number;
-  origins: HolidayOriginManifestItem[];
 }
 
 export interface HolidaySnapshotMetaRow {
@@ -122,30 +88,3 @@ export interface HolidaySnapshotChunkRow {
   payload: string;
   created_at: number;
 }
-
-export const BOARD_GROUPS: ReadonlySet<BoardGroup> = new Set([
-  'all_inclusive',
-  'fb',
-  'hb',
-  'bb',
-  'ro',
-  'prog',
-]);
-
-export const HOLIDAY_SOURCE_HOSTS: ReadonlySet<HolidaySourceHost> = new Set([
-  'wakacje.pl',
-  'tui.pl',
-]);
-
-export const HOLIDAY_CORNER_BADGES: ReadonlySet<HolidayCornerBadge> = new Set([
-  'drop',
-  'hot',
-  'all_inclusive',
-]);
-
-export const HOLIDAY_DISCOUNT_SOURCES: ReadonlySet<HolidayDiscountSource> = new Set([
-  'op',
-  'hist',
-]);
-
-export const HOLIDAY_DISABLED_MESSAGE_DEFAULT = 'Moduł Wycieczki jest chwilowo niedostępny.';

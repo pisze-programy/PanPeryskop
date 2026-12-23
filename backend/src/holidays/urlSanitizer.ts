@@ -1,15 +1,20 @@
+import {
+  getHolidayProvider,
+  isAllowedHolidayImageUrl,
+  isAllowedHolidayOfferUrl,
+  isHolidaySourceHost,
+  type HolidaySourceHost,
+} from '../config/holidayProviders';
 import { KNOWN_ORIGIN_IATAS } from './airports';
 import { FL_MAX_MASK, TG_MAX_MASK } from './signals';
 import {
   BOARD_GROUPS,
   HOLIDAY_CORNER_BADGES,
   HOLIDAY_DISCOUNT_SOURCES,
-  HOLIDAY_SOURCE_HOSTS,
   type BoardGroup,
   type HolidayCornerBadge,
   type HolidayDiscountSource,
   type HolidayOfferWire,
-  type HolidaySourceHost,
 } from './types';
 
 export const MAX_CHUNK_OFFERS = 200;
@@ -17,14 +22,6 @@ export const MAX_CHUNK_BYTES = 131_072;
 export const GENERATION_RE = /^[a-f0-9]{8,32}$/;
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const WAKACJE_OFFER_URL_RE =
-  /^https:\/\/www\.wakacje\.pl\/oferty\/[a-z0-9-]+(?:\/[a-z0-9-]+){0,2}\/[a-z0-9-]+-\d+\.html$/;
-const TUI_OFFER_URL_RE =
-  /^https:\/\/www\.tui\.pl\/(?:wypoczynek|city-break)\/[a-z0-9-]+(?:\/[a-z0-9-]+){0,3}\/[a-z0-9-]+\/OfferCodeWS\/[A-Za-z0-9]{16,128}$/;
-const WAKACJE_IMAGE_URL_RE =
-  /^https:\/\/i\.wakacje\.pl\/[A-Za-z0-9/_.-]+\.(?:jpg|jpeg|png|webp)$/i;
-const TUI_IMAGE_URL_RE =
-  /^https:\/\/r\.cdn\.redgalaxy\.com\/scale\/o2\/TUI\/hotels\/[A-Za-z0-9/_.-]+\.(?:jpg|jpeg|png|webp)\?dstw=\d+&dsth=\d+&type=1&quality=\d+$/i;
 const TUI_RAW_CDN_RE = /^https?:\/\/r\.dcs\.redcdn\.pl\/http\/o2\/TUI\/hotels\/(.+)$/i;
 const TUI_SCALE_CDN_RE = /^https?:\/\/r\.cdn\.redgalaxy\.com\/scale\/o2\/TUI\/hotels\/([^?]+)(?:\?.*)?$/i;
 
@@ -60,31 +57,30 @@ export function canonicalizeWakacjeImageUrl(rawPath: string): string | null {
   const full = trimmed.startsWith('https://')
     ? trimmed.split('?')[0]
     : `https://i.wakacje.pl${trimmed.startsWith('/') ? '' : '/'}${trimmed.split('?')[0]}`;
-  return WAKACJE_IMAGE_URL_RE.test(full) ? full : null;
+  return getHolidayProvider('wakacje.pl').imageUrlPattern.test(full) ? full : null;
 }
 
 export function rewriteTuiImageUrl(rawUrl: string, width = 360, height = 270, quality = 80): string | null {
   const trimmed = rawUrl.trim();
   if (!trimmed) return null;
+  const tuiImagePattern = getHolidayProvider('tui.pl').imageUrlPattern;
   const rawMatch = TUI_RAW_CDN_RE.exec(trimmed);
   if (rawMatch) {
     const scaled = `https://r.cdn.redgalaxy.com/scale/o2/TUI/hotels/${rawMatch[1]}?dstw=${width}&dsth=${height}&type=1&quality=${quality}`;
-    return TUI_IMAGE_URL_RE.test(scaled) ? scaled : null;
+    return tuiImagePattern.test(scaled) ? scaled : null;
   }
   const scaleMatch = TUI_SCALE_CDN_RE.exec(trimmed);
   if (!scaleMatch) return null;
   const scaled = `https://r.cdn.redgalaxy.com/scale/o2/TUI/hotels/${scaleMatch[1]}?dstw=${width}&dsth=${height}&type=1&quality=${quality}`;
-  return TUI_IMAGE_URL_RE.test(scaled) ? scaled : null;
+  return tuiImagePattern.test(scaled) ? scaled : null;
 }
 
 export function isAllowedOfferUrl(url: string, host: HolidaySourceHost): boolean {
-  if (url.includes('?') || url.includes('#')) return false;
-  if (host === 'wakacje.pl') return WAKACJE_OFFER_URL_RE.test(url);
-  return TUI_OFFER_URL_RE.test(url);
+  return isAllowedHolidayOfferUrl(url, host);
 }
 
 export function isAllowedImageUrl(url: string): boolean {
-  return WAKACJE_IMAGE_URL_RE.test(url) || TUI_IMAGE_URL_RE.test(url);
+  return isAllowedHolidayImageUrl(url);
 }
 
 function isNonEmptyString(value: unknown, maxLen: number): value is string {
@@ -123,10 +119,10 @@ function validateCoreFields(o: Record<string, unknown>): string | null {
 }
 
 function validateSourceAndUrls(o: Record<string, unknown>): string | null {
-  if (typeof o.sh !== 'string' || !HOLIDAY_SOURCE_HOSTS.has(o.sh as HolidaySourceHost)) {
+  if (!isHolidaySourceHost(o.sh)) {
     return 'invalid source host';
   }
-  if (typeof o.u !== 'string' || !isAllowedOfferUrl(o.u, o.sh as HolidaySourceHost)) {
+  if (typeof o.u !== 'string' || !isAllowedOfferUrl(o.u, o.sh)) {
     return 'invalid offer url';
   }
   if (typeof o.im !== 'string' || !isAllowedImageUrl(o.im)) {

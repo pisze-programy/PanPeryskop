@@ -172,12 +172,7 @@ final class HolidaysViewModel {
         initialFilter.dateWindow = store.loadDateWindow(todayIso: initialToday)
         self.filter = initialFilter
 
-        if let cachedManifest = store.loadCachedManifest() {
-            self.manifest = cachedManifest.manifest
-            self.manifestEtag = cachedManifest.etag
-            self.airportOptions = HolidayCatalog.airportOptions(from: cachedManifest.manifest.origins)
-            self.isHolidaysTabEnabled = store.loadLastKnownManifestEnabled()
-        }
+        self.isHolidaysTabEnabled = store.loadLastKnownManifestEnabled()
 
         let initialCodes = HolidayCatalog.fetchOriginCodes(for: self.selectedOriginCodes, in: self.airportOptions)
         let hasDiskCache = initialCodes.contains { store.hasCachedSnapshot(for: $0) }
@@ -310,26 +305,29 @@ final class HolidaysViewModel {
             return
         }
         guard force || shouldFetchManifest else { return }
+        await hydrateManifestFromDiskIfNeeded()
         lastManifestFetchAt = nowProvider()
         do {
             let response = try await APIClient.fetchHolidaysManifest(
                 ifNoneMatch: manifestEtag,
                 using: httpClient
             )
-            handleManifestResponse(response.manifest, etag: response.etag)
+            await handleManifestResponse(response.manifest, etag: response.etag)
         } catch {
             applyEnabledState(store.loadLastKnownManifestEnabled() && activeRegion.id == Region.europePoland.id)
         }
     }
 
     func loadCurrentOriginIfNeeded() async {
+        await hydrateManifestFromDiskIfNeeded()
         guard isHolidaysTabEnabled else { return }
         refreshTodayCache()
         let codes = effectiveFetchOriginCodes
         for code in codes {
-            hydrateOriginFromDiskIfNeeded(code)
+            await hydrateOriginFromDiskIfNeeded(code)
         }
-        hydrateAllOriginFallbackFromDiskIfNeeded()
+        await hydrateAllOriginFallbackFromDiskIfNeeded()
+        guard codes == effectiveFetchOriginCodes else { return }
         if hasAnyLoadedOffers(for: codes) {
             await rebuildMergedOffersAndPlan(for: codes, preservePagination: false)
             isInitialLoading = false
@@ -760,17 +758,31 @@ final class HolidaysViewModel {
         return nowProvider().timeIntervalSince(last) >= Self.refreshCooldownSeconds
     }
 
-    private func handleManifestResponse(_ fetched: HolidayManifest?, etag: String?) {
+    private func handleManifestResponse(_ fetched: HolidayManifest?, etag: String?) async {
         if let etag {
             manifestEtag = etag
         }
         guard let fetched else { return }
         manifest = fetched
         airportOptions = HolidayCatalog.airportOptions(from: fetched.origins)
-        store.saveManifest(fetched, etag: manifestEtag, now: nowProvider())
+        await store.saveManifest(fetched, etag: manifestEtag, now: nowProvider())
         let enabled = fetched.enabled && activeRegion.id == Region.europePoland.id
         applyEnabledState(enabled)
         refreshActiveOriginsIfStale(enabled: enabled)
+    }
+
+    private func hydrateManifestFromDiskIfNeeded() async {
+        guard manifest == nil,
+              let cached = await store.loadCachedManifest(now: nowProvider())
+        else {
+            return
+        }
+        guard manifest == nil else { return }
+        manifest = cached.manifest
+        manifestEtag = cached.etag
+        airportOptions = HolidayCatalog.airportOptions(from: cached.manifest.origins)
+        let enabled = cached.manifest.enabled && activeRegion.id == Region.europePoland.id
+        applyEnabledState(enabled)
     }
 
     private func refreshActiveOriginsIfStale(enabled: Bool) {
@@ -816,25 +828,27 @@ final class HolidaysViewModel {
         isInitialLoading = !hasDiskCache
     }
 
-    private func hydrateOriginFromDiskIfNeeded(_ code: String) {
+    private func hydrateOriginFromDiskIfNeeded(_ code: String) async {
         guard offersByOrigin[code] == nil,
-              let cached = store.loadSnapshot(for: code)
+              let cached = await store.loadSnapshot(for: code, now: nowProvider())
         else {
             return
         }
+        guard offersByOrigin[code] == nil else { return }
         offersByOrigin[code] = cached.snapshot.offers
         etagByOrigin[code] = cached.etag
         generationByOrigin[code] = cached.snapshot.gen
     }
 
-    private func hydrateAllOriginFallbackFromDiskIfNeeded() {
+    private func hydrateAllOriginFallbackFromDiskIfNeeded() async {
         let allCode = HolidayCatalog.allOriginCode
         guard !selectedOriginCodes.isEmpty,
               offersByOrigin[allCode] == nil,
-              let cached = store.loadSnapshot(for: allCode)
+              let cached = await store.loadSnapshot(for: allCode, now: nowProvider())
         else {
             return
         }
+        guard offersByOrigin[allCode] == nil else { return }
         offersByOrigin[allCode] = cached.snapshot.offers
     }
 
@@ -942,7 +956,7 @@ final class HolidaysViewModel {
         var anySucceeded = false
         for outcome in outcomes where outcome.succeeded {
             anySucceeded = true
-            recordSuccessfulOutcome(outcome, anySnapshotUpdated: &anySnapshotUpdated)
+            await recordSuccessfulOutcome(outcome, anySnapshotUpdated: &anySnapshotUpdated)
         }
         guard allSelectedCodes == effectiveFetchOriginCodes, generation == originFetchGeneration else {
             return false
@@ -962,14 +976,14 @@ final class HolidaysViewModel {
     private func recordSuccessfulOutcome(
         _ outcome: OriginFetchOutcome,
         anySnapshotUpdated: inout Bool
-    ) {
+    ) async {
         if let etag = outcome.etag {
             etagByOrigin[outcome.code] = etag
         }
         guard let snapshot = outcome.snapshot else { return }
         offersByOrigin[outcome.code] = snapshot.offers
         generationByOrigin[outcome.code] = snapshot.gen
-        store.saveSnapshot(
+        await store.saveSnapshot(
             snapshot,
             originCode: outcome.code,
             etag: outcome.etag ?? outcome.existingEtag,
@@ -1265,7 +1279,7 @@ final class HolidaysViewModel {
                 ifNoneMatch: existingEtag,
                 using: httpClient
             )
-            handleAllFallbackResult(result.snapshot, etag: result.etag, existingEtag: existingEtag)
+            await handleAllFallbackResult(result.snapshot, etag: result.etag, existingEtag: existingEtag)
         } catch {
             didAttemptAllFallbackFetch = false
         }
@@ -1275,7 +1289,7 @@ final class HolidaysViewModel {
         _ snapshot: HolidayOriginSnapshot?,
         etag: String?,
         existingEtag: String?
-    ) {
+    ) async {
         guard !Task.isCancelled, isHolidaysTabEnabled else { return }
         let allCode = HolidayCatalog.allOriginCode
         if let etag {
@@ -1284,7 +1298,7 @@ final class HolidaysViewModel {
         guard let snapshot else { return }
         offersByOrigin[allCode] = snapshot.offers
         generationByOrigin[allCode] = snapshot.gen
-        store.saveSnapshot(snapshot, originCode: allCode, etag: etag ?? existingEtag, now: nowProvider())
+        await store.saveSnapshot(snapshot, originCode: allCode, etag: etag ?? existingEtag, now: nowProvider())
         guard !selectedOriginCodes.isEmpty else { return }
         schedulePlanRebuild()
     }

@@ -1,21 +1,10 @@
 import Foundation
 
-struct CachedHolidayManifest: Codable, Sendable {
-    let manifest: HolidayManifest
-    let etag: String?
-    let savedAt: Date
-}
-
-struct CachedHolidaySnapshot: Codable, Sendable {
-    let snapshot: HolidayOriginSnapshot
-    let etag: String?
-    let savedAt: Date
-}
-
 @MainActor
 final class HolidayStore {
     static let shared = HolidayStore()
 
+    let diskCache: HolidayDiskCache
     private let directoryURL: URL
     private let defaultsSuiteName: String?
 
@@ -27,8 +16,19 @@ final class HolidayStore {
     private static let fromKey = "from"
     private static let toKey = "to"
 
-    init(directoryURL: URL? = nil, defaultsSuiteName: String? = nil) {
-        self.directoryURL = directoryURL ?? Self.defaultDirectoryURL()
+    init(
+        directoryURL: URL? = nil,
+        defaultsSuiteName: String? = nil,
+        maxCacheBytes: Int = HolidayDiskCache.defaultMaxBytes,
+        cacheTTLSeconds: TimeInterval = HolidayDiskCache.defaultTTLSeconds
+    ) {
+        let resolvedDirectory = directoryURL ?? HolidayDiskCache.defaultDirectoryURL()
+        self.directoryURL = resolvedDirectory
+        self.diskCache = HolidayDiskCache(
+            directoryURL: resolvedDirectory,
+            maxBytes: maxCacheBytes,
+            ttlSeconds: cacheTTLSeconds
+        )
         self.defaultsSuiteName = defaultsSuiteName
     }
 
@@ -39,37 +39,35 @@ final class HolidayStore {
         return suite
     }
 
-    func loadCachedManifest() -> CachedHolidayManifest? {
-        readJSON(CachedHolidayManifest.self, fileName: "manifest.json")
+    func loadCachedManifest(now: Date = Date()) async -> CachedHolidayManifest? {
+        await diskCache.loadManifest(now: now)
     }
 
-    func saveManifest(_ manifest: HolidayManifest, etag: String?, now: Date = Date()) {
-        let entry = CachedHolidayManifest(manifest: manifest, etag: etag, savedAt: now)
-        writeJSON(entry, fileName: "manifest.json")
+    func saveManifest(_ manifest: HolidayManifest, etag: String?, now: Date = Date()) async {
         defaults.set(manifest.enabled, forKey: Self.manifestEnabledPrefsKey)
+        await diskCache.saveManifest(manifest, etag: etag, now: now)
     }
 
     func loadLastKnownManifestEnabled() -> Bool {
-        guard defaults.bool(forKey: Self.manifestEnabledPrefsKey),
-              let cached = loadCachedManifest()
-        else {
-            return false
-        }
-        return cached.manifest.enabled
+        defaults.bool(forKey: Self.manifestEnabledPrefsKey)
     }
 
     func hasCachedSnapshot(for originCode: String) -> Bool {
-        let url = directoryURL.appendingPathComponent(snapshotFileName(for: originCode))
+        let url = HolidayDiskCache.snapshotURL(for: originCode, in: directoryURL)
         return FileManager.default.fileExists(atPath: url.path)
     }
 
-    func loadSnapshot(for originCode: String) -> CachedHolidaySnapshot? {
-        readJSON(CachedHolidaySnapshot.self, fileName: snapshotFileName(for: originCode))
+    func loadSnapshot(for originCode: String, now: Date = Date()) async -> CachedHolidaySnapshot? {
+        await diskCache.loadSnapshot(for: originCode, now: now)
     }
 
-    func saveSnapshot(_ snapshot: HolidayOriginSnapshot, originCode: String, etag: String?, now: Date = Date()) {
-        let entry = CachedHolidaySnapshot(snapshot: snapshot, etag: etag, savedAt: now)
-        writeJSON(entry, fileName: snapshotFileName(for: originCode))
+    func saveSnapshot(
+        _ snapshot: HolidayOriginSnapshot,
+        originCode: String,
+        etag: String?,
+        now: Date = Date()
+    ) async {
+        await diskCache.saveSnapshot(snapshot, originCode: originCode, etag: etag, now: now)
     }
 
     func loadSavedOriginCodes() -> Set<String>? {
@@ -152,37 +150,5 @@ final class HolidayStore {
             payload[Self.toKey] = toIso
         }
         defaults.set(payload, forKey: Self.dateRangePrefsKey)
-    }
-
-    private func snapshotFileName(for originCode: String) -> String {
-        let safe = originCode.uppercased().filter { $0.isLetter || $0.isNumber }
-        return "origin_\(safe.isEmpty ? HolidayCatalog.allOriginCode : safe).json"
-    }
-
-    private func readJSON<T: Decodable>(_ type: T.Type, fileName: String) -> T? {
-        let url = directoryURL.appendingPathComponent(fileName)
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        do {
-            return try JSONDecoder().decode(type, from: data)
-        } catch {
-            try? FileManager.default.removeItem(at: url)
-            return nil
-        }
-    }
-
-    private func writeJSON<T: Encodable>(_ value: T, fileName: String) {
-        let manager = FileManager.default
-        try? manager.createDirectory(at: directoryURL, withIntermediateDirectories: true)
-        guard let data = try? JSONEncoder().encode(value) else { return }
-        let url = directoryURL.appendingPathComponent(fileName)
-        try? data.write(to: url, options: [.atomic])
-    }
-
-    private static func defaultDirectoryURL() -> URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        return base
-            .appendingPathComponent("PanPeryskop", isDirectory: true)
-            .appendingPathComponent("holidays", isDirectory: true)
     }
 }

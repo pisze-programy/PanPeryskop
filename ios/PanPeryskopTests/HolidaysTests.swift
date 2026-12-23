@@ -1191,7 +1191,8 @@ final class HolidaysTests: XCTestCase {
         let corruptURL = tempDir.appendingPathComponent("origin_KTW.json")
         try Data("{corrupt".utf8).write(to: corruptURL)
         XCTAssertTrue(FileManager.default.fileExists(atPath: corruptURL.path))
-        XCTAssertNil(store.loadSnapshot(for: "KTW"))
+        let corruptSnapshot = await store.loadSnapshot(for: "KTW")
+        XCTAssertNil(corruptSnapshot)
         XCTAssertFalse(FileManager.default.fileExists(atPath: corruptURL.path))
 
         let entries: [HolidayFeedEntry] = (0..<5).map { idx in
@@ -1207,6 +1208,57 @@ final class HolidaysTests: XCTestCase {
             return .offer(offer, presentation: presentation, isHighlighted: false)
         }
         XCTAssertEqual(HolidaysViewModel.sliceVerticalEntries(entries, maxOfferRows: 2).count, 2)
+    }
+
+    func testHolidayDiskCacheEnforcesLRUEvictionAndThirtyDayTTL() async {
+        let baseDate = Date(timeIntervalSince1970: 1_800_000_000)
+        let probeSnapshot = HolidayOriginSnapshot(
+            origin: "WAW",
+            gen: "g1",
+            updatedAt: 1_800_000_000_000,
+            offers: (0..<12).map { index in
+                makeOffer(id: "waw:\(index)", hotel: "Grand Palace Resort \(index)", origin: "WAW")
+            }
+        )
+        let encodedSampleSize = (try? JSONEncoder().encode(
+            CachedHolidaySnapshot(snapshot: probeSnapshot, etag: "\"e1\"", savedAt: baseDate)
+        ).count) ?? 4096
+        let capBytes = encodedSampleSize * 2 + 512
+
+        let cache = HolidayDiskCache(
+            directoryURL: tempDir.appendingPathComponent("lru-cache", isDirectory: true),
+            maxBytes: capBytes,
+            ttlSeconds: HolidayDiskCache.defaultTTLSeconds
+        )
+
+        let pozSnap = HolidayOriginSnapshot(origin: "POZ", gen: "g1", updatedAt: 1, offers: probeSnapshot.offers)
+        let ktwSnap = HolidayOriginSnapshot(origin: "KTW", gen: "g1", updatedAt: 1, offers: probeSnapshot.offers)
+        let gdnSnap = HolidayOriginSnapshot(origin: "GDN", gen: "g1", updatedAt: 1, offers: probeSnapshot.offers)
+
+        await cache.saveSnapshot(pozSnap, originCode: "POZ", etag: "\"p\"", now: baseDate)
+        await cache.saveSnapshot(ktwSnap, originCode: "KTW", etag: "\"k\"", now: baseDate.addingTimeInterval(10))
+
+        let touchedPoz = await cache.loadSnapshot(for: "POZ", now: baseDate.addingTimeInterval(20))
+        XCTAssertNotNil(touchedPoz)
+
+        await cache.saveSnapshot(gdnSnap, originCode: "GDN", etag: "\"g\"", now: baseDate.addingTimeInterval(30))
+
+        let cachedFiles = await cache.cachedFileNames()
+        let totalBytes = await cache.totalSizeBytes()
+        XCTAssertLessThanOrEqual(totalBytes, capBytes)
+        XCTAssertTrue(cachedFiles.contains("origin_POZ.json"))
+        XCTAssertTrue(cachedFiles.contains("origin_GDN.json"))
+        XCTAssertFalse(cachedFiles.contains("origin_KTW.json"))
+
+        let withinTTL = baseDate.addingTimeInterval(29 * 24 * 60 * 60)
+        let validBeforeExpiry = await cache.loadSnapshot(for: "GDN", now: withinTTL)
+        XCTAssertNotNil(validBeforeExpiry)
+
+        let pastTTL = baseDate.addingTimeInterval(31 * 24 * 60 * 60)
+        let expiredPoz = await cache.loadSnapshot(for: "POZ", now: pastTTL)
+        XCTAssertNil(expiredPoz)
+        let filesAfterExpiry = await cache.cachedFileNames()
+        XCTAssertFalse(filesAfterExpiry.contains("origin_POZ.json"))
     }
 
     func testLaunchURLMapsAllAirportsAndBoardsAndPassesThroughTuiAndUnknown() {
@@ -1498,7 +1550,7 @@ final class HolidaysTests: XCTestCase {
             updatedAt: 1_700_000_000_000,
             offers: [makeOffer(id: "cached:1", origin: "POZ")]
         )
-        cachedStore.saveSnapshot(snapshot, originCode: "POZ", etag: "\"e1\"")
+        await cachedStore.saveSnapshot(snapshot, originCode: "POZ", etag: "\"e1\"")
         let warmVM = makeViewModel(store: cachedStore, defaultCityId: "poznan")
         XCTAssertFalse(warmVM.isInitialLoading)
 
@@ -1571,7 +1623,7 @@ final class HolidaysTests: XCTestCase {
             updatedAt: 1_700_000_000_000,
             offers: [makeOffer(id: "warm:1", origin: "POZ")]
         )
-        warmStore.saveSnapshot(snapshot, originCode: "POZ", etag: "\"e1\"")
+        await warmStore.saveSnapshot(snapshot, originCode: "POZ", etag: "\"e1\"")
         let warmVM = makeViewModel(store: warmStore, defaultCityId: "poznan")
         XCTAssertFalse(warmVM.isInitialLoading)
         XCTAssertFalse(warmVM.hasCompletedInitialPlan)

@@ -1680,6 +1680,64 @@ final class HolidaysTests: XCTestCase {
         XCTAssertFalse(sameOriginPresentation.termPills[0].label.contains("Poznań"))
     }
 
+    func testInlineTermPillsAreCappedAndTermsSheetFormatsAndSortsAllTerms() {
+        let terms: [HolidayOffer] = (0..<7).map { index in
+            makeOffer(
+                id: "term:\(index)",
+                hotel: "Grand Marina",
+                country: "Grecja",
+                region: "Kreta",
+                operatorName: index % 2 == 0 ? "Itaka" : "Rainbow",
+                origin: index % 2 == 0 ? "POZ" : "WAW",
+                departureDate: String(format: "2027-07-%02d", 10 - index),
+                nights: 7,
+                price: 2100 + index * 150
+            )
+        }
+        let fourTermsGroup = HolidayHotelGroup.group(Array(terms.prefix(4))).first!
+        let fourPresentation = HolidayRowPresentation.make(
+            for: fourTermsGroup,
+            todayIso: "2027-05-01",
+            referenceYear: 2027,
+            showsOriginTag: true,
+            originCityByCode: ["POZ": "Poznań", "WAW": "Warszawa"],
+            region: .europePoland
+        )
+        XCTAssertEqual(fourPresentation.termPills.count, 4)
+        XCTAssertEqual(fourPresentation.overflowTermsCount, 0)
+        XCTAssertNil(fourPresentation.moreTermsLabel)
+        XCTAssertEqual(fourPresentation.allTerms.count, 4)
+
+        let sevenTermsGroup = HolidayHotelGroup.group(terms).first!
+        let cappedPresentation = HolidayRowPresentation.make(
+            for: sevenTermsGroup,
+            todayIso: "2027-05-01",
+            referenceYear: 2027,
+            showsOriginTag: true,
+            originCityByCode: ["POZ": "Poznań", "WAW": "Warszawa"],
+            region: .europePoland
+        )
+        XCTAssertEqual(cappedPresentation.termPills.count, HolidayRowPresentation.maxInlineTermPills)
+        XCTAssertEqual(cappedPresentation.overflowTermsCount, 3)
+        XCTAssertEqual(cappedPresentation.moreTermsLabel, "+3 więcej")
+        XCTAssertEqual(cappedPresentation.allTerms.count, 7)
+
+        let earliestSorted = HolidayHotelTermsSheet.sortedTerms(terms, by: .earliest)
+        XCTAssertEqual(earliestSorted.first?.departureDate, "2027-07-04")
+        XCTAssertEqual(earliestSorted.last?.departureDate, "2027-07-10")
+
+        let cheapestSorted = HolidayHotelTermsSheet.sortedTerms(earliestSorted, by: .cheapest)
+        XCTAssertEqual(cheapestSorted.first?.pricePerPerson, 2100)
+        XCTAssertEqual(
+            HolidayHotelTermsSheet.formattedDateRange(for: terms[0], referenceYear: 2027),
+            "10 lip – 17 lip"
+        )
+        XCTAssertEqual(
+            HolidayHotelTermsSheet.airportLabel(for: "POZ", originCityByCode: ["POZ": "Poznań"]),
+            "Poznań (POZ)"
+        )
+    }
+
     func testMainFeedDynamicQuickChipPruningAndProgramBoardFilter() {
         let cityBreakOffer = makeOffer(
             id: "cb1",

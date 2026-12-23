@@ -13,6 +13,7 @@ struct HolidaysScreen: View {
     @State private var scrollRootToTopToken = 0
     @State private var browserOffer: HolidayOffer? = nil
     @State private var shareOffer: HolidayOffer? = nil
+    @State private var termsSheetGroup: HolidayHotelGroup? = nil
 
     private static let topAnchorID = "holidays-top"
     private static let bottomContentInset: CGFloat = 140
@@ -89,6 +90,16 @@ struct HolidaysScreen: View {
             .sheet(item: $shareOffer) { offer in
                 ActivityViewController(items: [HolidayURLValidator.launchURL(for: offer)])
             }
+            .sheet(item: $termsSheetGroup) { group in
+                HolidayHotelTermsSheet(
+                    group: group,
+                    originCityByCode: viewModel.originCityByCode,
+                    referenceYear: viewModel.referenceYear,
+                    onSelectOffer: openOfferInBrowser,
+                    onOpenInSafari: openOfferInSafari,
+                    onShare: { presentShareOffer($0, surface: "holidays_terms") }
+                )
+            }
     }
 
     private var rootContent: some View {
@@ -156,6 +167,7 @@ struct HolidaysScreen: View {
             onSelectOffer: openOfferInBrowser,
             onOpenInSafari: openOfferInSafari,
             onShare: { presentShareOffer($0, surface: "holidays_search") },
+            onShowAllTerms: { termsSheetGroup = $0 },
             onSelectQuery: selectSearchHubQuery,
             onShowAll: { viewModel.setIgnoreFiltersInSearch(true) },
             onRestoreFilter: { viewModel.setIgnoreFiltersInSearch(false) },
@@ -221,6 +233,7 @@ struct HolidaysScreen: View {
             onSelectOffer: openOfferInBrowser,
             onOpenInSafari: openOfferInSafari,
             onShare: { presentShareOffer($0, surface: "holidays") },
+            onShowAllTerms: { termsSheetGroup = $0 },
             onSelectCountry: { viewModel.selectSingleCountry($0) }
         )
         HolidayPaginationFooter(state: viewModel.loadMoreState) {

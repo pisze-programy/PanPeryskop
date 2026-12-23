@@ -7,6 +7,7 @@ struct HolidayFeedEntriesView: View {
     let onSelectOffer: (HolidayOffer) -> Void
     let onOpenInSafari: (HolidayOffer) -> Void
     let onShare: (HolidayOffer) -> Void
+    let onShowAllTerms: (HolidayHotelGroup) -> Void
     let onSelectCountry: (String) -> Void
 
     var body: some View {
@@ -28,7 +29,8 @@ struct HolidayFeedEntriesView: View {
                 isHighlighted: isHighlighted,
                 onSelect: onSelectOffer,
                 onOpenInSafari: onOpenInSafari,
-                onShare: onShare
+                onShare: onShare,
+                onShowAllTerms: onShowAllTerms
             )
             .equatable()
             .padding(.horizontal, Theme.Spacing.l)

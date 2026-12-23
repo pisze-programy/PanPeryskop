@@ -82,6 +82,8 @@ struct HolidayTermPillPresentation: Identifiable, Equatable, Hashable, Sendable 
 }
 
 struct HolidayRowPresentation: Equatable, Hashable, Sendable {
+    static let maxInlineTermPills = 4
+
     let eyebrowText: String
     let starsText: String?
     let ratingText: String?
@@ -93,7 +95,13 @@ struct HolidayRowPresentation: Equatable, Hashable, Sendable {
     let cornerBadge: HolidayResolvedCornerBadge?
     let hasVerifiedDiscount: Bool
     let termPills: [HolidayTermPillPresentation]
+    let overflowTermsCount: Int
+    let allTerms: [HolidayOffer]
     let accessibilitySummary: String
+
+    var moreTermsLabel: String? {
+        overflowTermsCount > 0 ? "+\(overflowTermsCount) więcej" : nil
+    }
 
     static func make(
         for offer: HolidayOffer,
@@ -144,6 +152,9 @@ struct HolidayRowPresentation: Equatable, Hashable, Sendable {
             referenceYear: referenceYear,
             region: region
         )
+        let overflowTermsCount = group.hasMultipleTerms
+            ? max(0, group.terms.count - Self.maxInlineTermPills)
+            : 0
         let summary = makeAccessibilitySummary(
             offer: offer,
             ratingWord: ratingWord,
@@ -165,6 +176,8 @@ struct HolidayRowPresentation: Equatable, Hashable, Sendable {
             cornerBadge: cornerBadge,
             hasVerifiedDiscount: offer.hasVerifiedDiscount,
             termPills: termPills,
+            overflowTermsCount: overflowTermsCount,
+            allTerms: group.terms,
             accessibilitySummary: summary
         )
     }
@@ -196,7 +209,7 @@ struct HolidayRowPresentation: Equatable, Hashable, Sendable {
         guard group.hasMultipleTerms else { return [] }
         let includesBoard = group.hasDistinctBoards
         let includesOrigin = showsOriginTag && group.hasDistinctOrigins
-        return group.terms.enumerated().map { index, term in
+        return group.terms.prefix(Self.maxInlineTermPills).enumerated().map { index, term in
             let originLabel = includesOrigin
                 ? resolvedOriginLabel(for: term.originCode, map: originCityByCode)
                 : nil

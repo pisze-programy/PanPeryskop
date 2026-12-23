@@ -7,6 +7,7 @@ struct HolidayOfferRow: View, Equatable {
     let onSelect: (HolidayOffer) -> Void
     let onOpenInSafari: (HolidayOffer) -> Void
     let onShare: (HolidayOffer) -> Void
+    var onShowAllTerms: ((HolidayHotelGroup) -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -72,11 +73,19 @@ struct HolidayOfferRow: View, Equatable {
         if !presentation.termPills.isEmpty {
             HolidayTermPillsStrip(
                 pills: presentation.termPills,
+                overflowTermsCount: presentation.overflowTermsCount,
                 onInvertedSurface: isHighlighted,
-                onSelectOffer: onSelect
+                onSelectOffer: onSelect,
+                onShowAllTerms: showAllTermsAction
             )
             .equatable()
         }
+    }
+
+    private var showAllTermsAction: (() -> Void)? {
+        guard presentation.overflowTermsCount > 0, let onShowAllTerms else { return nil }
+        let group = HolidayHotelGroup(id: offer.id, primaryOffer: offer, terms: presentation.allTerms)
+        return { onShowAllTerms(group) }
     }
 
     @ViewBuilder

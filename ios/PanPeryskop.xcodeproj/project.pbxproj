@@ -272,6 +272,7 @@
 		C124661D6D806391B598DFD4 /* HolidayFormatters.swift in Sources */ = {isa = PBXBuildFile; fileRef = A06C7837D284DC7605258A5C /* HolidayFormatters.swift */; };
 		C2215E64A96E77D4665D4254 /* CityAirportTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11E809F59619A854A20553D0 /* CityAirportTests.swift */; };
 		C3B22749BA11633EB0FCF6FB /* FlightOption.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4AA48B8F37907E9497C85C4E /* FlightOption.swift */; };
+		C492EAA82727F97CB93C7DD0 /* HolidayHotelTermsSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = EBF2593C8C59D5B4B9EA0179 /* HolidayHotelTermsSheet.swift */; };
 		C54B900CC3A852635FAD8480 /* TeamCrestStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC94A3B04CE5730E702C220E /* TeamCrestStoreTests.swift */; };
 		C6C5D49E6E17850BEC89CC9F /* StaysSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0DC053E7CD5C92EC950CB5B2 /* StaysSection.swift */; };
 		C7F65256927A31D898558C63 /* MapOverlayViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 52BE58C2791255B2A36A2828 /* MapOverlayViews.swift */; };
@@ -654,6 +655,7 @@
 		EAC527F0F11A426976042BDB /* TravelPinStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TravelPinStyle.swift; sourceTree = "<group>"; };
 		EB2C8E98D6973CD364C06F68 /* PageDots.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PageDots.swift; sourceTree = "<group>"; };
 		EB32C22ABBAD90D6DBF23F76 /* CityBreakCountryFilterSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CityBreakCountryFilterSheet.swift; sourceTree = "<group>"; };
+		EBF2593C8C59D5B4B9EA0179 /* HolidayHotelTermsSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HolidayHotelTermsSheet.swift; sourceTree = "<group>"; };
 		EC68AE344E35212E88E2AC81 /* CapsuleButton.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CapsuleButton.swift; sourceTree = "<group>"; };
 		ECF7AC1724ACA0B97B65D89F /* HolidayOfferRow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HolidayOfferRow.swift; sourceTree = "<group>"; };
 		ED0C050E9C504C7FA978362F /* CornerGlow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CornerGlow.swift; sourceTree = "<group>"; };
@@ -1259,6 +1261,7 @@
 				2332182267386AEB34922C8F /* HolidayFilterChip.swift */,
 				4D93A4E2CB7EC6F64E96036A /* HolidayFilterSheet.swift */,
 				C3DE96C84C70BCC96D095DE0 /* HolidayHeroBannerView.swift */,
+				EBF2593C8C59D5B4B9EA0179 /* HolidayHotelTermsSheet.swift */,
 				ECF7AC1724ACA0B97B65D89F /* HolidayOfferRow.swift */,
 				6017B673A5D408BA6225A907 /* HolidayOfferThumbnail.swift */,
 				949624177523C532E9B7A2EB /* HolidayPaginationFooter.swift */,
@@ -1548,6 +1551,7 @@
 				06AF16FA35C563005E449A04 /* HolidayFuzzyMatcher.swift in Sources */,
 				6C3822A8E1DB0370F867DF65 /* HolidayHeroBannerView.swift in Sources */,
 				68A1496199EF1831EA862A3E /* HolidayHotelGroup.swift in Sources */,
+				C492EAA82727F97CB93C7DD0 /* HolidayHotelTermsSheet.swift in Sources */,
 				CA9A29F91D46943ACF558CF9 /* HolidayLoadMoreState.swift in Sources */,
 				52EA45013ED8DB684631265D /* HolidayOffer.swift in Sources */,
 				637307C3916482F1B6595BB7 /* HolidayOfferRow.swift in Sources */,

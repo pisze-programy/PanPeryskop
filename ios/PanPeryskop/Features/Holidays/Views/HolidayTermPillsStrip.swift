@@ -2,8 +2,10 @@ import SwiftUI
 
 struct HolidayTermPillsStrip: View, Equatable {
     let pills: [HolidayTermPillPresentation]
+    let overflowTermsCount: Int
     let onInvertedSurface: Bool
     let onSelectOffer: (HolidayOffer) -> Void
+    let onShowAllTerms: (() -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -13,8 +15,24 @@ struct HolidayTermPillsStrip: View, Equatable {
     private static let verticalPadding: CGFloat = 8
     private static let scrollHorizontalMargin: CGFloat = Theme.Spacing.m
 
+    init(
+        pills: [HolidayTermPillPresentation],
+        overflowTermsCount: Int = 0,
+        onInvertedSurface: Bool,
+        onSelectOffer: @escaping (HolidayOffer) -> Void,
+        onShowAllTerms: (() -> Void)? = nil
+    ) {
+        self.pills = pills
+        self.overflowTermsCount = overflowTermsCount
+        self.onInvertedSurface = onInvertedSurface
+        self.onSelectOffer = onSelectOffer
+        self.onShowAllTerms = onShowAllTerms
+    }
+
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.pills == rhs.pills && lhs.onInvertedSurface == rhs.onInvertedSurface
+        lhs.pills == rhs.pills
+            && lhs.overflowTermsCount == rhs.overflowTermsCount
+            && lhs.onInvertedSurface == rhs.onInvertedSurface
     }
 
     var body: some View {
@@ -23,12 +41,37 @@ struct HolidayTermPillsStrip: View, Equatable {
                 ForEach(pills) { pill in
                     pillButton(pill)
                 }
+                moreTermsButton
             }
             .scrollTargetLayout()
         }
         .scrollTargetBehavior(.viewAligned(limitBehavior: .always))
         .contentMargins(.horizontal, Self.scrollHorizontalMargin, for: .scrollContent)
         .fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder
+    private var moreTermsButton: some View {
+        if overflowTermsCount > 0, let onShowAllTerms {
+            let shape = RoundedRectangle(cornerRadius: Self.pillCornerRadius, style: .continuous)
+            Button {
+                Haptics.selection()
+                onShowAllTerms()
+            } label: {
+                Text("+\(overflowTermsCount) więcej")
+                    .font(.caption2.weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(foregroundColor(isPrimary: true))
+                    .lineLimit(1)
+                    .padding(.horizontal, Self.horizontalPadding)
+                    .padding(.vertical, Self.verticalPadding)
+                    .background(backgroundColor(isPrimary: true), in: shape)
+                    .overlay(shape.stroke(borderColor(isPrimary: true), lineWidth: 0.75))
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Pokaż wszystkie terminy, jeszcze \(overflowTermsCount)")
+        }
     }
 
     private func pillButton(_ pill: HolidayTermPillPresentation) -> some View {

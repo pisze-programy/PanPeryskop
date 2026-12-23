@@ -153,6 +153,23 @@ function streamRawFile(filePath, res) {
   });
 }
 
+function buildArtifactResponseHeaders(baseHeaders, located, sendGzip) {
+  if (sendGzip) {
+    return {
+      ...baseHeaders,
+      'Content-Encoding': 'gzip',
+      'Content-Length': String(located.stats.size),
+    };
+  }
+  if (!located.precompressed) {
+    return {
+      ...baseHeaders,
+      'Content-Length': String(located.stats.size),
+    };
+  }
+  return baseHeaders;
+}
+
 function serveLocatedArtifact(req, res, pathname, located) {
   const sendGzip = located.precompressed && clientAcceptsGzip(req.headers['accept-encoding']);
   const etag = buildEtag(located.stats, sendGzip);
@@ -170,14 +187,7 @@ function serveLocatedArtifact(req, res, pathname, located) {
     return;
   }
 
-  const headers = { ...baseHeaders };
-  if (sendGzip) {
-    headers['Content-Encoding'] = 'gzip';
-    headers['Content-Length'] = String(located.stats.size);
-  } else if (!located.precompressed) {
-    headers['Content-Length'] = String(located.stats.size);
-  }
-
+  const headers = buildArtifactResponseHeaders(baseHeaders, located, sendGzip);
   res.writeHead(200, headers);
   if (req.method === 'HEAD') {
     res.end();

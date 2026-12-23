@@ -162,6 +162,7 @@ function pickFromCursor(
   selected: HolidayScoredOffer[],
   cap: number,
 ): void {
+  if (quota <= 0) return;
   let taken = 0;
   while (taken < quota && cursor.index < cursor.offers.length && selected.length < cap) {
     const candidate = cursor.offers[cursor.index];
@@ -181,8 +182,12 @@ function runEqualMonthPass(
   const extraCount = remaining % activeCursors.length;
   activeCursors.forEach((cursor, idx) => {
     const quota = baseShare + (idx < extraCount ? 1 : 0);
-    if (quota > 0) pickFromCursor(cursor, quota, seenWireIds, selected, cap);
+    pickFromCursor(cursor, quota, seenWireIds, selected, cap);
   });
+}
+
+function hasRemainingCursorOffers(cursor: MonthBucketCursor): boolean {
+  return cursor.index < cursor.offers.length;
 }
 
 export function selectLegacyV1Offers(
@@ -194,11 +199,11 @@ export function selectLegacyV1Offers(
   const cursors = buildMonthCursors(offers, options);
   const seenWireIds = new Set<string>();
   const selected: HolidayScoredOffer[] = [];
+  let activeCursors = cursors.filter(hasRemainingCursorOffers);
 
-  while (selected.length < cap) {
-    const activeCursors = cursors.filter((cursor) => cursor.index < cursor.offers.length);
-    if (activeCursors.length === 0) break;
+  while (selected.length < cap && activeCursors.length > 0) {
     runEqualMonthPass(activeCursors, seenWireIds, selected, cap);
+    activeCursors = cursors.filter(hasRemainingCursorOffers);
   }
   return selected.sort(compareByScoreDesc);
 }

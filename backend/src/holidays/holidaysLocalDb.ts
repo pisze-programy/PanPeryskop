@@ -173,6 +173,20 @@ export function countStagedOffers(sqlite: DatabaseSync, originIata?: string): nu
   return Number(row?.cnt ?? 0);
 }
 
+interface StagedBatchRow {
+  rowid: number;
+  payload: string;
+}
+
+function readNextStagedBatch(
+  stmt: ReturnType<DatabaseSync['prepare']>,
+  originIata: string,
+  lastRowId: number,
+  limit: number,
+): StagedBatchRow[] {
+  return stmt.all(originIata, lastRowId, limit) as unknown as StagedBatchRow[];
+}
+
 export function* iterateStagedOffersForOrigin(
   sqlite: DatabaseSync,
   originIata: string,
@@ -186,16 +200,11 @@ export function* iterateStagedOffersForOrigin(
      ORDER BY rowid ASC
      LIMIT ?`,
   );
-  let lastRowId = 0;
-  while (true) {
-    const rows = stmt.all(originIata, lastRowId, limit) as Array<{
-      rowid: number;
-      payload: string;
-    }>;
-    if (rows.length === 0) return;
-    lastRowId = Number(rows[rows.length - 1].rowid);
+  let rows = readNextStagedBatch(stmt, originIata, 0, limit);
+  while (rows.length > 0) {
+    const lastRowId = Number(rows[rows.length - 1].rowid);
     yield rows.map((row) => JSON.parse(row.payload) as HolidayRawOffer);
-    if (rows.length < limit) return;
+    rows = rows.length === limit ? readNextStagedBatch(stmt, originIata, lastRowId, limit) : [];
   }
 }
 

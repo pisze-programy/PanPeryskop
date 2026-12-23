@@ -453,9 +453,11 @@ test('RainbowProvider queries 13x12 wyszukaj slices and deduplicates bloczki hyd
     TerminWyjazdu: ['2027-01-01', '2027-01-31'],
   });
 
-  const blocksPayload = buildRainbowBlocksPayload(['TOK_A', 'TOK_B']);
-  assert.deepEqual(blocksPayload.Parametry, ['TOK_A', 'TOK_B']);
-  assert.equal(blocksPayload.CzyCenaZaOsobe, true);
+  const sampleItemA = makeRainbowSearchItem({ UnikalnyKluczOferty: 'TOK_A' });
+  const sampleItemB = makeRainbowSearchItem({ UnikalnyKluczOferty: 'TOK_B' });
+  const blocksPayload = buildRainbowBlocksPayload([sampleItemA, sampleItemB]);
+  assert.deepEqual(blocksPayload.Parametry, [sampleItemA, sampleItemB]);
+  assert.equal(blocksPayload.CzyCenaZaOsobe, false);
 
   const emitted: HolidayRawOffer[] = [];
   const hydratedBatches: string[][] = [];
@@ -519,8 +521,8 @@ test('RainbowProvider queries 13x12 wyszukaj slices and deduplicates bloczki hyd
         });
       }
       if (target === RAINBOW_BLOCKS_ENDPOINT) {
-        const tokens = body.Parametry as string[];
-        hydratedBatches.push(tokens);
+        const items = body.Parametry as Array<{ UnikalnyKluczOferty?: string }>;
+        hydratedBatches.push(items.map((item) => item.UnikalnyKluczOferty ?? ''));
         return new Response(
           JSON.stringify([
             makeRainbowBloczek({ UnikalnyKluczOferty: 'TOKEN_JUN' }),
@@ -628,9 +630,10 @@ test('RainbowProvider batches bloczki hydrations at configured batch size and re
         });
       }
       if (target === RAINBOW_BLOCKS_ENDPOINT) {
-        const tokens = body.Parametry as string[];
-        batchSizes.push(tokens.length);
-        const bloczki = tokens.map((token) => {
+        const items = body.Parametry as Array<{ UnikalnyKluczOferty?: string }>;
+        batchSizes.push(items.length);
+        const bloczki = items.map((item) => {
+          const token = item.UnikalnyKluczOferty ?? '';
           const idNum = token.split('_')[1];
           return makeRainbowBloczek({
             Klucz: `10${idNum}_500:1:1`,
@@ -756,10 +759,10 @@ test('RainbowProvider binds hydrated bloczek back to queued key when KluczProduk
           { status: 200 },
         );
       }
-      const tokens = body.Parametry as string[];
+      const items = body.Parametry as Array<{ UnikalnyKluczOferty?: string }>;
       const bloczekWithoutKeys = makeRainbowBloczek({
         Klucz: undefined,
-        UnikalnyKluczOferty: tokens[0],
+        UnikalnyKluczOferty: items[0]?.UnikalnyKluczOferty,
         BazoweInformacje: {
           ...makeRainbowBloczek().BazoweInformacje,
           KluczProduktHotel: undefined,

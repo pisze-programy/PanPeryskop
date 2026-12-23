@@ -143,6 +143,7 @@ interface RainbowParsedSearchEntry {
   originIata: string;
   hotelKey: string;
   token: string;
+  rawItem: RainbowSearchItem;
   departureDate: string;
   nights: number;
   pricePln: number;
@@ -186,10 +187,12 @@ export function buildRainbowSearchPayload(
   };
 }
 
-export function buildRainbowBlocksPayload(tokens: readonly string[]): Record<string, unknown> {
+export function buildRainbowBlocksPayload(
+  items: readonly RainbowSearchItem[],
+): Record<string, unknown> {
   return {
-    Parametry: [...tokens],
-    CzyCenaZaOsobe: true,
+    Parametry: [...items],
+    CzyCenaZaOsobe: false,
     CzyZmienicZdjecia: false,
     DatyUrodzenia: [...RAINBOW_ADULT_BIRTH_DATES],
     LiczbaPokoi: 1,
@@ -342,6 +345,7 @@ function parseSearchItem(
     originIata: normalizedOrigin,
     hotelKey,
     token,
+    rawItem: item,
     departureDate,
     nights,
     pricePln,
@@ -420,7 +424,7 @@ interface RainbowRunState {
   wafBlocked: boolean;
   errors: string[];
   hydratedByHotelKey: Map<string, RainbowHotelMeta | null>;
-  pendingTokensByHotelKey: Map<string, string>;
+  pendingItemsByHotelKey: Map<string, { token: string; rawItem: RainbowSearchItem }>;
   pendingEntries: RainbowParsedSearchEntry[];
   completedByOrigin: Map<string, number>;
   failedOrigins: Set<string>;
@@ -452,8 +456,11 @@ function partitionSingleSearchEntry(
     appendCachedOffer(entry, state.hydratedByHotelKey.get(entry.hotelKey), readyOffers);
     return;
   }
-  if (!state.pendingTokensByHotelKey.has(entry.hotelKey)) {
-    state.pendingTokensByHotelKey.set(entry.hotelKey, entry.token);
+  if (!state.pendingItemsByHotelKey.has(entry.hotelKey)) {
+    state.pendingItemsByHotelKey.set(entry.hotelKey, {
+      token: entry.token,
+      rawItem: entry.rawItem,
+    });
   }
   state.pendingEntries.push(entry);
 }
@@ -547,7 +554,7 @@ export class RainbowProvider implements HolidayProvider {
       wafBlocked: false,
       errors: [],
       hydratedByHotelKey: new Map(),
-      pendingTokensByHotelKey: new Map(),
+      pendingItemsByHotelKey: new Map(),
       pendingEntries: [],
       completedByOrigin: new Map(),
       failedOrigins: new Set(),
@@ -635,7 +642,7 @@ export class RainbowProvider implements HolidayProvider {
     ctx: HolidayProviderContext,
     state: RainbowRunState,
   ): Promise<void> {
-    if (state.wafBlocked || state.pendingTokensByHotelKey.size < this.blockBatchSize) return;
+    if (state.wafBlocked || state.pendingItemsByHotelKey.size < this.blockBatchSize) return;
     await this.hydrateOneBatch(ctx, state);
     await this.flushFullHydrationBatches(ctx, state);
   }
@@ -644,7 +651,7 @@ export class RainbowProvider implements HolidayProvider {
     ctx: HolidayProviderContext,
     state: RainbowRunState,
   ): Promise<void> {
-    if (state.wafBlocked || state.pendingTokensByHotelKey.size === 0) return;
+    if (state.wafBlocked || state.pendingItemsByHotelKey.size === 0) return;
     await this.hydrateOneBatch(ctx, state);
     await this.flushAllPendingHydrations(ctx, state);
   }
@@ -653,12 +660,14 @@ export class RainbowProvider implements HolidayProvider {
     ctx: HolidayProviderContext,
     state: RainbowRunState,
   ): Promise<void> {
-    const batchEntries = [...state.pendingTokensByHotelKey.entries()].slice(0, this.blockBatchSize);
+    const batchEntries = [...state.pendingItemsByHotelKey.entries()].slice(0, this.blockBatchSize);
     if (batchEntries.length === 0) return;
-    batchEntries.forEach(([hotelKey]) => state.pendingTokensByHotelKey.delete(hotelKey));
-    const tokens = batchEntries.map(([, token]) => token);
+    batchEntries.forEach(([hotelKey]) => state.pendingItemsByHotelKey.delete(hotelKey));
+    const items = batchEntries.map(([, pending]) => pending.rawItem);
     const hotelKeys = batchEntries.map(([hotelKey]) => hotelKey);
-    const tokenToHotelKey = new Map(batchEntries.map(([hotelKey, token]) => [token, hotelKey]));
+    const tokenToHotelKey = new Map(
+      batchEntries.map(([hotelKey, pending]) => [pending.token, hotelKey]),
+    );
     if (state.requestsSent > 0) await paceRequest(ctx, this.paceMs);
     state.requestsSent++;
     const res = await fetchJsonWithWafGuard<RainbowBloczek[]>(
@@ -668,17 +677,18 @@ export class RainbowProvider implements HolidayProvider {
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(buildRainbowBlocksPayload(tokens)),
+        body: JSON.stringify(buildRainbowBlocksPayload(items)),
         timeoutMs: this.timeoutMs,
       },
     );
     if (res.wafBlocked) {
       state.wafBlocked = true;
-      state.errors.push(`bloczki(${tokens.length}): ${res.error}`);
+      state.errors.push(`bloczki(${items.length}): ${res.error}`);
       return;
     }
     if (!res.ok || !Array.isArray(res.data)) {
-      state.errors.push(`bloczki(${tokens.length}): ${res.error ?? 'invalid blocks response'}`);
+      hotelKeys.forEach((key) => state.hydratedByHotelKey.set(key, null));
+      state.errors.push(`bloczki(${items.length}): ${res.error ?? 'invalid blocks response'}`);
       return;
     }
     registerHydratedBatch(res.data, hotelKeys, tokenToHotelKey, state);

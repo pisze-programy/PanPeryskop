@@ -40,7 +40,7 @@ export const WAKACJE_THEMES: readonly WakacjeThemeSpec[] = [
     kicker: 'Wylot w najbliższych 14 dniach',
     cardDescription: 'Najbliższe wyloty czarterowe i pakietowe na najbliższe dwa tygodnie w niższych cenach.',
     evergreenLead:
-      'Aktualny przegląd wczasów Last Minute z wylotem w ciągu 14 dni z 15 lotnisk w Polsce oraz z Berlina i Pragi, porównujący oferty z Wakacje.pl i TUI.',
+      'Aktualny przegląd wczasów Last Minute z wylotem w ciągu 14 dni z 15 lotnisk w Polsce oraz z Berlina i Pragi, porównujący oferty polskich biur podróży.',
     touristType: 'Last Minute',
   },
   {

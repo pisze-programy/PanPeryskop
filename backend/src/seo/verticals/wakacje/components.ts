@@ -19,6 +19,7 @@ import {
   type AirportSummary,
   type CountrySummary,
   type RegionSummary,
+  type ThemeSummary,
   type WakacjeDataset,
 } from './data';
 import {
@@ -31,8 +32,8 @@ import {
   WAKACJE_AIRPORT_BY_CODE,
   WAKACJE_THEMES,
   type WakacjeAirportMeta,
-  type WakacjeThemeSpec,
 } from './grammar';
+import { formatHolidaySourcesComma } from './sourcesLabel';
 import {
   WAKACJE_CTA_CAMPAIGN,
   WAKACJE_HUB_PATH,
@@ -53,6 +54,7 @@ export interface WakacjeJsonLdOptions {
   offerCount: number;
   lowPrice: number | null;
   highPrice: number | null;
+  sourcesLabel?: string;
   touristType?: string;
   itineraryNames?: string[];
   listName?: string;
@@ -343,17 +345,16 @@ export function buildBoardComparisonTable(offers: readonly HolidayOfferWire[], c
   };
 }
 
-function buildThemeCardMeta(_theme: WakacjeThemeSpec, offers: readonly HolidayOfferWire[]): string {
-  if (offers.length === 0) return 'Codzienna aktualizacja';
-  const minPrice = offers.reduce((min, item) => (item.z < min ? item.z : min), offers[0].z);
-  return `od ${formatPln(minPrice)} · ${formatOfferCountPl(offers.length)}`;
+function buildThemeCardMeta(summary: ThemeSummary): string {
+  if (summary.offerCount === 0 || summary.minPrice === null) return 'Codzienna aktualizacja';
+  return `od ${formatPln(summary.minPrice)} · ${formatOfferCountPl(summary.offerCount)}`;
 }
 
 export function buildThemeCards(dataset: WakacjeDataset, excludeThemeId?: string): SeoLinkCard[] {
   return WAKACJE_THEMES.filter((theme) => theme.id !== excludeThemeId).map((theme) => ({
     title: theme.title,
     href: wakacjeThemePath(theme.id),
-    meta: buildThemeCardMeta(theme, dataset.themeOffers[theme.id]),
+    meta: buildThemeCardMeta(dataset.themeSummaries[theme.id]),
     description: theme.cardDescription,
     badge: theme.shortTitle,
   }));
@@ -372,13 +373,16 @@ export function buildAirportCards(airports: readonly AirportSummary[]): SeoLinkC
   }));
 }
 
-export function buildCuratedCountryCards(countries: readonly CountrySummary[]): SeoLinkCard[] {
+export function buildCuratedCountryCards(
+  countries: readonly CountrySummary[],
+  sourcesLabel: string,
+): SeoLinkCard[] {
   return countries.map((country) => {
     const grammar = countryGrammarFor(country.name, country.slug);
     const regionsHint =
       grammar && grammar.popularRegions.length > 0
         ? `Popularne regiony: ${grammar.popularRegions.slice(0, 3).join(', ')}.`
-        : 'Porównanie ofert z Wakacje.pl i TUI.';
+        : `Porównanie ofert z ${sourcesLabel}.`;
     return {
       title: country.name,
       href: wakacjeCountryPath(country.slug),
@@ -413,7 +417,7 @@ function buildOfferSchemaNodes(opts: WakacjeJsonLdOptions): unknown[] {
       highPrice: opts.highPrice ?? undefined,
       offerCount: opts.offerCount,
       priceCurrency: 'PLN',
-      providerName: 'Pan Peryskop (Wakacje.pl, TUI)',
+      providerName: `Pan Peryskop (${opts.sourcesLabel ?? formatHolidaySourcesComma()})`,
       touristType: opts.touristType,
       itineraryNames: opts.itineraryNames,
     }),
@@ -442,7 +446,10 @@ export function buildWakacjeJsonLd(opts: WakacjeJsonLdOptions): unknown[] {
   return [...nodes, ...buildOfferSchemaNodes(opts)];
 }
 
-export function buildCrossLinkCardsForAirport(airport: WakacjeAirportMeta): SeoLinkCard[] {
+export function buildCrossLinkCardsForAirport(
+  airport: WakacjeAirportMeta,
+  sourcesLabel: string,
+): SeoLinkCard[] {
   const cards: SeoLinkCard[] = [];
   if (airport.flightHref) {
     cards.push({
@@ -457,7 +464,7 @@ export function buildCrossLinkCardsForAirport(airport: WakacjeAirportMeta): SeoL
     {
       title: 'Wszystkie kierunki wakacyjne',
       href: WAKACJE_HUB_PATH,
-      meta: '17 lotnisk wylotu · Wakacje.pl i TUI',
+      meta: `17 lotnisk wylotu · ${sourcesLabel}`,
       description: 'Porównaj ceny wczasów ze wszystkich polskich lotnisk oraz Berlina i Pragi.',
       badge: 'Hub Wakacje',
     },

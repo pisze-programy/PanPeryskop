@@ -11,6 +11,7 @@ import {
   monthlyBudgetPln,
   type CityDirectFlight,
 } from '../../domain/flightCatalog';
+import { formatHolidaySourcesPl } from '../../domain/holidaySources';
 import { displayCityName, polishCountry, targetMonthFromIso } from '../../domain/polish';
 import type { LiveSiteData } from '../../domain/types';
 
@@ -99,6 +100,7 @@ export interface CityBreakSnapshot {
   day: string;
   targetMonth: number;
   hasLiveSeason: boolean;
+  holidaySourcesLabel: string;
   cities: CityGuideModel[];
   cityById: Map<string, CityGuideModel>;
   directReachableCount: number;
@@ -419,6 +421,7 @@ export function buildCityBreakSnapshot(data: LiveSiteData): CityBreakSnapshot {
     day,
     targetMonth,
     hasLiveSeason,
+    holidaySourcesLabel: formatHolidaySourcesPl(data.holidaySummary?.activeSources),
     cities,
     cityById,
     directReachableCount: cities.filter((city) => city.directOriginCount > 0).length,

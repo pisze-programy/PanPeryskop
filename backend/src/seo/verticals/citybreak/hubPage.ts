@@ -159,36 +159,38 @@ function hubCityCard(city: CityGuideModel): SeoLinkCard {
   };
 }
 
-const HUB_RELATED_CARDS: SeoLinkCard[] = [
-  {
-    title: 'Tanie loty z 14 polskich lotnisk',
-    href: '/tanie-loty',
-    badge: 'Ryanair & Wizz Air',
-    meta: 'Wszystkie trasy z Polski',
-    description: 'Porównaj siatki połączeń ze wszystkich 14 portów lotniczych.',
-  },
-  {
-    title: 'Wakacje all inclusive i last minute',
-    href: '/wakacje',
-    badge: '17 lotnisk',
-    meta: 'Wakacje.pl i TUI',
-    description: 'Zorganizowane wyjazdy z przelotem i hotelem z Polski, Berlina i Pragi.',
-  },
-  {
-    title: 'Mecze wyjazdowe w Europie',
-    href: '/mecze-wyjazdowe',
-    badge: 'Piłka nożna',
-    meta: 'Ligi i puchary Europy',
-    description: 'Zaplanuj weekend piłkarski w miastach z bezpośrednim dolotem.',
-  },
-  {
-    title: 'Biegi i maratony w Europie',
-    href: '/biegi-w-europie',
-    badge: 'Biegi',
-    meta: 'Kalendarz startów',
-    description: 'Połącz city-break ze startem w europejskim maratonie lub półmaratonie.',
-  },
-];
+function buildHubRelatedCards(snapshot: CityBreakSnapshot): SeoLinkCard[] {
+  return [
+    {
+      title: 'Tanie loty z 14 polskich lotnisk',
+      href: '/tanie-loty',
+      badge: 'Ryanair & Wizz Air',
+      meta: 'Wszystkie trasy z Polski',
+      description: 'Porównaj siatki połączeń ze wszystkich 14 portów lotniczych.',
+    },
+    {
+      title: 'Wakacje all inclusive i last minute',
+      href: '/wakacje',
+      badge: '17 lotnisk',
+      meta: snapshot.holidaySourcesLabel,
+      description: 'Zorganizowane wyjazdy z przelotem i hotelem z Polski, Berlina i Pragi.',
+    },
+    {
+      title: 'Mecze wyjazdowe w Europie',
+      href: '/mecze-wyjazdowe',
+      badge: 'Piłka nożna',
+      meta: 'Ligi i puchary Europy',
+      description: 'Zaplanuj weekend piłkarski w miastach z bezpośrednim dolotem.',
+    },
+    {
+      title: 'Biegi i maratony w Europie',
+      href: '/biegi-w-europie',
+      badge: 'Biegi',
+      meta: 'Kalendarz startów',
+      description: 'Połącz city-break ze startem w europejskim maratonie lub półmaratonie.',
+    },
+  ];
+}
 
 function buildHubCardSections(snapshot: CityBreakSnapshot): SeoCardSection[] {
   return [
@@ -197,7 +199,7 @@ function buildHubCardSections(snapshot: CityBreakSnapshot): SeoCardSection[] {
       lead: 'Wybrane miasta z najszerszą siatką bezpośrednich połączeń z polskich lotnisk.',
       cards: snapshot.topConnectedCities.map(hubCityCard),
     },
-    { heading: 'Powiązane działy Pan Peryskop', cards: HUB_RELATED_CARDS },
+    { heading: 'Powiązane działy Pan Peryskop', cards: buildHubRelatedCards(snapshot) },
   ];
 }
 

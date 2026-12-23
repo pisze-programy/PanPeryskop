@@ -16,6 +16,7 @@ import {
   sortCarrierList,
   type CityLookup,
 } from '../../domain/flightCatalog';
+import { formatHolidaySourcesPl } from '../../domain/holidaySources';
 import { cleanLabel, polishCountry, targetMonthFromIso } from '../../domain/polish';
 import type { LiveSiteData } from '../../domain/types';
 
@@ -75,6 +76,7 @@ export interface LotySnapshot {
   generatedAt: string;
   day: string;
   targetMonth: number;
+  holidaySourcesLabel: string;
   originsCanonical: OriginSummary[];
   originsByCount: OriginSummary[];
   totalRoutes: number;
@@ -299,6 +301,7 @@ export function buildLotySnapshot(data: LiveSiteData): LotySnapshot {
     generatedAt: data.generatedAt,
     day: data.generatedAt.slice(0, 10),
     targetMonth,
+    holidaySourcesLabel: formatHolidaySourcesPl(data.holidaySummary?.activeSources),
     originsCanonical,
     originsByCount,
     totalRoutes: originsCanonical.reduce((sum, item) => sum + item.totalRoutes, 0),

@@ -1,14 +1,14 @@
-import type { HolidayOfferWire } from '../../../config/holidays';
 import { formatPlMonth, formatPln } from '../../domain/polish';
 import type { SeoFaqItem } from '../../domain/types';
 import {
   cheapestMonth,
-  minOfferPrice,
+  cheapestMonthFromSummaries,
   summarizeByBoard,
   type AirportRouteSummary,
   type AirportSummary,
   type CountrySummary,
   type RegionSummary,
+  type ThemeSummary,
   type WakacjeDataset,
 } from './data';
 import {
@@ -35,15 +35,15 @@ function findCheapestCountry(countries: readonly CountrySummary[]): CountrySumma
 
 export function buildHubFaq(dataset: WakacjeDataset): SeoFaqItem[] {
   const cheapestCountry = findCheapestCountry(dataset.countries);
-  const bestMonth = cheapestMonth(dataset.allOffers);
+  const bestMonth = cheapestMonthFromSummaries(dataset.overallMonths);
   const aiPart =
     dataset.allInclusiveMinPrice !== null
       ? `, a pakiety All Inclusive od ${formatPln(dataset.allInclusiveMinPrice)}`
       : '';
   const priceAnswer =
     dataset.isLive && dataset.minPrice !== null && cheapestCountry
-      ? `W aktualnym przeglądzie najtańsze wakacje zaczynają się od ${formatPln(dataset.minPrice)} za osobę (kierunek: ${cheapestCountry.name})${aiPart}. Łącznie monitorujemy ${formatOfferCountAccusativePl(dataset.allOffers.length)} ${formatCountryCountInPl(dataset.countries.length)}.`
-      : 'Ceny pakietów wakacyjnych zależą od terminu, standardu hotelu i wyżywienia. Pan Peryskop codziennie aktualizuje oferty All Inclusive, Last Minute, egzotyki i wycieczek objazdowych z Wakacje.pl oraz TUI.';
+      ? `W aktualnym przeglądzie najtańsze wakacje zaczynają się od ${formatPln(dataset.minPrice)} za osobę (kierunek: ${cheapestCountry.name})${aiPart}. Łącznie monitorujemy ${formatOfferCountAccusativePl(dataset.totalOfferCount)} ${formatCountryCountInPl(dataset.countries.length)}.`
+      : `Ceny pakietów wakacyjnych zależą od terminu, standardu hotelu i wyżywienia. Pan Peryskop codziennie aktualizuje oferty All Inclusive, Last Minute, egzotyki i wycieczek objazdowych z ${dataset.sourcesLabel}.`;
   const monthAnswer = bestMonth
     ? `Najniższe ceny w obecnym zestawieniu występują w miesiącu ${formatPlMonth(bestMonth.yearMonth)} — oferty zaczynają się od ${formatPln(bestMonth.minPrice)} (${formatOfferCountPl(bestMonth.count)}).`
     : 'Najkorzystniejsze ceny zwykle pojawiają się poza szczytem ferii i wakacji szkolnych oraz w oknie Last Minute do 14 dni przed wylotem.';
@@ -56,23 +56,23 @@ export function buildHubFaq(dataset: WakacjeDataset): SeoFaqItem[] {
     { q: 'Kiedy najtaniej polecieć na wakacje?', a: monthAnswer },
     {
       q: 'Skąd pochodzą oferty i jak wykrywacie prawdziwe spadki cen?',
-      a: 'Oferty pobieramy codziennie z Wakacje.pl i TUI, a ceny archiwizujemy przez 180 dni. Spadek ceny oznaczamy wyłącznie po potwierdzeniu względem historii lub różnicy między touroperatorami dla tego samego hotelu i terminu.',
+      a: `Oferty pobieramy codziennie z ${dataset.sourcesLabel}, a ceny archiwizujemy przez 180 dni. Spadek ceny oznaczamy wyłącznie po potwierdzeniu względem historii lub różnicy między touroperatorami dla tego samego hotelu i terminu.`,
     },
   ];
 }
 
 export function buildThemeFaq(
   theme: WakacjeThemeSpec,
-  offers: readonly HolidayOfferWire[],
+  summary: ThemeSummary,
   countries: readonly CountrySummary[],
+  sourcesLabel: string,
 ): SeoFaqItem[] {
-  const minPrice = minOfferPrice(offers);
   const topCountries = countries.slice(0, 4).map((c) => c.name);
-  const bestMonth = cheapestMonth(offers);
+  const bestMonth = cheapestMonthFromSummaries(summary.months);
   const priceAnswer =
-    minPrice !== null
-      ? `Obecnie w kategorii ${theme.shortTitle} ${formatAvailableOffersPl(offers.length)}, a najniższa cena wynosi ${formatPln(minPrice)} za osobę.`
-      : `Kategoria ${theme.shortTitle} jest odświeżana codziennie o poranku na podstawie ofert z Wakacje.pl i TUI ze wszystkich 17 lotnisk wylotu.`;
+    summary.minPrice !== null && summary.offerCount > 0
+      ? `Obecnie w kategorii ${theme.shortTitle} ${formatAvailableOffersPl(summary.offerCount)}, a najniższa cena wynosi ${formatPln(summary.minPrice)} za osobę.`
+      : `Kategoria ${theme.shortTitle} jest odświeżana codziennie o poranku na podstawie ofert z ${sourcesLabel} ze wszystkich 17 lotnisk wylotu.`;
   const destAnswer =
     topCountries.length > 0
       ? `Najwięcej ofert w kategorii ${theme.shortTitle} znajdziesz obecnie w kierunkach: ${topCountries.join(', ')}.`
@@ -87,14 +87,21 @@ export function buildThemeFaq(
   ];
 }
 
-export function buildAirportFaq(summary: AirportSummary): SeoFaqItem[] {
+function buildAirportPriceAnswer(summary: AirportSummary): string {
   const { airport } = summary;
   const cheapestRoute = [...summary.countries].sort((a, b) => a.minPrice - b.minPrice)[0];
-  const bestMonth = cheapestMonth(summary.offers);
-  const priceAnswer =
-    summary.minPrice !== null && cheapestRoute
-      ? `Z lotniska ${airport.name} (${airport.code}) ${formatAvailableOffersPl(summary.offerCount)} ${formatCountryCountToPl(summary.countries.length)}. Najtańsze oferty zaczynają się od ${formatPln(summary.minPrice)} (${cheapestRoute.countryName}).`
-      : `Lotnisko ${airport.name} (${airport.code}) obsługuje wyloty czarterowe i pakietowe do najpopularniejszych kurortów Europy, Afryki Północnej i kierunków egzotycznych.`;
+  if (summary.minPrice !== null && cheapestRoute) {
+    return `Z lotniska ${airport.name} (${airport.code}) ${formatAvailableOffersPl(summary.offerCount)} ${formatCountryCountToPl(summary.countries.length)}. Najtańsze oferty zaczynają się od ${formatPln(summary.minPrice)} (${cheapestRoute.countryName}).`;
+  }
+  if (summary.minPrice !== null && summary.offerCount > 0) {
+    return `Z lotniska ${airport.name} (${airport.code}) ${formatAvailableOffersPl(summary.offerCount)}. Najtańsze oferty zaczynają się od ${formatPln(summary.minPrice)} za osobę.`;
+  }
+  return `Lotnisko ${airport.name} (${airport.code}) obsługuje wyloty czarterowe i pakietowe do najpopularniejszych kurortów Europy, Afryki Północnej i kierunków egzotycznych.`;
+}
+
+export function buildAirportFaq(summary: AirportSummary): SeoFaqItem[] {
+  const { airport } = summary;
+  const bestMonth = cheapestMonthFromSummaries(summary.months);
   const aiAnswer =
     summary.allInclusiveMinPrice !== null
       ? `Pakiety All Inclusive z wylotem ${airport.fromPhrase} zaczynają się obecnie od ${formatPln(summary.allInclusiveMinPrice)} za osobę.`
@@ -103,7 +110,7 @@ export function buildAirportFaq(summary: AirportSummary): SeoFaqItem[] {
     ? `Najtańsze wyloty ${airport.fromPhrase} przypadają obecnie na ${formatPlMonth(bestMonth.yearMonth)} — ceny startują od ${formatPln(bestMonth.minPrice)}.`
     : `W aplikacji Pan Peryskop sprawdzisz również szybkie loty weekendowe oraz pełny kalendarz wylotów ${airport.fromPhrase}.`;
   return [
-    { q: `Ile kosztują najtańsze wakacje ${airport.fromPhrase}?`, a: priceAnswer },
+    { q: `Ile kosztują najtańsze wakacje ${airport.fromPhrase}?`, a: buildAirportPriceAnswer(summary) },
     { q: `Od jakiej ceny są dostępne wakacje All Inclusive ${airport.fromPhrase}?`, a: aiAnswer },
     { q: `Kiedy najtaniej wylecieć na wakacje ${airport.fromPhrase}?`, a: monthAnswer },
   ];
@@ -111,7 +118,7 @@ export function buildAirportFaq(summary: AirportSummary): SeoFaqItem[] {
 
 function resolveCountrySeasonAnswer(country: CountrySummary, toPhrase: string): string {
   const grammar = countryGrammarFor(country.name, country.slug);
-  const bestMonth = cheapestMonth(country.offers);
+  const bestMonth = cheapestMonthFromSummaries(country.months);
   if (bestMonth) {
     const seasonalNote = grammar ? ` Tradycyjny najlepszy okres na wyjazd to ${grammar.bestMonths}.` : '';
     return `Najniższe ceny wylotów ${toPhrase} pojawiają się obecnie w miesiącu ${formatPlMonth(bestMonth.yearMonth)} (od ${formatPln(bestMonth.minPrice)}).${seasonalNote}`;
@@ -120,7 +127,7 @@ function resolveCountrySeasonAnswer(country: CountrySummary, toPhrase: string): 
   return `Najkorzystniejsze ceny wyjazdów ${toPhrase} pojawiają się przed i po szczycie wakacyjnym.`;
 }
 
-export function buildCountryFaq(country: CountrySummary): SeoFaqItem[] {
+export function buildCountryFaq(country: CountrySummary, sourcesLabel: string): SeoFaqItem[] {
   const inPhrase = countryInPhrase(country.name, country.slug);
   const toPhrase = countryToPhrase(country.name, country.slug);
   const cheapestAirport = [...country.airports].sort((a, b) => a.minPrice - b.minPrice)[0];
@@ -129,7 +136,7 @@ export function buildCountryFaq(country: CountrySummary): SeoFaqItem[] {
   const priceAnswer =
     country.minPrice !== null
       ? `Najtańsze wakacje ${inPhrase} zaczynają się obecnie od ${formatPln(country.minPrice)} za osobę (${formatOfferCountPl(country.offerCount)}).${aiSentence}`
-      : `Ceny wyjazdów ${toPhrase} zależą od sezonu, długości pobytu i rodzaju wyżywienia. Aktualny przegląd ofert z Wakacje.pl i TUI odświeżamy codziennie.`;
+      : `Ceny wyjazdów ${toPhrase} zależą od sezonu, długości pobytu i rodzaju wyżywienia. Aktualny przegląd ofert z ${sourcesLabel} odświeżamy codziennie.`;
   const airportAnswer = cheapestAirport
     ? `Wyloty ${toPhrase} dostępne są obecnie ${formatAirportCountFromPl(country.airports.length)}, a najniższe ceny widać ${cheapestAirport.airport.fromPhrase} (od ${formatPln(cheapestAirport.minPrice)}).`
     : `Wyjazdy ${toPhrase} realizowane są z głównych polskich lotnisk (m.in. Warszawa, Katowice, Gdańsk, Kraków, Wrocław, Poznań) oraz z Berlina i Pragi.`;
@@ -140,7 +147,7 @@ export function buildCountryFaq(country: CountrySummary): SeoFaqItem[] {
   ];
 }
 
-export function buildRegionFaq(region: RegionSummary): SeoFaqItem[] {
+export function buildRegionFaq(region: RegionSummary, sourcesLabel: string): SeoFaqItem[] {
   const bestMonth = cheapestMonth(region.offers);
   const airportsText = region.airports
     .map((code) => WAKACJE_AIRPORT_BY_CODE.get(code)?.shortName ?? code)
@@ -161,12 +168,12 @@ export function buildRegionFaq(region: RegionSummary): SeoFaqItem[] {
       q: `Kiedy najtaniej zaplanować urlop w regionie ${region.name}?`,
       a: bestMonth
         ? `Najniższe ceny wyjazdów do regionu ${region.name} widać obecnie w miesiącu ${formatPlMonth(bestMonth.yearMonth)} — od ${formatPln(bestMonth.minPrice)}.`
-        : `Ceny w regionie ${region.name} zmieniają się codziennie wraz z dostępnością czarterów z Wakacje.pl i TUI.`,
+        : `Ceny w regionie ${region.name} zmieniają się codziennie wraz z dostępnością czarterów z ${sourcesLabel}.`,
     },
   ];
 }
 
-export function buildAirportCountryFaq(route: AirportRouteSummary): SeoFaqItem[] {
+export function buildAirportCountryFaq(route: AirportRouteSummary, sourcesLabel: string): SeoFaqItem[] {
   const { airport, countryName, countrySlug } = route;
   const toPhrase = countryToPhrase(countryName, countrySlug);
   const bestMonth = cheapestMonth(route.offers);
@@ -190,7 +197,7 @@ export function buildAirportCountryFaq(route: AirportRouteSummary): SeoFaqItem[]
       q: `Kiedy najtaniej polecieć ${toPhrase} ${airport.fromPhrase}?`,
       a: bestMonth
         ? `Najtańsze wyloty ${airport.fromPhrase} ${toPhrase} przypadają obecnie na ${formatPlMonth(bestMonth.yearMonth)} (od ${formatPln(bestMonth.minPrice)}).`
-        : `Ceny pakietów z lotniska ${airport.name} aktualizujemy codziennie na podstawie danych Wakacje.pl i TUI.`,
+        : `Ceny pakietów z lotniska ${airport.name} aktualizujemy codziennie na podstawie danych z ${sourcesLabel}.`,
     },
   ];
 }

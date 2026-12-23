@@ -29,6 +29,7 @@ import {
   type AirportRouteSummary,
   type AirportSummary,
   type CountrySummary,
+  type ThemeSummary,
   type WakacjeDataset,
 } from './data';
 import { buildAirportFaq, buildHubFaq, buildThemeFaq } from './faq';
@@ -57,7 +58,9 @@ import {
 } from './links';
 
 export function wakacjeUpdatedLabel(dataset: WakacjeDataset): string {
-  const modeNote = dataset.isLive ? 'Dane z Wakacje.pl i TUI' : 'Przewodnik aktualizowany codziennie';
+  const modeNote = dataset.isLive
+    ? `Dane z ${dataset.sourcesLabel}`
+    : 'Przewodnik aktualizowany codziennie';
   return `Aktualizacja: ${formatPlDate(dataset.lastmod)} · ${modeNote}`;
 }
 
@@ -75,9 +78,9 @@ function buildHubAnswerBox(dataset: WakacjeDataset): string {
       dataset.verifiedDropCount > 0
         ? ` W zestawieniu znajdziesz także ${formatOfferCountAccusativePl(dataset.verifiedDropCount)} ze zweryfikowanym spadkiem ceny.`
         : '';
-    return `Porównaj ${formatHolidayOfferCountAccusativePl(dataset.allOffers.length)} ${formatCountryCountInPl(dataset.countries.length)} z 17 lotnisk wylotu (15 w Polsce oraz z Berlina i Pragi). Najtańsze pakiety z Wakacje.pl i TUI zaczynają się od ${formatPln(dataset.minPrice)} za osobę${aiPart}.${dropsPart} Sprawdź zestawienie kierunków, lotnisk i codziennie odświeżanych okazji.`;
+    return `Porównaj ${formatHolidayOfferCountAccusativePl(dataset.totalOfferCount)} ${formatCountryCountInPl(dataset.countries.length)} z 17 lotnisk wylotu (15 w Polsce oraz z Berlina i Pragi). Najtańsze pakiety z ${dataset.sourcesLabel} zaczynają się od ${formatPln(dataset.minPrice)} za osobę${aiPart}.${dropsPart} Sprawdź zestawienie kierunków, lotnisk i codziennie odświeżanych okazji.`;
   }
-  return 'Porównaj wakacje z biur podróży z 17 lotnisk wylotu: 15 lotnisk w Polsce oraz z Berlina i Pragi. Pan Peryskop codziennie zestawia oferty All Inclusive, Last Minute, egzotykę, wycieczki objazdowe i sprawdzone spadki cen z Wakacje.pl oraz TUI — bez reklam i zbędnych pośredników.';
+  return `Porównaj wakacje z biur podróży z 17 lotnisk wylotu: 15 lotnisk w Polsce oraz z Berlina i Pragi. Pan Peryskop codziennie zestawia oferty All Inclusive, Last Minute, egzotykę, wycieczki objazdowe i sprawdzone spadki cen z ${dataset.sourcesLabel} — bez reklam i zbędnych pośredników.`;
 }
 
 function buildHubStats(dataset: WakacjeDataset): SeoStat[] {
@@ -85,12 +88,16 @@ function buildHubStats(dataset: WakacjeDataset): SeoStat[] {
     return [
       { label: 'Lotniska wylotu', value: String(WAKACJE_AIRPORTS.length), hint: '15 w Polsce + Berlin i Praga' },
       { label: 'Kategorie inspiracji', value: String(WAKACJE_THEMES.length), hint: 'All Inclusive, Last Minute, egzotyka' },
-      { label: 'Źródła ofert', value: '2', hint: 'Wakacje.pl i TUI' },
+      { label: 'Źródła ofert', value: String(dataset.activeSources.length), hint: dataset.sourcesLabel },
       { label: 'Historia cen', value: '180 dni', hint: 'Weryfikacja prawdziwych spadków' },
     ];
   }
   return [
-    { label: 'Aktualne oferty', value: formatPlNumber(dataset.allOffers.length), hint: `${formatCountryCountPl(dataset.countries.length)} · Wakacje.pl i TUI` },
+    {
+      label: 'Aktualne oferty',
+      value: formatPlNumber(dataset.totalOfferCount),
+      hint: `${formatCountryCountPl(dataset.countries.length)} · ${dataset.sourcesLabel}`,
+    },
     { label: 'Najniższa cena', value: formatPln(dataset.minPrice), hint: 'Za osobę z przelotem' },
     { label: 'All Inclusive od', value: dataset.allInclusiveMinPrice !== null ? formatPln(dataset.allInclusiveMinPrice) : '—', hint: 'W tym opcje Ultra i 24h' },
     { label: 'Lotniska wylotu', value: String(WAKACJE_AIRPORTS.length), hint: '15 w Polsce + Berlin i Praga' },
@@ -101,12 +108,12 @@ function buildHubBodyHtml(dataset: WakacjeDataset): string {
   if (!dataset.isLive) {
     return '<p>Zestawienie obejmuje 12 najpopularniejszych kierunków urlopowych Polaków, 6 kategorii tematycznych oraz wszystkie 17 lotnisk wylotu. Pobierz bezpłatną aplikację Pan Peryskop na iOS, aby przeglądać pełną listę bieżących pakietów i śledzić 180-dniową historię cen.</p>';
   }
-  const topOffers = selectDiverseOffers(dataset.allOffers, 20, compareBestOffers, 1);
+  const topOffers = selectDiverseOffers(dataset.overallTopOffers, 20, compareBestOffers, 1);
   return renderOffersSectionHtml(
     topOffers,
     dataset,
     'Najlepsze okazje i najwyżej ocenione oferty',
-    'Aktualne oferty z Wakacje.pl i TUI wybrane na podstawie spadków cen i oceny hoteli',
+    `Aktualne oferty z ${dataset.sourcesLabel} wybrane na podstawie spadków cen i oceny hoteli`,
     'Każdy link kieruje bezpośrednio do zweryfikowanej oferty u partnera z dobranym terminem i lotniskiem wylotu.',
   );
 }
@@ -152,7 +159,7 @@ export function buildHubPage(dataset: WakacjeDataset): GeneratedPage {
     title,
     description: answerBox,
     h1,
-    kicker: 'Wakacje z biur podróży · Wakacje.pl i TUI',
+    kicker: `Wakacje z biur podróży · ${dataset.sourcesLabel}`,
     answerBox,
     updatedLabel: wakacjeUpdatedLabel(dataset),
     breadcrumbs: hubBreadcrumbs(),
@@ -171,9 +178,10 @@ export function buildHubPage(dataset: WakacjeDataset): GeneratedPage {
       name: h1,
       description: answerBox,
       lastmod: dataset.lastmod,
-      offerCount: dataset.allOffers.length,
+      offerCount: dataset.totalOfferCount,
       lowPrice: dataset.minPrice,
       highPrice: dataset.maxPrice,
+      sourcesLabel: dataset.sourcesCommaLabel,
       touristType: 'Wakacje pakietowe',
       itineraryNames: countryRows.slice(0, 8).map((c) => c.name),
       listName: 'Kierunki wakacyjne w Pan Peryskop',
@@ -184,7 +192,7 @@ export function buildHubPage(dataset: WakacjeDataset): GeneratedPage {
   const feedItem =
     dataset.isLive && dataset.minPrice !== null
       ? makeWakacjeFeedItem(
-          `Wakacje od ${formatPln(dataset.minPrice)} — ${formatOfferCountPl(dataset.allOffers.length)} z 17 lotnisk`,
+          `Wakacje od ${formatPln(dataset.minPrice)} — ${formatOfferCountPl(dataset.totalOfferCount)} z 17 lotnisk`,
           WAKACJE_HUB_PATH,
           answerBox,
           dataset.updatedAtIso,
@@ -244,31 +252,38 @@ function summarizeCountriesForSubset(offers: readonly HolidayOfferWire[], datase
 
 function buildThemeAnswerBox(
   theme: WakacjeThemeSpec,
-  offers: readonly HolidayOfferWire[],
+  themeSummary: ThemeSummary,
   subsetCountries: readonly CountrySummary[],
+  dataset: WakacjeDataset,
 ): string {
-  const low = minOfferPrice(offers);
-  if (offers.length > 0 && low !== null) {
+  const low = themeSummary.minPrice;
+  if (themeSummary.offerCount > 0 && low !== null) {
     const topNames = subsetCountries.slice(0, 4).map((c) => c.name).join(', ');
     const countriesPart = topNames ? ` Najwięcej propozycji znajdziesz w kierunkach: ${topNames}.` : '';
-    return `${theme.title}: aktualnie ${formatOfferCountPl(offers.length)} z 17 lotnisk wylotu (15 w Polsce oraz z Berlina i Pragi), z cenami już od ${formatPln(low)} za osobę.${countriesPart} Zestawienie codziennie porównuje pakiety z Wakacje.pl i TUI, weryfikując standard hoteli oraz 180-dniową historię zmian cen.`;
+    return `${theme.title}: aktualnie ${formatOfferCountPl(themeSummary.offerCount)} z 17 lotnisk wylotu (15 w Polsce oraz z Berlina i Pragi), z cenami już od ${formatPln(low)} za osobę.${countriesPart} Zestawienie codziennie porównuje pakiety z ${dataset.sourcesLabel}, weryfikując standard hoteli oraz 180-dniową historię zmian cen.`;
   }
-  return `${theme.evergreenLead} Wszystkie oferty pochodzą z codziennej aktualizacji Wakacje.pl i TUI z wylotem z 15 lotnisk w Polsce oraz z Berlina i Pragi, z kontrolą historii cen z 180 dni.`;
+  return `${theme.evergreenLead} Wszystkie oferty pochodzą z codziennej aktualizacji ${dataset.sourcesLabel} z wylotem z 15 lotnisk w Polsce oraz z Berlina i Pragi, z kontrolą historii cen z 180 dni.`;
 }
 
-function buildThemeStats(offers: readonly HolidayOfferWire[], subsetCountries: readonly CountrySummary[]): SeoStat[] {
-  const low = minOfferPrice(offers);
-  if (offers.length === 0 || low === null) {
+function buildThemeStats(
+  themeSummary: ThemeSummary,
+  subsetCountries: readonly CountrySummary[],
+  dataset: WakacjeDataset,
+): SeoStat[] {
+  const low = themeSummary.minPrice;
+  if (themeSummary.offerCount === 0 || low === null) {
     return [
       { label: 'Lotniska wylotu', value: String(WAKACJE_AIRPORTS.length), hint: '15 w Polsce + Berlin i Praga' },
-      { label: 'Źródła', value: 'Wakacje.pl, TUI', hint: 'Codzienny przegląd' },
+      { label: 'Źródła', value: dataset.sourcesCommaLabel, hint: 'Codzienny przegląd' },
       { label: 'Weryfikacja cen', value: '180 dni', hint: 'Historia bez zawyżonych promocji' },
     ];
   }
-  const aiLow = minAllInclusivePrice(offers);
-  const drops = offers.filter((o) => o.dp !== undefined && o.dp >= 10).length;
+  const aiLow = themeSummary.allInclusiveMinPrice;
+  const drops = themeSummary.offers.filter((o) => o.dp !== undefined && o.dp >= 10).length;
+  const countriesHint =
+    subsetCountries.length > 0 ? formatCountryCountPl(subsetCountries.length) : dataset.sourcesLabel;
   return [
-    { label: 'Dopasowane oferty', value: formatPlNumber(offers.length), hint: formatCountryCountPl(subsetCountries.length) },
+    { label: 'Dopasowane oferty', value: formatPlNumber(themeSummary.offerCount), hint: countriesHint },
     { label: 'Najtaniej od', value: formatPln(low), hint: 'Za osobę z przelotem' },
     { label: 'All Inclusive od', value: aiLow !== null ? formatPln(aiLow) : '—', hint: 'Pełne wyżywienie' },
     { label: 'Spadki cen', value: formatPlNumber(drops), hint: 'Potwierdzone obniżki >= 10%' },
@@ -305,7 +320,7 @@ function buildThemeCardSections(
   if (subsetCountries.length === 0) {
     sections.push({
       heading: 'Popularne kraje wakacyjne',
-      cards: buildCuratedCountryCards(dataset.publishedCountries.slice(0, 12)),
+      cards: buildCuratedCountryCards(dataset.publishedCountries.slice(0, 12), dataset.sourcesLabel),
     });
   }
   return sections;
@@ -322,16 +337,17 @@ function buildThemeBodyHtml(
     topOffers,
     dataset,
     `Najlepsze oferty: ${theme.title}`,
-    `Wybrane pakiety z kategorii ${theme.shortTitle} (Wakacje.pl i TUI)`,
+    `Wybrane pakiety z kategorii ${theme.shortTitle} (${dataset.sourcesLabel})`,
   );
 }
 
 export function buildThemePage(theme: WakacjeThemeSpec, dataset: WakacjeDataset, allowFeedItem: boolean): GeneratedPage {
   const path = wakacjeThemePath(theme.id);
-  const offers = dataset.themeOffers[theme.id];
-  const low = minOfferPrice(offers);
+  const themeSummary = dataset.themeSummaries[theme.id];
+  const offers = themeSummary.offers;
+  const low = themeSummary.minPrice;
   const subsetCountries = summarizeCountriesForSubset(offers, dataset);
-  const answerBox = buildThemeAnswerBox(theme, offers, subsetCountries);
+  const answerBox = buildThemeAnswerBox(theme, themeSummary, subsetCountries, dataset);
   const title = `${theme.title} 2026/2027 — ceny i okazje | Pan Peryskop`;
   const listItems: ItemListEntry[] = subsetCountries.slice(0, 15).map((country) => ({
     name: `${theme.shortTitle}: ${country.name}`,
@@ -347,11 +363,11 @@ export function buildThemePage(theme: WakacjeThemeSpec, dataset: WakacjeDataset,
     answerBox,
     updatedLabel: wakacjeUpdatedLabel(dataset),
     breadcrumbs: themeBreadcrumbs(theme),
-    stats: buildThemeStats(offers, subsetCountries),
+    stats: buildThemeStats(themeSummary, subsetCountries, dataset),
     bodyHtml: buildThemeBodyHtml(theme, offers, dataset),
     tables: buildThemeTables(theme, offers, subsetCountries, dataset),
     cardSections: buildThemeCardSections(theme, subsetCountries, dataset),
-    faq: buildThemeFaq(theme, offers, subsetCountries),
+    faq: buildThemeFaq(theme, themeSummary, subsetCountries, dataset.sourcesLabel),
     cta: buildWakacjeCta(
       `Filtruj ${theme.shortTitle.toLowerCase()} w aplikacji Pan Peryskop`,
       'Ustaw własne lotnisko, liczbę nocy i budżet w darmowej aplikacji iOS, aby błyskawicznie wyłapywać najlepsze pakiety.',
@@ -362,9 +378,10 @@ export function buildThemePage(theme: WakacjeThemeSpec, dataset: WakacjeDataset,
       name: theme.title,
       description: answerBox,
       lastmod: dataset.lastmod,
-      offerCount: offers.length,
+      offerCount: themeSummary.offerCount,
       lowPrice: low,
-      highPrice: maxOfferPrice(offers),
+      highPrice: themeSummary.maxPrice,
+      sourcesLabel: dataset.sourcesCommaLabel,
       touristType: theme.touristType,
       itineraryNames: subsetCountries.slice(0, 8).map((c) => c.name),
       listName: `Kierunki: ${theme.title}`,
@@ -373,8 +390,13 @@ export function buildThemePage(theme: WakacjeThemeSpec, dataset: WakacjeDataset,
     mdHref: WAKACJE_MD_PATH,
   });
   const feedItem =
-    allowFeedItem && offers.length > 0 && low !== null
-      ? makeWakacjeFeedItem(`${theme.title} od ${formatPln(low)} (${formatOfferCountPl(offers.length)})`, path, answerBox, dataset.updatedAtIso)
+    allowFeedItem && themeSummary.offerCount > 0 && low !== null
+      ? makeWakacjeFeedItem(
+          `${theme.title} od ${formatPln(low)} (${formatOfferCountPl(themeSummary.offerCount)})`,
+          path,
+          answerBox,
+          dataset.updatedAtIso,
+        )
       : undefined;
   return {
     path,
@@ -390,27 +412,30 @@ export function buildThemePage(theme: WakacjeThemeSpec, dataset: WakacjeDataset,
   };
 }
 
-function buildAirportAnswerBox(summary: AirportSummary): string {
+function buildAirportAnswerBox(summary: AirportSummary, dataset: WakacjeDataset): string {
   const { airport } = summary;
   if (summary.offerCount > 0 && summary.minPrice !== null) {
     const topNames = summary.countries.slice(0, 4).map((r) => r.countryName).join(', ');
+    const countriesPart =
+      summary.countries.length > 0 ? ` ${formatCountryCountToPl(summary.countries.length)}` : '';
+    const topNamesPart = topNames ? ` Najpopularniejsze kierunki to ${topNames}.` : '';
     const aiPart =
       summary.allInclusiveMinPrice !== null ? `, a opcje All Inclusive od ${formatPln(summary.allInclusiveMinPrice)}` : '';
-    return `Wakacje ${airport.fromPhrase} (${airport.name}, ${airport.code}): aktualnie ${formatOfferCountPl(summary.offerCount)} ${formatCountryCountToPl(summary.countries.length)} od ${formatPln(summary.minPrice)} za osobę${aiPart}. Najpopularniejsze kierunki to ${topNames}. Oferty z Wakacje.pl i TUI są codziennie porównywane pod kątem cen i ocen hoteli.`;
+    return `Wakacje ${airport.fromPhrase} (${airport.name}, ${airport.code}): aktualnie ${formatOfferCountPl(summary.offerCount)}${countriesPart} od ${formatPln(summary.minPrice)} za osobę${aiPart}.${topNamesPart} Oferty z ${dataset.sourcesLabel} są codziennie porównywane pod kątem cen i ocen hoteli.`;
   }
   const flightHint = airport.flightHref
     ? ' Dodatkowo możesz sprawdzić bezpośrednie tanie loty z tego portu.'
     : ' To wygodne lotnisko wylotowe na wczasy pakietowe i czarterowe.';
-  return `Wakacje ${airport.fromPhrase} (${airport.name}, ${airport.code}): porównanie wyjazdów All Inclusive, Last Minute, egzotyki i wycieczek objazdowych z Wakacje.pl oraz TUI.${flightHint} Aktualne pakiety i historię cen z 180 dni sprawdzisz codziennie w aplikacji Pan Peryskop.`;
+  return `Wakacje ${airport.fromPhrase} (${airport.name}, ${airport.code}): porównanie wyjazdów All Inclusive, Last Minute, egzotyki i wycieczek objazdowych z ${dataset.sourcesLabel}.${flightHint} Aktualne pakiety i historię cen z 180 dni sprawdzisz codziennie w aplikacji Pan Peryskop.`;
 }
 
-function buildAirportStats(summary: AirportSummary): SeoStat[] {
+function buildAirportStats(summary: AirportSummary, dataset: WakacjeDataset): SeoStat[] {
   const { airport } = summary;
   if (summary.offerCount === 0 || summary.minPrice === null) {
     return [
       { label: 'Lotnisko', value: airport.code, hint: airport.name },
       { label: 'Kierunki', value: 'Europa i świat', hint: 'Czartery i pakiety' },
-      { label: 'Źródła', value: 'Wakacje.pl, TUI', hint: 'Codzienna aktualizacja' },
+      { label: 'Źródła', value: dataset.sourcesCommaLabel, hint: 'Codzienna aktualizacja' },
     ];
   }
   return [
@@ -456,7 +481,7 @@ function buildAirportBodyHtml(summary: AirportSummary, dataset: WakacjeDataset):
       `Wybrane pakiety z wylotem z lotniska ${airport.name} (${airport.code})`,
     );
   }
-  return `<p>Zestawienie obejmuje wszystkie kierunki pakietowe z lotniska ${esc(airport.name)} (${esc(airport.code)}) w ofertach Wakacje.pl i TUI. Wybierz popularny kraj poniżej lub otwórz aplikację Pan Peryskop na iOS, aby filtrować wyloty ${esc(airport.fromPhrase)} według daty i budżetu.</p>`;
+  return `<p>Zestawienie obejmuje wszystkie kierunki pakietowe z lotniska ${esc(airport.name)} (${esc(airport.code)}) w ofertach ${esc(dataset.sourcesLabel)}. Wybierz popularny kraj poniżej lub otwórz aplikację Pan Peryskop na iOS, aby filtrować wyloty ${esc(airport.fromPhrase)} według daty i budżetu.</p>`;
 }
 
 function buildAirportTables(summary: AirportSummary, dataset: WakacjeDataset): SeoTable[] {
@@ -479,11 +504,14 @@ function buildAirportCardSections(summary: AirportSummary, dataset: WakacjeDatas
         }
       : {
           heading: 'Popularne kraje wakacyjne',
-          cards: buildCuratedCountryCards(dataset.publishedCountries.slice(0, 8)),
+          cards: buildCuratedCountryCards(dataset.publishedCountries.slice(0, 8), dataset.sourcesLabel),
         };
   return [
     firstSection,
-    { heading: 'Powiązane przewodniki i tanie loty', cards: buildCrossLinkCardsForAirport(airport) },
+    {
+      heading: 'Powiązane przewodniki i tanie loty',
+      cards: buildCrossLinkCardsForAirport(airport, dataset.sourcesLabel),
+    },
   ];
 }
 
@@ -492,7 +520,7 @@ export function buildAirportPage(summary: AirportSummary, dataset: WakacjeDatase
   const path = wakacjeAirportPath(airport.slug);
   const h1 = `Wakacje ${airport.fromPhrase}`;
   const title = `${h1} (${airport.code}) — All Inclusive i Last Minute | Pan Peryskop`;
-  const answerBox = buildAirportAnswerBox(summary);
+  const answerBox = buildAirportAnswerBox(summary, dataset);
   const listItems: ItemListEntry[] = summary.countries.slice(0, 15).map((route) => ({
     name: `Wakacje ${route.countryName} ${airport.fromPhrase}`,
     path: resolveAirportListItemPath(route, dataset, path),
@@ -507,7 +535,7 @@ export function buildAirportPage(summary: AirportSummary, dataset: WakacjeDatase
     answerBox,
     updatedLabel: wakacjeUpdatedLabel(dataset),
     breadcrumbs: airportBreadcrumbs(airport),
-    stats: buildAirportStats(summary),
+    stats: buildAirportStats(summary, dataset),
     bodyHtml: buildAirportBodyHtml(summary, dataset),
     tables: buildAirportTables(summary, dataset),
     cardSections: buildAirportCardSections(summary, dataset),
@@ -525,6 +553,7 @@ export function buildAirportPage(summary: AirportSummary, dataset: WakacjeDatase
       offerCount: summary.offerCount,
       lowPrice: summary.minPrice,
       highPrice: summary.maxPrice,
+      sourcesLabel: dataset.sourcesCommaLabel,
       touristType: `Wylot ${airport.fromPhrase}`,
       itineraryNames: summary.countries.slice(0, 8).map((c) => c.countryName),
       listName: `Kierunki wakacyjne ${airport.fromPhrase}`,

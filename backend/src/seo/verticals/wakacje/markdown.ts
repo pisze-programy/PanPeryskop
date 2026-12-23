@@ -2,7 +2,7 @@ import { canonicalUrl } from '../../domain/paths';
 import { formatPlDateShort, formatPln, formatPlNumber } from '../../domain/polish';
 import type { GeneratedPage } from '../../domain/types';
 import { renderMarkdownDoc, type MarkdownSection } from '../../render/layout';
-import { compareBestOffers, minOfferPrice, selectDiverseOffers, type WakacjeDataset } from './data';
+import { compareBestOffers, selectDiverseOffers, type WakacjeDataset } from './data';
 import {
   boardLabelForOffer,
   formatCountryCountInPl,
@@ -24,9 +24,11 @@ import {
 
 function buildThemesMdSection(dataset: WakacjeDataset): MarkdownSection {
   const bullets = WAKACJE_THEMES.map((theme) => {
-    const offers = dataset.themeOffers[theme.id];
-    const min = minOfferPrice(offers);
-    const stats = min !== null ? `od ${formatPln(min)}, ${formatOfferCountPl(offers.length)}` : 'codzienna aktualizacja';
+    const summary = dataset.themeSummaries[theme.id];
+    const stats =
+      summary.minPrice !== null && summary.offerCount > 0
+        ? `od ${formatPln(summary.minPrice)}, ${formatOfferCountPl(summary.offerCount)}`
+        : 'codzienna aktualizacja';
     return `[${theme.title}](${canonicalUrl(wakacjeThemePath(theme.id))}) — ${stats}. ${theme.cardDescription}`;
   });
   return { heading: 'Kategorie wakacji', bullets };
@@ -61,7 +63,7 @@ function buildAirportsMdSection(dataset: WakacjeDataset): MarkdownSection {
 
 function buildTopOffersMdSection(dataset: WakacjeDataset): MarkdownSection | null {
   if (!dataset.isLive) return null;
-  const top = selectDiverseOffers(dataset.allOffers, 15, compareBestOffers, 1);
+  const top = selectDiverseOffers(dataset.overallTopOffers, 15, compareBestOffers, 1);
   if (top.length === 0) return null;
   const rows = top.map((offer) => [
     offer.h,
@@ -82,8 +84,8 @@ function buildTopOffersMdSection(dataset: WakacjeDataset): MarkdownSection | nul
 export function buildWakacjeMarkdownPage(dataset: WakacjeDataset): GeneratedPage {
   const summary =
     dataset.isLive && dataset.minPrice !== null
-      ? `Przegląd ${formatHolidayOfferCountGenitivePl(dataset.allOffers.length)} ${formatCountryCountInPl(dataset.countries.length)} z 17 lotnisk wylotu (15 w Polsce + Berlin i Praga). Ceny od ${formatPln(dataset.minPrice)}, źródła: Wakacje.pl i TUI.`
-      : 'Przewodnik po ofertach wakacyjnych z 17 lotnisk wylotu (15 w Polsce + Berlin i Praga): All Inclusive, Last Minute, egzotyka, wycieczki objazdowe, wyjazdy dla rodzin i okazje cenowe z Wakacje.pl i TUI.';
+      ? `Przegląd ${formatHolidayOfferCountGenitivePl(dataset.totalOfferCount)} ${formatCountryCountInPl(dataset.countries.length)} z 17 lotnisk wylotu (15 w Polsce + Berlin i Praga). Ceny od ${formatPln(dataset.minPrice)}, źródła: ${dataset.sourcesLabel}.`
+      : `Przewodnik po ofertach wakacyjnych z 17 lotnisk wylotu (15 w Polsce + Berlin i Praga): All Inclusive, Last Minute, egzotyka, wycieczki objazdowe, wyjazdy dla rodzin i okazje cenowe z ${dataset.sourcesLabel}.`;
   const sections: MarkdownSection[] = [
     buildThemesMdSection(dataset),
     buildCountriesMdSection(dataset),

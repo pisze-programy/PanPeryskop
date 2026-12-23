@@ -67,36 +67,38 @@ function popularCityCard(city: PopularFlightCity, targetMonth: number): SeoLinkC
   };
 }
 
-const HUB_EXPLORE_CARDS: SeoLinkCard[] = [
-  {
-    title: 'Wakacje all inclusive i last minute',
-    href: '/wakacje',
-    badge: '17 lotnisk',
-    meta: 'Wakacje.pl i TUI',
-    description: 'Porównaj zorganizowane wycieczki z wylotem z Polski, Berlina i Pragi.',
-  },
-  {
-    title: 'Przewodniki city-break (322 miasta)',
-    href: '/city-break',
-    badge: '50 krajów',
-    meta: 'Pogoda, tłumy i budżet',
-    description: 'Sprawdź 12-miesięczny klimat, indeks obłożenia turystycznego i koszty na miejscu.',
-  },
-  {
-    title: 'Mecze wyjazdowe w Europie',
-    href: '/mecze-wyjazdowe',
-    badge: 'Piłka nożna',
-    meta: 'Ligi i puchary Europy',
-    description: 'Połącz tani lot weekendowy z meczem Premier League, La Liga lub Serie A.',
-  },
-  {
-    title: 'Biegi i maratony w Europie',
-    href: '/biegi-w-europie',
-    badge: 'Biegi',
-    meta: 'Maratony i półmaratony',
-    description: 'Zaplanuj wyjazd na bieg uliczny w europejskich miastach z bezpośrednim lotem.',
-  },
-];
+function buildHubExploreCards(snapshot: LotySnapshot): SeoLinkCard[] {
+  return [
+    {
+      title: 'Wakacje all inclusive i last minute',
+      href: '/wakacje',
+      badge: '17 lotnisk',
+      meta: snapshot.holidaySourcesLabel,
+      description: 'Porównaj zorganizowane wycieczki z wylotem z Polski, Berlina i Pragi.',
+    },
+    {
+      title: 'Przewodniki city-break (322 miasta)',
+      href: '/city-break',
+      badge: '50 krajów',
+      meta: 'Pogoda, tłumy i budżet',
+      description: 'Sprawdź 12-miesięczny klimat, indeks obłożenia turystycznego i koszty na miejscu.',
+    },
+    {
+      title: 'Mecze wyjazdowe w Europie',
+      href: '/mecze-wyjazdowe',
+      badge: 'Piłka nożna',
+      meta: 'Ligi i puchary Europy',
+      description: 'Połącz tani lot weekendowy z meczem Premier League, La Liga lub Serie A.',
+    },
+    {
+      title: 'Biegi i maratony w Europie',
+      href: '/biegi-w-europie',
+      badge: 'Biegi',
+      meta: 'Maratony i półmaratony',
+      description: 'Zaplanuj wyjazd na bieg uliczny w europejskich miastach z bezpośrednim lotem.',
+    },
+  ];
+}
 
 function buildHubCardSections(snapshot: LotySnapshot): SeoCardSection[] {
   const popularCards = snapshot.popularCities.slice(0, 12).map((city) => popularCityCard(city, snapshot.targetMonth));
@@ -106,7 +108,7 @@ function buildHubCardSections(snapshot: LotySnapshot): SeoCardSection[] {
       lead: 'Miasta z największą liczbą bezpośrednich połączeń z polskich portów lotniczych.',
       cards: popularCards,
     },
-    { heading: 'Planuj dalej w Panu Peryskopie', cards: HUB_EXPLORE_CARDS },
+    { heading: 'Planuj dalej w Panu Peryskopie', cards: buildHubExploreCards(snapshot) },
   ];
 }
 

@@ -63,7 +63,7 @@ struct HolidayFilterSheet: View {
     }
 
     private static func matchesTopBarScope(_ offer: HolidayOffer, filter: HolidayFilterState) -> Bool {
-        if let window = filter.dateWindow, !window.matches(offer.departureDate) {
+        if let window = filter.dateWindow, !window.matches(departureIso: offer.departureDate, nights: offer.nights) {
             return false
         }
         if !filter.countries.isEmpty && !filter.countries.contains(offer.country) {

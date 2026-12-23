@@ -143,10 +143,18 @@ struct HolidayDateWindow: Equatable, Hashable, Sendable, Codable {
     let fromIso: String
     let toIso: String?
 
-    func matches(_ departureIso: String) -> Bool {
+    func matches(departureIso: String, nights: Int) -> Bool {
         guard departureIso >= fromIso else { return false }
         guard let toIso else { return true }
-        return departureIso <= toIso
+        if toIso <= fromIso {
+            return departureIso == fromIso
+        }
+        guard nights > 0,
+              let returnIso = HolidayFormatters.isoByAddingDays(nights, to: departureIso)
+        else {
+            return false
+        }
+        return returnIso <= toIso
     }
 }
 

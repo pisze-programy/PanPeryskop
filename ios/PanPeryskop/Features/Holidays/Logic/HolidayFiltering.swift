@@ -76,7 +76,7 @@ enum HolidayFiltering: Sendable {
         queryTokens: [String],
         todayIso: String
     ) -> Bool {
-        if let window = state.dateWindow, !window.matches(offer.departureDate) {
+        if let window = state.dateWindow, !window.matches(departureIso: offer.departureDate, nights: offer.nights) {
             return false
         }
         if !state.countries.isEmpty && !state.countries.contains(offer.country) {

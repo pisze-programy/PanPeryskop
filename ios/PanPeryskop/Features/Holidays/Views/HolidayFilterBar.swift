@@ -192,7 +192,7 @@ struct HolidayFilterBar: View {
             isActive: filter.hasActiveDateFilter,
             action: onDateTap
         )
-        .accessibilityLabel("Daty wylotu: \(datePillTitle)")
+        .accessibilityLabel("Termin wyjazdu: \(datePillTitle)")
     }
 
     private var destinationPill: some View {

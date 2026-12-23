@@ -51,7 +51,7 @@ struct HolidaysScreen: View {
             .sheet(isPresented: $showDateSheet) {
                 DayListSheet(
                     title: "Wybierz daty",
-                    subtitle: "Zakres dat wylotu",
+                    subtitle: "Zakres dat wyjazdu (wylot i powrót)",
                     showsClearButton: true,
                     showsYearWhenDifferent: true,
                     offsets: Array(0...HolidayCatalog.maxHorizonOffset),

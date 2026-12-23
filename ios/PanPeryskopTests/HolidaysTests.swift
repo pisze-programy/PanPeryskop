@@ -1673,6 +1673,48 @@ final class HolidaysTests: XCTestCase {
         XCTAssertEqual(HolidayFilterSheet.collectAvailableBoards(from: scoped), [.allInclusive])
     }
 
+    func testDateWindowChecksBothDepartureAndReturnDates() {
+        let range = HolidayDateWindow(fromIso: "2027-06-01", toIso: "2027-06-14")
+        XCTAssertTrue(range.matches(departureIso: "2027-06-01", nights: 13))
+        XCTAssertFalse(range.matches(departureIso: "2027-06-01", nights: 14))
+        XCTAssertTrue(range.matches(departureIso: "2027-06-02", nights: 12))
+        XCTAssertFalse(range.matches(departureIso: "2027-06-02", nights: 13))
+        XCTAssertTrue(range.matches(departureIso: "2027-06-03", nights: 11))
+        XCTAssertFalse(range.matches(departureIso: "2027-06-03", nights: 12))
+        XCTAssertFalse(range.matches(departureIso: "2027-06-14", nights: 1))
+        XCTAssertFalse(range.matches(departureIso: "2027-05-31", nights: 7))
+
+        let singleDay = HolidayDateWindow(fromIso: "2027-06-01", toIso: "2027-06-01")
+        XCTAssertTrue(singleDay.matches(departureIso: "2027-06-01", nights: 7))
+        XCTAssertTrue(singleDay.matches(departureIso: "2027-06-01", nights: 14))
+        XCTAssertFalse(singleDay.matches(departureIso: "2027-06-02", nights: 7))
+        XCTAssertFalse(singleDay.matches(departureIso: "2027-05-31", nights: 7))
+
+        let openEnded = HolidayDateWindow(fromIso: "2027-06-01", toIso: nil)
+        XCTAssertTrue(openEnded.matches(departureIso: "2027-06-01", nights: 14))
+        XCTAssertTrue(openEnded.matches(departureIso: "2027-06-20", nights: 7))
+        XCTAssertFalse(openEnded.matches(departureIso: "2027-05-31", nights: 7))
+
+        let fitsRange = makeOffer(id: "fit", departureDate: "2027-06-02", nights: 12)
+        let overflowsRange = makeOffer(id: "overflow", departureDate: "2027-06-02", nights: 13)
+        let departsOnEndDay = makeOffer(id: "end-day", departureDate: "2027-06-14", nights: 1)
+        var filter = HolidayFilterState()
+        filter.dateWindow = range
+
+        let filtered = HolidayFiltering.filterAndSort(
+            [fitsRange, overflowsRange, departsOnEndDay],
+            state: filter,
+            todayIso: "2027-05-01"
+        )
+        XCTAssertEqual(filtered.map(\.id), ["fit"])
+
+        let scoped = HolidayFilterSheet.topBarScopedOffers(
+            from: [fitsRange, overflowsRange, departsOnEndDay],
+            filter: filter
+        )
+        XCTAssertEqual(scoped.map(\.id), ["fit"])
+    }
+
     func testHighestRatedBayesianScoringBenchmarksAndHotelGroupOrdering() {
         XCTAssertEqual(HolidayScoring.bayesianRating(rating: 5.0, reviewsCount: 1) ?? 0, 3.8235, accuracy: 0.001)
         XCTAssertEqual(HolidayScoring.bayesianRating(rating: 4.9, reviewsCount: 5) ?? 0, 3.9000, accuracy: 0.001)

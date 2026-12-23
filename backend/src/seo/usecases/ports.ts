@@ -20,7 +20,11 @@ export interface SiteStore {
   countOutputDir(dir: string): { files: number; bytes: number };
 }
 
-export type SiteDataLoader = (options: { apiBase?: string; offline?: boolean }) => Promise<LiveSiteData>;
+export type SiteDataLoader = (options: {
+  apiBase?: string;
+  holidaysCdnBase?: string;
+  offline?: boolean;
+}) => Promise<LiveSiteData>;
 
 export interface CoreSiteRenderer {
   renderHome(lang: 'pl' | 'en'): string;

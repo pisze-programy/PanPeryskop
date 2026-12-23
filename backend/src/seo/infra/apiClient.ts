@@ -1,5 +1,10 @@
 import { API_HOSTNAME } from '../../config/seo';
-import type { HolidayManifestResponse } from '../../config/holidays';
+import {
+  v2SeoSummaryPath,
+  type HolidayManifestResponse,
+  type HolidayV2Manifest,
+  type HolidayV2SeoSummary,
+} from '../../config/holidays';
 import { addDaysWarsaw, todayWarsaw } from '../../seed/core/dates';
 import { buildCatalogue } from '../../travel/catalogue';
 import type { CityView } from '../../travel/cities';
@@ -12,6 +17,7 @@ import type {
 } from '../domain/types';
 
 export const DEFAULT_API_BASE = `https://${API_HOSTNAME}`;
+export const DEFAULT_HOLIDAYS_CDN_BASE = 'https://holidays-cdn.panperyskop.app';
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_CONCURRENCY = 4;
 const EVENTS_PAGE_LIMIT = 500;
@@ -20,6 +26,7 @@ const EVENTS_WINDOW_DAYS = 365;
 
 export interface LoadSiteDataOptions {
   apiBase?: string;
+  holidaysCdnBase?: string;
   offline?: boolean;
   timeoutMs?: number;
   concurrency?: number;
@@ -27,12 +34,29 @@ export interface LoadSiteDataOptions {
   fetchImpl?: typeof fetch;
 }
 
-interface FetchContext {
-  apiBase: string;
+export interface FetchHolidayV2SummaryOptions {
+  cdnBase?: string;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+  warnings?: string[];
+}
+
+interface UrlFetchContext {
   timeoutMs: number;
-  concurrency: number;
   fetchImpl: typeof fetch;
   warnings: string[];
+}
+
+interface FetchContext extends UrlFetchContext {
+  apiBase: string;
+  holidaysCdnBase: string;
+  concurrency: number;
+}
+
+interface HolidaysFetchResult {
+  manifest: HolidayManifestResponse | null;
+  byOrigin: Record<string, HolidayOriginSnapshot>;
+  summary: HolidayV2SeoSummary | null;
 }
 
 interface TravelCitiesPayload {
@@ -45,12 +69,19 @@ interface TravelEventsPayload {
   has_more?: boolean;
 }
 
+export function resolveHolidaysCdnBase(explicitBase?: string): string {
+  const raw = explicitBase !== undefined ? explicitBase : process.env.HOLIDAYS_CDN_BASE_URL;
+  const candidate = raw !== undefined ? raw.trim() : DEFAULT_HOLIDAYS_CDN_BASE;
+  return candidate.replace(/\/+$/, '');
+}
+
 function emptySiteData(generatedAt: string, mode: 'live' | 'offline'): LiveSiteData {
   return {
     generatedAt,
     mode,
     holidaysManifest: null,
     holidaysByOrigin: {},
+    holidaySummary: null,
     travelCities: [],
     travelEvents: [],
     localHighlightsByCity: {},
@@ -63,36 +94,110 @@ function formatError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-async function safeFetchResponse(ctx: FetchContext, path: string): Promise<Response | null> {
-  const url = `${ctx.apiBase}${path}`;
+async function safeFetchUrl(ctx: UrlFetchContext, url: string, label: string): Promise<Response | null> {
   try {
     return await ctx.fetchImpl(url, {
       headers: { Accept: 'application/json' },
       signal: AbortSignal.timeout(ctx.timeoutMs),
     });
   } catch (error) {
-    ctx.warnings.push(`GET ${path} failed: ${formatError(error)}`);
+    ctx.warnings.push(`GET ${label} failed: ${formatError(error)}`);
     return null;
   }
 }
 
-async function safeParseJson<T>(response: Response, ctx: FetchContext, path: string): Promise<T | null> {
+async function safeParseJson<T>(response: Response, ctx: UrlFetchContext, label: string): Promise<T | null> {
   try {
     return (await response.json()) as T;
   } catch (error) {
-    ctx.warnings.push(`GET ${path} failed: ${formatError(error)}`);
+    ctx.warnings.push(`GET ${label} failed: ${formatError(error)}`);
     return null;
   }
 }
 
-async function fetchJson<T>(ctx: FetchContext, path: string): Promise<T | null> {
-  const response = await safeFetchResponse(ctx, path);
+async function fetchJsonUrl<T>(ctx: UrlFetchContext, url: string, label: string): Promise<T | null> {
+  const response = await safeFetchUrl(ctx, url, label);
   if (!response) return null;
   if (!response.ok) {
-    ctx.warnings.push(`GET ${path} returned HTTP ${response.status}`);
+    ctx.warnings.push(`GET ${label} returned HTTP ${response.status}`);
     return null;
   }
-  return safeParseJson<T>(response, ctx, path);
+  return safeParseJson<T>(response, ctx, label);
+}
+
+async function fetchJson<T>(ctx: FetchContext, path: string): Promise<T | null> {
+  return fetchJsonUrl<T>(ctx, `${ctx.apiBase}${path}`, path);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isSafeRelativeSummaryPath(path: string): boolean {
+  const normalized = path.trim().replace(/^\/+/, '');
+  if (!normalized.startsWith('v2/seo/')) return false;
+  if (normalized.includes('..') || normalized.includes('://')) return false;
+  return normalized.endsWith('.json');
+}
+
+function resolveV2SummaryPath(manifest: HolidayV2Manifest): string {
+  if (typeof manifest.seoSummaryPath === 'string' && isSafeRelativeSummaryPath(manifest.seoSummaryPath)) {
+    return manifest.seoSummaryPath.trim().replace(/^\/+/, '');
+  }
+  return v2SeoSummaryPath(manifest.gen);
+}
+
+function isValidV2Manifest(value: unknown): value is HolidayV2Manifest {
+  if (!isRecord(value)) return false;
+  if (value.v !== 2 || typeof value.enabled !== 'boolean') return false;
+  return typeof value.gen === 'string' && value.gen.trim().length > 0;
+}
+
+function isValidSeoSlice(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  if (typeof value.offerCount !== 'number' || !Number.isFinite(value.offerCount)) return false;
+  return Array.isArray(value.months) && Array.isArray(value.topOffers);
+}
+
+function isValidV2SeoSummary(value: unknown): value is HolidayV2SeoSummary {
+  if (!isRecord(value)) return false;
+  if (value.v !== 2) return false;
+  if (typeof value.totalOffers !== 'number' || !Number.isFinite(value.totalOffers)) return false;
+  if (typeof value.updatedAt !== 'number' || !Number.isFinite(value.updatedAt)) return false;
+  if (!Array.isArray(value.activeSources)) return false;
+  if (!isValidSeoSlice(value.overall)) return false;
+  return isRecord(value.byOrigin) && isRecord(value.byCountry) && isRecord(value.byTheme);
+}
+
+export async function fetchHolidayV2SeoSummary(
+  options: FetchHolidayV2SummaryOptions = {},
+): Promise<HolidayV2SeoSummary | null> {
+  const cdnBase = resolveHolidaysCdnBase(options.cdnBase);
+  if (!cdnBase) return null;
+  const ctx: UrlFetchContext = {
+    timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    fetchImpl: options.fetchImpl ?? fetch,
+    warnings: options.warnings ?? [],
+  };
+  const manifestUrl = `${cdnBase}/manifest.json`;
+  const manifest = await fetchJsonUrl<unknown>(ctx, manifestUrl, manifestUrl);
+  if (manifest === null) return null;
+  if (!isValidV2Manifest(manifest)) {
+    ctx.warnings.push(`Invalid holidays v2 manifest payload at ${manifestUrl}`);
+    return null;
+  }
+  if (!manifest.enabled) {
+    ctx.warnings.push(`Holidays v2 CDN disabled at ${manifestUrl}`);
+    return null;
+  }
+  const summaryUrl = `${cdnBase}/${resolveV2SummaryPath(manifest)}`;
+  const summary = await fetchJsonUrl<unknown>(ctx, summaryUrl, summaryUrl);
+  if (summary === null) return null;
+  if (!isValidV2SeoSummary(summary)) {
+    ctx.warnings.push(`Invalid holidays v2 summary payload at ${summaryUrl}`);
+    return null;
+  }
+  return summary;
 }
 
 async function runWorker<T, R>(
@@ -122,22 +227,25 @@ async function mapConcurrent<T, R>(
   return results;
 }
 
+function storeOriginSnapshot(
+  entry: { code: string; snap: HolidayOriginSnapshot | null },
+  byOrigin: Record<string, HolidayOriginSnapshot>,
+): void {
+  if (entry.snap && Array.isArray(entry.snap.offers)) byOrigin[entry.code] = entry.snap;
+}
+
 function indexOriginSnapshots(
   snapshots: ReadonlyArray<{ code: string; snap: HolidayOriginSnapshot | null }>,
 ): Record<string, HolidayOriginSnapshot> {
   const byOrigin: Record<string, HolidayOriginSnapshot> = {};
-  for (const { code, snap } of snapshots) {
-    if (snap && Array.isArray(snap.offers)) byOrigin[code] = snap;
-  }
+  snapshots.forEach((entry) => storeOriginSnapshot(entry, byOrigin));
   return byOrigin;
 }
 
-async function fetchHolidaysData(
-  ctx: FetchContext,
-): Promise<{ manifest: HolidayManifestResponse | null; byOrigin: Record<string, HolidayOriginSnapshot> }> {
+async function fetchLegacyV1HolidaysData(ctx: FetchContext): Promise<HolidaysFetchResult> {
   const manifest = await fetchJson<HolidayManifestResponse>(ctx, '/holidays/manifest');
   if (!manifest || !manifest.enabled || !Array.isArray(manifest.origins)) {
-    return { manifest, byOrigin: {} };
+    return { manifest, byOrigin: {}, summary: null };
   }
   const snapshots = await mapConcurrent(manifest.origins, ctx.concurrency, async (origin) => {
     const genQuery = origin.gen ? `?gen=${encodeURIComponent(origin.gen)}` : '';
@@ -147,7 +255,18 @@ async function fetchHolidaysData(
     );
     return { code: origin.code, snap };
   });
-  return { manifest, byOrigin: indexOriginSnapshots(snapshots) };
+  return { manifest, byOrigin: indexOriginSnapshots(snapshots), summary: null };
+}
+
+async function fetchHolidaysData(ctx: FetchContext): Promise<HolidaysFetchResult> {
+  const summary = await fetchHolidayV2SeoSummary({
+    cdnBase: ctx.holidaysCdnBase,
+    timeoutMs: ctx.timeoutMs,
+    fetchImpl: ctx.fetchImpl,
+    warnings: ctx.warnings,
+  });
+  if (summary) return { manifest: null, byOrigin: {}, summary };
+  return fetchLegacyV1HolidaysData(ctx);
 }
 
 async function fetchTravelCities(ctx: FetchContext, today: string): Promise<CityView[]> {
@@ -252,6 +371,7 @@ export async function loadSiteData(options: LoadSiteDataOptions = {}): Promise<L
   const today = options.today ?? todayWarsaw();
   const ctx: FetchContext = {
     apiBase: (options.apiBase ?? DEFAULT_API_BASE).replace(/\/+$/, ''),
+    holidaysCdnBase: resolveHolidaysCdnBase(options.holidaysCdnBase),
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     concurrency: options.concurrency ?? DEFAULT_CONCURRENCY,
     fetchImpl: options.fetchImpl ?? fetch,
@@ -268,6 +388,7 @@ export async function loadSiteData(options: LoadSiteDataOptions = {}): Promise<L
     mode: 'live',
     holidaysManifest: holidays.manifest,
     holidaysByOrigin: holidays.byOrigin,
+    holidaySummary: holidays.summary,
     travelCities,
     travelEvents,
     localHighlightsByCity: local.highlights,

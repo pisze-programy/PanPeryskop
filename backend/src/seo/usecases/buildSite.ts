@@ -119,7 +119,13 @@ function writeGeneratedPages(outDir: string, pages: readonly GeneratedPage[], st
 export async function buildSite(options: BuildOptions, deps: BuildSiteDeps): Promise<BuildReport> {
   const outDir = deps.store.resolvePath(options.outDir);
   const siteDir = deps.store.resolvePath(options.siteDir ?? deps.defaultSiteDir);
-  const data = options.data ?? (await deps.loadData({ apiBase: options.apiBase, offline: options.offline }));
+  const data =
+    options.data ??
+    (await deps.loadData({
+      apiBase: options.apiBase,
+      holidaysCdnBase: options.holidaysCdnBase,
+      offline: options.offline,
+    }));
   const warnings = [...data.fetchWarnings];
   const prevManifest = deps.store.readPreviousManifest(options.prevManifestPath, warnings);
   const generators = options.generators ?? verticalGenerators;

@@ -1,4 +1,8 @@
-import type { HolidayManifestResponse, HolidayOfferWire } from '../../config/holidays';
+import type {
+  HolidayManifestResponse,
+  HolidayOfferWire,
+  HolidayV2SeoSummary,
+} from '../../config/holidays';
 import type { CityView } from '../../travel/cities';
 import type { TravelEventRow } from '../../travel/reachability';
 
@@ -147,6 +151,7 @@ export interface LiveSiteData {
   mode: 'live' | 'offline';
   holidaysManifest: HolidayManifestResponse | null;
   holidaysByOrigin: Record<string, HolidayOriginSnapshot>;
+  holidaySummary?: HolidayV2SeoSummary | null;
   travelCities: CityView[];
   travelEvents: TravelEventRow[];
   localHighlightsByCity: Record<string, LocalHighlightsSnapshot>;
@@ -171,6 +176,7 @@ export interface BuildOptions {
   outDir: string;
   siteDir?: string;
   apiBase?: string;
+  holidaysCdnBase?: string;
   offline?: boolean;
   prevManifestPath?: string;
   generators?: VerticalGenerator[];

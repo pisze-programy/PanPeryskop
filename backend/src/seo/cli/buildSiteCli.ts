@@ -10,6 +10,7 @@ export interface CliBuildArgs {
   outDir: string;
   offline: boolean;
   apiBase: string;
+  holidaysCdnBase?: string;
   prevManifestPath?: string;
 }
 
@@ -25,6 +26,10 @@ function applyBuildArg(argv: readonly string[], index: number, parsed: CliBuildA
   }
   if (arg === '--api') {
     parsed.apiBase = requireFlagValue(argv, index, arg);
+    return index + 2;
+  }
+  if (arg === '--holidays-cdn') {
+    parsed.holidaysCdnBase = requireFlagValue(argv, index, arg);
     return index + 2;
   }
   if (arg === '--prev-manifest') {
@@ -71,6 +76,7 @@ async function main(): Promise<void> {
       outDir: args.outDir,
       offline: args.offline,
       apiBase: args.apiBase,
+      holidaysCdnBase: args.holidaysCdnBase,
       prevManifestPath: args.prevManifestPath,
     },
     createDefaultBuildDeps(),

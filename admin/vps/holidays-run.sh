@@ -6,9 +6,9 @@ REPO_DIR="${REPO_DIR:-/opt/panperyskop}"
 ENV_FILE="${ENV_FILE:-$REPO_DIR/admin/vps/.env.holidays}"
 LOCK_FILE="${LOCK_FILE:-/var/lock/panperyskop-holidays.lock}"
 STATE_DIR="${VPS_STATE_DIR:-/var/lib/panperyskop}"
-MAX_OLD_SPACE_MB="${MAX_OLD_SPACE_MB:-160}"
+MAX_OLD_SPACE_MB="${MAX_OLD_SPACE_MB:-192}"
 MIN_MEM_MB="${MIN_MEM_MB:-320}"
-TIMEOUT_SEC="${TIMEOUT_SEC:-2400}"
+TIMEOUT_SEC="${TIMEOUT_SEC:-7200}"
 
 if [ ! -r "$ENV_FILE" ]; then
   echo "ERROR: $ENV_FILE is missing or not readable" >&2
@@ -48,7 +48,13 @@ check_mem_headroom() {
 }
 
 check_mem_headroom
+HOLIDAYS_CDN_MODE="${HOLIDAYS_CDN_MODE:-local}"
+HOLIDAYS_CDN_DIR="${HOLIDAYS_CDN_DIR:-/var/lib/panperyskop/holidays-cdn}"
+export HOLIDAYS_CDN_MODE HOLIDAYS_CDN_DIR
 mkdir -p "$(dirname "$LOCK_FILE")" "$STATE_DIR"
+if [ "$HOLIDAYS_CDN_MODE" = "local" ]; then
+  mkdir -p "$HOLIDAYS_CDN_DIR"
+fi
 export VPS_STATE_DIR="$STATE_DIR"
 
 RUN_CMD="nice -n 19 ionice -c 3"

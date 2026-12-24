@@ -413,19 +413,43 @@ final class HolidaysV2ParityTests: XCTestCase {
         XCTAssertNil(store.loadDateWindow(todayIso: "2027-01-11"))
     }
 
-    func testSelectOriginPL15ResolvesAllFifteenPolishAirports() async {
-        let vm = makeViewModel(defaultCityId: "poznan")
-        vm.selectOrigin("PL15")
-
-        XCTAssertEqual(vm.selectedOriginCodes, HolidayCatalog.polishOriginCodes)
-        XCTAssertEqual(vm.selectedOriginCodes.count, 15)
-        XCTAssertEqual(vm.activeAirportPreset, .poland)
-        XCTAssertEqual(vm.effectiveV2OriginCodes, ["PL15"])
-        XCTAssertEqual(vm.selectedOriginCityLabel, "Cała Polska")
-
+    func testPL15AndLegacyPolandPresetUserDefaultsMigrateToAll() {
         let store = makeStore()
+        let defaults = UserDefaults(suiteName: defaultsSuiteName)!
+
+        defaults.set("PL15", forKey: HolidayStore.originPrefsKey)
+        XCTAssertEqual(store.loadSavedOriginCodes(), [])
+        XCTAssertEqual(defaults.string(forKey: HolidayStore.originPrefsKey), HolidayCatalog.allOriginCode)
+        XCTAssertEqual(defaults.array(forKey: HolidayStore.originsPrefsKey) as? [String], [])
+
+        defaults.set(["PL15"], forKey: HolidayStore.originsPrefsKey)
+        defaults.set("PL15", forKey: HolidayStore.originPrefsKey)
+        XCTAssertEqual(store.loadSavedOriginCodes(), [])
+        XCTAssertEqual(defaults.string(forKey: HolidayStore.originPrefsKey), HolidayCatalog.allOriginCode)
+        XCTAssertEqual(defaults.array(forKey: HolidayStore.originsPrefsKey) as? [String], [])
+
+        let legacyPolandCodes = HolidayCatalog.defaultAirports
+            .filter { $0.country == "PL" }
+            .map(\.code)
+            .sorted()
+        XCTAssertEqual(legacyPolandCodes.count, 15)
+        defaults.set(legacyPolandCodes, forKey: HolidayStore.originsPrefsKey)
+        XCTAssertEqual(store.loadSavedOriginCodes(), [])
+        XCTAssertEqual(defaults.array(forKey: HolidayStore.originsPrefsKey) as? [String], [])
+        XCTAssertEqual(defaults.string(forKey: HolidayStore.originPrefsKey), HolidayCatalog.allOriginCode)
+
+        defaults.set(["BER", "PRG"], forKey: HolidayStore.originsPrefsKey)
+        XCTAssertEqual(store.loadSavedOriginCodes(), ["BER", "PRG"])
+
         store.saveOriginCode("PL15")
-        XCTAssertEqual(store.loadSavedOriginCodes(), HolidayCatalog.polishOriginCodes)
+        XCTAssertEqual(store.loadSavedOriginCodes(), [])
+        XCTAssertEqual(defaults.string(forKey: HolidayStore.originPrefsKey), HolidayCatalog.allOriginCode)
+
+        let vm = makeViewModel(store: store, defaultCityId: "poznan")
+        vm.selectOrigin("PL15")
+        XCTAssertEqual(vm.selectedOriginCodes, [])
+        XCTAssertEqual(vm.effectiveV2OriginCodes, ["ALL"])
+        XCTAssertEqual(vm.selectedOriginCityLabel, "Wszystkie")
     }
 
     func testLoadNextPageRacePreservesExpandedVisibleRowsAcrossDetachedPlan() async {
@@ -456,12 +480,17 @@ final class HolidaysV2ParityTests: XCTestCase {
 
         vm.schedulePlanRebuild()
         vm.loadNextPage()
-        XCTAssertEqual(vm.loadMoreState.visibleRowCount, 50)
 
         await vm.waitForPlanForTesting()
+        await vm.waitForLoadMoreForTesting()
         XCTAssertEqual(vm.loadMoreState.visibleRowCount, 50)
-        XCTAssertEqual(vm.feedPlan.materializedRowCount, 50)
+        XCTAssertFalse(vm.loadMoreState.isLoadingMore)
         XCTAssertTrue(vm.loadMoreState.hasMore)
+        let offerEntries = vm.loadMoreState.entries.filter { entry in
+            if case .offer = entry { return true }
+            return false
+        }
+        XCTAssertEqual(offerEntries.count, 50)
     }
 
     func testLastMinuteRoutingLazyHotelTermsPartialFailureAndEmptyShelves() async {
@@ -719,6 +748,7 @@ final class HolidaysV2ParityTests: XCTestCase {
             "Bahrajn",
             "Brazylia",
             "Indie",
+            "Karaiby",
             "Kolumbia",
             "Kostaryka",
             "Malezja",
@@ -1129,6 +1159,394 @@ final class HolidaysV2ParityTests: XCTestCase {
                 URLRequest.CachePolicy.reloadIgnoringLocalCacheData.rawValue,
             ]
         )
+    }
+
+    func testHolidayTravelersClampingFormattingAndFilterState() {
+        let lowClamped = HolidayTravelers(adults: 0, children: -3)
+        XCTAssertEqual(lowClamped, HolidayTravelers(adults: 1, children: 0))
+        XCTAssertEqual(lowClamped.totalCount, 1)
+        XCTAssertFalse(lowClamped.isDefault)
+
+        let highClamped = HolidayTravelers(adults: 12, children: 9)
+        XCTAssertEqual(highClamped, HolidayTravelers(adults: 6, children: 4))
+        XCTAssertEqual(highClamped.totalCount, 10)
+
+        var mutated = HolidayTravelers.default
+        XCTAssertTrue(mutated.isDefault)
+        XCTAssertEqual(mutated.totalCount, 2)
+        mutated.adults = 0
+        mutated.children = 8
+        XCTAssertEqual(mutated.adults, 1)
+        XCTAssertEqual(mutated.children, 4)
+
+        XCTAssertEqual(HolidayFormatters.travelersPillTitle(for: .default), "Liczba osób")
+        XCTAssertEqual(HolidayFormatters.travelersPillTitle(for: HolidayTravelers(adults: 1, children: 0)), "1 dorosły")
+        XCTAssertEqual(HolidayFormatters.travelersPillTitle(for: HolidayTravelers(adults: 3, children: 0)), "3 dorosłych")
+        XCTAssertEqual(HolidayFormatters.travelersPillTitle(for: HolidayTravelers(adults: 2, children: 1)), "2+1 os.")
+        XCTAssertEqual(HolidayFormatters.travelersPillTitle(for: HolidayTravelers(adults: 1, children: 2)), "1+2 os.")
+
+        let vm = makeViewModel(defaultCityId: "poznan")
+        let initialPlanGen = vm.planGeneration
+        XCTAssertEqual(vm.travelersPillTitle, "Liczba osób")
+        XCTAssertFalse(vm.hasActiveTravelersFilter)
+        XCTAssertFalse(vm.filter.hasActiveFilters)
+        XCTAssertEqual(vm.filter.sheetFilterCount, 0)
+
+        vm.updateTravelers(HolidayTravelers(adults: 2, children: 1))
+        XCTAssertEqual(vm.planGeneration, initialPlanGen)
+        XCTAssertEqual(vm.travelersPillTitle, "2+1 os.")
+        XCTAssertTrue(vm.hasActiveTravelersFilter)
+        XCTAssertTrue(vm.filter.hasActiveFilters)
+        XCTAssertEqual(vm.filter.sheetFilterCount, 0)
+
+        vm.clearAllFilters()
+        XCTAssertEqual(vm.filter.travelers, .default)
+        XCTAssertFalse(vm.hasActiveTravelersFilter)
+        XCTAssertFalse(vm.filter.hasActiveFilters)
+    }
+
+    func testSearchHubLoadingStateAndCachedReopen() async {
+        let vm = makeViewModel(defaultCityId: "poznan")
+        XCTAssertTrue(vm.isInitialLoading)
+        XCTAssertTrue(vm.isSearchHubLoading)
+
+        let offers: [HolidayOffer] = (0..<12).map { index in
+            HolidayOffer(
+                id: "hub:\(index)",
+                hotelName: "Resort Hub \(index)",
+                country: index % 2 == 0 ? "Egipt" : "Grecja",
+                region: "Hurghada",
+                operatorName: "Itaka",
+                stars: 5,
+                originCode: "POZ",
+                departureDate: "2027-06-05",
+                nights: 7,
+                boardGroup: .allInclusive,
+                boardDescription: "All Inclusive",
+                pricePerPerson: 2100 + index * 25,
+                imageURL: URL(string: "https://cdn-1.fly.pl/img/hotel.jpg")!,
+                offerURL: URL(string: "https://fly.pl/wycieczka/egipt,hurghada/hotel/token123456789012/")!,
+                sourceHost: "fly.pl",
+                score: 82.0
+            )
+        }
+        vm.setLoadedOffersForTesting(offers, originCode: "POZ")
+        XCTAssertFalse(vm.isSearchHubLoading)
+
+        vm.openSearch()
+        await vm.waitForSearchForTesting()
+        XCTAssertFalse(vm.searchDiscoveryHub.isEmpty)
+        XCTAssertFalse(vm.isBuildingSearchHub)
+        XCTAssertFalse(vm.isSearchHubLoading)
+        XCTAssertEqual(vm.preparedSearchDocumentCountForTesting, 12)
+
+        vm.dismissSearch()
+        XCTAssertEqual(vm.preparedSearchDocumentCountForTesting, 0)
+        XCTAssertFalse(vm.searchDiscoveryHub.isEmpty)
+
+        vm.openSearch()
+        XCTAssertFalse(vm.isBuildingSearchHub)
+        await vm.waitForSearchForTesting()
+        XCTAssertEqual(vm.preparedSearchDocumentCountForTesting, 12)
+
+        vm.clearSearchIndexState()
+        XCTAssertTrue(vm.searchDiscoveryHub.isEmpty)
+        XCTAssertEqual(vm.preparedSearchDocumentCountForTesting, 0)
+    }
+
+    func testTransientV2ManifestFailureKeepsCachedV2AndV1RecoveryReloadsV2() async {
+        let now = Date(timeIntervalSince1970: 1_809_129_600)
+        let store = makeStore()
+        let cachedManifest = HolidayV2Manifest(
+            v: 2,
+            enabled: true,
+            disabledMessage: nil,
+            gen: "gen1",
+            updatedAt: 1_809_129_600_000,
+            catalogPath: "v2/hotels/catalog.gen1.json",
+            catalogEtag: "\"cat1\"",
+            seoSummaryPath: "v2/seo/summary.gen1.json",
+            totalOffers: 500,
+            totalHotels: 50,
+            activeSources: ["fly.pl"],
+            origins: [
+                HolidayV2OriginManifestEntry(
+                    code: "POZ",
+                    city: "Poznań",
+                    name: "Poznań",
+                    country: "PL",
+                    tier: 1,
+                    offerCount: 500,
+                    hotelCount: 50,
+                    minPricePln: 1500,
+                    browsePath: "v2/browse/POZ.gen1.json",
+                    calendarPath: "v2/calendar/POZ.gen1.json",
+                    termShards: ["2027-06"]
+                ),
+            ]
+        )
+        await store.diskCache.saveV2Manifest(cachedManifest, etag: "\"m1\"", now: now)
+
+        let catalogData = makeWave1CatalogData()
+        let mode = ParityLockedList<String>()
+        mode.append("v2_503")
+        let requestedHosts = ParityLockedList<String>()
+        let manifestPolicies = ParityLockedList<UInt>()
+
+        StubURLProtocol.handler = { request in
+            let host = request.url?.host ?? ""
+            let path = request.url?.path ?? ""
+            requestedHosts.append("\(host)\(path)")
+            let currentMode = mode.values.last ?? "v2_503"
+
+            if host == "cdn.test.local" && path == "/manifest.json" {
+                manifestPolicies.append(request.cachePolicy.rawValue)
+                if currentMode == "v2_503" {
+                    return (HTTPURLResponse(url: request.url!, statusCode: 503, httpVersion: nil, headerFields: nil)!, Data())
+                }
+                if currentMode == "v2_404" {
+                    return (HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+                }
+                let body = """
+                {
+                  "v": 2, "enabled": true, "disabledMessage": null, "gen": "gen2",
+                  "updatedAt": 1809216000000,
+                  "catalogPath": "v2/hotels/catalog.gen2.json",
+                  "catalogEtag": "\\"cat2\\"",
+                  "seoSummaryPath": "v2/seo/summary.gen2.json",
+                  "totalOffers": 500, "totalHotels": 50, "activeSources": ["fly.pl"],
+                  "origins": [
+                    {"code":"POZ","city":"Poznań","name":"Poznań","country":"PL","tier":1,"offerCount":500,"hotelCount":50,"minPricePln":1500,"browsePath":"v2/browse/POZ.gen2.json","calendarPath":"v2/calendar/POZ.gen2.json","termShards":["2027-06"]}
+                  ]
+                }
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if host == "cdn.test.local" && path == "/v2/hotels/catalog.gen2.json" {
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, catalogData)
+            }
+            if host == "cdn.test.local" && path == "/v2/calendar/POZ.gen2.json" {
+                let body = """
+                {"v":2,"gen":"gen2","origin":"POZ","updatedAt":1809216000000,"days":{"2027-06-10":{"count":10,"minPrice":1899,"minAiPrice":1899}}}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if host == "cdn.test.local" && path == "/v2/browse/POZ.gen2.json" {
+                let body = """
+                {"v":2,"gen":"gen2","origin":"POZ","baseDay":"2027-05-01","count":1,
+                  "h":[3],"src":[0],"d":[40],"ni":[7],"b":[0],"op":[1],
+                  "z":[1899],"r":[0],"u":["freshGen2Token1234567890"],"fl":[0],"oc":[1],"sc":[890],"tc":[2],"bm":[1],"fm":[0],"nm":[2],"lm":[0]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if host == "api.test.local" && path == "/holidays/manifest" {
+                let body = """
+                {"v":1,"enabled":true,"disabledMessage":null,"updatedAt":1700000000000,"origins":[
+                  {"code":"POZ","city":"Poznań","name":"Poznań","country":"PL","tier":1,"gen":"v1frozen","etag":"\\"ev1\\"","offerCount":1,"updatedAt":1700000000000}
+                ]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            let body = """
+            {"v":1,"origin":"POZ","gen":"v1frozen","updatedAt":1700000000000,"offers":[
+              {"id":"v1:frozen","h":"Frozen Legacy Hotel","c":"Egipt","r":"Hurghada","o":"Itaka","s":5,"or":"POZ","d":"2027-06-10","n":7,"b":"all_inclusive","bd":"All Inclusive","z":2999,"im":"https://i.wakacje.pl/no-index/hotel/a-570-428.jpg","u":"https://www.wakacje.pl/oferty/egipt/hurghada/hurghada/frozen-1.html","sh":"wakacje.pl","sc":70.0}
+            ]}
+            """.data(using: .utf8)!
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+        }
+
+        let vm = makeViewModel(store: store, nowProvider: { now }, defaultCityId: "poznan")
+        await vm.refreshManifestIfNeeded(region: .europePoland, preferredCityId: "poznan", force: true)
+        XCTAssertTrue(vm.isV2Active)
+        XCTAssertEqual(vm.v2Manifest?.gen, "gen1")
+        XCTAssertEqual(manifestPolicies.values.first, URLRequest.CachePolicy.reloadIgnoringLocalCacheData.rawValue)
+        XCTAssertFalse(requestedHosts.values.contains("api.test.local/holidays/manifest"))
+
+        mode.append("v2_404")
+        await vm.refreshManifestIfNeeded(region: .europePoland, force: true)
+        XCTAssertFalse(vm.isV2Active)
+        await vm.loadCurrentOriginIfNeeded()
+        await vm.waitForPlanForTesting()
+        XCTAssertEqual(vm.currentOriginOffers.map(\.id), ["v1:frozen"])
+
+        mode.append("v2_200_gen2")
+        await vm.refreshManifestIfNeeded(region: .europePoland, force: true)
+        await vm.waitForOriginFetchForTesting()
+        await vm.waitForPlanForTesting()
+        XCTAssertTrue(vm.isV2Active)
+        XCTAssertEqual(vm.v2Manifest?.gen, "gen2")
+        XCTAssertEqual(vm.currentOriginOffers.map(\.hotelName), ["Creta Blue"])
+    }
+
+    func testGenChangeCancelsInFlightOldGenFetchWhenOffersEmpty() async {
+        let now = Date(timeIntervalSince1970: 1_809_129_600)
+        let store = makeStore()
+        let oldManifest = HolidayV2Manifest(
+            v: 2,
+            enabled: true,
+            disabledMessage: nil,
+            gen: "gen1",
+            updatedAt: 1_809_129_600_000,
+            catalogPath: "v2/hotels/catalog.gen1.json",
+            catalogEtag: "\"cat1\"",
+            seoSummaryPath: "v2/seo/summary.gen1.json",
+            totalOffers: 500,
+            totalHotels: 50,
+            activeSources: ["fly.pl"],
+            origins: [
+                HolidayV2OriginManifestEntry(
+                    code: "POZ",
+                    city: "Poznań",
+                    name: "Poznań",
+                    country: "PL",
+                    tier: 1,
+                    offerCount: 500,
+                    hotelCount: 50,
+                    minPricePln: 1500,
+                    browsePath: "v2/browse/POZ.gen1.json",
+                    calendarPath: "v2/calendar/POZ.gen1.json",
+                    termShards: ["2027-06"]
+                ),
+            ]
+        )
+        await store.diskCache.saveV2Manifest(oldManifest, etag: "\"m1\"", now: now)
+        let catalogData = makeWave1CatalogData()
+
+        StubURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path == "/manifest.json" {
+                let body = """
+                {
+                  "v": 2, "enabled": true, "disabledMessage": null, "gen": "gen2",
+                  "updatedAt": 1809216000000,
+                  "catalogPath": "v2/hotels/catalog.gen2.json",
+                  "catalogEtag": "\\"cat2\\"",
+                  "seoSummaryPath": "v2/seo/summary.gen2.json",
+                  "totalOffers": 500, "totalHotels": 50, "activeSources": ["fly.pl"],
+                  "origins": [
+                    {"code":"POZ","city":"Poznań","name":"Poznań","country":"PL","tier":1,"offerCount":500,"hotelCount":50,"minPricePln":1500,"browsePath":"v2/browse/POZ.gen2.json","calendarPath":"v2/calendar/POZ.gen2.json","termShards":["2027-06"]}
+                  ]
+                }
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if path.hasPrefix("/v2/hotels/catalog.") {
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, catalogData)
+            }
+            if path.hasPrefix("/v2/calendar/POZ.") {
+                let gen = path.contains("gen2") ? "gen2" : "gen1"
+                let body = """
+                {"v":2,"gen":"\(gen)","origin":"POZ","updatedAt":1809216000000,"days":{"2027-06-10":{"count":10,"minPrice":1899,"minAiPrice":1899}}}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if path == "/v2/browse/POZ.gen1.json" {
+                let body = """
+                {"v":2,"gen":"gen1","origin":"POZ","baseDay":"2027-05-01","count":1,
+                  "h":[1],"src":[0],"d":[40],"ni":[7],"b":[0],"op":[1],
+                  "z":[2999],"r":[0],"u":["staleGen1Token1234567890"],"fl":[0],"oc":[1],"sc":[750],"tc":[1],"bm":[1],"fm":[0],"nm":[2],"lm":[0]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            let body = """
+            {"v":2,"gen":"gen2","origin":"POZ","baseDay":"2027-05-01","count":1,
+              "h":[3],"src":[0],"d":[40],"ni":[7],"b":[0],"op":[1],
+              "z":[1899],"r":[0],"u":["freshGen2Token1234567890"],"fl":[0],"oc":[1],"sc":[890],"tc":[2],"bm":[1],"fm":[0],"nm":[2],"lm":[0]}
+            """.data(using: .utf8)!
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+        }
+
+        let vm = makeViewModel(store: store, nowProvider: { now }, defaultCityId: "poznan")
+        await vm.hydrateV2ManifestFromDiskIfNeeded()
+        XCTAssertEqual(vm.v2Manifest?.gen, "gen1")
+
+        let inFlightOldGen = Task { await vm.loadCurrentOriginIfNeeded() }
+        await Task.yield()
+        await vm.refreshManifestIfNeeded(region: .europePoland, preferredCityId: "poznan", force: true)
+        await inFlightOldGen.value
+        await vm.waitForOriginFetchForTesting()
+        await vm.waitForPlanForTesting()
+
+        XCTAssertEqual(vm.v2Manifest?.gen, "gen2")
+        XCTAssertEqual(vm.currentOriginOffers.map(\.hotelName), ["Creta Blue"])
+    }
+
+    func testBrowseFailureAfterTermsOnlyLoadFallsBackToLegacyV1() async {
+        let store = makeStore()
+        store.saveDateWindow(HolidayDateWindow(fromIso: "2027-06-01", toIso: "2027-06-14"))
+        let catalogData = makeWave1CatalogData()
+
+        StubURLProtocol.handler = { request in
+            let host = request.url?.host ?? ""
+            let path = request.url?.path ?? ""
+            if host == "cdn.test.local" && path == "/manifest.json" {
+                let body = """
+                {
+                  "v": 2, "enabled": true, "disabledMessage": null, "gen": "20270501",
+                  "updatedAt": 1809129600000,
+                  "catalogPath": "v2/hotels/catalog.20270501.json",
+                  "catalogEtag": "\\"cat1\\"",
+                  "seoSummaryPath": "v2/seo/summary.20270501.json",
+                  "totalOffers": 500, "totalHotels": 50, "activeSources": ["fly.pl"],
+                  "origins": [
+                    {"code":"POZ","city":"Poznań","name":"Poznań","country":"PL","tier":1,"offerCount":500,"hotelCount":50,"minPricePln":1500,"browsePath":"v2/browse/POZ.20270501.json","calendarPath":"v2/calendar/POZ.20270501.json","termShards":["2027-06"]},
+                    {"code":"BER","city":"Berlin","name":"Berlin","country":"DE","tier":2,"offerCount":400,"hotelCount":40,"minPricePln":1400,"browsePath":"v2/browse/BER.20270501.json","calendarPath":"v2/calendar/BER.20270501.json","termShards":["2027-06"]}
+                  ]
+                }
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if host == "cdn.test.local" && path == "/v2/hotels/catalog.20270501.json" {
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, catalogData)
+            }
+            if host == "cdn.test.local" && path.hasPrefix("/v2/calendar/") {
+                let body = """
+                {"v":2,"gen":"20270501","origin":"POZ","updatedAt":1809129600000,"days":{"2027-06-05":{"count":10,"minPrice":1999,"minAiPrice":1999}}}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if host == "cdn.test.local" && path == "/v2/terms/POZ/2027-06.20270501.json" {
+                let body = """
+                {"v":2,"gen":"20270501","origin":"POZ","shardKey":"2027-06","baseDay":"2027-06-01","count":1,
+                  "h":[1],"src":[0],"d":[4],"ni":[7],"b":[0],"op":[1],
+                  "z":[1999],"r":[0],"u":["pozTermsToken12345678901"],"fl":[0],"oc":[1],"sc":[850]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if host == "cdn.test.local" && path == "/v2/browse/BER.20270501.json" {
+                return (HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            if host == "api.test.local" && path == "/holidays/manifest" {
+                let body = """
+                {"v":1,"enabled":true,"disabledMessage":null,"updatedAt":1700000000000,"origins":[
+                  {"code":"BER","city":"Berlin","name":"Berlin","country":"DE","tier":2,"gen":"v1ber","etag":"\\"eb\\"","offerCount":1,"updatedAt":1700000000000}
+                ]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            let body = """
+            {"v":1,"origin":"BER","gen":"v1ber","updatedAt":1700000000000,"offers":[
+              {"id":"v1:ber","h":"Berlin Legacy Fallback","c":"Egipt","r":"Hurghada","o":"Itaka","s":5,"or":"BER","d":"2027-06-10","n":7,"b":"all_inclusive","bd":"All Inclusive","z":2099,"im":"https://i.wakacje.pl/no-index/hotel/a-570-428.jpg","u":"https://www.wakacje.pl/oferty/egipt/hurghada/hurghada/ber-1.html","sh":"wakacje.pl","sc":76.0}
+            ]}
+            """.data(using: .utf8)!
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+        }
+
+        let vm = makeViewModel(store: store, defaultCityId: "poznan")
+        await vm.refreshManifestIfNeeded(region: .europePoland, preferredCityId: "poznan", force: true)
+        await vm.loadCurrentOriginIfNeeded()
+        await vm.waitForPlanForTesting()
+        XCTAssertTrue(vm.isV2Active)
+        XCTAssertEqual(vm.currentOriginOffers.count, 1)
+
+        vm.clearDateRange()
+        vm.selectOrigin("BER")
+        await vm.waitForOriginFetchForTesting()
+        await vm.waitForPlanForTesting()
+
+        XCTAssertFalse(vm.isV2Active)
+        XCTAssertNil(vm.errorMessage)
+        XCTAssertEqual(vm.currentOriginOffers.map(\.id), ["v1:ber"])
     }
 
     private func queryDictionary(from url: URL) -> [String: String] {

@@ -466,7 +466,7 @@ final class HolidaysTests: XCTestCase {
         )
         XCTAssertNil(store.loadDateWindow(todayIso: "2027-01-11"))
 
-        XCTAssertEqual(HolidayFormatters.dateRangePill(nil, referenceYear: 2026), "Wybierz daty")
+        XCTAssertEqual(HolidayFormatters.dateRangePill(nil, referenceYear: 2026), "Kiedy")
         XCTAssertEqual(HolidayFormatters.dateRangePill(window, referenceYear: 2026), "15 gru – 10 sty 2027")
         XCTAssertEqual(HolidayFormatters.cardDepartureDate("2026-12-16", referenceYear: 2026), "16 gru")
         XCTAssertEqual(HolidayFormatters.cardDepartureDate("2027-01-09", referenceYear: 2026), "9 sty")
@@ -1000,7 +1000,7 @@ final class HolidaysTests: XCTestCase {
         vm.updateCountries(["Malediwy"])
         await vm.waitForPlanForTesting()
         XCTAssertEqual(allFetchCount, 1)
-        XCTAssertEqual(vm.feedPlan.emptyFallbackShelves.first?.title, "Najlepsze okazje (PL, Berlin, Praga)")
+        XCTAssertEqual(vm.feedPlan.emptyFallbackShelves.first?.title, "Najlepsze okazje")
     }
 
     func testAllFallbackFetchResetsOnFailureAndOriginSwitch() async {
@@ -1060,25 +1060,18 @@ final class HolidaysTests: XCTestCase {
         await vm.waitForAllFallbackForTesting()
         await vm.waitForPlanForTesting()
         XCTAssertEqual(allAttempts, 3)
-        XCTAssertEqual(vm.feedPlan.emptyFallbackShelves.first?.title, "Najlepsze okazje (PL, Berlin, Praga)")
+        XCTAssertEqual(vm.feedPlan.emptyFallbackShelves.first?.title, "Najlepsze okazje")
     }
 
-    func testAirportPresetsFilterPolandAndCrossBorderCleanly() async {
-        XCTAssertEqual(HolidayAirportPreset.all.title, "Wszystkie (17: PL + BER + PRG)")
-        XCTAssertEqual(HolidayAirportPreset.poland.title, "Cała Polska (15)")
-        XCTAssertEqual(HolidayAirportPreset.crossBorder.title, "Przygraniczne (BER + PRG)")
-        XCTAssertEqual(HolidayCatalog.polishOriginCodes.count, 15)
-        XCTAssertEqual(HolidayCatalog.crossBorderOriginCodes, ["BER", "PRG"])
-        XCTAssertFalse(HolidayCatalog.polishOriginCodes.contains("BER"))
-        XCTAssertFalse(HolidayCatalog.polishOriginCodes.contains("PRG"))
+    func testMultiOriginSelectionNormalizesAllAirportsAndFiltersCleanly() async {
+        XCTAssertEqual(HolidayCatalog.knownOriginCodes.count, 17)
+        XCTAssertTrue(HolidayCatalog.normalizedOriginSelection(HolidayCatalog.knownOriginCodes).isEmpty)
+        XCTAssertTrue(HolidayCatalog.normalizedOriginSelection(["PL15"]).isEmpty)
 
         let options = [HolidayCatalog.allAirportsOption] + HolidayCatalog.defaultAirports
-        XCTAssertEqual(HolidayCatalog.displayOriginsLabel(for: HolidayCatalog.polishOriginCodes, in: options), "Cała Polska")
-        XCTAssertEqual(HolidayCatalog.displayOriginsLabel(for: ["BER", "PRG"], in: options), "Przygraniczne")
-        XCTAssertEqual(HolidayCatalog.activeAirportPreset(for: HolidayCatalog.knownOriginCodes), .all)
-        XCTAssertEqual(HolidayCatalog.activeAirportPreset(for: HolidayCatalog.polishOriginCodes), .poland)
-        XCTAssertEqual(HolidayCatalog.activeAirportPreset(for: ["BER", "PRG"]), .crossBorder)
-        XCTAssertNil(HolidayCatalog.activeAirportPreset(for: ["POZ", "BER"]))
+        XCTAssertEqual(HolidayCatalog.displayOriginsLabel(for: HolidayCatalog.knownOriginCodes, in: options), "Wszystkie")
+        XCTAssertEqual(HolidayCatalog.displayOriginsLabel(for: ["BER", "PRG"], in: options), "Berlin +1")
+        XCTAssertEqual(HolidayCatalog.displayOriginsLabel(for: ["POZ", "BER"], in: options), "Poznań +1")
 
         StubURLProtocol.handler = { request in
             let path = request.url?.path ?? ""
@@ -1125,25 +1118,15 @@ final class HolidaysTests: XCTestCase {
         await vm.waitForPlanForTesting()
         XCTAssertEqual(Set(vm.currentOriginOffers.map(\.originCode)), ["WAW", "POZ", "BER", "PRG"])
 
-        vm.selectAirportPreset(.poland)
+        vm.selectOrigins(["BER", "PRG"])
         await vm.waitForOriginFetchForTesting()
         await vm.waitForPlanForTesting()
-        XCTAssertEqual(vm.activeAirportPreset, .poland)
-        XCTAssertEqual(vm.selectedOriginCityLabel, "Cała Polska")
-        XCTAssertEqual(Set(vm.currentOriginOffers.map(\.originCode)), ["WAW", "POZ"])
-        XCTAssertFalse(vm.currentOriginOffers.contains { $0.originCode == "BER" || $0.originCode == "PRG" })
-
-        vm.selectAirportPreset(.crossBorder)
-        await vm.waitForOriginFetchForTesting()
-        await vm.waitForPlanForTesting()
-        XCTAssertEqual(vm.activeAirportPreset, .crossBorder)
-        XCTAssertEqual(vm.selectedOriginCityLabel, "Przygraniczne")
+        XCTAssertEqual(vm.selectedOriginCityLabel, "Berlin +1")
         XCTAssertEqual(Set(vm.currentOriginOffers.map(\.originCode)), ["BER", "PRG"])
 
-        vm.selectAirportPreset(.all)
+        vm.selectOrigins([])
         await vm.waitForOriginFetchForTesting()
         await vm.waitForPlanForTesting()
-        XCTAssertEqual(vm.activeAirportPreset, .all)
         XCTAssertEqual(vm.selectedOriginCityLabel, "Wszystkie")
         XCTAssertEqual(Set(vm.currentOriginOffers.map(\.originCode)), ["WAW", "POZ", "BER", "PRG"])
     }

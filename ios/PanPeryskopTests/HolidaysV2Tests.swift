@@ -511,16 +511,21 @@ final class HolidaysV2Tests: XCTestCase {
         XCTAssertEqual(vm.preparedSearchDocumentCountForTesting, 0)
         XCTAssertEqual(vm.feedPlan.groupedHotels.count, 60)
         XCTAssertEqual(vm.feedPlan.materializedRowCount, HolidaysViewModel.pageSize)
+        XCTAssertEqual(vm.loadMoreState.visibleRowCount, HolidaysViewModel.pageSize)
+        XCTAssertEqual(vm.loadMoreState.prefetchIDs.count, HolidaysViewModel.prefetchThreshold)
 
-        let firstPageOfferEntries = vm.feedPlan.verticalEntries.filter { entry in
+        let firstPageOfferEntries = vm.loadMoreState.entries.filter { entry in
             if case .offer = entry { return true }
             return false
         }
         XCTAssertEqual(firstPageOfferEntries.count, HolidaysViewModel.pageSize)
 
         vm.loadNextPage()
-        XCTAssertEqual(vm.feedPlan.materializedRowCount, 50)
-        let secondPageOfferEntries = vm.feedPlan.verticalEntries.filter { entry in
+        await vm.waitForLoadMoreForTesting()
+        XCTAssertEqual(vm.feedPlan.materializedRowCount, HolidaysViewModel.pageSize)
+        XCTAssertEqual(vm.loadMoreState.visibleRowCount, 50)
+        XCTAssertFalse(vm.loadMoreState.isLoadingMore)
+        let secondPageOfferEntries = vm.loadMoreState.entries.filter { entry in
             if case .offer = entry { return true }
             return false
         }
@@ -530,14 +535,23 @@ final class HolidaysV2Tests: XCTestCase {
         await vm.waitForSearchForTesting()
         XCTAssertEqual(vm.preparedSearchDocumentCountForTesting, 60)
         XCTAssertFalse(vm.searchDiscoveryHub.isEmpty)
+        XCTAssertFalse(vm.isBuildingSearchHub)
+        XCTAssertFalse(vm.isSearchHubLoading)
 
         vm.dismissSearch()
         XCTAssertEqual(vm.preparedSearchDocumentCountForTesting, 0)
-        XCTAssertTrue(vm.searchDiscoveryHub.isEmpty)
+        XCTAssertFalse(vm.searchDiscoveryHub.isEmpty)
+
+        vm.openSearch()
+        XCTAssertFalse(vm.isBuildingSearchHub)
+        await vm.waitForSearchForTesting()
+        XCTAssertEqual(vm.preparedSearchDocumentCountForTesting, 60)
+        vm.dismissSearch()
 
         for code in ["WAW", "KTW", "GDN", "KRK", "WRO"] {
             vm.setLoadedOffersForTesting([makeOffer(id: "\(code):1", origin: code)], originCode: code)
         }
+        XCTAssertTrue(vm.searchDiscoveryHub.isEmpty)
         XCTAssertLessThanOrEqual(vm.retainedOriginCountForTesting, HolidaysViewModel.maxRetainedOriginsInMemory)
     }
 
@@ -658,7 +672,7 @@ final class HolidaysV2Tests: XCTestCase {
         XCTAssertTrue(vm.currentOriginOffers.contains { $0.hotelName == "Creta Maris" })
     }
 
-    func testV2PresetsRouteToPL15TenDayAndCrossBorderParallelMonthlyShards() async {
+    func testV2AllAndMultiOriginRouteToTenDayAndParallelMonthlyShards() async {
         let catalogData = makeSampleCatalogJSON()
         let requestedPaths = LockedList<String>()
 
@@ -689,9 +703,9 @@ final class HolidaysV2Tests: XCTestCase {
             if path == "/v2/hotels/catalog.20270501.json" {
                 return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, catalogData)
             }
-            if path == "/v2/calendar/PL15.20270501.json" {
+            if path == "/v2/calendar/ALL.20270501.json" {
                 let body = """
-                {"v":2,"gen":"20270501","origin":"PL15","updatedAt":1809129600000,"days":{"2027-06-05":{"count":300,"minPrice":1999,"minAiPrice":2200}}}
+                {"v":2,"gen":"20270501","origin":"ALL","updatedAt":1809129600000,"days":{"2027-06-05":{"count":300,"minPrice":1999,"minAiPrice":2200}}}
                 """.data(using: .utf8)!
                 return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
             }
@@ -707,17 +721,17 @@ final class HolidaysV2Tests: XCTestCase {
                 """.data(using: .utf8)!
                 return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
             }
-            if path == "/v2/terms/PL15/2027-06-d1.20270501.json" {
+            if path == "/v2/terms/ALL/2027-06-d1.20270501.json" {
                 let body = """
-                {"v":2,"gen":"20270501","origin":"PL15","shardKey":"2027-06-d1","baseDay":"2027-06-01","count":1,
+                {"v":2,"gen":"20270501","origin":"ALL","shardKey":"2027-06-d1","baseDay":"2027-06-01","count":1,
                   "h":[0],"or":[1],"src":[0],"d":[4],"ni":[7],"b":[0],"op":[0],
-                  "z":[2100],"r":[0],"u":["pl15TokenABCDEF1234567890"],"fl":[0],"oc":[1]}
+                  "z":[2100],"r":[0],"u":["allTokenABCDEF1234567890"],"fl":[0],"oc":[1]}
                 """.data(using: .utf8)!
                 return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
             }
-            if path == "/v2/terms/PL15/2027-06-d2.20270501.json" {
+            if path == "/v2/terms/ALL/2027-06-d2.20270501.json" {
                 let body = """
-                {"v":2,"gen":"20270501","origin":"PL15","shardKey":"2027-06-d2","baseDay":"2027-06-01","count":0,
+                {"v":2,"gen":"20270501","origin":"ALL","shardKey":"2027-06-d2","baseDay":"2027-06-01","count":0,
                   "h":[],"or":[],"src":[],"d":[],"ni":[],"b":[],"op":[],"z":[],"r":[],"u":[],"fl":[],"oc":[]}
                 """.data(using: .utf8)!
                 return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
@@ -748,16 +762,15 @@ final class HolidaysV2Tests: XCTestCase {
         vm.updateDateRange(DayRange(startOffset: jun1Offset, endOffset: jun14Offset))
 
         await vm.refreshManifestIfNeeded(region: .europePoland, force: true)
-        vm.selectAirportPreset(.poland)
-        await vm.waitForOriginFetchForTesting()
+        await vm.loadCurrentOriginIfNeeded()
         await vm.waitForPlanForTesting()
 
-        XCTAssertTrue(requestedPaths.values.contains("/v2/terms/PL15/2027-06-d1.20270501.json"))
-        XCTAssertTrue(requestedPaths.values.contains("/v2/terms/PL15/2027-06-d2.20270501.json"))
+        XCTAssertTrue(requestedPaths.values.contains("/v2/terms/ALL/2027-06-d1.20270501.json"))
+        XCTAssertTrue(requestedPaths.values.contains("/v2/terms/ALL/2027-06-d2.20270501.json"))
         XCTAssertEqual(vm.currentOriginOffers.map(\.originCode), ["POZ"])
         XCTAssertEqual(vm.calendarDayCounts?["2027-06-05"], 300)
 
-        vm.selectAirportPreset(.crossBorder)
+        vm.selectOrigins(["BER", "PRG"])
         await vm.waitForOriginFetchForTesting()
         await vm.waitForPlanForTesting()
 
@@ -934,7 +947,7 @@ final class HolidaysV2Tests: XCTestCase {
         XCTAssertEqual(vm.feedPlan.filteredOffers.map(\.id), ["v1:fit"])
     }
 
-    func testPullRefreshOnPolandPresetSurvivesV2ToV1AndV1ToV2Transitions() async {
+    func testPullRefreshOnAllOriginsSurvivesV2ToV1AndV1ToV2Transitions() async {
         let catalogData = makeSampleCatalogJSON()
         let v2Available = LockedList<Bool>()
         v2Available.append(true)
@@ -958,7 +971,7 @@ final class HolidaysV2Tests: XCTestCase {
                       "seoSummaryPath": "v2/seo/summary.20270501.json",
                       "totalOffers": 500, "totalHotels": 50, "activeSources": ["fly.pl"],
                       "origins": [
-                        {"code":"PL15","city":"Cała Polska","name":"Cała Polska","country":"PL","tier":0,"offerCount":500,"hotelCount":50,"minPricePln":1500,"browsePath":"v2/browse/PL15.20270501.json","calendarPath":"v2/calendar/PL15.20270501.json","termShards":["2027-06-d1"]}
+                        {"code":"ALL","city":"Wszystkie","name":"Wszystkie","country":"ALL","tier":0,"offerCount":500,"hotelCount":50,"minPricePln":1500,"browsePath":"v2/browse/ALL.20270501.json","calendarPath":"v2/calendar/ALL.20270501.json","termShards":["2027-06-d1"]}
                       ]
                     }
                     """.data(using: .utf8)!
@@ -967,16 +980,16 @@ final class HolidaysV2Tests: XCTestCase {
                 if path == "/v2/hotels/catalog.20270501.json" {
                     return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, catalogData)
                 }
-                if path == "/v2/calendar/PL15.20270501.json" {
+                if path == "/v2/calendar/ALL.20270501.json" {
                     let body = """
-                    {"v":2,"gen":"20270501","origin":"PL15","updatedAt":1809129600000,"days":{"2027-06-05":{"count":100,"minPrice":1999,"minAiPrice":2100}}}
+                    {"v":2,"gen":"20270501","origin":"ALL","updatedAt":1809129600000,"days":{"2027-06-05":{"count":100,"minPrice":1999,"minAiPrice":2100}}}
                     """.data(using: .utf8)!
                     return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
                 }
                 let body = """
-                {"v":2,"gen":"20270501","origin":"PL15","baseDay":"2027-05-01","count":1,
+                {"v":2,"gen":"20270501","origin":"ALL","baseDay":"2027-05-01","count":1,
                   "h":[0],"or":[1],"src":[0],"d":[35],"ni":[7],"b":[0],"op":[0],
-                  "z":[1999],"r":[0],"u":["pl15PullToken1234567890"],"fl":[0],"oc":[1],"sc":[880],"tc":[5],"bm":[1],"fm":[0],"nm":[2],"lm":[0]}
+                  "z":[1999],"r":[0],"u":["allPullToken1234567890"],"fl":[0],"oc":[1],"sc":[880],"tc":[5],"bm":[1],"fm":[0],"nm":[2],"lm":[0]}
                 """.data(using: .utf8)!
                 return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
             }
@@ -1001,8 +1014,7 @@ final class HolidaysV2Tests: XCTestCase {
         var currentNow = Date(timeIntervalSince1970: 1_809_129_600)
         let vm = makeViewModel(nowProvider: { currentNow })
         await vm.refreshManifestIfNeeded(region: .europePoland, force: true)
-        vm.selectAirportPreset(.poland)
-        await vm.waitForOriginFetchForTesting()
+        await vm.loadCurrentOriginIfNeeded()
         await vm.waitForPlanForTesting()
         XCTAssertTrue(vm.isV2Active)
         XCTAssertEqual(vm.currentOriginOffers.map(\.originCode), ["POZ"])
@@ -1012,7 +1024,7 @@ final class HolidaysV2Tests: XCTestCase {
         await vm.refreshByPull()
         await vm.waitForPlanForTesting()
         XCTAssertFalse(vm.isV2Active)
-        XCTAssertEqual(vm.currentOriginOffers.map(\.id), ["v1:waw"])
+        XCTAssertEqual(Set(vm.currentOriginOffers.map(\.id)), ["v1:waw", "v1:ber"])
 
         v2Available.append(true)
         currentNow = currentNow.addingTimeInterval(120)

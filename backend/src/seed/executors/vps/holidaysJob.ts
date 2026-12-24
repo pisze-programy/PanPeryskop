@@ -67,13 +67,15 @@ import { MAX_CHUNK_BYTES, MAX_CHUNK_OFFERS } from '../../../holidays/urlSanitize
 import {
   createHolidayCdnPublisher,
   DEFAULT_HOLIDAYS_CDN_DIR,
+  type HolidayCdnPruneResult,
+  type HolidayCdnPublisher,
+  type HolidayCdnPublishResult,
+} from '../../../holidays/infra/cdnPublisher';
+import {
   isLegacyV1CompatibleOffer,
   iterateHolidayV2ArtifactsFromSource,
   LEGACY_V1_ALLOWED_HOSTS,
   selectLegacyV1Offers,
-  type HolidayCdnPruneResult,
-  type HolidayCdnPublisher,
-  type HolidayCdnPublishResult,
   type HolidayV2OfferSource,
 } from '../../../holidays/v2';
 import { snitchReport, type SnitchEnv } from '../../alert';

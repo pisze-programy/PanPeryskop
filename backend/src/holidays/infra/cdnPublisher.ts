@@ -7,20 +7,44 @@ import {
   statSync,
   unlinkSync,
   writeFileSync,
+  type Stats,
 } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { gzipSync } from 'node:zlib';
+import {
+  assertSafeCdnObjectPath,
+  cacheControlForObjectPath,
+  compareAscii,
+  DEFAULT_GZIP_LEVEL,
+  DEFAULT_HOLIDAYS_CDN_DIR,
+  DEFAULT_HOLIDAYS_R2_BUCKET,
+  DEFAULT_MIN_KEPT_GENERATIONS,
+  extractGenerationFromPath,
+  IMMUTABLE_CACHE_CONTROL,
+  MANIFEST_CACHE_CONTROL,
+  MANIFEST_OBJECT_PATH,
+} from '../../config/holidays';
 
-export const DEFAULT_HOLIDAYS_CDN_DIR = '/var/lib/panperyskop/holidays-cdn';
-export const DEFAULT_HOLIDAYS_R2_BUCKET = 'panperyskop-holidays';
-export const DEFAULT_GZIP_LEVEL = 6;
-export const IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable';
-export const MANIFEST_CACHE_CONTROL =
-  'public, max-age=60, s-maxage=300, stale-while-revalidate=3600';
+export {
+  assertSafeCdnObjectPath,
+  cacheControlForObjectPath,
+  DEFAULT_GZIP_LEVEL,
+  DEFAULT_HOLIDAYS_CDN_DIR,
+  DEFAULT_HOLIDAYS_R2_BUCKET,
+  DEFAULT_MIN_KEPT_GENERATIONS,
+  extractGenerationFromPath,
+  IMMUTABLE_CACHE_CONTROL,
+  MANIFEST_CACHE_CONTROL,
+  MANIFEST_OBJECT_PATH,
+};
 
-const MANIFEST_OBJECT_PATH = 'manifest.json';
-const SAFE_V2_OBJECT_PATH_RE = /^v2\/(?:[A-Za-z0-9_-]+\/){1,4}[A-Za-z0-9._-]+\.json$/;
-const GENERATION_SUFFIX_RE = /\.([A-Za-z0-9_-]+)\.json(?:\.gz)?$/;
+export const DEFAULT_R2_CONCURRENCY = 2;
+export const DEFAULT_R2_REQUEST_TIMEOUT_MS = 30_000;
+export const DEFAULT_R2_MAX_RETRIES = 3;
+export const DEFAULT_R2_RETRY_BASE_DELAY_MS = 250;
+export const DEFAULT_ORPHAN_TMP_MAX_AGE_MS = 5 * 60 * 1000;
+
+const TMP_PID_RE = /\.tmp\.(\d+)\./;
 const EMPTY_PAYLOAD_SHA256 =
   'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 
@@ -39,17 +63,29 @@ export interface HolidayCdnPruneResult {
   deletedPaths: string[];
 }
 
+export interface HolidayCdnPruneOptions {
+  minKeepGenerations?: number;
+  orphanTmpMaxAgeMs?: number;
+  nowMs?: number;
+}
+
 export interface HolidayCdnPublisher {
   publishGeneration(
     gen: string,
     entries: Iterable<HolidayCdnArtifactEntry> | AsyncIterable<HolidayCdnArtifactEntry>,
   ): Promise<HolidayCdnPublishResult>;
-  pruneOldGenerations(keepGens: readonly string[]): Promise<HolidayCdnPruneResult>;
+  pruneOldGenerations(
+    keepGens: readonly string[],
+    options?: HolidayCdnPruneOptions,
+  ): Promise<HolidayCdnPruneResult>;
 }
 
 export interface LocalStaticCdnConfig {
   cdnDir: string;
   gzipLevel?: number;
+  minKeepGenerations?: number;
+  orphanTmpMaxAgeMs?: number;
+  nowMs?: () => number;
 }
 
 export interface R2SigV4Config {
@@ -61,9 +97,14 @@ export interface R2SigV4Config {
   region?: string;
   gzipLevel?: number;
   concurrency?: number;
+  minKeepGenerations?: number;
+  requestTimeoutMs?: number;
+  maxRetries?: number;
+  retryBaseDelayMs?: number;
   unsignedPayload?: boolean;
   fetchImpl?: typeof fetch;
   now?: () => Date;
+  sleepMs?: (ms: number) => Promise<void>;
 }
 
 export interface R2SigV4SignInput {
@@ -84,20 +125,30 @@ export interface R2SignedHeaders {
   'x-amz-content-sha256': string;
 }
 
-export function assertSafeCdnObjectPath(objectPath: string): void {
-  if (objectPath === MANIFEST_OBJECT_PATH) return;
-  if (objectPath.includes('..') || !SAFE_V2_OBJECT_PATH_RE.test(objectPath)) {
-    throw new Error(`Invalid holiday CDN object path: ${objectPath}`);
+export interface ListedR2Object {
+  key: string;
+  lastModifiedMs: number;
+}
+
+class NonRetryableR2Error extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'NonRetryableR2Error';
   }
 }
 
-export function cacheControlForObjectPath(objectPath: string): string {
-  return objectPath === MANIFEST_OBJECT_PATH ? MANIFEST_CACHE_CONTROL : IMMUTABLE_CACHE_CONTROL;
-}
-
-export function extractGenerationFromPath(filePath: string): string | null {
-  const match = GENERATION_SUFFIX_RE.exec(filePath);
-  return match ? match[1] : null;
+export function selectKeptGenerations(
+  currentGen: string,
+  previousGens: readonly string[],
+  minKeep = DEFAULT_MIN_KEPT_GENERATIONS,
+): string[] {
+  const cap = Math.max(DEFAULT_MIN_KEPT_GENERATIONS, Math.floor(minKeep));
+  const cleanCurrent = currentGen.trim();
+  const dedupedPrev = previousGens
+    .map((gen) => gen.trim())
+    .filter((gen) => gen.length > 0 && gen !== cleanCurrent);
+  const ordered = cleanCurrent ? [cleanCurrent, ...dedupedPrev] : dedupedPrev;
+  return [...new Set(ordered)].slice(0, cap);
 }
 
 function normalizeKeepSet(keepGens: readonly string[]): Set<string> {
@@ -106,6 +157,33 @@ function normalizeKeepSet(keepGens: readonly string[]): Set<string> {
     throw new Error('keepGens must include at least one generation');
   }
   return keepSet;
+}
+
+function expandKeepSetWithNewest(
+  baseKeep: ReadonlySet<string>,
+  discoveredGenTimes: ReadonlyMap<string, number>,
+  minKeepGenerations: number,
+): Set<string> {
+  const result = new Set(baseKeep);
+  if (result.size >= minKeepGenerations) return result;
+  const remaining = [...discoveredGenTimes.entries()]
+    .filter(([gen]) => !result.has(gen))
+    .sort((a, b) => b[1] - a[1] || compareAscii(b[0], a[0]));
+  const needed = minKeepGenerations - result.size;
+  remaining.slice(0, needed).forEach(([gen]) => result.add(gen));
+  return result;
+}
+
+function recordGenerationTimestamp(
+  map: Map<string, number>,
+  gen: string | null,
+  timestampMs: number,
+): void {
+  if (!gen) return;
+  const prev = map.get(gen);
+  if (prev === undefined || timestampMs > prev) {
+    map.set(gen, timestampMs);
+  }
 }
 
 function resolveContainedPath(rootDir: string, relativePath: string): string {
@@ -124,16 +202,61 @@ function writeFileAtomically(targetPath: string, data: Uint8Array): void {
   renameSync(tmpPath, targetPath);
 }
 
-function collectFilesRecursively(dirPath: string): string[] {
-  if (!existsSync(dirPath)) return [];
-  const entries = readdirSync(dirPath);
-  return entries.flatMap((entry) => collectEntryFiles(join(dirPath, entry)));
+interface ScannedLocalFile {
+  fullPath: string;
+  mtimeMs: number;
 }
 
-function collectEntryFiles(fullPath: string): string[] {
-  const stats = statSync(fullPath);
+function statFileSafe(fullPath: string): Stats | null {
+  try {
+    return statSync(fullPath);
+  } catch {
+    return null;
+  }
+}
+
+function collectEntryFiles(fullPath: string): ScannedLocalFile[] {
+  const stats = statFileSafe(fullPath);
+  if (!stats) return [];
   if (stats.isDirectory()) return collectFilesRecursively(fullPath);
-  return [fullPath];
+  return [{ fullPath, mtimeMs: stats.mtimeMs }];
+}
+
+function collectFilesRecursively(dirPath: string): ScannedLocalFile[] {
+  if (!existsSync(dirPath)) return [];
+  return readdirSync(dirPath).flatMap((entry) => collectEntryFiles(join(dirPath, entry)));
+}
+
+function collectTopLevelFiles(dirPath: string): ScannedLocalFile[] {
+  if (!existsSync(dirPath)) return [];
+  return readdirSync(dirPath).flatMap((entry) => {
+    const fullPath = join(dirPath, entry);
+    const stats = statFileSafe(fullPath);
+    return stats && stats.isFile() ? [{ fullPath, mtimeMs: stats.mtimeMs }] : [];
+  });
+}
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    return code === 'EPERM';
+  }
+}
+
+function isOrphanTmpFile(
+  filePath: string,
+  mtimeMs: number,
+  nowMs: number,
+  maxAgeMs: number,
+): boolean {
+  if (!filePath.includes('.tmp.')) return false;
+  if (nowMs - mtimeMs >= maxAgeMs) return true;
+  const pidMatch = TMP_PID_RE.exec(filePath);
+  if (!pidMatch) return true;
+  return !isProcessAlive(Number(pidMatch[1]));
 }
 
 function isStaleGenerationFile(filePath: string, keepSet: ReadonlySet<string>): boolean {
@@ -146,6 +269,24 @@ function toPosixRelative(rootDir: string, fullPath: string): string {
   return relative(rootDir, fullPath).split(sep).join('/');
 }
 
+function isEnoentError(err: unknown): boolean {
+  return (err as NodeJS.ErrnoException | null)?.code === 'ENOENT';
+}
+
+function rethrowUnlessEnoent(err: unknown): boolean {
+  if (isEnoentError(err)) return false;
+  throw err;
+}
+
+function unlinkIfPresent(fullPath: string): boolean {
+  try {
+    unlinkSync(fullPath);
+    return true;
+  } catch (err) {
+    return rethrowUnlessEnoent(err);
+  }
+}
+
 interface LocalPublishState {
   filesPublished: number;
   rawBytes: number;
@@ -156,10 +297,16 @@ interface LocalPublishState {
 export class LocalStaticCdnPublisher implements HolidayCdnPublisher {
   private readonly cdnDir: string;
   private readonly gzipLevel: number;
+  private readonly minKeepGenerations: number;
+  private readonly orphanTmpMaxAgeMs: number;
+  private readonly nowMs: () => number;
 
   constructor(config: LocalStaticCdnConfig) {
     this.cdnDir = resolve(config.cdnDir);
     this.gzipLevel = config.gzipLevel ?? DEFAULT_GZIP_LEVEL;
+    this.minKeepGenerations = Math.max(0, Math.floor(config.minKeepGenerations ?? 0));
+    this.orphanTmpMaxAgeMs = Math.max(0, config.orphanTmpMaxAgeMs ?? DEFAULT_ORPHAN_TMP_MAX_AGE_MS);
+    this.nowMs = config.nowMs ?? (() => Date.now());
   }
 
   private writeImmutableArtifact(objectPath: string, jsonString: string): {
@@ -228,16 +375,42 @@ export class LocalStaticCdnPublisher implements HolidayCdnPublisher {
     };
   }
 
-  async pruneOldGenerations(keepGens: readonly string[]): Promise<HolidayCdnPruneResult> {
-    const keepSet = normalizeKeepSet(keepGens);
+  async pruneOldGenerations(
+    keepGens: readonly string[],
+    options?: HolidayCdnPruneOptions,
+  ): Promise<HolidayCdnPruneResult> {
+    const baseKeep = normalizeKeepSet(keepGens);
+    const minKeep = Math.max(0, Math.floor(options?.minKeepGenerations ?? this.minKeepGenerations));
+    const maxAgeMs = Math.max(0, options?.orphanTmpMaxAgeMs ?? this.orphanTmpMaxAgeMs);
+    const nowMs = options?.nowMs ?? this.nowMs();
+
     const v2Dir = resolveContainedPath(this.cdnDir, 'v2');
-    const staleFiles = collectFilesRecursively(v2Dir).filter((filePath) =>
-      isStaleGenerationFile(filePath, keepSet),
+    const v2Files = collectFilesRecursively(v2Dir);
+    const topFiles = collectTopLevelFiles(this.cdnDir);
+
+    const discoveredGenTimes = new Map<string, number>();
+    v2Files
+      .filter((file) => !file.fullPath.includes('.tmp.'))
+      .forEach((file) =>
+        recordGenerationTimestamp(
+          discoveredGenTimes,
+          extractGenerationFromPath(file.fullPath),
+          file.mtimeMs,
+        ),
+      );
+    const keepSet = expandKeepSetWithNewest(baseKeep, discoveredGenTimes, minKeep);
+
+    const staleV2 = v2Files.filter(
+      (file) =>
+        isStaleGenerationFile(file.fullPath, keepSet) ||
+        isOrphanTmpFile(file.fullPath, file.mtimeMs, nowMs, maxAgeMs),
     );
-    const deletedPaths = staleFiles.map((filePath) => {
-      unlinkSync(filePath);
-      return toPosixRelative(this.cdnDir, filePath);
-    });
+    const orphanTop = topFiles.filter((file) =>
+      isOrphanTmpFile(file.fullPath, file.mtimeMs, nowMs, maxAgeMs),
+    );
+    const deletedPaths = [...staleV2, ...orphanTop]
+      .filter((file) => unlinkIfPresent(file.fullPath))
+      .map((file) => toPosixRelative(this.cdnDir, file.fullPath));
     return { deletedCount: deletedPaths.length, deletedPaths };
   }
 }
@@ -281,10 +454,10 @@ function buildCanonicalQueryString(searchParams: URLSearchParams): string {
     .join('&');
 }
 
-function compareAscii(a: string, b: string): number {
-  if (a < b) return -1;
-  if (a > b) return 1;
-  return 0;
+function resolvePayloadHash(body: Uint8Array | undefined, unsignedPayload: boolean): string {
+  if (unsignedPayload) return 'UNSIGNED-PAYLOAD';
+  if (!body || body.byteLength === 0) return EMPTY_PAYLOAD_SHA256;
+  return sha256Hex(body);
 }
 
 export function signR2Request(input: R2SigV4SignInput): R2SignedHeaders {
@@ -331,32 +504,85 @@ export function signR2Request(input: R2SigV4SignInput): R2SignedHeaders {
   };
 }
 
-function resolvePayloadHash(body: Uint8Array | undefined, unsignedPayload: boolean): string {
-  if (unsignedPayload) return 'UNSIGNED-PAYLOAD';
-  if (!body || body.byteLength === 0) return EMPTY_PAYLOAD_SHA256;
-  return sha256Hex(body);
-}
-
-function decodeXmlEntities(raw: string): string {
+export function decodeXmlEntities(raw: string): string {
   return raw
-    .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'");
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
 }
 
-function parseListObjectsV2Xml(xml: string): {
+function parseListedObjectBlock(block: string): ListedR2Object | null {
+  const keyMatch = /<Key>([^<]+)<\/Key>/.exec(block);
+  if (!keyMatch) return null;
+  const modMatch = /<LastModified>([^<]+)<\/LastModified>/.exec(block);
+  const parsedMs = modMatch ? Date.parse(decodeXmlEntities(modMatch[1])) : Number.NaN;
+  return {
+    key: decodeXmlEntities(keyMatch[1]),
+    lastModifiedMs: Number.isFinite(parsedMs) ? parsedMs : 0,
+  };
+}
+
+export function parseListObjectsV2Xml(xml: string): {
+  objects: ListedR2Object[];
   keys: string[];
   nextContinuationToken: string | null;
 } {
-  const keys = [...xml.matchAll(/<Key>([^<]+)<\/Key>/g)].map((match) =>
-    decodeXmlEntities(match[1]),
-  );
+  const objects = [...xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)]
+    .map((match) => parseListedObjectBlock(match[1]))
+    .filter((entry): entry is ListedR2Object => entry !== null);
+  const keys = objects.map((entry) => entry.key);
   const truncated = /<IsTruncated>\s*true\s*<\/IsTruncated>/i.test(xml);
   const tokenMatch = /<NextContinuationToken>([^<]+)<\/NextContinuationToken>/.exec(xml);
   const nextContinuationToken = truncated && tokenMatch ? decodeXmlEntities(tokenMatch[1]) : null;
-  return { keys, nextContinuationToken };
+  return { objects, keys, nextContinuationToken };
+}
+
+function isRetryableHttpStatus(status: number): boolean {
+  return status >= 500 || status === 429 || status === 408;
+}
+
+function defaultSleepMs(ms: number): Promise<void> {
+  return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
+}
+
+async function handleRetryFailure<T>(
+  err: unknown,
+  attempt: number,
+  maxRetries: number,
+  retryBaseDelayMs: number,
+  sleepMs: (ms: number) => Promise<void>,
+  operation: () => Promise<T>,
+): Promise<T> {
+  if (err instanceof NonRetryableR2Error || attempt >= maxRetries) {
+    throw err;
+  }
+  await sleepMs(retryBaseDelayMs * 2 ** attempt);
+  return executeRetryAttempt(attempt + 1, maxRetries, retryBaseDelayMs, sleepMs, operation);
+}
+
+async function executeRetryAttempt<T>(
+  attempt: number,
+  maxRetries: number,
+  retryBaseDelayMs: number,
+  sleepMs: (ms: number) => Promise<void>,
+  operation: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await operation();
+  } catch (err) {
+    return handleRetryFailure(err, attempt, maxRetries, retryBaseDelayMs, sleepMs, operation);
+  }
+}
+
+async function runWithRetries<T>(
+  maxRetries: number,
+  retryBaseDelayMs: number,
+  sleepMs: (ms: number) => Promise<void>,
+  operation: () => Promise<T>,
+): Promise<T> {
+  return executeRetryAttempt(0, maxRetries, retryBaseDelayMs, sleepMs, operation);
 }
 
 interface BoundedTaskPool {
@@ -381,6 +607,12 @@ function recordPoolFailure(pool: BoundedTaskPool, err: unknown): void {
   pool.firstError = err;
 }
 
+async function waitForPoolSlot(pool: BoundedTaskPool): Promise<void> {
+  while (!pool.hasError && pool.active.size >= pool.concurrency) {
+    await Promise.race(pool.active);
+  }
+}
+
 async function enqueuePoolTask(pool: BoundedTaskPool, run: () => Promise<void>): Promise<void> {
   if (pool.hasError) return;
   const task = run()
@@ -391,9 +623,7 @@ async function enqueuePoolTask(pool: BoundedTaskPool, run: () => Promise<void>):
       pool.active.delete(task);
     });
   pool.active.add(task);
-  if (pool.active.size >= pool.concurrency) {
-    await Promise.race(pool.active);
-  }
+  await waitForPoolSlot(pool);
 }
 
 async function drainTaskPool(pool: BoundedTaskPool): Promise<void> {
@@ -407,10 +637,22 @@ async function runWithBoundedConcurrency<T>(
   worker: (item: T) => Promise<void>,
 ): Promise<void> {
   const pool = createBoundedTaskPool(limit);
-  for (const item of items) {
+  let idx = 0;
+  while (idx < items.length && !pool.hasError) {
+    const item = items[idx];
+    idx += 1;
     await enqueuePoolTask(pool, () => worker(item));
   }
   await drainTaskPool(pool);
+}
+
+function openArtifactIterator(
+  entries: Iterable<HolidayCdnArtifactEntry> | AsyncIterable<HolidayCdnArtifactEntry>,
+): AsyncIterator<HolidayCdnArtifactEntry> | Iterator<HolidayCdnArtifactEntry> {
+  if (Symbol.asyncIterator in entries) {
+    return entries[Symbol.asyncIterator]();
+  }
+  return entries[Symbol.iterator]();
 }
 
 export class R2SigV4CdnPublisher implements HolidayCdnPublisher {
@@ -421,9 +663,14 @@ export class R2SigV4CdnPublisher implements HolidayCdnPublisher {
   private readonly region: string;
   private readonly gzipLevel: number;
   private readonly concurrency: number;
+  private readonly minKeepGenerations: number;
+  private readonly requestTimeoutMs: number;
+  private readonly maxRetries: number;
+  private readonly retryBaseDelayMs: number;
   private readonly unsignedPayload: boolean;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => Date;
+  private readonly sleepMs: (ms: number) => Promise<void>;
 
   constructor(config: R2SigV4Config) {
     this.bucket = config.bucket;
@@ -434,10 +681,15 @@ export class R2SigV4CdnPublisher implements HolidayCdnPublisher {
     ).replace(/\/+$/, '');
     this.region = config.region ?? 'auto';
     this.gzipLevel = config.gzipLevel ?? DEFAULT_GZIP_LEVEL;
-    this.concurrency = Math.max(1, config.concurrency ?? 4);
+    this.concurrency = Math.max(1, config.concurrency ?? DEFAULT_R2_CONCURRENCY);
+    this.minKeepGenerations = Math.max(0, Math.floor(config.minKeepGenerations ?? 0));
+    this.requestTimeoutMs = Math.max(1, config.requestTimeoutMs ?? DEFAULT_R2_REQUEST_TIMEOUT_MS);
+    this.maxRetries = Math.max(0, Math.floor(config.maxRetries ?? DEFAULT_R2_MAX_RETRIES));
+    this.retryBaseDelayMs = Math.max(0, config.retryBaseDelayMs ?? DEFAULT_R2_RETRY_BASE_DELAY_MS);
     this.unsignedPayload = config.unsignedPayload ?? false;
     this.fetchImpl = config.fetchImpl ?? fetch;
     this.now = config.now ?? (() => new Date());
+    this.sleepMs = config.sleepMs ?? defaultSleepMs;
   }
 
   private objectUrl(objectPath: string): string {
@@ -454,7 +706,16 @@ export class R2SigV4CdnPublisher implements HolidayCdnPublisher {
     return url.toString();
   }
 
-  private async putGzipObject(objectPath: string, gzBuf: Buffer): Promise<void> {
+  private async throwHttpFailure(label: string, res: Response): Promise<never> {
+    const detail = (await res.text()).slice(0, 200);
+    const message = `${label} failed (${res.status}): ${detail}`;
+    if (isRetryableHttpStatus(res.status)) {
+      throw new Error(message);
+    }
+    throw new NonRetryableR2Error(message);
+  }
+
+  private async putGzipObjectOnce(objectPath: string, gzBuf: Buffer): Promise<void> {
     const url = this.objectUrl(objectPath);
     const signed = signR2Request({
       method: 'PUT',
@@ -475,14 +736,20 @@ export class R2SigV4CdnPublisher implements HolidayCdnPublisher {
         'Cache-Control': cacheControlForObjectPath(objectPath),
       },
       body: gzBuf,
+      signal: AbortSignal.timeout(this.requestTimeoutMs),
     });
     if (!res.ok) {
-      const detail = (await res.text()).slice(0, 200);
-      throw new Error(`R2 PUT ${objectPath} failed (${res.status}): ${detail}`);
+      await this.throwHttpFailure(`R2 PUT ${objectPath}`, res);
     }
   }
 
-  private async deleteObject(objectPath: string): Promise<void> {
+  private async putGzipObject(objectPath: string, gzBuf: Buffer): Promise<void> {
+    await runWithRetries(this.maxRetries, this.retryBaseDelayMs, this.sleepMs, () =>
+      this.putGzipObjectOnce(objectPath, gzBuf),
+    );
+  }
+
+  private async deleteObjectOnce(objectPath: string): Promise<void> {
     const url = this.objectUrl(objectPath);
     const signed = signR2Request({
       method: 'DELETE',
@@ -495,16 +762,22 @@ export class R2SigV4CdnPublisher implements HolidayCdnPublisher {
     const res = await this.fetchImpl(url, {
       method: 'DELETE',
       headers: { ...signed },
+      signal: AbortSignal.timeout(this.requestTimeoutMs),
     });
     if (!res.ok && res.status !== 404) {
-      const detail = (await res.text()).slice(0, 200);
-      throw new Error(`R2 DELETE ${objectPath} failed (${res.status}): ${detail}`);
+      await this.throwHttpFailure(`R2 DELETE ${objectPath}`, res);
     }
   }
 
-  private async fetchListV2Page(
+  private async deleteObject(objectPath: string): Promise<void> {
+    await runWithRetries(this.maxRetries, this.retryBaseDelayMs, this.sleepMs, () =>
+      this.deleteObjectOnce(objectPath),
+    );
+  }
+
+  private async fetchListV2PageOnce(
     continuationToken: string | null,
-  ): Promise<{ keys: string[]; nextContinuationToken: string | null }> {
+  ): Promise<{ objects: ListedR2Object[]; nextContinuationToken: string | null }> {
     const url = this.listUrl('v2/', continuationToken);
     const signed = signR2Request({
       method: 'GET',
@@ -514,23 +787,35 @@ export class R2SigV4CdnPublisher implements HolidayCdnPublisher {
       region: this.region,
       date: this.now(),
     });
-    const res = await this.fetchImpl(url, { method: 'GET', headers: { ...signed } });
+    const res = await this.fetchImpl(url, {
+      method: 'GET',
+      headers: { ...signed },
+      signal: AbortSignal.timeout(this.requestTimeoutMs),
+    });
     if (!res.ok) {
-      const detail = (await res.text()).slice(0, 200);
-      throw new Error(`R2 ListObjectsV2 failed (${res.status}): ${detail}`);
+      await this.throwHttpFailure('R2 ListObjectsV2', res);
     }
-    return parseListObjectsV2Xml(await res.text());
+    const parsed = parseListObjectsV2Xml(await res.text());
+    return { objects: parsed.objects, nextContinuationToken: parsed.nextContinuationToken };
   }
 
-  private async listV2Keys(): Promise<string[]> {
-    const allKeys: string[] = [];
+  private async fetchListV2Page(
+    continuationToken: string | null,
+  ): Promise<{ objects: ListedR2Object[]; nextContinuationToken: string | null }> {
+    return runWithRetries(this.maxRetries, this.retryBaseDelayMs, this.sleepMs, () =>
+      this.fetchListV2PageOnce(continuationToken),
+    );
+  }
+
+  private async listV2Objects(): Promise<ListedR2Object[]> {
+    const allObjects: ListedR2Object[] = [];
     let token: string | null = '';
     while (token !== null) {
       const page = await this.fetchListV2Page(token || null);
-      allKeys.push(...page.keys);
+      allObjects.push(...page.objects);
       token = page.nextContinuationToken;
     }
-    return allKeys;
+    return allObjects;
   }
 
   private async queueImmutableUpload(
@@ -539,6 +824,7 @@ export class R2SigV4CdnPublisher implements HolidayCdnPublisher {
     pool: BoundedTaskPool,
     state: LocalPublishState,
   ): Promise<void> {
+    await waitForPoolSlot(pool);
     if (pool.hasError) return;
     const rawBuf = Buffer.from(jsonString, 'utf8');
     const gzBuf = gzipSync(rawBuf, { level: this.gzipLevel });
@@ -562,13 +848,36 @@ export class R2SigV4CdnPublisher implements HolidayCdnPublisher {
     await this.queueImmutableUpload(objectPath, jsonString, pool, state);
   }
 
+  private async publishNextEntry(
+    iterator: AsyncIterator<HolidayCdnArtifactEntry> | Iterator<HolidayCdnArtifactEntry>,
+    pool: BoundedTaskPool,
+    state: LocalPublishState,
+  ): Promise<boolean> {
+    if (pool.hasError) return false;
+    const next = await iterator.next();
+    if (next.done) return false;
+    await this.processEntry(state, pool, next.value[0], next.value[1]);
+    return !pool.hasError;
+  }
+
+  private async drainArtifactIterator(
+    iterator: AsyncIterator<HolidayCdnArtifactEntry> | Iterator<HolidayCdnArtifactEntry>,
+    pool: BoundedTaskPool,
+    state: LocalPublishState,
+  ): Promise<void> {
+    while (await this.publishNextEntry(iterator, pool, state)) continue;
+  }
+
   private async publishStreamedEntries(
     entries: Iterable<HolidayCdnArtifactEntry> | AsyncIterable<HolidayCdnArtifactEntry>,
     pool: BoundedTaskPool,
     state: LocalPublishState,
   ): Promise<void> {
-    for await (const [objectPath, jsonString] of entries) {
-      await this.processEntry(state, pool, objectPath, jsonString);
+    const iterator = openArtifactIterator(entries);
+    try {
+      await this.drainArtifactIterator(iterator, pool, state);
+    } finally {
+      await iterator.return?.();
     }
   }
 
@@ -613,10 +922,25 @@ export class R2SigV4CdnPublisher implements HolidayCdnPublisher {
     };
   }
 
-  async pruneOldGenerations(keepGens: readonly string[]): Promise<HolidayCdnPruneResult> {
-    const keepSet = normalizeKeepSet(keepGens);
-    const keys = await this.listV2Keys();
-    const staleKeys = keys.filter((key) => isStaleGenerationFile(key, keepSet));
+  async pruneOldGenerations(
+    keepGens: readonly string[],
+    options?: HolidayCdnPruneOptions,
+  ): Promise<HolidayCdnPruneResult> {
+    const baseKeep = normalizeKeepSet(keepGens);
+    const minKeep = Math.max(0, Math.floor(options?.minKeepGenerations ?? this.minKeepGenerations));
+    const objects = await this.listV2Objects();
+    const discoveredGenTimes = new Map<string, number>();
+    objects.forEach((obj) =>
+      recordGenerationTimestamp(
+        discoveredGenTimes,
+        extractGenerationFromPath(obj.key),
+        obj.lastModifiedMs,
+      ),
+    );
+    const keepSet = expandKeepSetWithNewest(baseKeep, discoveredGenTimes, minKeep);
+    const staleKeys = objects
+      .map((obj) => obj.key)
+      .filter((key) => isStaleGenerationFile(key, keepSet));
     await runWithBoundedConcurrency(staleKeys, this.concurrency, (key) => this.deleteObject(key));
     return { deletedCount: staleKeys.length, deletedPaths: staleKeys };
   }

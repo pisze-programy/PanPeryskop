@@ -26,13 +26,15 @@ import { RainbowProvider } from '../src/holidays/providers/rainbowProvider';
 import { WakacjeTuiProvider } from '../src/holidays/providers/wakacjeTuiProvider';
 import type { HolidayRawOffer, HolidaySourceHost } from '../src/holidays/types';
 import {
+  LocalStaticCdnPublisher,
+  R2SigV4CdnPublisher,
+  type HolidayCdnPublisher,
+} from '../src/holidays/infra/cdnPublisher';
+import {
   collectHolidayV2Artifacts,
   decodeV2OfferUrl,
   iterateHolidayV2ArtifactsFromSource,
   LEGACY_V1_ALLOWED_HOSTS,
-  LocalStaticCdnPublisher,
-  R2SigV4CdnPublisher,
-  type HolidayCdnPublisher,
   type HolidayV2OfferSource,
 } from '../src/holidays/v2';
 import {

@@ -3,7 +3,6 @@ import {
   HOLIDAY_AIRPORTS,
   HOLIDAY_ALL_ORIGIN,
   HOLIDAY_DISABLED_MESSAGE_DEFAULT,
-  HOLIDAY_PL15_ORIGIN,
   v2BrowsePath,
   v2CalendarPath,
   v2CatalogPath,
@@ -96,7 +95,6 @@ export function buildHolidayV2Manifest(
   const enabled = options.enabled ?? true;
   const origins: HolidayV2OriginManifestEntry[] = [
     toOriginManifestEntry(HOLIDAY_ALL_ORIGIN, statsByOrigin.get(HOLIDAY_ALL_ORIGIN.code), options.gen),
-    toOriginManifestEntry(HOLIDAY_PL15_ORIGIN, statsByOrigin.get(HOLIDAY_PL15_ORIGIN.code), options.gen),
     ...HOLIDAY_AIRPORTS.map((airport) =>
       toOriginManifestEntry(airport, statsByOrigin.get(airport.code), options.gen),
     ),

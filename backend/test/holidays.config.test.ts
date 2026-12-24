@@ -37,6 +37,7 @@ import {
   v2CatalogPath,
   v2SeoSummaryPath,
   v2SingleOriginTermsPath,
+  VALID_V2_SHARD_ORIGINS,
   type HolidayOfferWire,
 } from '../src/config/holidays';
 import {
@@ -360,6 +361,11 @@ test('config/holidays defines ALL with country ALL, PL15/border presets, and v2 
   assert.equal(HOLIDAY_PL15_ORIGIN_CODES.length, 15);
   assert.deepEqual(HOLIDAY_BORDER_ORIGIN_CODES, ['BER', 'PRG']);
   assert.equal(HOLIDAY_TIER1_ORIGIN_CODES.length, 6);
+  assert.equal(VALID_V2_SHARD_ORIGINS.size, 18);
+  assert.equal(VALID_V2_SHARD_ORIGINS.has('ALL'), true);
+  assert.equal(VALID_V2_SHARD_ORIGINS.has('PL15'), false);
+  assert.equal(VALID_V2_SHARD_ORIGINS.has('BER'), true);
+  assert.equal(VALID_V2_SHARD_ORIGINS.has('PRG'), true);
 
   assert.equal(decadeBucketForDay(1), 1);
   assert.equal(decadeBucketForDay(10), 1);

@@ -374,7 +374,7 @@ test('catalogBuilder stores hotelSlug only (NO per-offer URLs) and round-trips a
   assert.equal(decodeV2OfferUrl('r.pl', '', '/marsa-alam-wczasy/hilton-nubian?toString=1'), null);
 });
 
-test('shardBuilder emits 10-day ALL/PL15 shards, monthly single-origin shards, calendar, seo summary, and manifest last', () => {
+test('shardBuilder emits 10-day ALL shards, monthly single-origin shards, calendar, seo summary, and manifest last without PL15', () => {
   const gen = 'a1b2c3d4';
   const offers: HolidayScoredOffer[] = [
     makeOffer({
@@ -471,12 +471,18 @@ test('shardBuilder emits 10-day ALL/PL15 shards, monthly single-origin shards, c
 
   const artifacts = collectHolidayV2Artifacts(offers, { gen, todayIso: TODAY, updatedAt: NOW_MS });
 
-  // Verify 19 browse files + 19 calendar files exist.
-  const all19Origins = ['ALL', 'PL15', ...HOLIDAY_AIRPORTS.map((a) => a.code)];
-  for (const origin of all19Origins) {
+  // Verify 18 browse files + 18 calendar files exist (ALL + 17 airports, no unused PL15 shards).
+  const all18Origins = ['ALL', ...HOLIDAY_AIRPORTS.map((a) => a.code)];
+  for (const origin of all18Origins) {
     assert.ok(artifacts.has(v2BrowsePath(origin, gen)), `Missing browse for ${origin}`);
     assert.ok(artifacts.has(v2CalendarPath(origin, gen)), `Missing calendar for ${origin}`);
   }
+  assert.equal(artifacts.has(v2BrowsePath('PL15', gen)), false);
+  assert.equal(artifacts.has(v2CalendarPath('PL15', gen)), false);
+  assert.equal(
+    [...artifacts.keys()].some((key) => key.startsWith('v2/terms/PL15/')),
+    false,
+  );
 
   // Verify manifest structure.
   const manifest = JSON.parse(artifacts.get('manifest.json')!) as HolidayV2Manifest;
@@ -487,7 +493,8 @@ test('shardBuilder emits 10-day ALL/PL15 shards, monthly single-origin shards, c
   assert.equal(manifest.totalOffers, 5);
   assert.equal(manifest.totalHotels, 4);
   assert.deepEqual(manifest.activeSources, ['fly.pl', 'dreamtours.pl', 'r.pl', 'wakacje.pl']);
-  assert.equal(manifest.origins.length, 19);
+  assert.equal(manifest.origins.length, 18);
+  assert.equal(manifest.origins.some((o) => o.code === 'PL15'), false);
 
   // ALL has 10-day shards across all 17 airports (including BER on Jul 25 -> d3).
   const allEntry = manifest.origins.find((o) => o.code === 'ALL')!;
@@ -495,11 +502,6 @@ test('shardBuilder emits 10-day ALL/PL15 shards, monthly single-origin shards, c
   for (const key of allEntry.termShards) {
     assert.equal(HOLIDAY_V2_AGGREGATE_SHARD_KEY_RE.test(key), true);
   }
-
-  // PL15 excludes BER (so no 2027-07-d3!).
-  const pl15Entry = manifest.origins.find((o) => o.code === 'PL15')!;
-  assert.equal(pl15Entry.offerCount, 4);
-  assert.deepEqual(pl15Entry.termShards, ['2027-06-d1', '2027-07-d1', '2027-07-d2']);
 
   // Single origin POZ uses monthly shard without `or`, sorted by `z` ASC.
   const pozEntry = manifest.origins.find((o) => o.code === 'POZ')!;

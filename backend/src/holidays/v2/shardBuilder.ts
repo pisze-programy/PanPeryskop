@@ -4,7 +4,6 @@ import {
   decadeBucketForDay,
   formatAggregateTermShardKey,
   HOLIDAY_AIRPORTS,
-  HOLIDAY_PL15_ORIGIN_CODES,
   MANIFEST_OBJECT_PATH,
   v2AggregateTermsPath,
   v2BrowsePath,
@@ -85,13 +84,10 @@ interface StreamBuildContext {
   readonly lookup: HolidayV2CatalogLookup;
   readonly options: HolidayV2BuildOptions;
   readonly allAcc: OriginStreamAccumulator;
-  readonly pl15Acc: OriginStreamAccumulator;
   readonly activeSourcesSet: Set<HolidaySourceHost>;
   readonly seoAcc: SeoSummaryStreamAccumulator;
   readonly statsByOrigin: Map<string, OriginShardStats>;
 }
-
-const PL15_ORIGIN_SET: ReadonlySet<string> = new Set(HOLIDAY_PL15_ORIGIN_CODES);
 
 function ingestBatchIntoCatalog(
   catalogAcc: ReturnType<typeof createHolidayV2CatalogAccumulator>,
@@ -126,7 +122,6 @@ function buildCatalogFromSource(
 
 function recordSingleMonthRow(
   row: EncodedV2OfferRow,
-  isPl15: boolean,
   originAcc: OriginStreamAccumulator,
   originSeo: OriginSeoStreamContext,
   ctx: StreamBuildContext,
@@ -134,7 +129,6 @@ function recordSingleMonthRow(
   addRowToOriginStream(originAcc, row);
   addRowToOriginSeoContext(originSeo, row);
   addRowToOriginStream(ctx.allAcc, row);
-  if (isPl15) addRowToOriginStream(ctx.pl15Acc, row);
   ctx.activeSourcesSet.add(row.offer.sourceHost);
   addRowToSeoSummaryStream(ctx.seoAcc, row);
 }
@@ -142,14 +136,13 @@ function recordSingleMonthRow(
 function ingestSingleOriginMonthOffer(
   offer: HolidayScoredOffer,
   termsAcc: TermsShardAccumulator,
-  isPl15: boolean,
   originAcc: OriginStreamAccumulator,
   originSeo: OriginSeoStreamContext,
   ctx: StreamBuildContext,
 ): void {
   const row = termsAcc.addOffer(offer, ctx.lookup, ctx.options.todayIso);
   if (!row) return;
-  recordSingleMonthRow(row, isPl15, originAcc, originSeo, ctx);
+  recordSingleMonthRow(row, originAcc, originSeo, ctx);
 }
 
 function streamOriginMonthOffers(
@@ -164,7 +157,6 @@ function streamOriginMonthOffers(
 function* emitSingleOriginMonthIfNonEmpty(
   airportCode: string,
   yearMonth: string,
-  isPl15: boolean,
   originAcc: OriginStreamAccumulator,
   originSeo: OriginSeoStreamContext,
   emittedMonths: string[],
@@ -178,7 +170,7 @@ function* emitSingleOriginMonthIfNonEmpty(
     includeOrigin: false,
   });
   for (const offer of streamOriginMonthOffers(ctx.source, airportCode, yearMonth)) {
-    ingestSingleOriginMonthOffer(offer, termsAcc, isPl15, originAcc, originSeo, ctx);
+    ingestSingleOriginMonthOffer(offer, termsAcc, originAcc, originSeo, ctx);
   }
   const shard = termsAcc.finalize();
   if (!shard) return;
@@ -192,7 +184,6 @@ function* emitStreamedSingleOrigin(
 ): Generator<HolidayV2ArtifactEntry> {
   const originAcc = createOriginStreamAccumulator();
   const originSeo = createOriginSeoStreamContext(airport.code);
-  const isPl15 = PL15_ORIGIN_SET.has(airport.code);
   const months = [...ctx.source.listOriginMonths(airport.code)].sort(compareAscii);
   const emittedMonths: string[] = [];
 
@@ -200,7 +191,6 @@ function* emitStreamedSingleOrigin(
     yield* emitSingleOriginMonthIfNonEmpty(
       airport.code,
       yearMonth,
-      isPl15,
       originAcc,
       originSeo,
       emittedMonths,
@@ -334,7 +324,6 @@ export function* iterateHolidayV2ArtifactsFromSource(
     lookup,
     options,
     allAcc: createOriginStreamAccumulator(),
-    pl15Acc: createOriginStreamAccumulator(),
     activeSourcesSet: new Set(),
     seoAcc: createSeoSummaryStreamAccumulator(),
     statsByOrigin: new Map(),
@@ -343,7 +332,6 @@ export function* iterateHolidayV2ArtifactsFromSource(
   for (const airport of HOLIDAY_AIRPORTS) {
     yield* emitStreamedSingleOrigin(airport, ctx);
   }
-  yield* emitStreamedAggregateOrigin('PL15', true, ctx.pl15Acc, ctx);
   yield* emitStreamedAggregateOrigin('ALL', false, ctx.allAcc, ctx);
 
   const activeSources = orderedActiveSources(ctx.activeSourcesSet);
@@ -384,7 +372,6 @@ function registerMemorySourceOffer(
   offer: HolidayScoredOffer,
   byOriginMonth: Map<string, Map<string, HolidayScoredOffer[]>>,
   allDecades: Map<string, HolidayScoredOffer[]>,
-  pl15Decades: Map<string, HolidayScoredOffer[]>,
 ): void {
   const yearMonth = offer.departureDate.slice(0, 7);
   const day = Number(offer.departureDate.slice(8, 10));
@@ -398,9 +385,6 @@ function registerMemorySourceOffer(
   }
   pushGroupedOffer(originMap, yearMonth, offer);
   pushGroupedOffer(allDecades, decadeKey, offer);
-  if (PL15_ORIGIN_SET.has(offer.originIata)) {
-    pushGroupedOffer(pl15Decades, decadeKey, offer);
-  }
 }
 
 function parseAggregateDecadeKey(key: string): HolidayV2AggregateDecadeKey {
@@ -417,10 +401,9 @@ function createInMemoryOfferSource(
   const activeOffers = offers.filter((offer) => isActiveV2Offer(offer, todayIso));
   const byOriginMonth = new Map<string, Map<string, HolidayScoredOffer[]>>();
   const allDecades = new Map<string, HolidayScoredOffer[]>();
-  const pl15Decades = new Map<string, HolidayScoredOffer[]>();
 
   for (const offer of activeOffers) {
-    registerMemorySourceOffer(offer, byOriginMonth, allDecades, pl15Decades);
+    registerMemorySourceOffer(offer, byOriginMonth, allDecades);
   }
 
   return {
@@ -428,12 +411,9 @@ function createInMemoryOfferSource(
     listOriginMonths: (origin) => [...(byOriginMonth.get(origin)?.keys() ?? [])].sort(compareAscii),
     loadOriginMonth: (origin, yearMonth) => byOriginMonth.get(origin)?.get(yearMonth) ?? [],
     listAggregateDecades: (pl15Only) =>
-      [...(pl15Only ? pl15Decades : allDecades).keys()]
-        .sort(compareAscii)
-        .map(parseAggregateDecadeKey),
+      pl15Only ? [] : [...allDecades.keys()].sort(compareAscii).map(parseAggregateDecadeKey),
     loadAggregateDecade: (yearMonth, decade, pl15Only) =>
-      (pl15Only ? pl15Decades : allDecades).get(formatAggregateTermShardKey(yearMonth, decade)) ??
-      [],
+      pl15Only ? [] : (allDecades.get(formatAggregateTermShardKey(yearMonth, decade)) ?? []),
   };
 }
 

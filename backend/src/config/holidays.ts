@@ -97,7 +97,6 @@ export const VALID_SNAPSHOT_ORIGINS: ReadonlySet<string> = new Set([
 
 export const VALID_V2_SHARD_ORIGINS: ReadonlySet<string> = new Set([
   HOLIDAY_ALL_ORIGIN.code,
-  HOLIDAY_PL15_ORIGIN.code,
   ...HOLIDAY_AIRPORTS.map((airport) => airport.code),
 ]);
 

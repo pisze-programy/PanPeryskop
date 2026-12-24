@@ -497,18 +497,17 @@ function assertManifestStructure(
   assert.deepEqual(manifest.activeSources, ['fly.pl', 'dreamtours.pl', 'r.pl', 'wakacje.pl']);
 
   const allEntry = requireOriginEntry(manifest, 'ALL');
-  const pl15Entry = requireOriginEntry(manifest, 'PL15');
   const pozEntry = requireOriginEntry(manifest, 'POZ');
   const berEntry = requireOriginEntry(manifest, 'BER');
   const prgEntry = requireOriginEntry(manifest, 'PRG');
 
+  assert.equal(manifest.origins.length, 18);
+  assert.equal(manifest.origins.some((origin) => origin.code === 'PL15'), false);
   assert.equal(allEntry.offerCount, expectedOffers);
-  assert.equal(pl15Entry.offerCount, expectedOffers - 3);
   assert.equal(berEntry.offerCount, 2);
   assert.equal(prgEntry.offerCount, 1);
   assert.ok(allEntry.termShards.length >= 5);
   allEntry.termShards.forEach((key) => assert.match(key, HOLIDAY_V2_AGGREGATE_SHARD_KEY_RE));
-  pl15Entry.termShards.forEach((key) => assert.match(key, HOLIDAY_V2_AGGREGATE_SHARD_KEY_RE));
   pozEntry.termShards.forEach((key) => assert.match(key, HOLIDAY_V2_SINGLE_SHARD_KEY_RE));
   return allEntry;
 }

@@ -3,6 +3,7 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import {
+  buildDreamtoursDeepLinkUrl,
   buildHolidayOfferUrl,
   getHolidayProvider,
   getHolidayProviderByIndex,
@@ -116,8 +117,31 @@ test('holidayProviders builds and validates canonical URLs while rejecting fbsma
   assert.equal(isAllowedHolidayOfferUrl(flyUrl!, 'fly.pl'), true);
 
   const dtUrl = buildHolidayOfferUrl('dreamtours.pl', 'malta,st-julians,the-district', '648529');
-  assert.equal(dtUrl, 'https://dreamtours.pl/wakacje/malta,st-julians,the-district/648529');
+  assert.equal(dtUrl, 'https://dreamtours.pl/malta,st-julians,the-district,648529');
   assert.equal(isAllowedHolidayOfferUrl(dtUrl!, 'dreamtours.pl'), true);
+
+  const dtMerlinxUrl = buildHolidayOfferUrl('dreamtours.pl', 'sunrise-holidays-resort', '33-m');
+  assert.equal(dtMerlinxUrl, 'https://dreamtours.pl/sunrise-holidays-resort,33-m');
+  assert.equal(isAllowedHolidayOfferUrl(dtMerlinxUrl!, 'dreamtours.pl'), true);
+
+  const dtFallbackUrl = buildHolidayOfferUrl('dreamtours.pl', '', '185342');
+  assert.equal(dtFallbackUrl, 'https://dreamtours.pl/hotel,185342');
+  assert.equal(isAllowedHolidayOfferUrl(dtFallbackUrl!, 'dreamtours.pl'), true);
+
+  const dtFallbackMerlinxUrl = buildHolidayOfferUrl('dreamtours.pl', '   ', '33-m');
+  assert.equal(dtFallbackMerlinxUrl, 'https://dreamtours.pl/hotel,33-m');
+  assert.equal(isAllowedHolidayOfferUrl(dtFallbackMerlinxUrl!, 'dreamtours.pl'), true);
+
+  assert.equal(buildHolidayOfferUrl('dreamtours.pl', 'malta,the-district', ''), null);
+  assert.equal(buildHolidayOfferUrl('dreamtours.pl', 'malta,the-district', 'merlinx:33'), null);
+  assert.equal(buildHolidayOfferUrl('dreamtours.pl', 'malta,the-district', 'offer-99'), null);
+  assert.equal(
+    isAllowedHolidayOfferUrl(
+      'https://dreamtours.pl/wakacje/malta,st-julians,the-district/648529',
+      'dreamtours.pl',
+    ),
+    false,
+  );
 
   const rplUrl = buildHolidayOfferUrl('r.pl', 'grecja-wycieczki/olympic-bay', '2516_13520');
   assert.equal(rplUrl, 'https://r.pl/grecja-wycieczki/olympic-bay/2516_13520');
@@ -198,14 +222,28 @@ test('holidayProviders builds and validates canonical URLs while rejecting fbsma
   );
   assert.equal(
     isAllowedHolidayOfferUrl(
-      'https://dreamtours.pl/wakacje/malta,st-julian-s,st-julians,the-district/648529?departureAirports=WAW&dateF=2027-07-08&dateT=2027-07-15&duration=7&board=AI&TO=TOPT&offerId=m-991',
+      'https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=ApEGAooxA7jOAwEBA%2B%2FZnwEBAgRsAREBAgEBAQEBAQABAgPO%2FREBAgP%2F%2FREBAgECAQc%3D',
+      'r.pl',
+    ),
+    true,
+  );
+  assert.equal(
+    isAllowedHolidayOfferUrl(
+      'https://dreamtours.pl/malta,st-julian-s,st-julians,the-district,648529?dateF=2027-07-08&dateT=2027-07-15&durF=7&durT=7&dep=WAW&board=AI&adl=2&drawer=true',
       'dreamtours.pl',
     ),
     true,
   );
   assert.equal(
     isAllowedHolidayOfferUrl(
-      'https://dreamtours.pl/wakacje/malta,st-julian-s,st-julians,the-district/648529?departureAirports=WAW&dateF=2027-07-08&dateT=2027-07-15&duration=7&board=AI&TO=TOPT&offerId=merlinx%3A991',
+      'https://dreamtours.pl/egipt,hurghada,sunrise-holidays-resort,33-m?dateF=2027-01-24&dateT=2027-01-31&durF=7&durT=7&dep=RZE&board=AI&adl=2&drawer=true',
+      'dreamtours.pl',
+    ),
+    true,
+  );
+  assert.equal(
+    isAllowedHolidayOfferUrl(
+      'https://dreamtours.pl/malta,st-julian-s,st-julians,the-district,648529?departureAirports=WAW&dateF=2027-07-08&dateT=2027-07-15&duration=7&board=AI&TO=TOPT&offerId=merlinx%3A991',
       'dreamtours.pl',
     ),
     true,
@@ -216,18 +254,29 @@ test('holidayProviders builds and validates canonical URLs while rejecting fbsma
     ['https://r.pl/marsa-alam-wczasy/hilton-nubian?constructor=1', 'r.pl'],
     ['https://r.pl/marsa-alam-wczasy/hilton-nubian?valueOf=1', 'r.pl'],
     ['https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=', 'r.pl'],
+    ['https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=ApEGAoox=', 'r.pl'],
+    ['https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=a=b', 'r.pl'],
     ['https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=1335%ZZ1', 'r.pl'],
     ['https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=1335%253A1', 'r.pl'],
+    ['https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=1335%253D', 'r.pl'],
+    [`https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=${'A'.repeat(201)}`, 'r.pl'],
     ['https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=1335%23frag', 'r.pl'],
     ['https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=A&unikalnyKluczOferty=B', 'r.pl'],
     ['https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=A#frag', 'r.pl'],
     ['https://r.pl/%74ester/hilton-nubian?unikalnyKluczOferty=TOKEN_1', 'r.pl'],
-    ['https://dreamtours.pl/wakacje/malta,st-julians/648529?toString=1', 'dreamtours.pl'],
-    ['https://dreamtours.pl/wakacje/malta,st-julians/648529?offerId=merlinx%253A991', 'dreamtours.pl'],
-    ['https://dreamtours.pl/wakacje/malta,st-julians/648529?offerId=merlinx%ZZ991', 'dreamtours.pl'],
-    ['https://dreamtours.pl/wakacje/malta,st-julians/648529?departureAirports=waw', 'dreamtours.pl'],
-    ['https://dreamtours.pl/wakacje/malta,st-julians/648529?duration=61', 'dreamtours.pl'],
-    ['https://dreamtours.pl/wakacje/malta,st-julians/648529?unknown=1', 'dreamtours.pl'],
+    ['https://dreamtours.pl/wakacje/malta,st-julians/648529?dateF=2027-07-08', 'dreamtours.pl'],
+    ['https://dreamtours.pl/malta,st-julians,648529?toString=1', 'dreamtours.pl'],
+    ['https://dreamtours.pl/malta,st-julians,648529?offerId=merlinx%253A991', 'dreamtours.pl'],
+    ['https://dreamtours.pl/malta,st-julians,648529?offerId=merlinx%ZZ991', 'dreamtours.pl'],
+    ['https://dreamtours.pl/malta,st-julians,648529?departureAirports=waw', 'dreamtours.pl'],
+    ['https://dreamtours.pl/malta,st-julians,648529?dep=waw', 'dreamtours.pl'],
+    ['https://dreamtours.pl/malta,st-julians,648529?durF=61', 'dreamtours.pl'],
+    ['https://dreamtours.pl/malta,st-julians,648529?durT=0', 'dreamtours.pl'],
+    ['https://dreamtours.pl/malta,st-julians,648529?adl=0', 'dreamtours.pl'],
+    ['https://dreamtours.pl/malta,st-julians,648529?adl=10', 'dreamtours.pl'],
+    ['https://dreamtours.pl/malta,st-julians,648529?drawer=yes', 'dreamtours.pl'],
+    ['https://dreamtours.pl/malta,st-julians,648529?duration=61', 'dreamtours.pl'],
+    ['https://dreamtours.pl/malta,st-julians,648529?unknown=1', 'dreamtours.pl'],
     [`https://fly.pl/wycieczka/malta,wyspa-malta/the-district/${flyToken}/?ref=1`, 'fly.pl'],
     ['https://www.wakacje.pl/oferty/egipt/hurghada/hotel-123.html?ref=1', 'wakacje.pl'],
     ['https://www.tui.pl/wypoczynek/egipt/hurghada/hotel-x/OfferCodeWS/WAWHRG202701121200L07?a=1', 'tui.pl'],
@@ -235,6 +284,26 @@ test('holidayProviders builds and validates canonical URLs while rejecting fbsma
   for (const [badUrl, host] of rejectedQueryCases) {
     assert.equal(isAllowedHolidayOfferUrl(badUrl, host), false, `Expected reject for ${badUrl}`);
   }
+
+  assert.equal(
+    buildDreamtoursDeepLinkUrl('https://dreamtours.pl/egipt,sharm-el-sheikh,rixos-sharm-el-sheikh,185342', {
+      originIata: 'RZE',
+      departureDate: '2027-02-30',
+      nights: 7,
+      boardGroup: 'all_inclusive',
+    }),
+    null,
+  );
+  assert.equal(
+    buildDreamtoursDeepLinkUrl('https://dreamtours.pl/egipt,sharm-el-sheikh,rixos-sharm-el-sheikh,185342', {
+      originIata: 'RZE',
+      departureDate: '2027-01-24',
+      nights: 7,
+      boardGroup: 'all_inclusive',
+      adults: 0,
+    }),
+    null,
+  );
 
   assert.equal(
     isAllowedHolidayImageUrl(

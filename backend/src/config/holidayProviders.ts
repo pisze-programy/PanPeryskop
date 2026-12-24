@@ -28,15 +28,20 @@ const BLOCKED_HOLIDAY_HOSTS: readonly string[] = ['fbsmaster.fly.pl'];
 const BLOCKED_HOLIDAY_PATH_RE = /(?:^|\/)tester(?:\/|$)/i;
 
 const RAINBOW_ALLOWED_QUERY_PARAMS: HolidayQueryWhitelist = {
-  unikalnyKluczOferty: /^[A-Za-z0-9_.:-]{1,160}$/,
+  unikalnyKluczOferty: /^[A-Za-z0-9_.:+/=-]{1,200}$/,
 };
 
 const DREAMTOURS_ALLOWED_QUERY_PARAMS: HolidayQueryWhitelist = {
-  departureAirports: /^[A-Z]{3}$/,
   dateF: /^\d{4}-\d{2}-\d{2}$/,
   dateT: /^\d{4}-\d{2}-\d{2}$/,
-  duration: /^(?:[1-9]|[1-5]\d|60)$/,
+  durF: /^(?:[1-9]|[1-5]\d|60)$/,
+  durT: /^(?:[1-9]|[1-5]\d|60)$/,
+  dep: /^[A-Z]{3}$/,
   board: /^[A-Za-z0-9_-]{1,24}$/,
+  adl: /^[1-9]$/,
+  drawer: /^(?:true|false)$/,
+  departureAirports: /^[A-Z]{3}$/,
+  duration: /^(?:[1-9]|[1-5]\d|60)$/,
   TO: /^[A-Z0-9_-]{2,16}$/,
   offerId: /^[A-Za-z0-9_.:-]{1,80}$/,
 };
@@ -46,8 +51,9 @@ const FLY_OFFER_URL_RE =
 const FLY_IMAGE_URL_RE =
   /^https:\/\/cdn(?:-\d+)?\.fly\.pl\/[A-Za-z0-9/_.:,@-]+\.(?:jpg|jpeg|png|webp)(?:@webp)?$/i;
 
+const DREAMTOURS_OFFER_TOKEN_RE = /^\d+(?:-m)?$/;
 const DREAMTOURS_OFFER_URL_RE =
-  /^https:\/\/(?:www\.)?dreamtours\.pl\/(?:wakacje|oferty|hotele)\/[a-z0-9,-]+(?:\/[a-z0-9,._-]+){0,4}\/?$/;
+  /^https:\/\/(?:www\.)?dreamtours\.pl\/[a-z0-9][a-z0-9,-]*,\d+(?:-m)?\/?$/;
 const DREAMTOURS_IMAGE_URL_RE =
   /^https:\/\/cdn\.dreamtours\.pl\/[A-Za-z0-9/_.-]+\.(?:jpg|jpeg|png|webp)$/i;
 
@@ -87,12 +93,17 @@ function buildFlyOfferUrl(hotelSlug: string, offerToken: string): string | null 
   return validateBuiltUrl(`https://fly.pl/wycieczka/${slug}/${token}/`, FLY_OFFER_URL_RE);
 }
 
+function trimDreamtoursSlug(value: string): string {
+  return trimSlashes(value)
+    .toLowerCase()
+    .replace(/^,+|,+$/g, '');
+}
+
 function buildDreamtoursOfferUrl(hotelSlug: string, offerToken: string): string | null {
-  const slug = trimSlashes(hotelSlug).toLowerCase();
-  const token = trimSlashes(offerToken);
-  if (!slug) return null;
-  const suffix = token ? `/${token}` : '';
-  return validateBuiltUrl(`https://dreamtours.pl/wakacje/${slug}${suffix}`, DREAMTOURS_OFFER_URL_RE);
+  const token = trimSlashes(offerToken).toLowerCase();
+  if (!DREAMTOURS_OFFER_TOKEN_RE.test(token)) return null;
+  const prefix = trimDreamtoursSlug(hotelSlug) || 'hotel';
+  return validateBuiltUrl(`https://dreamtours.pl/${prefix},${token}`, DREAMTOURS_OFFER_URL_RE);
 }
 
 function buildRainbowOfferUrl(hotelSlug: string, offerToken: string): string | null {
@@ -337,6 +348,73 @@ export function isAllowedHolidayOfferUrl(url: string, host: HolidaySourceHost): 
 export function isAllowedHolidayImageUrl(url: string): boolean {
   if (isBlockedHolidayUrl(url)) return false;
   return HOLIDAY_PROVIDERS.some((provider) => provider.imageUrlPattern.test(url));
+}
+
+export type DreamtoursBoardKey = 'all_inclusive' | 'fb' | 'hb' | 'bb' | 'ro' | 'prog';
+
+export interface DreamtoursDeepLinkParams {
+  originIata: string;
+  departureDate: string;
+  nights: number;
+  boardGroup: DreamtoursBoardKey;
+  adults?: number;
+}
+
+export const DREAMTOURS_BOARD_QUERY_TOKEN: Readonly<Record<DreamtoursBoardKey, string>> = {
+  all_inclusive: 'AI',
+  fb: 'FB',
+  hb: 'HB',
+  bb: 'BB',
+  ro: 'RO',
+  prog: 'PROG',
+};
+
+const MS_PER_DAY = 86_400_000;
+const DREAMTOURS_IATA_RE = /^[A-Z]{3}$/;
+const DREAMTOURS_ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function isValidIsoCalendarDate(value: string): boolean {
+  if (!DREAMTOURS_ISO_DATE_RE.test(value)) return false;
+  const parsed = Date.parse(`${value}T00:00:00Z`);
+  if (!Number.isFinite(parsed)) return false;
+  return new Date(parsed).toISOString().slice(0, 10) === value;
+}
+
+function addIsoDaysUtc(isoDate: string, days: number): string {
+  const baseMs = Date.parse(`${isoDate}T00:00:00Z`);
+  return new Date(baseMs + days * MS_PER_DAY).toISOString().slice(0, 10);
+}
+
+function resolveDreamtoursAdults(adults: number | undefined): number | null {
+  if (adults === undefined) return 2;
+  const rounded = Math.round(adults);
+  return Number.isFinite(rounded) && rounded >= 1 && rounded <= 9 ? rounded : null;
+}
+
+export function buildDreamtoursDeepLinkUrl(
+  baseOfferUrl: string,
+  params: DreamtoursDeepLinkParams,
+): string | null {
+  const cleanBase = baseOfferUrl.trim().split('#')[0].split('?')[0];
+  if (!isAllowedHolidayOfferUrl(cleanBase, 'dreamtours.pl')) return null;
+  const origin = params.originIata.trim().toUpperCase();
+  const dateF = params.departureDate.trim();
+  const nights = Math.round(params.nights);
+  const adults = resolveDreamtoursAdults(params.adults);
+  const board = DREAMTOURS_BOARD_QUERY_TOKEN[params.boardGroup];
+  if (!DREAMTOURS_IATA_RE.test(origin) || !isValidIsoCalendarDate(dateF) || !board) return null;
+  if (!Number.isFinite(nights) || nights < 1 || nights > 60 || adults === null) return null;
+  const query = new URLSearchParams();
+  query.set('dateF', dateF);
+  query.set('dateT', addIsoDaysUtc(dateF, nights));
+  query.set('durF', String(nights));
+  query.set('durT', String(nights));
+  query.set('dep', origin);
+  query.set('board', board);
+  query.set('adl', String(adults));
+  query.set('drawer', 'true');
+  const built = `${cleanBase}?${query.toString()}`;
+  return isAllowedHolidayOfferUrl(built, 'dreamtours.pl') ? built : null;
 }
 
 export function buildHolidayOfferUrl(

@@ -192,7 +192,7 @@ test('catalogBuilder stores hotelSlug only (NO per-offer URLs) and round-trips a
     },
     {
       host: 'dreamtours.pl',
-      url: 'https://dreamtours.pl/wakacje/malta,st-julians,the-district/648529',
+      url: 'https://dreamtours.pl/malta,st-julians,the-district,648529',
       img: 'https://cdn.dreamtours.pl/img/hotels/merlinx/189516/the-district-basen.webp',
       giata: '10002',
       expectSlug: '',
@@ -339,16 +339,27 @@ test('catalogBuilder stores hotelSlug only (NO per-offer URLs) and round-trips a
   assert.equal(encodeV2OfferFlags(HOLIDAY_SIGNAL_HIST_DROP, TG_FIRST_MINUTE), HOLIDAY_SIGNAL_HIST_DROP | HOLIDAY_SIGNAL_FIRST_MINUTE);
   assert.equal(encodeV2OfferFlags(0, 0), 0);
 
-  const rplDeep = 'https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=1335%3A1%3A2';
+  const rplDeep =
+    'https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=ApEGAooxA7jOAwEBA%2B%2FZnwEBAgRsAREBAgEBAQEBAQABAgPO%2FREBAgP%2F%2FREBAgECAQc%3D';
   const rplTok = encodeV2OfferToken({ sourceHost: 'r.pl', offerUrl: rplDeep }, '');
-  assert.equal(rplTok, '/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=1335%3A1%3A2');
+  assert.equal(
+    rplTok,
+    '/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=ApEGAooxA7jOAwEBA%2B%2FZnwEBAgRsAREBAgEBAQEBAQABAgPO%2FREBAgP%2F%2FREBAgECAQc%3D',
+  );
   assert.equal(decodeV2OfferUrl('r.pl', '', rplTok!), rplDeep);
 
   const dtDeep =
-    'https://dreamtours.pl/wakacje/malta,st-julians,the-district/648529?departureAirports=WAW&dateF=2027-07-08&dateT=2027-07-15&duration=7&board=AI&TO=TOPT&offerId=merlinx%3A991';
+    'https://dreamtours.pl/malta,st-julians,the-district,648529?dateF=2027-07-08&dateT=2027-07-15&durF=7&durT=7&dep=WAW&board=AI&adl=2&drawer=true';
   const dtTok = encodeV2OfferToken({ sourceHost: 'dreamtours.pl', offerUrl: dtDeep }, '');
-  assert.ok(dtTok?.startsWith('/wakacje/malta,st-julians,the-district/648529?'));
+  assert.ok(dtTok?.startsWith('/malta,st-julians,the-district,648529?'));
   assert.equal(decodeV2OfferUrl('dreamtours.pl', '', dtTok!), dtDeep);
+
+  const dtMerlinx = 'https://dreamtours.pl/egipt,hurghada,sunrise-holidays-resort,33-m';
+  const dtMerlinxTok = encodeV2OfferToken({ sourceHost: 'dreamtours.pl', offerUrl: dtMerlinx }, '');
+  assert.equal(dtMerlinxTok, '/egipt,hurghada,sunrise-holidays-resort,33-m');
+  assert.equal(decodeV2OfferUrl('dreamtours.pl', '', dtMerlinxTok!), dtMerlinx);
+
+  assert.equal(decodeV2OfferUrl('dreamtours.pl', '', '/wakacje/malta,st-julians/648529'), null);
   assert.equal(decodeV2OfferUrl('r.pl', '', '/marsa-alam-wczasy/hilton-nubian?evil=1'), null);
   assert.equal(decodeV2OfferUrl('r.pl', '', '/marsa-alam-wczasy/hilton-nubian?toString=1'), null);
 });
@@ -408,7 +419,7 @@ test('shardBuilder emits 10-day ALL/PL15 shards, monthly single-origin shards, c
       giataCode: '30001',
       sourceHost: 'dreamtours.pl',
       sourceOfferId: '648529',
-      offerUrl: 'https://dreamtours.pl/wakacje/dominikana,punta-cana,punta-palace/648529',
+      offerUrl: 'https://dreamtours.pl/dominikana,punta-cana,punta-palace,648529',
       imageUrl: 'https://cdn.dreamtours.pl/img/hotels/30001/main.webp',
       boardGroup: 'all_inclusive',
       tagsMask: TG_EXOTIC,

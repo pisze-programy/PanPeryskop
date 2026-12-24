@@ -379,10 +379,11 @@ test('holiday redirect kind allows wakacje.pl and tui.pl and rejects untrusted l
   assert.equal(await signRedirect(env, 'holiday', insecure, futureExp), insecure);
 
   const flyValid = 'https://fly.pl/wycieczka/malta,wyspa-malta/the-district/pcIXoyTq4bfBwUAX_BLGwcAA/';
-  const dreamValid = 'https://dreamtours.pl/wakacje/malta,the-district/648529';
+  const dreamValid = 'https://dreamtours.pl/malta,the-district,648529';
+  const dreamMerlinxValid = 'https://dreamtours.pl/egipt,hurghada,sunrise-holidays-resort,33-m';
   const rplValid = 'https://r.pl/grecja-wycieczki/olympic-bay/2516_13520';
   const urlopValid = 'https://www.urlop.pl/wakacje/malta/wyspa-malta/sliema/mr-todd/ftr-123/';
-  for (const validUrl of [flyValid, dreamValid, rplValid, urlopValid]) {
+  for (const validUrl of [flyValid, dreamValid, dreamMerlinxValid, rplValid, urlopValid]) {
     assert.equal(new URL(await signRedirect(env, 'holiday', validUrl, futureExp)).pathname, '/r/s');
   }
 

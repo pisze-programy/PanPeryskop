@@ -299,7 +299,7 @@ function buildDreamtoursCorpus(): HolidayRawOffer[] {
       giataCode: '648529',
       regionCluster: 'st julian s',
       imageUrl: 'https://cdn.dreamtours.pl/img/hotels/merlinx/189516/the-district-basen.webp',
-      offerUrl: 'https://dreamtours.pl/wakacje/malta,st-julian-s,the-district/648529',
+      offerUrl: 'https://dreamtours.pl/malta,st-julian-s,the-district,648529',
     }),
     makeRawOffer({
       sourceHost: 'dreamtours.pl',
@@ -320,7 +320,7 @@ function buildDreamtoursCorpus(): HolidayRawOffer[] {
       giataCode: '777001',
       regionCluster: 'riwiera turecka',
       imageUrl: 'https://cdn.dreamtours.pl/img/hotels/merlinx/777001/delphin-imperial.webp',
-      offerUrl: 'https://dreamtours.pl/wakacje/turcja,riwiera-turecka,delphin-imperial/777001',
+      offerUrl: 'https://dreamtours.pl/turcja,riwiera-turecka,delphin-imperial,777001',
     }),
   ];
 }
@@ -1766,7 +1766,7 @@ test('Test Gap #6 (P1-3, P1-6, P2-8): run-wide GIATA across dates/origins, 12-mo
       regionCluster: 'st julian s',
       imageUrl: 'https://cdn.dreamtours.pl/img/hotels/merlinx/189516/district.webp',
       offerUrl:
-        'https://dreamtours.pl/wakacje/malta,st-julian-s,the-district/648529?departureAirports=POZ&dateF=2027-07-18&dateT=2027-07-25&duration=7&board=AI&TO=ITAK&offerId=m-77',
+        'https://dreamtours.pl/malta,st-julian-s,the-district,648529?dateF=2027-07-18&dateT=2027-07-25&durF=7&durT=7&dep=POZ&board=AI&adl=2&drawer=true',
     });
     const rainbowDeepLinkOffer = makeRawOffer({
       sourceHost: 'r.pl',

@@ -536,7 +536,7 @@ final class HolidaysTests: XCTestCase {
             makeOffer(id: "6", hotel: "Zanzibar Dream", country: "Zanzibar", region: "Nungwi", operatorName: "Itaka", stars: 4, departureDate: "2027-01-20", price: 4900, score: 79, rating: 4.5, reviewsCount: 90, tagFlags: [.exotic]),
         ]
 
-        let docs = HolidayFuzzyMatcher.prepareDocuments(from: offers)
+        let docs = HolidayFuzzyMatcher.prepareDocuments(from: offers, todayIso: "2026-12-09")
         XCTAssertEqual(HolidayFuzzyMatcher.search(query: "sunrize", in: docs).first?.offer.id, "1")
         XCTAssertEqual(HolidayFuzzyMatcher.search(query: "Coral", in: docs).first?.offer.id, "1")
         XCTAssertFalse(HolidayFuzzyMatcher.search(query: "hurgada", in: docs).isEmpty)
@@ -1625,7 +1625,7 @@ final class HolidaysTests: XCTestCase {
         XCTAssertEqual(rtPresentation.eyebrowText, "Maroko · Rainbow")
         XCTAssertTrue(rtPresentation.isRoundTrip)
 
-        let docs = HolidayFuzzyMatcher.prepareDocuments(from: offers)
+        let docs = HolidayFuzzyMatcher.prepareDocuments(from: offers, todayIso: "2026-12-09")
         XCTAssertEqual(HolidayFuzzyMatcher.search(query: "objazdowe", in: docs).map(\.offer.id), ["rt1"])
     }
 
@@ -2676,7 +2676,7 @@ final class HolidaysTests: XCTestCase {
             ),
         ]
 
-        let docs = HolidayFuzzyMatcher.prepareDocuments(from: offers)
+        let docs = HolidayFuzzyMatcher.prepareDocuments(from: offers, todayIso: "2026-12-09")
         let aiIDs = Set(HolidayFuzzyMatcher.search(query: "All Inclusive", in: docs).map(\.offer.id))
         XCTAssertEqual(aiIDs, ["ai-alt", "uai-alt"])
 
@@ -3131,6 +3131,172 @@ final class HolidaysTests: XCTestCase {
         XCTAssertTrue(HolidayFiltering.matchesTripType(decoded[3], type: .cityBreak))
         XCTAssertTrue(HolidayFiltering.matchesTripType(decoded[3], type: .roundTrip))
         XCTAssertTrue(HolidayFiltering.matchesTripType(decoded[3], type: .firstMinute))
+    }
+
+    func testSearchExcludesExpiredOffersFromOutsideFilterAndAfterMidnightRollover() async {
+        var now = Date(timeIntervalSince1970: 1_796_800_000)
+        let vm = makeViewModel(nowProvider: { now }, defaultCityId: "poznan")
+        let expired = makeOffer(
+            id: "expired",
+            hotel: "Past Mirage",
+            country: "Egipt",
+            departureDate: "2026-12-08",
+            price: 1999
+        )
+        let today = makeOffer(
+            id: "today",
+            hotel: "Midnight Mirage",
+            country: "Egipt",
+            departureDate: "2026-12-09",
+            price: 2199
+        )
+        let future = makeOffer(
+            id: "future",
+            hotel: "Future Mirage",
+            country: "Grecja",
+            departureDate: "2026-12-15",
+            price: 2499
+        )
+
+        let prepared = HolidayFuzzyMatcher.prepareDocuments(
+            from: [expired, today, future],
+            todayIso: "2026-12-09"
+        )
+        XCTAssertEqual(prepared.map(\.offer.id), ["today", "future"])
+        XCTAssertNotEqual(
+            HolidaySearchIndexFingerprint(
+                offerRevision: 1,
+                offerCount: 3,
+                languageCode: "pl",
+                todayIso: "2026-12-09"
+            ),
+            HolidaySearchIndexFingerprint(
+                offerRevision: 1,
+                offerCount: 3,
+                languageCode: "pl",
+                todayIso: "2026-12-10"
+            )
+        )
+
+        vm.setLoadedOffersForTesting([expired, today, future], originCode: "POZ")
+        XCTAssertFalse(vm.filter.isNarrowedBeyondTopBars)
+        vm.openSearch()
+        vm.selectHubQuery("Past Mirage")
+        await vm.waitForSearchForTesting()
+        XCTAssertEqual(vm.inFilterSearchCount, 0)
+        XCTAssertEqual(vm.outsideFilterSearchCount, 0)
+        XCTAssertEqual(vm.totalSearchResultCount, 0)
+        XCTAssertTrue(vm.searchResultRows.isEmpty)
+
+        vm.selectHubQuery("Mirage")
+        await vm.waitForSearchForTesting()
+        XCTAssertEqual(Set(vm.searchResultRows.map(\.offer.id)), ["today", "future"])
+        XCTAssertEqual(vm.inFilterSearchCount, 2)
+        XCTAssertEqual(vm.outsideFilterSearchCount, 0)
+        XCTAssertEqual(vm.preparedSearchDocumentCountForTesting, 2)
+
+        now = Date(timeIntervalSince1970: 1_796_886_400)
+        vm.refreshTodayCache()
+        await vm.waitForSearchForTesting()
+        XCTAssertEqual(vm.todayIso, "2026-12-10")
+        XCTAssertEqual(vm.searchResultRows.map(\.offer.id), ["future"])
+        XCTAssertEqual(vm.inFilterSearchCount, 1)
+        XCTAssertEqual(vm.outsideFilterSearchCount, 0)
+        XCTAssertEqual(vm.preparedSearchDocumentCountForTesting, 1)
+
+        vm.setIgnoreFiltersInSearch(true)
+        await vm.waitForSearchForTesting()
+        XCTAssertEqual(vm.searchResultRows.map(\.offer.id), ["future"])
+        XCTAssertEqual(vm.inFilterSearchCount, 1)
+        XCTAssertEqual(vm.outsideFilterSearchCount, 0)
+
+        vm.selectHubQuery("Midnight Mirage")
+        vm.setIgnoreFiltersInSearch(true)
+        await vm.waitForSearchForTesting()
+        XCTAssertEqual(vm.totalSearchResultCount, 0)
+        XCTAssertEqual(vm.inFilterSearchCount, 0)
+        XCTAssertEqual(vm.outsideFilterSearchCount, 0)
+        XCTAssertTrue(vm.searchResultRows.isEmpty)
+
+        vm.updateCountries(["Egipt"])
+        await vm.waitForPlanForTesting()
+        vm.selectHubQuery("Mirage")
+        await vm.waitForSearchForTesting()
+        XCTAssertEqual(vm.inFilterSearchCount, 0)
+        XCTAssertEqual(vm.outsideFilterSearchCount, 1)
+        vm.setIgnoreFiltersInSearch(true)
+        await vm.waitForSearchForTesting()
+        XCTAssertEqual(vm.searchResultRows.map(\.offer.id), ["future"])
+    }
+
+    func testFilterSheetKeepsFirstMinuteAvailableForUnbackedLastMinuteSlice() {
+        let todayIso = "2026-12-09"
+        let lastMinuteOnly = makeOffer(
+            id: "lm:1",
+            hotel: "Sun Bay",
+            departureDate: "2026-12-20",
+            boardGroup: .allInclusive,
+            tagFlags: [.lastMinute]
+        )
+        var lastMinuteFilter = HolidayFilterState()
+        lastMinuteFilter.tripTypes = [.lastMinute]
+
+        let nilFallbackFacets = HolidayFilterSheet.resolveAvailableFacets(
+            offers: [lastMinuteOnly],
+            facetSourceOffers: nil,
+            filter: lastMinuteFilter,
+            todayIso: todayIso
+        )
+        XCTAssertTrue(nilFallbackFacets.tripTypes.contains(.lastMinute))
+        XCTAssertTrue(nilFallbackFacets.tripTypes.contains(.firstMinute))
+
+        let emptyFallbackFacets = HolidayFilterSheet.resolveAvailableFacets(
+            offers: [lastMinuteOnly],
+            facetSourceOffers: [],
+            filter: lastMinuteFilter,
+            todayIso: todayIso
+        )
+        XCTAssertTrue(emptyFallbackFacets.tripTypes.contains(.firstMinute))
+
+        let visibleAfterUncheck = HolidayFilterSheet.visibleTripTypes(
+            available: nilFallbackFacets.tripTypes,
+            selected: [],
+            showsDealsChip: false
+        )
+        XCTAssertTrue(visibleAfterUncheck.contains(.firstMinute))
+
+        var firstMinuteDraft = HolidayFilterState()
+        firstMinuteDraft.tripTypes = [.firstMinute]
+        XCTAssertFalse(HolidayFilterSheet.shouldDeferCount(
+            initial: lastMinuteFilter,
+            draft: lastMinuteFilter,
+            facetSourceOffers: nil
+        ))
+        XCTAssertTrue(HolidayFilterSheet.shouldDeferCount(
+            initial: lastMinuteFilter,
+            draft: firstMinuteDraft,
+            facetSourceOffers: nil
+        ))
+        XCTAssertFalse(HolidayFilterSheet.shouldDeferCount(
+            initial: lastMinuteFilter,
+            draft: firstMinuteDraft,
+            facetSourceOffers: [lastMinuteOnly]
+        ))
+
+        var datedLastMinute = lastMinuteFilter
+        datedLastMinute.dateWindow = HolidayDateWindow(fromIso: "2026-12-10", toIso: "2026-12-30")
+        let datedFacets = HolidayFilterSheet.resolveAvailableFacets(
+            offers: [lastMinuteOnly],
+            facetSourceOffers: nil,
+            filter: datedLastMinute,
+            todayIso: todayIso
+        )
+        XCTAssertFalse(datedFacets.tripTypes.contains(.firstMinute))
+        XCTAssertFalse(HolidayFilterSheet.shouldDeferCount(
+            initial: datedLastMinute,
+            draft: firstMinuteDraft,
+            facetSourceOffers: nil
+        ))
     }
 }
 

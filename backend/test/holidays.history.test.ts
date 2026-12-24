@@ -14,16 +14,18 @@ import {
   stageRawOfferBatch,
 } from '../src/holidays/holidaysLocalDb';
 import {
-  buildRouteMonthKey,
+  buildOfferKey,
+  collapseOffersByOfferKey,
   epochDayFromIso,
   recordAndEvaluateBatch,
   recordAndEvaluatePriceHistory,
-  refreshRouteMonthBaselines,
 } from '../src/holidays/priceHistory';
 import {
   HOLIDAY_SIGNAL_HIST_DROP,
   HOLIDAY_SIGNAL_LOWEST_30D,
+  HOLIDAY_SIGNAL_OP_PROMO,
   TG_FAMILY,
+  TG_LAST_MINUTE,
   TG_ROUND_TRIP,
   TG_TOP_10,
 } from '../src/holidays/signals';
@@ -116,7 +118,7 @@ test('Yo-yo spike and other operators never emit fake -X% drops, and batch hoist
   }
 });
 
-test('B4: local_price_history retains 35 days while hotel_route_baseline writes and retains 180 days', () => {
+test('P1-6: local_price_history retains 35 days and skips dead hotel_route_baseline writes', () => {
   assert.equal(DEFAULT_HISTORY_RETENTION_DAYS, 35);
   assert.equal(DEFAULT_BASELINE_RETENTION_DAYS, 180);
 
@@ -124,42 +126,103 @@ test('B4: local_price_history retains 35 days while hotel_route_baseline writes 
   try {
     const day0 = epochDayFromIso('2026-12-09');
     const day0Ms = Date.parse('2026-12-09T04:20:00Z');
-    const offer = makeRaw(2000);
-    const routeKey = buildRouteMonthKey(offer);
 
     recordAndEvaluateBatch(db.sqlite, [makeRaw(2000)], day0, day0Ms);
     recordAndEvaluateBatch(db.sqlite, [makeRaw(2400)], day0 + 1, day0Ms + 86_400_000);
-    recordAndEvaluateBatch(db.sqlite, [makeRaw(2200)], day0 + 2, day0Ms + 2 * 86_400_000);
+    recordAndEvaluatePriceHistory(db.sqlite, makeRaw(2200), day0 + 2, day0Ms + 2 * 86_400_000);
 
-    const baseline = db.sqlite
-      .prepare('SELECT obs_count_30d, min_30d_pln, median_30d_pln, max_30d_pln, updated_day FROM hotel_route_baseline WHERE route_month_key = ?')
-      .get(routeKey) as {
-      obs_count_30d: number;
-      min_30d_pln: number;
-      median_30d_pln: number;
-      max_30d_pln: number;
-      updated_day: number;
-    };
-    assert.equal(baseline.obs_count_30d, 3);
-    assert.equal(baseline.min_30d_pln, 2000);
-    assert.equal(baseline.median_30d_pln, 2200);
-    assert.equal(baseline.max_30d_pln, 2400);
-    assert.equal(baseline.updated_day, day0 + 2);
-
-    assert.equal(refreshRouteMonthBaselines(db.sqlite, day0 + 2), 1);
+    const baselineCount = db.sqlite
+      .prepare('SELECT COUNT(*) AS cnt FROM hotel_route_baseline')
+      .get() as { cnt: number };
+    assert.equal(baselineCount.cnt, 0);
 
     const after40Days = pruneAndCheckpointHolidaysDb(db.sqlite, day0 + 40, day0Ms + 40 * 86_400_000);
     assert.equal(after40Days.historyDeleted, 3);
     assert.equal(after40Days.keysDeleted, 1);
     assert.equal(after40Days.baselinesDeleted, 0);
+  } finally {
+    db.close();
+  }
+});
 
-    const stillPresent = db.sqlite
-      .prepare('SELECT COUNT(*) AS cnt FROM hotel_route_baseline WHERE route_month_key = ?')
-      .get(routeKey) as { cnt: number };
-    assert.equal(stillPresent.cnt, 1);
+test('P1-6: multi-room same-offerKey collapse keeps lowest price deterministically and prevents fake next-day -22% drops', () => {
+  const stdRoom = makeRaw(2100, {
+    sourceOfferId: 'room-standard',
+    rating5: null,
+    reviewsCount: null,
+    tagsMask: TG_FAMILY,
+    flagsMask: 0,
+  });
+  const suiteRoom = makeRaw(2700, {
+    sourceOfferId: 'room-suite',
+    rating5: 4.6,
+    reviewsCount: 250,
+    tagsMask: TG_TOP_10 | TG_LAST_MINUTE,
+    flagsMask: HOLIDAY_SIGNAL_OP_PROMO,
+  });
+  const samePriceAlpha = makeRaw(2100, { sourceOfferId: 'room-alpha' });
+  const samePriceZeta = makeRaw(2100, { sourceOfferId: 'room-zeta' });
 
-    const after185Days = pruneAndCheckpointHolidaysDb(db.sqlite, day0 + 185, day0Ms + 185 * 86_400_000);
-    assert.equal(after185Days.baselinesDeleted, 1);
+  const forward = collapseOffersByOfferKey([stdRoom, suiteRoom]);
+  const reverse = collapseOffersByOfferKey([suiteRoom, stdRoom]);
+  assert.equal(forward.length, 1);
+  assert.equal(reverse.length, 1);
+  assert.equal(forward[0].sourceOfferId, 'room-standard');
+  assert.equal(reverse[0].sourceOfferId, 'room-standard');
+  assert.equal(forward[0].pricePln, 2100);
+  assert.equal(forward[0].rating5, 4.6);
+  assert.equal(forward[0].reviewsCount, 250);
+  assert.equal(forward[0].tagsMask, TG_FAMILY | TG_TOP_10);
+  assert.equal(forward[0].flagsMask, 0);
+
+  const tieForward = collapseOffersByOfferKey([samePriceZeta, samePriceAlpha]);
+  const tieReverse = collapseOffersByOfferKey([samePriceAlpha, samePriceZeta]);
+  assert.equal(tieForward[0].sourceOfferId, 'room-alpha');
+  assert.equal(tieReverse[0].sourceOfferId, 'room-alpha');
+
+  const db = openHolidaysLocalDb(':memory:');
+  try {
+    const day0 = epochDayFromIso('2026-12-09');
+    const day0Ms = Date.parse('2026-12-09T04:20:00Z');
+    const key = buildOfferKey(stdRoom);
+
+    recordAndEvaluateBatch(db.sqlite, [stdRoom, suiteRoom], day0, day0Ms);
+    recordAndEvaluateBatch(db.sqlite, [suiteRoom, stdRoom], day0 + 1, day0Ms + 86_400_000);
+
+    const recordedPrices = db.sqlite
+      .prepare('SELECT price_pln FROM local_price_history ORDER BY run_day ASC')
+      .all() as Array<{ price_pln: number }>;
+    assert.deepEqual(
+      recordedPrices.map((row) => row.price_pln),
+      [2100, 2100],
+    );
+
+    const day2SamePrice = recordAndEvaluateBatch(
+      db.sqlite,
+      [stdRoom, suiteRoom],
+      day0 + 2,
+      day0Ms + 2 * 86_400_000,
+    );
+    const evalDay2 = day2SamePrice.get(key);
+    assert.ok(evalDay2);
+    assert.equal(evalDay2.discountPercent, null);
+    assert.equal(evalDay2.discountSource, null);
+    assert.equal(evalDay2.extraFlags & HOLIDAY_SIGNAL_HIST_DROP, 0);
+
+    const day3Drop = recordAndEvaluateBatch(
+      db.sqlite,
+      [
+        makeRaw(1680, { sourceOfferId: 'room-standard' }),
+        makeRaw(2300, { sourceOfferId: 'room-suite' }),
+      ],
+      day0 + 3,
+      day0Ms + 3 * 86_400_000,
+    );
+    const evalDay3 = day3Drop.get(key);
+    assert.ok(evalDay3);
+    assert.equal(evalDay3.discountSource, 'hist');
+    assert.equal(evalDay3.previousPricePln, 2100);
+    assert.equal(evalDay3.discountPercent, 20);
   } finally {
     db.close();
   }

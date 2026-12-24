@@ -294,6 +294,23 @@ test('pruneAndCheckpointHolidaysDb deletes expired rows in small batches while p
     recordAndEvaluateBatch(db.sqlite, freshOffers, midDay, nowMs - 90 * 86_400_000);
     recordAndEvaluateBatch(db.sqlite, freshOffers, today - 2, nowMs - 2 * 86_400_000);
 
+    const writtenBaselines = db.sqlite
+      .prepare('SELECT COUNT(*) AS cnt FROM hotel_route_baseline')
+      .get() as { cnt: number };
+    assert.equal(writtenBaselines.cnt, 0);
+
+    const legacyBaselineStmt = db.sqlite.prepare(
+      `INSERT INTO hotel_route_baseline (
+         route_month_key, obs_count_30d, min_30d_pln, median_30d_pln, max_30d_pln, updated_day
+       ) VALUES (?, 3, 2000, 2100, 2200, ?)`,
+    );
+    for (let i = 0; i < 5; i++) {
+      legacyBaselineStmt.run(`legacy-old-route-${i}`, oldDay + 1);
+    }
+    for (let i = 0; i < 2; i++) {
+      legacyBaselineStmt.run(`legacy-fresh-route-${i}`, today - 2);
+    }
+
     for (let i = 0; i < 5; i++) {
       saveImageCheck(db.sqlite, `https://cdn-1.fly.pl/expired-${i}.jpg`, true, nowMs - 10_000, 5_000);
     }

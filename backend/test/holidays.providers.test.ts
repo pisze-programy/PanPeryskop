@@ -705,8 +705,7 @@ test('B14: probeImageHead differentiates 200/404/5xx/timeout TTLs and processOri
     const baselineRows = db.sqlite
       .prepare('SELECT route_month_key FROM hotel_route_baseline')
       .all() as Array<{ route_month_key: string }>;
-    assert.equal(baselineRows.length, 1);
-    assert.ok(baselineRows[0].route_month_key.includes(goodRaw.hotelKey));
+    assert.equal(baselineRows.length, 0);
   } finally {
     db.close();
   }

@@ -19,6 +19,39 @@ private final class ParityLockedList<Element: Sendable>: @unchecked Sendable {
     }
 }
 
+private final class ParityLockedGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private let semaphore = DispatchSemaphore(value: 0)
+    private var entered = false
+    private var released = false
+
+    func enterAndWait(timeout: DispatchTime) {
+        lock.lock()
+        entered = true
+        let alreadyReleased = released
+        lock.unlock()
+        guard !alreadyReleased else { return }
+        _ = semaphore.wait(timeout: timeout)
+    }
+
+    func release() {
+        lock.lock()
+        guard !released else {
+            lock.unlock()
+            return
+        }
+        released = true
+        lock.unlock()
+        semaphore.signal()
+    }
+
+    var isEntered: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return entered
+    }
+}
+
 @MainActor
 final class HolidaysV2ParityTests: XCTestCase {
     private nonisolated(unsafe) var tempDir: URL!
@@ -1547,6 +1580,352 @@ final class HolidaysV2ParityTests: XCTestCase {
         XCTAssertFalse(vm.isV2Active)
         XCTAssertNil(vm.errorMessage)
         XCTAssertEqual(vm.currentOriginOffers.map(\.id), ["v1:ber"])
+    }
+
+    func testSameOriginClearDateRangeBrowseFailureFallsBackToLegacyV1() async {
+        let store = makeStore()
+        store.saveDateWindow(HolidayDateWindow(fromIso: "2027-06-01", toIso: "2027-06-14"))
+        let catalogData = makeWave1CatalogData()
+
+        StubURLProtocol.handler = { request in
+            Self.sameOriginBrowseFallbackResponse(for: request, catalogData: catalogData)
+        }
+
+        let vm = makeViewModel(store: store, defaultCityId: "poznan")
+        await vm.refreshManifestIfNeeded(region: .europePoland, preferredCityId: "poznan", force: true)
+        await vm.loadCurrentOriginIfNeeded()
+        await vm.waitForPlanForTesting()
+        XCTAssertTrue(vm.isV2Active)
+        XCTAssertEqual(vm.selectedOriginCodes, ["POZ"])
+        XCTAssertEqual(vm.currentOriginOffers.count, 1)
+
+        vm.clearDateRange()
+        await vm.waitForOriginFetchForTesting()
+        await vm.waitForPlanForTesting()
+
+        XCTAssertFalse(vm.isV2Active)
+        XCTAssertNil(vm.errorMessage)
+        XCTAssertEqual(vm.selectedOriginCodes, ["POZ"])
+        XCTAssertEqual(vm.currentOriginOffers.map(\.id), ["v1:poz"])
+    }
+
+    func testSameOriginTargetSwitchTermsFailureClearsStaleBrowseOffersAndSurfacesError() async {
+        let catalogData = makeWave1CatalogData()
+
+        StubURLProtocol.handler = { request in
+            Self.sameOriginTermsFailureResponse(for: request, catalogData: catalogData)
+        }
+
+        let vm = makeViewModel(defaultCityId: "poznan")
+        await vm.refreshManifestIfNeeded(region: .europePoland, preferredCityId: "poznan", force: true)
+        await vm.loadCurrentOriginIfNeeded()
+        await vm.waitForPlanForTesting()
+        XCTAssertTrue(vm.isV2Active)
+        XCTAssertEqual(vm.currentOriginOffers.count, 1)
+        XCTAssertNotNil(vm.calendarDayCounts)
+
+        let jun1 = HolidayFormatters.daysBetween(fromIso: vm.todayIso, toIso: "2027-06-01")!
+        let jun14 = HolidayFormatters.daysBetween(fromIso: vm.todayIso, toIso: "2027-06-14")!
+        vm.updateDateRange(DayRange(startOffset: jun1, endOffset: jun14))
+        await vm.waitForOriginFetchForTesting()
+        await vm.waitForPlanForTesting()
+
+        XCTAssertTrue(vm.isV2Active)
+        XCTAssertTrue(vm.currentOriginOffers.isEmpty)
+        XCTAssertTrue(vm.feedPlan.filteredOffers.isEmpty)
+        XCTAssertNotNil(vm.errorMessage)
+        XCTAssertFalse(vm.shouldShowSkeleton)
+        XCTAssertNotNil(vm.calendarDayCounts)
+
+        vm.clearDateRange()
+        await vm.waitForOriginFetchForTesting()
+        await vm.waitForPlanForTesting()
+        XCTAssertNil(vm.errorMessage)
+        XCTAssertEqual(vm.currentOriginOffers.count, 1)
+    }
+
+    func testConcurrentManifestRefreshCoalescesWaitersWithoutSpuriousLegacyV1Fallback() async {
+        let catalogData = makeWave1CatalogData()
+        let requestedURLs = ParityLockedList<String>()
+        let manifestGate = ParityLockedGate()
+        defer { manifestGate.release() }
+
+        StubURLProtocol.handler = { request in
+            let host = request.url?.host ?? ""
+            let path = request.url?.path ?? ""
+            requestedURLs.append("\(host)\(path)")
+            if host == "cdn.test.local" && path == "/manifest.json" {
+                manifestGate.enterAndWait(timeout: .now() + 5)
+            }
+            return Self.simplePozV2Response(for: request, gen: "20270501", catalogData: catalogData)
+        }
+
+        let vm = makeViewModel(defaultCityId: "poznan")
+        let caller1 = Task {
+            await vm.refreshManifestIfNeeded(region: .europePoland, preferredCityId: "poznan")
+        }
+        await waitUntilGateEntered(manifestGate)
+
+        let caller2 = Task {
+            await vm.refreshManifestIfNeeded(region: .europePoland)
+            await vm.loadCurrentOriginIfNeeded()
+        }
+        try? await Task.sleep(nanoseconds: 30_000_000)
+
+        let midFlight = requestedURLs.values
+        XCTAssertEqual(midFlight.filter { $0 == "cdn.test.local/manifest.json" }.count, 1)
+        XCTAssertFalse(midFlight.contains("api.test.local/holidays/manifest"))
+        XCTAssertNil(vm.v2Manifest)
+
+        manifestGate.release()
+        await caller1.value
+        await caller2.value
+        await vm.waitForPlanForTesting()
+
+        let allRequests = requestedURLs.values
+        XCTAssertEqual(allRequests.filter { $0 == "cdn.test.local/manifest.json" }.count, 1)
+        XCTAssertFalse(allRequests.contains("api.test.local/holidays/manifest"))
+        XCTAssertTrue(vm.isV2Active)
+        XCTAssertEqual(vm.v2Manifest?.gen, "20270501")
+        XCTAssertEqual(vm.currentOriginOffers.count, 1)
+    }
+
+    func testGenChangeRecoversFromErrorAndEmptyStates() async {
+        let catalogData = makeWave1CatalogData()
+        let activeGen = ParityLockedList<String>()
+        activeGen.append("gen1")
+
+        StubURLProtocol.handler = { request in
+            let gen = activeGen.values.last ?? "gen1"
+            return Self.genRecoveryResponse(for: request, activeGen: gen, catalogData: catalogData)
+        }
+
+        let vm = makeViewModel(defaultCityId: "poznan")
+        await vm.refreshManifestIfNeeded(region: .europePoland, preferredCityId: "poznan", force: true)
+        await vm.loadCurrentOriginIfNeeded()
+        await vm.waitForPlanForTesting()
+        XCTAssertEqual(vm.currentOriginOffers.count, 1)
+
+        let jun1 = HolidayFormatters.daysBetween(fromIso: vm.todayIso, toIso: "2027-06-01")!
+        let jun14 = HolidayFormatters.daysBetween(fromIso: vm.todayIso, toIso: "2027-06-14")!
+        vm.updateDateRange(DayRange(startOffset: jun1, endOffset: jun14))
+        await vm.waitForOriginFetchForTesting()
+        await vm.waitForPlanForTesting()
+        XCTAssertTrue(vm.currentOriginOffers.isEmpty)
+        XCTAssertNotNil(vm.errorMessage)
+        XCTAssertTrue(vm.hasCompletedInitialPlan)
+
+        activeGen.append("gen2")
+        await vm.refreshManifestIfNeeded(region: .europePoland, force: true)
+        await vm.waitForOriginFetchForTesting()
+        await vm.waitForPlanForTesting()
+        XCTAssertEqual(vm.v2Manifest?.gen, "gen2")
+        XCTAssertNil(vm.errorMessage)
+        XCTAssertEqual(vm.currentOriginOffers.count, 1)
+
+        let jul1 = HolidayFormatters.daysBetween(fromIso: vm.todayIso, toIso: "2027-07-01")!
+        let jul14 = HolidayFormatters.daysBetween(fromIso: vm.todayIso, toIso: "2027-07-14")!
+        vm.updateDateRange(DayRange(startOffset: jul1, endOffset: jul14))
+        await vm.waitForOriginFetchForTesting()
+        await vm.waitForPlanForTesting()
+        XCTAssertTrue(vm.currentOriginOffers.isEmpty)
+        XCTAssertNil(vm.errorMessage)
+        XCTAssertTrue(vm.hasCompletedInitialPlan)
+
+        activeGen.append("gen3")
+        await vm.refreshManifestIfNeeded(region: .europePoland, force: true)
+        await vm.waitForOriginFetchForTesting()
+        await vm.waitForPlanForTesting()
+        XCTAssertEqual(vm.v2Manifest?.gen, "gen3")
+        XCTAssertNil(vm.errorMessage)
+        XCTAssertEqual(vm.currentOriginOffers.count, 1)
+    }
+
+    func testOneTimePolandPresetMigrationFlagPreservesExplicitSelectionAcrossRestarts() {
+        let legacyPolandCodes = HolidayCatalog.defaultAirports
+            .filter { $0.country == "PL" }
+            .map(\.code)
+            .sorted()
+        let legacyPolandSet = Set(legacyPolandCodes)
+        XCTAssertEqual(legacyPolandSet.count, 15)
+
+        let store = makeStore()
+        let defaults = UserDefaults(suiteName: defaultsSuiteName)!
+        defaults.set(legacyPolandCodes, forKey: HolidayStore.originsPrefsKey)
+
+        XCTAssertEqual(store.loadSavedOriginCodes(), [])
+        XCTAssertTrue(defaults.bool(forKey: HolidayStore.pl15PresetMigratedPrefsKey))
+
+        store.saveOriginCodes(legacyPolandSet)
+        let restartedStore = makeStore()
+        XCTAssertEqual(restartedStore.loadSavedOriginCodes(), legacyPolandSet)
+
+        defaults.set("PL15", forKey: HolidayStore.originPrefsKey)
+        defaults.removeObject(forKey: HolidayStore.originsPrefsKey)
+        XCTAssertEqual(restartedStore.loadSavedOriginCodes(), [])
+
+        defaults.set(["PL15"], forKey: HolidayStore.originsPrefsKey)
+        XCTAssertEqual(restartedStore.loadSavedOriginCodes(), [])
+
+        let freshSuiteName = "HolidaysV2ParityTests.Fresh.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: freshSuiteName)?.removePersistentDomain(forName: freshSuiteName) }
+        let freshStore = HolidayStore(directoryURL: tempDir, defaultsSuiteName: freshSuiteName)
+        XCTAssertNil(freshStore.loadSavedOriginCodes())
+        freshStore.saveOriginCodes(legacyPolandSet)
+
+        let restartedFreshStore = HolidayStore(directoryURL: tempDir, defaultsSuiteName: freshSuiteName)
+        XCTAssertEqual(restartedFreshStore.loadSavedOriginCodes(), legacyPolandSet)
+    }
+
+    private func waitUntilGateEntered(_ gate: ParityLockedGate) async {
+        var attempts = 0
+        while !gate.isEntered && attempts < 200 {
+            attempts += 1
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertTrue(gate.isEntered)
+    }
+
+    private nonisolated static func makePozV2ManifestData(gen: String) -> Data {
+        """
+        {
+          "v": 2, "enabled": true, "disabledMessage": null, "gen": "\(gen)",
+          "updatedAt": 1809129600000,
+          "catalogPath": "v2/hotels/catalog.\(gen).json",
+          "catalogEtag": "\\"cat-\(gen)\\"",
+          "seoSummaryPath": "v2/seo/summary.\(gen).json",
+          "totalOffers": 500, "totalHotels": 50, "activeSources": ["fly.pl"],
+          "origins": [
+            {"code":"POZ","city":"Poznań","name":"Poznań","country":"PL","tier":1,"offerCount":500,"hotelCount":50,"minPricePln":1500,"browsePath":"v2/browse/POZ.\(gen).json","calendarPath":"v2/calendar/POZ.\(gen).json","termShards":["2027-06","2027-07"]}
+          ]
+        }
+        """.data(using: .utf8)!
+    }
+
+    private nonisolated static func makePozCalendarData(gen: String) -> Data {
+        """
+        {"v":2,"gen":"\(gen)","origin":"POZ","updatedAt":1809129600000,"days":{"2027-06-05":{"count":10,"minPrice":1999,"minAiPrice":1999}}}
+        """.data(using: .utf8)!
+    }
+
+    private nonisolated static func makePozBrowseData(gen: String) -> Data {
+        """
+        {"v":2,"gen":"\(gen)","origin":"POZ","baseDay":"2027-05-01","count":1,
+          "h":[3],"src":[0],"d":[40],"ni":[7],"b":[0],"op":[1],
+          "z":[1899],"r":[0],"u":["pozBrowseToken1234567890"],"fl":[0],"oc":[1],"sc":[890],"tc":[2],"bm":[1],"fm":[0],"nm":[2],"lm":[0]}
+        """.data(using: .utf8)!
+    }
+
+    private nonisolated static func makePozTermsData(gen: String, shardKey: String, baseDay: String, count: Int) -> Data {
+        if count == 0 {
+            return """
+            {"v":2,"gen":"\(gen)","origin":"POZ","shardKey":"\(shardKey)","baseDay":"\(baseDay)","count":0,
+              "h":[],"src":[],"d":[],"ni":[],"b":[],"op":[],"z":[],"r":[],"u":[],"fl":[],"oc":[],"sc":[]}
+            """.data(using: .utf8)!
+        }
+        return """
+        {"v":2,"gen":"\(gen)","origin":"POZ","shardKey":"\(shardKey)","baseDay":"\(baseDay)","count":1,
+          "h":[1],"src":[0],"d":[4],"ni":[7],"b":[0],"op":[1],
+          "z":[1999],"r":[0],"u":["pozTermsToken12345678901"],"fl":[0],"oc":[1],"sc":[850]}
+        """.data(using: .utf8)!
+    }
+
+    private nonisolated static func stubResponse(
+        for request: URLRequest,
+        statusCode: Int,
+        body: Data = Data()
+    ) -> (HTTPURLResponse, Data) {
+        (HTTPURLResponse(url: request.url!, statusCode: statusCode, httpVersion: nil, headerFields: nil)!, body)
+    }
+
+    private nonisolated static func simplePozV2Response(
+        for request: URLRequest,
+        gen: String,
+        catalogData: Data
+    ) -> (HTTPURLResponse, Data) {
+        let host = request.url?.host ?? ""
+        let path = request.url?.path ?? ""
+        guard host == "cdn.test.local" else {
+            return stubResponse(for: request, statusCode: 500)
+        }
+        switch path {
+        case "/manifest.json":
+            return stubResponse(for: request, statusCode: 200, body: makePozV2ManifestData(gen: gen))
+        case "/v2/hotels/catalog.\(gen).json":
+            return stubResponse(for: request, statusCode: 200, body: catalogData)
+        case "/v2/calendar/POZ.\(gen).json":
+            return stubResponse(for: request, statusCode: 200, body: makePozCalendarData(gen: gen))
+        case "/v2/browse/POZ.\(gen).json":
+            return stubResponse(for: request, statusCode: 200, body: makePozBrowseData(gen: gen))
+        default:
+            return stubResponse(for: request, statusCode: 404)
+        }
+    }
+
+    private nonisolated static func sameOriginBrowseFallbackResponse(
+        for request: URLRequest,
+        catalogData: Data
+    ) -> (HTTPURLResponse, Data) {
+        let host = request.url?.host ?? ""
+        let path = request.url?.path ?? ""
+        if host == "cdn.test.local" && path == "/v2/browse/POZ.20270501.json" {
+            return stubResponse(for: request, statusCode: 500)
+        }
+        if host == "cdn.test.local" && path == "/v2/terms/POZ/2027-06.20270501.json" {
+            let body = makePozTermsData(gen: "20270501", shardKey: "2027-06", baseDay: "2027-06-01", count: 1)
+            return stubResponse(for: request, statusCode: 200, body: body)
+        }
+        if host == "cdn.test.local" {
+            return simplePozV2Response(for: request, gen: "20270501", catalogData: catalogData)
+        }
+        if path == "/holidays/manifest" {
+            let body = """
+            {"v":1,"enabled":true,"disabledMessage":null,"updatedAt":1700000000000,"origins":[
+              {"code":"POZ","city":"Poznań","name":"Poznań","country":"PL","tier":1,"gen":"v1poz","etag":"\\"ep\\"","offerCount":1,"updatedAt":1700000000000}
+            ]}
+            """.data(using: .utf8)!
+            return stubResponse(for: request, statusCode: 200, body: body)
+        }
+        let body = """
+        {"v":1,"origin":"POZ","gen":"v1poz","updatedAt":1700000000000,"offers":[
+          {"id":"v1:poz","h":"Poznan Legacy Fallback","c":"Egipt","r":"Hurghada","o":"Itaka","s":5,"or":"POZ","d":"2027-06-10","n":7,"b":"all_inclusive","bd":"All Inclusive","z":2099,"im":"https://i.wakacje.pl/no-index/hotel/a-570-428.jpg","u":"https://www.wakacje.pl/oferty/egipt/hurghada/hurghada/poz-1.html","sh":"wakacje.pl","sc":76.0}
+        ]}
+        """.data(using: .utf8)!
+        return stubResponse(for: request, statusCode: 200, body: body)
+    }
+
+    private nonisolated static func sameOriginTermsFailureResponse(
+        for request: URLRequest,
+        catalogData: Data
+    ) -> (HTTPURLResponse, Data) {
+        let path = request.url?.path ?? ""
+        if path == "/v2/terms/POZ/2027-06.20270501.json" {
+            return stubResponse(for: request, statusCode: 500)
+        }
+        return simplePozV2Response(for: request, gen: "20270501", catalogData: catalogData)
+    }
+
+    private nonisolated static func genRecoveryResponse(
+        for request: URLRequest,
+        activeGen: String,
+        catalogData: Data
+    ) -> (HTTPURLResponse, Data) {
+        let path = request.url?.path ?? ""
+        switch path {
+        case "/v2/terms/POZ/2027-06.gen1.json":
+            return stubResponse(for: request, statusCode: 500)
+        case "/v2/terms/POZ/2027-06.gen2.json":
+            let body = makePozTermsData(gen: "gen2", shardKey: "2027-06", baseDay: "2027-06-01", count: 1)
+            return stubResponse(for: request, statusCode: 200, body: body)
+        case "/v2/terms/POZ/2027-07.gen2.json":
+            let body = makePozTermsData(gen: "gen2", shardKey: "2027-07", baseDay: "2027-07-01", count: 0)
+            return stubResponse(for: request, statusCode: 200, body: body)
+        case "/v2/terms/POZ/2027-07.gen3.json":
+            let body = makePozTermsData(gen: "gen3", shardKey: "2027-07", baseDay: "2027-07-01", count: 1)
+            return stubResponse(for: request, statusCode: 200, body: body)
+        default:
+            return simplePozV2Response(for: request, gen: activeGen, catalogData: catalogData)
+        }
     }
 
     private func queryDictionary(from url: URL) -> [String: String] {

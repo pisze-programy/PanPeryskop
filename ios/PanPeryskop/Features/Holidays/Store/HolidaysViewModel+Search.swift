@@ -44,9 +44,15 @@ extension HolidaysViewModel {
         if !wasPresented {
             analytics.filterChanged("holidays", "search_mode", "open")
         }
-        if preparedSearchDocuments.isEmpty && !mergedCurrentOffers.isEmpty {
-            scheduleHubAndIndexRebuild()
+        guard (searchDiscoveryHub.isEmpty || preparedSearchDocuments.isEmpty)
+            && !mergedCurrentOffers.isEmpty
+        else {
+            return
         }
+        let needsHub = searchDiscoveryHub.isEmpty && !isBuildingSearchHub
+        let needsIndex = preparedSearchDocuments.isEmpty && searchIndexTask == nil
+        guard needsHub || needsIndex else { return }
+        scheduleHubAndIndexRebuild()
     }
 
     func dismissSearch() {
@@ -62,9 +68,10 @@ extension HolidaysViewModel {
         searchGeneration += 1
         searchTask?.cancel()
         searchTask = nil
+        cancelSearchBuildTasks()
+        preparedSearchDocuments = []
         isSearchDebouncing = false
         ignoreFiltersInSearch = false
-        clearSearchIndexState()
         guard !searchQuery.isEmpty || !searchResultRows.isEmpty else { return }
         searchQuery = ""
         searchResultRows = []
@@ -73,33 +80,57 @@ extension HolidaysViewModel {
     }
 
     func refreshSearchIndexIfPresented() {
-        if isSearchPresented {
-            scheduleHubAndIndexRebuild()
+        guard isSearchPresented, !mergedCurrentOffers.isEmpty else {
+            clearSearchIndexState()
             return
         }
-        clearSearchIndexState()
+        scheduleHubAndIndexRebuild(forceHubRebuild: true)
     }
 
     func clearSearchIndexState() {
-        hubGeneration += 1
-        hubTask?.cancel()
-        hubTask = nil
+        cancelSearchBuildTasks()
         preparedSearchDocuments = []
         searchDiscoveryHub = .empty
     }
 
-    func scheduleHubAndIndexRebuild() {
+    func cancelSearchBuildTasks() {
+        hubGeneration += 1
+        searchIndexGeneration += 1
+        hubTask?.cancel()
+        hubTask = nil
+        searchIndexTask?.cancel()
+        searchIndexTask = nil
+        isBuildingSearchHub = false
+    }
+
+    func scheduleHubAndIndexRebuild(forceHubRebuild: Bool = false) {
         guard isSearchPresented else { return }
+        let offers = currentOriginOffers
+        guard !offers.isEmpty else {
+            clearSearchIndexState()
+            return
+        }
+        let shouldRebuildHub = forceHubRebuild || searchDiscoveryHub.isEmpty
+        let shouldRebuildIndex = forceHubRebuild || preparedSearchDocuments.isEmpty
+        guard shouldRebuildHub || shouldRebuildIndex else { return }
+        if !shouldRebuildHub {
+            scheduleSearchIndexRebuild(offers: offers, languageCode: activeRegion.languageCode)
+            return
+        }
+
         hubGeneration += 1
         let generation = hubGeneration
-        let offers = currentOriginOffers
         let originLabel = selectedOriginCityLabel
         let showOrigin = showsOriginTag
         let cityMap = originCityByCode
         let currentTodayIso = todayIso
         let region = activeRegion
+        let precomputedFacets = filter.hasActiveFilters ? nil : feedPlan.countryFacets
 
         hubTask?.cancel()
+        searchIndexTask?.cancel()
+        searchIndexTask = nil
+        isBuildingSearchHub = true
         hubTask = Task.detached(priority: .userInitiated) {
             let hub = HolidayDiscoveryHubBuilder.build(
                 offers: offers,
@@ -107,25 +138,50 @@ extension HolidaysViewModel {
                 showsOriginTag: showOrigin,
                 originCityByCode: cityMap,
                 todayIso: currentTodayIso,
-                region: region
+                region: region,
+                countryFacets: precomputedFacets
             )
-            let docs = HolidayFuzzyMatcher.prepareDocuments(
-                from: offers,
-                languageCode: region.languageCode
-            )
+            guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
                 guard let self, self.isSearchPresented, self.hubGeneration == generation else { return }
                 self.searchDiscoveryHub = hub
-                self.preparedSearchDocuments = docs
-                self.searchDocumentsGeneration = generation
-                if self.trimmedSearchQuery.count >= HolidayFuzzyMatcher.minimumQueryLength
-                    && self.searchResultRows.isEmpty
-                    && !self.isSearchInFlight
-                {
-                    self.scheduleSearch(debounce: false)
+                self.isBuildingSearchHub = false
+                self.hubTask = nil
+                if shouldRebuildIndex {
+                    self.scheduleSearchIndexRebuild(offers: offers, languageCode: region.languageCode)
                 }
             }
         }
+    }
+
+    private func scheduleSearchIndexRebuild(offers: [HolidayOffer], languageCode: String) {
+        searchIndexGeneration += 1
+        let generation = searchIndexGeneration
+        searchIndexTask?.cancel()
+        searchIndexTask = Task.detached(priority: .utility) {
+            let docs = HolidayFuzzyMatcher.prepareDocuments(
+                from: offers,
+                languageCode: languageCode
+            )
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.isSearchPresented, self.searchIndexGeneration == generation else { return }
+                self.preparedSearchDocuments = docs
+                self.searchDocumentsGeneration = generation
+                self.searchIndexTask = nil
+                self.triggerPendingSearchAfterIndexIfNeeded()
+            }
+        }
+    }
+
+    private func triggerPendingSearchAfterIndexIfNeeded() {
+        guard trimmedSearchQuery.count >= HolidayFuzzyMatcher.minimumQueryLength,
+              searchResultRows.isEmpty,
+              !isSearchInFlight
+        else {
+            return
+        }
+        scheduleSearch(debounce: false)
     }
 
     func scheduleSearch(debounce: Bool) {

@@ -131,6 +131,7 @@ final class HolidaysViewModel {
     var outsideFilterSearchCount: Int = 0
     var ignoreFiltersInSearch: Bool = false
     var isSearchDebouncing: Bool = false
+    var isBuildingSearchHub: Bool = false
 
     var todayIso: String
     var referenceYear: Int
@@ -163,6 +164,7 @@ final class HolidaysViewModel {
     @ObservationIgnored var originFetchGeneration = 0
     @ObservationIgnored var searchGeneration = 0
     @ObservationIgnored var hubGeneration = 0
+    @ObservationIgnored var searchIndexGeneration = 0
     @ObservationIgnored var planTask: Task<Void, Never>? = nil
     @ObservationIgnored var loadMoreTask: Task<Void, Never>? = nil
     @ObservationIgnored var isLoadMoreInFlight = false
@@ -174,6 +176,7 @@ final class HolidaysViewModel {
     @ObservationIgnored var allFallbackFetchTask: Task<Void, Never>? = nil
     @ObservationIgnored var searchTask: Task<Void, Never>? = nil
     @ObservationIgnored var hubTask: Task<Void, Never>? = nil
+    @ObservationIgnored var searchIndexTask: Task<Void, Never>? = nil
     @ObservationIgnored var didSeedOriginFromCity = false
     @ObservationIgnored var didAttemptAllFallbackFetch = false
     @ObservationIgnored var isSearchInFlight = false
@@ -305,6 +308,10 @@ final class HolidaysViewModel {
 
     var trimmedSearchQuery: String {
         searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var isSearchHubLoading: Bool {
+        isBuildingSearchHub || (mergedCurrentOffers.isEmpty && (isInitialLoading || isPlanning))
     }
 
     var showsDealsChip: Bool {
@@ -680,6 +687,7 @@ final class HolidaysViewModel {
 
     func waitForSearchForTesting() async {
         await hubTask?.value
+        await searchIndexTask?.value
         await searchTask?.value
     }
 
@@ -809,8 +817,7 @@ final class HolidaysViewModel {
         searchTask = nil
         isSearchInFlight = false
         pendingSearchLogOnComplete = false
-        hubTask?.cancel()
-        hubTask = nil
+        cancelSearchBuildTasks()
         hasCompletedInitialPlan = false
         isInitialLoading = false
         isPlanning = false

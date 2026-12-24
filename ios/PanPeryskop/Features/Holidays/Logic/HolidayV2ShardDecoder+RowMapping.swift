@@ -11,6 +11,20 @@ extension HolidayV2ShardDecoder {
         let percent: Int?
         let referencePrice: Int?
         let source: String?
+
+        func isVerified(forPrice price: Int) -> Bool {
+            guard let percent,
+                  percent >= 10,
+                  let source,
+                  let referencePrice,
+                  referencePrice - price >= 100
+            else {
+                return false
+            }
+            if source == "hist" { return percent <= 60 }
+            if source == "op" { return percent <= 75 }
+            return false
+        }
     }
 
     static func decodeRow(
@@ -94,7 +108,8 @@ extension HolidayV2ShardDecoder {
             source: source,
             boardIndex: source.b[index],
             nights: nights,
-            signalFlagsRaw: signalFlagsRaw
+            signalFlagsRaw: signalFlagsRaw,
+            hasVerifiedDiscount: discount.isVerified(forPrice: price)
         )
         let baseOfferID = makeOfferID(
             prefix: provider.idPrefix,
@@ -325,12 +340,17 @@ extension HolidayV2ShardDecoder {
         source: ColumnarSource,
         boardIndex: Int,
         nights: Int,
-        signalFlagsRaw: Int
+        signalFlagsRaw: Int,
+        hasVerifiedDiscount: Bool
     ) -> HolidayBrowseCapabilities? {
         guard source.isBrowse else { return nil }
         let termCount = max(1, source.tc?[index] ?? 1)
         let boardMask = source.bm?[index] ?? (1 << boardIndex)
-        let flagsMask = source.fm?[index] ?? signalFlagsRaw
+        let flagsMask = sanitizedBrowseFlagsMask(
+            rawFlagsMask: source.fm?[index] ?? signalFlagsRaw,
+            rowSignalFlags: signalFlagsRaw,
+            hasVerifiedDiscount: hasVerifiedDiscount
+        )
         let nightsMask = source.nm?[index] ?? HolidayNightsBucket.bitMask(forNights: nights)
         let hasLastMinute30d = (source.lm?[index] ?? 0) != 0
         return HolidayBrowseCapabilities(
@@ -340,6 +360,17 @@ extension HolidayV2ShardDecoder {
             nightsMask: nightsMask,
             hasLastMinute30d: hasLastMinute30d
         )
+    }
+
+    private static func sanitizedBrowseFlagsMask(
+        rawFlagsMask: Int,
+        rowSignalFlags: Int,
+        hasVerifiedDiscount: Bool
+    ) -> Int {
+        let dealBits = HolidaySignalFlags.opPromo.rawValue | HolidaySignalFlags.histDrop.rawValue
+        let extraDealBits = (rawFlagsMask & ~rowSignalFlags) & dealBits
+        let verifiedDealBits = hasVerifiedDiscount ? (rowSignalFlags & dealBits) : 0
+        return (rawFlagsMask & ~dealBits) | extraDealBits | verifiedDealBits
     }
 
     private static func makeOfferID(

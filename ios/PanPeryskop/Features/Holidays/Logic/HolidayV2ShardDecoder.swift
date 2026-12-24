@@ -229,10 +229,14 @@ enum HolidayV2ShardDecoder: Sendable {
 
     static func detectUnitScoreScale(for source: ColumnarSource) -> Bool {
         guard let scores = source.sc, !scores.isEmpty else { return false }
+        if scores.contains(where: { $0.isFinite && $0 > 100.0 }) {
+            return false
+        }
         if scores.contains(where: { $0.isFinite && $0.rounded() != $0 }) {
             return true
         }
-        return source.isBrowse && source.bm == nil && scores.allSatisfy { $0.isFinite && $0 <= 100.0 }
+        guard source.bm == nil, source.mp == nil else { return false }
+        return scores.contains(where: { $0.isFinite && $0 > 0.0 })
     }
 
     private static func isOriginRejectedUpFront(

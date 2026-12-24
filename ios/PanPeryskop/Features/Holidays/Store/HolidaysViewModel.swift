@@ -221,6 +221,7 @@ final class HolidaysViewModel {
 
         var initialFilter = HolidayFilterState()
         initialFilter.dateWindow = store.loadDateWindow(todayIso: initialToday)
+        initialFilter.travelers = store.loadTravelers()
         self.filter = initialFilter
 
         self.isHolidaysTabEnabled = store.loadLastKnownManifestEnabled()
@@ -576,6 +577,7 @@ final class HolidaysViewModel {
     func updateTravelers(_ travelers: HolidayTravelers) {
         guard filter.travelers != travelers else { return }
         filter.travelers = travelers
+        store.saveTravelers(travelers)
         analytics.filterChanged(
             "holidays",
             "travelers",
@@ -700,6 +702,7 @@ final class HolidaysViewModel {
         next.sort = filter.sort
         filter = next
         store.saveDateWindow(nil)
+        store.saveTravelers(.default)
         analytics.filterChanged("holidays", "clear_all", "all")
         handleV2FetchTargetMutation(previous: previousTarget)
     }

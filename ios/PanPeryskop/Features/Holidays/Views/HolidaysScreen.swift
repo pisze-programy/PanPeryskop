@@ -88,6 +88,7 @@ struct HolidaysScreen: View {
             .sheet(isPresented: $showFilterSheet) {
                 HolidayFilterSheet(
                     offers: viewModel.currentOriginOffers,
+                    facetSourceOffers: viewModel.currentV2OriginFallbackOffers(),
                     initialFilter: viewModel.filter,
                     todayIso: viewModel.todayIso,
                     showsDealsChip: viewModel.showsDealsChip,
@@ -288,7 +289,11 @@ struct HolidaysScreen: View {
     }
 
     private func launchURL(for offer: HolidayOffer) -> URL {
-        HolidayURLValidator.launchURL(for: offer, adults: viewModel.filter.travelers.adults)
+        HolidayURLValidator.launchURL(
+            for: offer,
+            travelers: viewModel.filter.travelers,
+            todayIso: viewModel.todayIso
+        )
     }
 
     private func openOfferInBrowser(_ offer: HolidayOffer) {

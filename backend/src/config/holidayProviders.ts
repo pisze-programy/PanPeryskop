@@ -20,6 +20,7 @@ export interface HolidayProviderSpec {
   readonly canonicalOrigin: string;
   readonly offerUrlPattern: RegExp;
   readonly allowedQueryParams?: HolidayQueryWhitelist;
+  readonly requiredQueryParams?: readonly string[];
   readonly repeatableQueryParams?: Readonly<Record<string, number>>;
   readonly validateRawQuery?: (rawQuery: string) => boolean;
   readonly imageCdnHosts: readonly string[];
@@ -33,15 +34,17 @@ const BLOCKED_HOLIDAY_PATH_RE = /(?:^|\/)tester(?:\/|$)/i;
 
 export const RAINBOW_OFFER_TOKEN_RE = /^[A-Za-z0-9_.:+/=-]{1,200}$/;
 
+const ISO_DATE_QUERY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+
 const RAINBOW_ALLOWED_QUERY_PARAMS: HolidayQueryWhitelist = {
   unikalnyKluczOferty: RAINBOW_OFFER_TOKEN_RE,
-  data: /^\d{4}-\d{2}-\d{2}$/,
+  data: ISO_DATE_QUERY_PATTERN,
   dlugoscPobytu: /^(?:[1-9]|[1-5]\d|6[01])$/,
   iataWyjazdu: /^[A-Z]{3}$/,
   wyzywienie: /^[a-z0-9-]{2,32}$/,
   liczbaPokoi: /^[1-6]$/,
   czyCenaZaWszystkich: /^[01]$/,
-  wiek: /^\d{4}-\d{2}-\d{2}$/,
+  wiek: ISO_DATE_QUERY_PATTERN,
 };
 
 const RAINBOW_REPEATABLE_QUERY_PARAMS: Readonly<Record<string, number>> = {
@@ -51,16 +54,18 @@ const RAINBOW_REPEATABLE_QUERY_PARAMS: Readonly<Record<string, number>> = {
 const FLY_ALLOWED_QUERY_PARAMS: HolidayQueryWhitelist = {
   operator: /^[A-Z0-9_-]{2,16}$/,
   adults: /^[1-6]$/,
-  children: /^\d{4}-\d{2}-\d{2}$/,
+  children: ISO_DATE_QUERY_PATTERN,
 };
+
+const FLY_REQUIRED_QUERY_PARAMS: readonly string[] = ['adults'];
 
 const FLY_REPEATABLE_QUERY_PARAMS: Readonly<Record<string, number>> = {
   children: 6,
 };
 
 const DREAMTOURS_ALLOWED_QUERY_PARAMS: HolidayQueryWhitelist = {
-  dateF: /^\d{4}-\d{2}-\d{2}$/,
-  dateT: /^\d{4}-\d{2}-\d{2}$/,
+  dateF: ISO_DATE_QUERY_PATTERN,
+  dateT: ISO_DATE_QUERY_PATTERN,
   durF: /^(?:[1-9]|[1-5]\d|60)$/,
   durT: /^(?:[1-9]|[1-5]\d|60)$/,
   dep: /^[A-Z]{3}$/,
@@ -210,6 +215,7 @@ export const HOLIDAY_PROVIDERS: readonly HolidayProviderSpec[] = [
     canonicalOrigin: 'https://fly.pl',
     offerUrlPattern: FLY_OFFER_URL_RE,
     allowedQueryParams: FLY_ALLOWED_QUERY_PARAMS,
+    requiredQueryParams: FLY_REQUIRED_QUERY_PARAMS,
     repeatableQueryParams: FLY_REPEATABLE_QUERY_PARAMS,
     imageCdnHosts: ['cdn-1.fly.pl', 'cdn-2.fly.pl', 'cdn.fly.pl'],
     imageUrlPattern: FLY_IMAGE_URL_RE,
@@ -373,6 +379,12 @@ function maxOccurrencesForKey(
   return repeatable[key];
 }
 
+function isAllowedQueryValue(pattern: RegExp, decodedValue: string): boolean {
+  if (!pattern.test(decodedValue)) return false;
+  if (pattern === ISO_DATE_QUERY_PATTERN) return isValidIsoDate(decodedValue);
+  return true;
+}
+
 function isAllowedQuerySegment(
   segment: string,
   whitelist: HolidayQueryWhitelist,
@@ -387,22 +399,32 @@ function isAllowedQuerySegment(
   if (nextCount > maxOccurrencesForKey(key, repeatable)) return false;
   const decodedValue = decodeQueryValueSafe(segment.slice(eqIdx + 1));
   if (decodedValue === null) return false;
-  const pattern = whitelist[key];
-  if (!pattern.test(decodedValue)) return false;
+  if (!isAllowedQueryValue(whitelist[key], decodedValue)) return false;
   seenCounts.set(key, nextCount);
   return true;
+}
+
+function hasRequiredQueryParams(
+  seenCounts: ReadonlyMap<string, number>,
+  required: readonly string[] | undefined,
+): boolean {
+  if (!required || required.length === 0) return true;
+  return required.every((key) => (seenCounts.get(key) ?? 0) > 0);
 }
 
 function isAllowedQueryString(
   rawQuery: string,
   whitelist: HolidayQueryWhitelist | undefined,
   repeatable: Readonly<Record<string, number>> | undefined,
+  required: readonly string[] | undefined,
 ): boolean {
   if (!whitelist || rawQuery.length === 0 || rawQuery.includes('?')) return false;
   const seenCounts = new Map<string, number>();
-  return rawQuery
+  const segmentsValid = rawQuery
     .split('&')
     .every((segment) => isAllowedQuerySegment(segment, whitelist, repeatable, seenCounts));
+  if (!segmentsValid) return false;
+  return hasRequiredQueryParams(seenCounts, required);
 }
 
 export function isBlockedHolidayUrl(rawUrl: string): boolean {
@@ -424,7 +446,12 @@ export function isAllowedHolidayOfferUrl(url: string, host: HolidaySourceHost): 
   const rawQuery = url.slice(queryIdx + 1);
   if (!provider.offerUrlPattern.test(baseUrl)) return false;
   if (provider.validateRawQuery) return provider.validateRawQuery(rawQuery);
-  return isAllowedQueryString(rawQuery, provider.allowedQueryParams, provider.repeatableQueryParams);
+  return isAllowedQueryString(
+    rawQuery,
+    provider.allowedQueryParams,
+    provider.repeatableQueryParams,
+    provider.requiredQueryParams,
+  );
 }
 
 export function isAllowedHolidayImageUrl(url: string): boolean {

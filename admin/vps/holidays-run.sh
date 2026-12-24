@@ -90,7 +90,7 @@ parse_manifest_status() {
       return ""
     }
     function date_from_gen(val) {
-      if (match(val, /^[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T/)) {
+      if (match(val, /^[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]$/) || match(val, /^[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][^0-9]/)) {
         return substr(val, 1, 4) "-" substr(val, 5, 2) "-" substr(val, 7, 2)
       }
       if (match(val, /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/)) {
@@ -106,15 +106,19 @@ parse_manifest_status() {
     }
     { buf = buf $0 " " }
     END {
+      if (buf !~ /^[ \t\r\n]*\{.*\}[ \t\r\n]*$/) {
+        printf "unknown - -\n"
+        exit
+      }
       enabled = extract_json_field(buf, "\"enabled\"[ \t\r\n]*:[ \t\r\n]*(true|false)", "^\"enabled\"[ \t\r\n]*:[ \t\r\n]*")
       if (enabled == "") enabled = "unknown"
       gen = extract_json_field(buf, "\"gen\"[ \t\r\n]*:[ \t\r\n]*\"[^\"]*\"", "^\"gen\"[ \t\r\n]*:[ \t\r\n]*\"")
       sub(/"$/, "", gen)
-      if (gen == "") gen = "-"
+      if (gen !~ /^[A-Za-z0-9._-]+$/) gen = "-"
       updated = extract_json_field(buf, "\"updatedAt\"[ \t\r\n]*:[ \t\r\n]*(\"[^\"]*\"|[0-9]+)", "^\"updatedAt\"[ \t\r\n]*:[ \t\r\n]*")
       gsub(/"/, "", updated)
-      pub_date = date_from_updated_at(updated)
-      if (pub_date == "") pub_date = date_from_gen(gen)
+      pub_date = date_from_gen(gen)
+      if (pub_date == "") pub_date = date_from_updated_at(updated)
       if (pub_date == "") pub_date = "-"
       printf "%s %s %s\n", enabled, pub_date, gen
     }
@@ -132,7 +136,7 @@ skip_if_published_today() {
   IFS=' ' read -r manifest_enabled manifest_date manifest_gen <<EOF || true
 $manifest_meta
 EOF
-  if [ "$manifest_enabled" = "false" ]; then return 0; fi
+  if [ "$manifest_enabled" != "true" ] || [ "$manifest_gen" = "-" ]; then return 0; fi
   today_utc=$(date -u +%Y-%m-%d)
   if [ "$manifest_date" != "$today_utc" ]; then return 0; fi
   echo "[holidays-run] $(date -u +%Y-%m-%dT%H:%M:%SZ) skip: manifest already published today UTC (date=$manifest_date gen=$manifest_gen)"

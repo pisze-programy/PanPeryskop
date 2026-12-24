@@ -65,13 +65,13 @@ TMP_CRON=$(mktemp)
 crontab -l 2>/dev/null \
   | awk '/^# BEGIN panperyskop-holidays$/{skip=1; next} /^# END panperyskop-holidays$/{skip=0; next} !skip' \
   | grep -v 'holidays-run\.sh' \
-  | grep -vE '^[[:space:]]*#[[:space:]]*CRON_TZ=UTC[[:space:]]*$' \
+  | grep -vE '^[[:space:]]*#?[[:space:]]*CRON_TZ=UTC[[:space:]]*$' \
   > "$TMP_CRON" || true
 cat >> "$TMP_CRON" <<CRON
 # BEGIN panperyskop-holidays
-CRON_TZ=UTC
-0 1 * * * $REPO_DIR/admin/vps/holidays-run.sh >> $LOGS_DIR/holidays.log 2>&1
-0 7 * * * HOLIDAYS_SKIP_IF_TODAY=1 $REPO_DIR/admin/vps/holidays-run.sh >> $LOGS_DIR/holidays.log 2>&1
+# Europe/Warsaw (Vixie cron ignores CRON_TZ): 03:00=01:00-02:00Z, 09:00=07:00-08:00Z
+0 3 * * * $REPO_DIR/admin/vps/holidays-run.sh >> $LOGS_DIR/holidays.log 2>&1
+0 9 * * * $REPO_DIR/admin/vps/holidays-run.sh --if-stale-today >> $LOGS_DIR/holidays.log 2>&1
 # END panperyskop-holidays
 CRON
 crontab "$TMP_CRON"

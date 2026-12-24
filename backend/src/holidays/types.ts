@@ -45,6 +45,7 @@ export interface HolidayRawOffer {
   tagsMask: number;
   flagsMask: number;
   giataCode: string | null;
+  merlinxId?: string | null;
   regionCluster: string;
 }
 

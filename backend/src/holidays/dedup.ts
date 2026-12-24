@@ -1,15 +1,55 @@
 import { stripDiacriticsLower } from './airports';
-import { HOLIDAY_SIGNAL_MULTI_SOURCE } from './signals';
+import {
+  createGiataRegistry,
+  extractOfferMerlinxId,
+  matchesFuzzyHotelPair,
+  normalizeGiataCode,
+  normalizeMerlinxId,
+  normalizeRegionCluster,
+  tokenJaccard,
+  tokenizeHotelName,
+  type FuzzyHotelDescriptor,
+  type GiataLinkableOffer,
+  type GiataRegistry,
+  type GiataRegistryStats,
+} from './giataLinker';
+import {
+  HOLIDAY_SIGNAL_MULTI_SOURCE,
+  TG_AGENT_REVIEWED,
+  TG_BEACHFRONT,
+  TG_CHARTER_DIRECT,
+  TG_CITY_BREAK,
+  TG_EXOTIC,
+  TG_FAMILY,
+  TG_ROUND_TRIP,
+  TG_TOP_10,
+} from './signals';
 import type { HolidayRawOffer, HolidayScoredOffer, HolidaySourceHost } from './types';
 
-// Keep hotel sub-brand tokens (aqua, park, beach, club, suites, palace, royal, blu, vista).
-const SAFE_HOTEL_STOPWORDS: ReadonlySet<string> = new Set([
-  'hotel',
-  'resort',
-  'spa',
-  'and',
-  'by',
-]);
+export {
+  createGiataRegistry,
+  extractOfferMerlinxId,
+  matchesFuzzyHotelPair,
+  normalizeGiataCode,
+  normalizeMerlinxId,
+  normalizeRegionCluster,
+  tokenJaccard,
+  tokenizeHotelName,
+  type FuzzyHotelDescriptor,
+  type GiataLinkableOffer,
+  type GiataRegistry,
+  type GiataRegistryStats,
+};
+
+export const HOTEL_LEVEL_TAGS_MASK =
+  TG_TOP_10 |
+  TG_CITY_BREAK |
+  TG_EXOTIC |
+  TG_AGENT_REVIEWED |
+  TG_CHARTER_DIRECT |
+  TG_FAMILY |
+  TG_BEACHFRONT |
+  TG_ROUND_TRIP;
 
 // Prefer direct tour operators over multi-operator aggregators on identical price.
 const SOURCE_TIEBREAK_PRIORITY: Readonly<Record<HolidaySourceHost, number>> = {
@@ -21,57 +61,11 @@ const SOURCE_TIEBREAK_PRIORITY: Readonly<Record<HolidaySourceHost, number>> = {
   'urlop.pl': 5,
 };
 
-export function normalizeGiataCode(code: string | null | undefined): string | null {
-  if (!code) return null;
-  const trimmed = code.trim().toUpperCase();
-  return trimmed.length > 0 ? trimmed : null;
-}
-
-export function normalizeRegionCluster(value: string): string {
-  return stripDiacriticsLower(value)
-    .replace(/[^a-z0-9]+/g, ' ')
-    .trim();
-}
-
-export function tokenizeHotelName(hotelName: string): Set<string> {
-  const cleaned = stripDiacriticsLower(hotelName)
-    .replace(/\([^)]*\)/g, ' ')
-    .replace(/[^a-z0-9]+/g, ' ')
-    .trim();
-  const tokens = cleaned
-    .split(/\s+/)
-    .filter((token) => token.length > 0 && !SAFE_HOTEL_STOPWORDS.has(token));
-  return new Set(tokens);
-}
-
-export function tokenJaccard(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
-  if (a.size === 0 || b.size === 0) return 0;
-  const shared = [...a].filter((token) => b.has(token)).length;
-  const union = a.size + b.size - shared;
-  return union === 0 ? 0 : shared / union;
-}
-
-function hotelTokensMatch(tokensA: ReadonlySet<string>, tokensB: ReadonlySet<string>): boolean {
-  const jaccard = tokenJaccard(tokensA, tokensB);
-  if (jaccard === 1) return tokensA.size >= 1;
-  if (tokensA.size < 2 || tokensB.size < 2) return false;
-  return jaccard >= 0.85;
-}
-
 function matchesTripTuple(a: HolidayScoredOffer, b: HolidayScoredOffer): boolean {
   if (a.originIata !== b.originIata) return false;
   if (a.departureDate !== b.departureDate) return false;
   if (a.nights !== b.nights) return false;
   return a.boardGroup === b.boardGroup;
-}
-
-function matchesFuzzyHotel(a: HolidayScoredOffer, b: HolidayScoredOffer): boolean {
-  if (stripDiacriticsLower(a.country) !== stripDiacriticsLower(b.country)) return false;
-  if (normalizeRegionCluster(a.regionCluster) !== normalizeRegionCluster(b.regionCluster)) {
-    return false;
-  }
-  if (Math.abs(a.stars - b.stars) > 1) return false;
-  return hotelTokensMatch(tokenizeHotelName(a.hotelName), tokenizeHotelName(b.hotelName));
 }
 
 export function canMergeCrossSourceHotels(
@@ -83,7 +77,7 @@ export function canMergeCrossSourceHotels(
   const giataA = normalizeGiataCode(a.giataCode);
   const giataB = normalizeGiataCode(b.giataCode);
   if (giataA && giataB) return giataA === giataB;
-  return matchesFuzzyHotel(a, b);
+  return matchesFuzzyHotelPair(a, b);
 }
 
 function hasReliableRating(offer: Pick<HolidayRawOffer, 'rating5' | 'reviewsCount'>): boolean {
@@ -136,17 +130,27 @@ function resolveGroupRating(
   );
 }
 
+function mergeHotelLevelTags(
+  winnerTagsMask: number,
+  group: readonly Pick<HolidayRawOffer, 'tagsMask'>[],
+): number {
+  const hotelTags = group.reduce((mask, item) => mask | (item.tagsMask & HOTEL_LEVEL_TAGS_MASK), 0);
+  return winnerTagsMask | hotelTags;
+}
+
 export function mergeRawOffers(existing: HolidayRawOffer, incoming: HolidayRawOffer): HolidayRawOffer {
   const winner = incoming.pricePln < existing.pricePln ? incoming : existing;
   const loser = winner === incoming ? existing : incoming;
   const rating = resolveAtomicRatingPair(winner, loser);
+  const merlinxId = normalizeMerlinxId(winner.merlinxId) ?? normalizeMerlinxId(loser.merlinxId);
   return {
     ...winner,
     rating5: rating.rating5,
     reviewsCount: rating.reviewsCount,
-    tagsMask: existing.tagsMask | incoming.tagsMask,
-    flagsMask: existing.flagsMask | incoming.flagsMask,
+    tagsMask: winner.tagsMask | (loser.tagsMask & HOTEL_LEVEL_TAGS_MASK),
+    flagsMask: winner.flagsMask,
     giataCode: normalizeGiataCode(winner.giataCode) ?? normalizeGiataCode(loser.giataCode),
+    ...(merlinxId ? { merlinxId } : {}),
   };
 }
 
@@ -205,14 +209,6 @@ function computeSameTierArbitrage(
   return { operatorCount: operators.size, maxOperatorPricePln: maxPrice, operatorCodes };
 }
 
-function bitwiseOrTags(group: readonly HolidayScoredOffer[]): number {
-  return group.reduce((mask, item) => mask | item.tagsMask, 0);
-}
-
-function bitwiseOrFlags(group: readonly HolidayScoredOffer[]): number {
-  return group.reduce((mask, item) => mask | item.flagsMask, 0);
-}
-
 function resolveGroupGiata(
   winner: HolidayScoredOffer,
   group: readonly HolidayScoredOffer[],
@@ -223,17 +219,29 @@ function resolveGroupGiata(
   return fallback ?? null;
 }
 
+function resolveGroupMerlinx(
+  winner: HolidayScoredOffer,
+  group: readonly HolidayScoredOffer[],
+): string | null {
+  const direct = normalizeMerlinxId(winner.merlinxId);
+  if (direct) return direct;
+  const fallback = group.map((item) => normalizeMerlinxId(item.merlinxId)).find((id) => id !== null);
+  return fallback ?? null;
+}
+
 function collapseOperatorGroup(group: readonly HolidayScoredOffer[]): HolidayScoredOffer {
   if (group.length === 1) return group[0];
   const winner = pickWinnerInGroup(group);
   const arbitrage = computeSameTierArbitrage(winner, group);
   const rating = resolveGroupRating(winner, group);
+  const merlinxId = resolveGroupMerlinx(winner, group);
   return {
     ...winner,
     rating5: rating.rating5,
     reviewsCount: rating.reviewsCount,
-    tagsMask: bitwiseOrTags(group),
+    tagsMask: mergeHotelLevelTags(winner.tagsMask, group),
     giataCode: resolveGroupGiata(winner, group),
+    ...(merlinxId ? { merlinxId } : {}),
     operatorCount: arbitrage.operatorCount,
     maxOperatorPricePln: arbitrage.maxOperatorPricePln,
     operatorCodes: arbitrage.operatorCodes,
@@ -268,8 +276,12 @@ function tripBucketKey(offer: HolidayScoredOffer): string {
   ].join('|');
 }
 
+function countryBucketKey(offer: HolidayScoredOffer): string {
+  return stripDiacriticsLower(offer.country);
+}
+
 function regionBucketKey(offer: HolidayScoredOffer): string {
-  return `${stripDiacriticsLower(offer.country)}|${normalizeRegionCluster(offer.regionCluster)}`;
+  return `${countryBucketKey(offer)}|${normalizeRegionCluster(offer.regionCluster)}`;
 }
 
 function compareCrossSourcePrecedence(
@@ -310,20 +322,28 @@ function collectClusterOperatorSpread(
   return { operatorCount, maxOperatorPricePln, operatorCodes: [...codeSet] };
 }
 
+function hasMultipleSources(cluster: readonly HolidayScoredOffer[]): boolean {
+  return new Set(cluster.map((item) => item.sourceHost)).size >= 2;
+}
+
 export function pickCrossSourceWinner(cluster: readonly HolidayScoredOffer[]): HolidayScoredOffer {
   if (cluster.length === 1) return cluster[0];
   const winner = cluster.reduce((best, candidate) => compareCrossSourcePrecedence(best, candidate));
   const rating = resolveGroupRating(winner, cluster);
   const spread = collectClusterOperatorSpread(winner, cluster);
   const firstSeenAt = cluster.reduce((min, item) => Math.min(min, item.firstSeenAt), winner.firstSeenAt);
+  const merlinxId = resolveGroupMerlinx(winner, cluster);
+  const multiSourceFlag =
+    hasMultipleSources(cluster) || spread.operatorCount >= 2 ? HOLIDAY_SIGNAL_MULTI_SOURCE : 0;
   return {
     ...winner,
     rating5: rating.rating5,
     reviewsCount: rating.reviewsCount,
-    tagsMask: bitwiseOrTags(cluster),
-    flagsMask: bitwiseOrFlags(cluster) | HOLIDAY_SIGNAL_MULTI_SOURCE,
+    tagsMask: mergeHotelLevelTags(winner.tagsMask, cluster),
+    flagsMask: winner.flagsMask | multiSourceFlag,
     firstSeenAt,
     giataCode: resolveGroupGiata(winner, cluster),
+    ...(merlinxId ? { merlinxId } : {}),
     operatorCount: spread.operatorCount,
     maxOperatorPricePln: spread.maxOperatorPricePln,
     operatorCodes: spread.operatorCodes,
@@ -335,12 +355,14 @@ interface CrossSourceCluster {
   sources: Set<HolidaySourceHost>;
   giataCode: string | null;
   regionKeys: Set<string>;
+  countryKeys: Set<string>;
 }
 
 interface TripClusterIndex {
   clusters: CrossSourceCluster[];
   byGiata: Map<string, CrossSourceCluster[]>;
   byRegion: Map<string, CrossSourceCluster[]>;
+  byCountry: Map<string, CrossSourceCluster[]>;
 }
 
 function registerClusterRegion(
@@ -353,6 +375,16 @@ function registerClusterRegion(
   pushToMapArray(index.byRegion, regionKey, cluster);
 }
 
+function registerClusterCountry(
+  index: TripClusterIndex,
+  cluster: CrossSourceCluster,
+  countryKey: string,
+): void {
+  if (cluster.countryKeys.has(countryKey)) return;
+  cluster.countryKeys.add(countryKey);
+  pushToMapArray(index.byCountry, countryKey, cluster);
+}
+
 function appendToCluster(
   index: TripClusterIndex,
   cluster: CrossSourceCluster,
@@ -361,6 +393,7 @@ function appendToCluster(
   cluster.members.push(offer);
   cluster.sources.add(offer.sourceHost);
   registerClusterRegion(index, cluster, regionBucketKey(offer));
+  registerClusterCountry(index, cluster, countryBucketKey(offer));
 }
 
 function createCluster(
@@ -369,15 +402,18 @@ function createCluster(
   giataCode: string | null,
 ): void {
   const regionKey = regionBucketKey(offer);
+  const countryKey = countryBucketKey(offer);
   const cluster: CrossSourceCluster = {
     members: [offer],
     sources: new Set([offer.sourceHost]),
     giataCode,
     regionKeys: new Set([regionKey]),
+    countryKeys: new Set([countryKey]),
   };
   index.clusters.push(cluster);
   if (giataCode) pushToMapArray(index.byGiata, giataCode, cluster);
   pushToMapArray(index.byRegion, regionKey, cluster);
+  pushToMapArray(index.byCountry, countryKey, cluster);
 }
 
 function clusterGiataOffer(index: TripClusterIndex, offer: HolidayScoredOffer, giata: string): void {
@@ -395,9 +431,19 @@ function matchesClusterFuzzy(cluster: CrossSourceCluster, offer: HolidayScoredOf
   return cluster.members.some((member) => canMergeCrossSourceHotels(member, offer));
 }
 
+function findFuzzyClusterTarget(
+  index: TripClusterIndex,
+  offer: HolidayScoredOffer,
+): CrossSourceCluster | undefined {
+  const regional = index.byRegion.get(regionBucketKey(offer)) ?? [];
+  const regionalMatch = regional.find((cluster) => matchesClusterFuzzy(cluster, offer));
+  if (regionalMatch) return regionalMatch;
+  const countryWide = index.byCountry.get(countryBucketKey(offer)) ?? [];
+  return countryWide.find((cluster) => matchesClusterFuzzy(cluster, offer));
+}
+
 function clusterFuzzyOffer(index: TripClusterIndex, offer: HolidayScoredOffer): void {
-  const candidates = index.byRegion.get(regionBucketKey(offer)) ?? [];
-  const target = candidates.find((cluster) => matchesClusterFuzzy(cluster, offer));
+  const target = findFuzzyClusterTarget(index, offer);
   if (target) {
     appendToCluster(index, target, offer);
     return;
@@ -418,26 +464,72 @@ function partitionGiataOffer(
   withoutGiata.push(offer);
 }
 
-function mergeTripBucket(bucket: readonly HolidayScoredOffer[]): HolidayScoredOffer[] {
+function linkClusterMemberGiata(
+  member: HolidayScoredOffer,
+  giata: string,
+  registry: GiataRegistry,
+): void {
+  registry.linkSourceHotel(member.sourceHost, member.hotelKey, giata);
+  const merlinx = extractOfferMerlinxId(member);
+  if (merlinx) registry.linkMerlinx(merlinx, giata);
+}
+
+function recordClusterGiataLinks(
+  cluster: readonly HolidayScoredOffer[],
+  winner: HolidayScoredOffer,
+  registry: GiataRegistry,
+): void {
+  const giata = normalizeGiataCode(winner.giataCode);
+  if (!giata || cluster.length < 2) return;
+  cluster.forEach((member) => linkClusterMemberGiata(member, giata, registry));
+}
+
+function finalizeCluster(
+  cluster: CrossSourceCluster,
+  registry: GiataRegistry,
+): HolidayScoredOffer {
+  const winner = pickCrossSourceWinner(cluster.members);
+  recordClusterGiataLinks(cluster.members, winner, registry);
+  return winner;
+}
+
+function mergeTripBucket(
+  bucket: readonly HolidayScoredOffer[],
+  registry: GiataRegistry,
+): HolidayScoredOffer[] {
   const index: TripClusterIndex = {
     clusters: [],
     byGiata: new Map(),
     byRegion: new Map(),
+    byCountry: new Map(),
   };
   const withGiata: Array<{ offer: HolidayScoredOffer; giata: string }> = [];
   const withoutGiata: HolidayScoredOffer[] = [];
   bucket.forEach((offer) => partitionGiataOffer(offer, withGiata, withoutGiata));
   withGiata.forEach(({ offer, giata }) => clusterGiataOffer(index, offer, giata));
   withoutGiata.forEach((offer) => clusterFuzzyOffer(index, offer));
-  return index.clusters.map((cluster) => pickCrossSourceWinner(cluster.members));
+  return index.clusters.map((cluster) => finalizeCluster(cluster, registry));
+}
+
+function propagateKnownHotelGiata(
+  offer: HolidayScoredOffer,
+  registry: GiataRegistry,
+): HolidayScoredOffer {
+  if (normalizeGiataCode(offer.giataCode)) return offer;
+  const resolved = registry.resolveBySourceHotel(offer.sourceHost, offer.hotelKey);
+  return resolved ? { ...offer, giataCode: resolved } : offer;
 }
 
 export function dedupStage3CrossSource(
   offers: readonly HolidayScoredOffer[],
+  registry?: GiataRegistry,
 ): HolidayScoredOffer[] {
+  const activeRegistry = registry ?? createGiataRegistry();
+  const linked = activeRegistry.applyToOffers(offers);
   const buckets = new Map<string, HolidayScoredOffer[]>();
-  for (const offer of offers) {
+  for (const offer of linked) {
     pushToMapArray(buckets, tripBucketKey(offer), offer);
   }
-  return [...buckets.values()].flatMap(mergeTripBucket);
+  const merged = [...buckets.values()].flatMap((bucket) => mergeTripBucket(bucket, activeRegistry));
+  return merged.map((offer) => propagateKnownHotelGiata(offer, activeRegistry));
 }

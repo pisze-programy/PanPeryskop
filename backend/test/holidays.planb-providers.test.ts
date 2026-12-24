@@ -40,8 +40,10 @@ import {
 import {
   buildRainbowBlocksPayload,
   buildRainbowDeepLinkUrl,
+  buildRainbowOffer,
   buildRainbowSearchPayload,
   buildRainbowSliceMatrix,
+  extractRainbowHotelMeta,
   RAINBOW_AIRPORTS,
   RAINBOW_BLOCKS_ENDPOINT,
   RAINBOW_SEARCH_ENDPOINT,
@@ -50,6 +52,7 @@ import {
   type RainbowBloczek,
   type RainbowSearchItem,
 } from '../src/holidays/providers/rainbowProvider';
+import { decodeV2OfferUrl, encodeV2OfferToken } from '../src/holidays/v2';
 import {
   buildWakacjeTuiRequestBody,
   buildWakacjeTuiSliceMatrix,
@@ -568,7 +571,10 @@ test('RainbowProvider queries 13x12 wyszukaj slices and deduplicates bloczki hyd
   assert.equal(first.nights, 7);
   assert.equal(first.rating5, 4.5);
   assert.equal(first.boardGroup, 'all_inclusive');
-  assert.equal(first.offerUrl, 'https://r.pl/marsa-alam-wczasy/hilton-nubian');
+  assert.equal(
+    first.offerUrl,
+    'https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=TOKEN_JUN',
+  );
   assert.equal(first.imageUrl, 'https://grafiki.r.pl/hotel/1335/hilton-nubian-165637.jpg');
   assert.equal((first.tagsMask & TG_FAMILY) !== 0, true);
   assert.equal((first.tagsMask & TG_BEACHFRONT) !== 0, true);
@@ -813,7 +819,7 @@ test('DreamtoursProvider sends 27 PL TO codes, caps page at 2, extracts mappedGi
   assert.equal((mapped.tagsMask & TG_FAMILY) !== 0, true);
   assert.equal(
     mapped.offerUrl,
-    'https://dreamtours.pl/wakacje/malta,st-julian-s,st-julians,the-district/648529',
+    'https://dreamtours.pl/wakacje/malta,st-julian-s,st-julians,the-district/648529?departureAirports=WAW&dateF=2027-07-08&dateT=2027-07-15&duration=7&board=AI&TO=TOPT&offerId=m-991',
   );
   assert.equal(toValidatedWireError(mapped), null);
 
@@ -1261,6 +1267,45 @@ test('P2-5: buildRainbowDeepLinkUrl and buildDreamtoursDeepLinkUrl build valid t
     }),
     null,
   );
+
+  const meta = extractRainbowHotelMeta(makeRainbowBloczek())!;
+  const colonRainbowOffer = buildRainbowOffer(
+    {
+      originIata: 'WAW',
+      hotelKey: meta.hotelKey,
+      token: 'TOKEN:HILTON:1335',
+      rawItem: makeRainbowSearchItem({ UnikalnyKluczOferty: 'TOKEN:HILTON:1335' }),
+      departureDate: '2027-07-10',
+      nights: 7,
+      pricePln: 2945,
+      operatorRefPln: 3395,
+      boardServiceId: 51,
+      category: 'wypoczynek',
+      promos: [],
+    },
+    meta,
+  );
+  assert.equal(
+    colonRainbowOffer.offerUrl,
+    'https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=TOKEN%3AHILTON%3A1335',
+  );
+  assert.equal(isAllowedHolidayOfferUrl(colonRainbowOffer.offerUrl, 'r.pl'), true);
+  assert.equal(toValidatedWireError(colonRainbowOffer), null);
+  const rplToken = encodeV2OfferToken(colonRainbowOffer, '');
+  assert.ok(rplToken);
+  assert.equal(decodeV2OfferUrl('r.pl', '', rplToken), colonRainbowOffer.offerUrl);
+
+  const colonDreamtoursOffer = mapDreamtoursOffer(
+    makeDreamtoursRaw({ providerOfferId: 'merlinx:991:room1' }),
+    'WAW',
+    '2026-12-31',
+  )!;
+  assert.ok(colonDreamtoursOffer.offerUrl.includes('offerId=merlinx%3A991%3Aroom1'));
+  assert.equal(isAllowedHolidayOfferUrl(colonDreamtoursOffer.offerUrl, 'dreamtours.pl'), true);
+  assert.equal(toValidatedWireError(colonDreamtoursOffer), null);
+  const dtToken = encodeV2OfferToken(colonDreamtoursOffer, '');
+  assert.ok(dtToken);
+  assert.equal(decodeV2OfferUrl('dreamtours.pl', '', dtToken), colonDreamtoursOffer.offerUrl);
 });
 
 test('P2-6: FlyProvider and DreamtoursProvider drop unrecognized non-empty departure codes, fix Fly rating scale, and handle whitespace hotel.id', () => {

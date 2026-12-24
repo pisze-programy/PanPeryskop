@@ -417,6 +417,7 @@ export function buildRainbowOffer(
   const boardKey =
     entry.boardServiceId !== null ? `${board.group}-${entry.boardServiceId}` : board.group;
   const sourceOfferId = `${meta.hotelKey}-${entry.originIata}-${yyyymmdd}-${entry.nights}-${boardKey}`.slice(0, 88);
+  const offerUrl = buildRainbowDeepLinkUrl(meta.offerUrl, entry.token) ?? meta.offerUrl;
   return {
     sourceHost: 'r.pl',
     sourceOfferId,
@@ -438,7 +439,7 @@ export function buildRainbowOffer(
     pricePln: entry.pricePln,
     operatorRefPln: entry.operatorRefPln,
     imageUrl: meta.imageUrl,
-    offerUrl: meta.offerUrl,
+    offerUrl,
     tagsMask: buildEntryTags(entry, meta, board.group, board.desc),
     flagsMask: 0,
     giataCode: null,

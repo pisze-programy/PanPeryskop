@@ -432,12 +432,22 @@ function buildMappedDreamtoursOffer(
   if (!hotelName || !geo.country || !geo.region) return null;
   const giataCode = extractDreamtoursGiataCode(hotel);
   const merlinxId = extractDreamtoursMerlinxId(hotel);
-  const offerUrl = buildDreamtoursCanonicalUrl(hotel, geo.country, geo.region, hotelName, giataCode);
+  const baseOfferUrl = buildDreamtoursCanonicalUrl(hotel, geo.country, geo.region, hotelName, giataCode);
   const imageUrl = firstValidDreamtoursImage(hotel);
-  if (!offerUrl || !imageUrl) return null;
+  if (!baseOfferUrl || !imageUrl) return null;
   const boardGroup = normalizeBoardGroup(raw.accommodation?.boardType, raw.accommodation?.boardDescription);
   const boardDesc = raw.accommodation?.boardDescription?.trim() || defaultBoardDesc(boardGroup);
   const operatorCode = (raw.tourOperatorCode ?? 'DT').trim().toUpperCase() || 'DT';
+  const offerUrl =
+    buildDreamtoursDeepLinkUrl(baseOfferUrl, {
+      originIata,
+      departureDate,
+      nights,
+      boardGroup,
+      boardType: raw.accommodation?.boardType,
+      operatorCode,
+      providerOfferId: raw.providerOfferId?.trim() || raw.id?.trim(),
+    }) ?? baseOfferUrl;
   const hotelKey = resolveDreamtoursHotelKey(hotel, giataCode, merlinxId, raw.id);
   if (!hotelKey) return null;
   const safeHotelId = hotelKey.replace(/[^a-zA-Z0-9_-]/g, '_');

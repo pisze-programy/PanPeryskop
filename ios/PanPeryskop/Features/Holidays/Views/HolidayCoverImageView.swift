@@ -8,6 +8,27 @@ struct HolidayCoverImageView: View, Equatable {
 
     @State private var candidateIndex = 0
     @State private var allFailed = false
+    @State private var preparedBundledImage: UIImage?
+    @State private var preparedAssetName: String?
+    @State private var bundledLoadFinished: Bool
+
+    init(
+        candidates: [URL],
+        bundledAssetName: String? = nil,
+        maxPixelSize: Int = 450,
+        cornerRadius: CGFloat = 0
+    ) {
+        self.candidates = candidates
+        self.bundledAssetName = bundledAssetName
+        self.maxPixelSize = maxPixelSize
+        self.cornerRadius = cornerRadius
+
+        let cachedImage = BundledCountryArtworkCache.cached(named: bundledAssetName)
+        let hasPendingBundled = bundledAssetName.map { !$0.isEmpty && cachedImage == nil && !BundledCountryArtworkCache.isKnownMissing($0) } ?? false
+        _preparedBundledImage = State(initialValue: cachedImage)
+        _preparedAssetName = State(initialValue: cachedImage == nil ? nil : bundledAssetName)
+        _bundledLoadFinished = State(initialValue: !hasPendingBundled)
+    }
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.candidates == rhs.candidates
@@ -16,8 +37,19 @@ struct HolidayCoverImageView: View, Equatable {
             && lhs.cornerRadius == rhs.cornerRadius
     }
 
-    private var bundledImage: UIImage? {
-        HolidayArtworkCatalog.bundledImage(forAssetName: bundledAssetName)
+    private var resolvedBundledImage: UIImage? {
+        if let hit = BundledCountryArtworkCache.cached(named: bundledAssetName) {
+            return hit
+        }
+        guard preparedAssetName == bundledAssetName else { return nil }
+        return preparedBundledImage
+    }
+
+    private var hasPendingBundledLoad: Bool {
+        guard let name = bundledAssetName, !name.isEmpty else { return false }
+        if resolvedBundledImage != nil { return false }
+        if BundledCountryArtworkCache.isKnownMissing(name) { return false }
+        return !bundledLoadFinished || preparedAssetName != name
     }
 
     private var currentURL: URL? {
@@ -27,6 +59,7 @@ struct HolidayCoverImageView: View, Equatable {
 
     var body: some View {
         clippedContent
+            .task(id: bundledAssetName) { await loadBundledArtworkIfNeeded() }
             .onChange(of: candidates) { _, _ in
                 candidateIndex = 0
                 allFailed = false
@@ -46,8 +79,10 @@ struct HolidayCoverImageView: View, Equatable {
 
     @ViewBuilder
     private var imageLayer: some View {
-        if let bundledImage {
+        if let bundledImage = resolvedBundledImage {
             bundledImageLayer(bundledImage)
+        } else if hasPendingBundledLoad {
+            Color(.tertiarySystemFill)
         } else {
             remoteImageLayer
         }
@@ -81,7 +116,6 @@ struct HolidayCoverImageView: View, Equatable {
             fallbackGradient
         } else {
             Color(.tertiarySystemFill)
-                .skeletonPulse()
         }
     }
 
@@ -96,6 +130,32 @@ struct HolidayCoverImageView: View, Equatable {
         )
     }
 
+    private func loadBundledArtworkIfNeeded() async {
+        guard let name = bundledAssetName, !name.isEmpty else {
+            preparedBundledImage = nil
+            preparedAssetName = nil
+            bundledLoadFinished = true
+            return
+        }
+        if let hit = BundledCountryArtworkCache.cached(named: name) {
+            preparedBundledImage = hit
+            preparedAssetName = name
+            bundledLoadFinished = true
+            return
+        }
+        if BundledCountryArtworkCache.isKnownMissing(name) {
+            preparedBundledImage = nil
+            preparedAssetName = name
+            bundledLoadFinished = true
+            return
+        }
+        let decoded = await BundledCountryArtworkCache.load(named: name)
+        guard !Task.isCancelled else { return }
+        preparedBundledImage = decoded
+        preparedAssetName = name
+        bundledLoadFinished = true
+    }
+
     private func advanceCandidate() {
         let nextIndex = candidateIndex + 1
         if nextIndex < candidates.count {
@@ -103,5 +163,45 @@ struct HolidayCoverImageView: View, Equatable {
         } else {
             allFailed = true
         }
+    }
+}
+
+@MainActor
+private enum BundledCountryArtworkCache {
+    private static var decoded: [String: UIImage] = [:]
+    private static var missing: Set<String> = []
+    private static var inFlight: [String: Task<UIImage?, Never>] = [:]
+
+    static func cached(named name: String?) -> UIImage? {
+        guard let name, !name.isEmpty else { return nil }
+        return decoded[name]
+    }
+
+    static func isKnownMissing(_ name: String) -> Bool {
+        missing.contains(name)
+    }
+
+    static func load(named name: String) async -> UIImage? {
+        if let hit = decoded[name] { return hit }
+        if missing.contains(name) { return nil }
+        let task = existingOrNewTask(for: name)
+        let result = await task.value
+        inFlight[name] = nil
+        if let result {
+            decoded[name] = result
+        } else {
+            missing.insert(name)
+        }
+        return result
+    }
+
+    private static func existingOrNewTask(for name: String) -> Task<UIImage?, Never> {
+        if let existing = inFlight[name] { return existing }
+        let task = Task.detached(priority: .userInitiated) { () -> UIImage? in
+            guard let raw = HolidayArtworkCatalog.bundledImage(forAssetName: name) else { return nil }
+            return await raw.byPreparingForDisplay() ?? raw
+        }
+        inFlight[name] = task
+        return task
     }
 }

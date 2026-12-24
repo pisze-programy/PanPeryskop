@@ -1,43 +1,94 @@
 import CoreImage
+import CryptoKit
 import ImageIO
 import UIKit
 
 @MainActor
 final class RemoteImageStore {
+    enum LoadOrigin: Equatable, Sendable {
+        case memory
+        case disk
+        case network
+    }
+
+    struct LoadResult: Sendable {
+        let image: UIImage
+        let origin: LoadOrigin
+    }
+
     static let shared = RemoteImageStore()
 
     nonisolated static let maxConcurrentDecodes = 8
 
-    private static let countLimit = 240
-    private static let totalCostLimit = 64 * 1024 * 1024
+    private static let thumbnailPixelThreshold = 450
+    private static let thumbnailCountLimit = 400
+    private static let thumbnailTotalCostLimit = 48 * 1024 * 1024
+    private static let largeCountLimit = 48
+    private static let largeTotalCostLimit = 48 * 1024 * 1024
     private static let blurCountLimit = 24
     private static let blurTotalCostLimit = 4 * 1024 * 1024
+    private static let maxDetachedFetches = 10
     nonisolated private static let blurMaxDimension: CGFloat = 80
     nonisolated private static let blurRadius: Double = 10
+    nonisolated private static let rawDiskThresholdBytes = 48 * 1024
+    nonisolated private static let diskJPEGQuality: CGFloat = 0.85
     nonisolated private static let decodeLimiter = DecodeLimiter(limit: maxConcurrentDecodes)
+    nonisolated private static let diskCache = DiskImageCache()
     nonisolated private static let blurContext = CIContext(options: [.cacheIntermediates: false])
+    nonisolated private static let imageSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpMaximumConnectionsPerHost = 12
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 30
+        config.waitsForConnectivity = false
+        return URLSession(configuration: config)
+    }()
 
-    private let cache = NSCache<NSString, UIImage>()
+    private let thumbnailCache = NSCache<NSString, UIImage>()
+    private let largeCache = NSCache<NSString, UIImage>()
     private let blurredCache = NSCache<NSURL, UIImage>()
     private var running: [String: LoadEntry] = [:]
-    private var runningBlurs: [URL: LoadEntry] = [:]
+    private var detachedOrder: [String] = []
+    private var runningBlurs: [URL: BlurEntry] = [:]
 
     private init() {
-        cache.countLimit = Self.countLimit
-        cache.totalCostLimit = Self.totalCostLimit
+        thumbnailCache.countLimit = Self.thumbnailCountLimit
+        thumbnailCache.totalCostLimit = Self.thumbnailTotalCostLimit
+        largeCache.countLimit = Self.largeCountLimit
+        largeCache.totalCostLimit = Self.largeTotalCostLimit
         blurredCache.countLimit = Self.blurCountLimit
         blurredCache.totalCostLimit = Self.blurTotalCostLimit
     }
 
     func cached(_ url: URL, maxPixelSize: Int? = nil) -> UIImage? {
         let key = Self.cacheKey(for: url, maxPixelSize: maxPixelSize)
-        if let hit = cache.object(forKey: key as NSString) { return hit }
+        if let hit = memoryCache(for: maxPixelSize).object(forKey: key as NSString) {
+            return hit
+        }
         guard maxPixelSize == nil else { return nil }
         return BundledMediaStore.cached(url)
     }
 
-    func load(_ url: URL, maxPixelSize: Int? = nil) async -> UIImage? {
+    func cachedOnDisk(_ url: URL, maxPixelSize: Int? = nil) async -> UIImage? {
         if let hit = cached(url, maxPixelSize: maxPixelSize) { return hit }
+        if Task.isCancelled { return nil }
+        let key = Self.cacheKey(for: url, maxPixelSize: maxPixelSize)
+        let decoded = await Self.loadFromLocalStorage(url, key: key, maxPixelSize: maxPixelSize)
+        guard let decoded, !Task.isCancelled else { return nil }
+        store(decoded, for: url, key: key, maxPixelSize: maxPixelSize)
+        return decoded
+    }
+
+    func load(_ url: URL, maxPixelSize: Int? = nil) async -> UIImage? {
+        await loadWithOrigin(url, maxPixelSize: maxPixelSize)?.image
+    }
+
+    func loadWithOrigin(_ url: URL, maxPixelSize: Int? = nil) async -> LoadResult? {
+        if let hit = cached(url, maxPixelSize: maxPixelSize) {
+            return LoadResult(image: hit, origin: .memory)
+        }
         if Task.isCancelled { return nil }
         let key = Self.cacheKey(for: url, maxPixelSize: maxPixelSize)
         let waiterID = UUID()
@@ -47,6 +98,12 @@ final class RemoteImageStore {
             Task { @MainActor [weak self] in
                 self?.cancelWaiter(waiterID, forKey: key)
             }
+        }
+    }
+
+    func prefetch(_ urls: [URL], maxPixelSize: Int) {
+        for url in urls.prefix(Self.maxDetachedFetches) {
+            enqueuePrefetch(url, maxPixelSize: maxPixelSize)
         }
     }
 
@@ -67,6 +124,21 @@ final class RemoteImageStore {
         }
     }
 
+    private func enqueuePrefetch(_ url: URL, maxPixelSize: Int) {
+        guard cached(url, maxPixelSize: maxPixelSize) == nil else { return }
+        let key = Self.cacheKey(for: url, maxPixelSize: maxPixelSize)
+        guard running[key] == nil else { return }
+        running[key] = startEntry(for: url, key: key, maxPixelSize: maxPixelSize, priority: .background)
+        markDetached(key)
+    }
+
+    private func memoryCache(for maxPixelSize: Int?) -> NSCache<NSString, UIImage> {
+        if let maxPixelSize, maxPixelSize <= Self.thumbnailPixelThreshold {
+            return thumbnailCache
+        }
+        return largeCache
+    }
+
     private static func cacheKey(for url: URL, maxPixelSize: Int?) -> String {
         let bucket = maxPixelSize.map(String.init) ?? "full"
         return "\(url.absoluteString)|\(bucket)"
@@ -77,24 +149,30 @@ final class RemoteImageStore {
         key: String,
         url: URL,
         maxPixelSize: Int?
-    ) async -> UIImage? {
+    ) async -> LoadResult? {
         await withCheckedContinuation { continuation in
             guard !Task.isCancelled else {
                 continuation.resume(returning: nil)
                 return
             }
-            var entry = running[key] ?? startEntry(for: url, key: key, maxPixelSize: maxPixelSize)
+            removeDetached(key)
+            var entry = running[key] ?? startEntry(for: url, key: key, maxPixelSize: maxPixelSize, priority: .utility)
             entry.waiters[waiterID] = continuation
             running[key] = entry
         }
     }
 
-    private func startEntry(for url: URL, key: String, maxPixelSize: Int?) -> LoadEntry {
+    private func startEntry(
+        for url: URL,
+        key: String,
+        maxPixelSize: Int?,
+        priority: TaskPriority
+    ) -> LoadEntry {
         var entry = LoadEntry()
         let token = entry.token
-        entry.task = Task.detached(priority: .utility) { [weak self] in
-            let image = await Self.fetchAndDecode(url, maxPixelSize: maxPixelSize)
-            await self?.finish(token, key: key, url: url, maxPixelSize: maxPixelSize, image: image)
+        entry.task = Task.detached(priority: priority) { [weak self] in
+            let result = await Self.fetchAndDecode(url, key: key, maxPixelSize: maxPixelSize)
+            await self?.finish(token, key: key, url: url, maxPixelSize: maxPixelSize, result: result)
         }
         return entry
     }
@@ -107,6 +185,29 @@ final class RemoteImageStore {
         running[key] = entry
         continuation.resume(returning: nil)
         guard entry.waiters.isEmpty else { return }
+        markDetached(key)
+    }
+
+    private func markDetached(_ key: String) {
+        removeDetached(key)
+        detachedOrder.append(key)
+        evictExcessDetachedFetches()
+    }
+
+    private func removeDetached(_ key: String) {
+        guard let index = detachedOrder.firstIndex(of: key) else { return }
+        detachedOrder.remove(at: index)
+    }
+
+    private func evictExcessDetachedFetches() {
+        while detachedOrder.count > Self.maxDetachedFetches {
+            let oldestKey = detachedOrder.removeFirst()
+            cancelIfDetached(forKey: oldestKey)
+        }
+    }
+
+    private func cancelIfDetached(forKey key: String) {
+        guard let entry = running[key], entry.waiters.isEmpty else { return }
         entry.task?.cancel()
         running[key] = nil
     }
@@ -116,19 +217,22 @@ final class RemoteImageStore {
         key: String,
         url: URL,
         maxPixelSize: Int?,
-        image: UIImage?
+        result: LoadResult?
     ) {
         guard let entry = running[key], entry.token == token else { return }
         running[key] = nil
-        if let image { store(image, for: url, key: key, maxPixelSize: maxPixelSize) }
-        resumeWaiters(of: entry, with: image)
+        removeDetached(key)
+        if let result {
+            store(result.image, for: url, key: key, maxPixelSize: maxPixelSize)
+        }
+        resumeWaiters(of: entry, with: result)
     }
 
     private func store(_ image: UIImage, for url: URL, key: String, maxPixelSize: Int?) {
         if maxPixelSize == nil {
             BundledMediaStore.store(image, for: url)
         }
-        cache.setObject(image, forKey: key as NSString, cost: Self.imageCost(image))
+        memoryCache(for: maxPixelSize).setObject(image, forKey: key as NSString, cost: Self.imageCost(image))
     }
 
     private func registerBlurWaiter(
@@ -147,8 +251,8 @@ final class RemoteImageStore {
         }
     }
 
-    private func startBlurEntry(for url: URL, sourceImage: UIImage) -> LoadEntry {
-        var entry = LoadEntry()
+    private func startBlurEntry(for url: URL, sourceImage: UIImage) -> BlurEntry {
+        var entry = BlurEntry()
         let token = entry.token
         entry.task = Task.detached(priority: .utility) { [weak self] in
             let image = await Self.withDecodeSlot {
@@ -177,23 +281,53 @@ final class RemoteImageStore {
         if let image {
             blurredCache.setObject(image, forKey: url as NSURL, cost: Self.imageCost(image))
         }
-        resumeWaiters(of: entry, with: image)
+        resumeBlurWaiters(of: entry, with: image)
     }
 
-    private func resumeWaiters(of entry: LoadEntry, with image: UIImage?) {
+    private func resumeWaiters(of entry: LoadEntry, with result: LoadResult?) {
+        for continuation in entry.waiters.values {
+            continuation.resume(returning: result)
+        }
+    }
+
+    private func resumeBlurWaiters(of entry: BlurEntry, with image: UIImage?) {
         for continuation in entry.waiters.values {
             continuation.resume(returning: image)
         }
     }
 
-    nonisolated private static func fetchAndDecode(_ url: URL, maxPixelSize: Int?) async -> UIImage? {
+    nonisolated private static func loadFromLocalStorage(
+        _ url: URL,
+        key: String,
+        maxPixelSize: Int?
+    ) async -> UIImage? {
         guard !Task.isCancelled else { return nil }
         if BundledMediaStore.matches(url) {
             return await withDecodeSlot {
                 await decodeBundled(url, maxPixelSize: maxPixelSize)
             }
         }
-        return await fetchRemoteAndDecode(url, maxPixelSize: maxPixelSize)
+        guard let diskData = await diskCache.readData(forKey: key), !Task.isCancelled else {
+            return nil
+        }
+        return await withDecodeSlot {
+            await decodeImageData(diskData, maxPixelSize: maxPixelSize)
+        }
+    }
+
+    nonisolated private static func fetchAndDecode(
+        _ url: URL,
+        key: String,
+        maxPixelSize: Int?
+    ) async -> LoadResult? {
+        guard !Task.isCancelled else { return nil }
+        if let local = await loadFromLocalStorage(url, key: key, maxPixelSize: maxPixelSize) {
+            return LoadResult(image: local, origin: .disk)
+        }
+        guard let remote = await fetchRemoteAndDecode(url, key: key, maxPixelSize: maxPixelSize) else {
+            return nil
+        }
+        return LoadResult(image: remote, origin: .network)
     }
 
     nonisolated private static func decodeBundled(_ url: URL, maxPixelSize: Int?) async -> UIImage? {
@@ -204,12 +338,42 @@ final class RemoteImageStore {
         return await decodeImageData(data, maxPixelSize: maxPixelSize)
     }
 
-    nonisolated private static func fetchRemoteAndDecode(_ url: URL, maxPixelSize: Int?) async -> UIImage? {
-        guard let (data, response) = try? await URLSession.shared.data(from: url) else { return nil }
+    nonisolated private static func fetchRemoteAndDecode(
+        _ url: URL,
+        key: String,
+        maxPixelSize: Int?
+    ) async -> UIImage? {
+        guard let (data, response) = try? await imageSession.data(from: url) else { return nil }
         guard isValidResponse(response), !Task.isCancelled else { return nil }
-        return await withDecodeSlot {
+        guard let decoded = await withDecodeSlot({
             await decodeImageData(data, maxPixelSize: maxPixelSize)
+        }) else {
+            return nil
         }
+        let diskBytes = encodeForDisk(image: decoded, originalData: data, maxPixelSize: maxPixelSize)
+        await diskCache.writeData(diskBytes, forKey: key)
+        return decoded
+    }
+
+    nonisolated private static func encodeForDisk(
+        image: UIImage,
+        originalData: Data,
+        maxPixelSize: Int?
+    ) -> Data {
+        guard maxPixelSize != nil, originalData.count > rawDiskThresholdBytes else {
+            return originalData
+        }
+        guard !hasAlphaChannel(image),
+              let jpeg = image.jpegData(compressionQuality: diskJPEGQuality),
+              jpeg.count < originalData.count else {
+            return originalData
+        }
+        return jpeg
+    }
+
+    nonisolated private static func hasAlphaChannel(_ image: UIImage) -> Bool {
+        guard let alphaInfo = image.cgImage?.alphaInfo else { return true }
+        return alphaInfo != .none && alphaInfo != .noneSkipFirst && alphaInfo != .noneSkipLast
     }
 
     nonisolated private static func decodeImageData(_ data: Data, maxPixelSize: Int?) async -> UIImage? {
@@ -304,8 +468,133 @@ final class RemoteImageStore {
 
     private struct LoadEntry {
         let token = UUID()
+        var waiters: [UUID: CheckedContinuation<LoadResult?, Never>] = [:]
+        var task: Task<Void, Never>?
+    }
+
+    private struct BlurEntry {
+        let token = UUID()
         var waiters: [UUID: CheckedContinuation<UIImage?, Never>] = [:]
         var task: Task<Void, Never>?
+    }
+
+    private actor DiskImageCache {
+        private static let ttlSeconds: TimeInterval = 7 * 24 * 60 * 60
+        private static let touchIntervalSeconds: TimeInterval = 24 * 60 * 60
+        private static let maxDiskBytes: Int64 = 150 * 1024 * 1024
+        private static let trimTargetBytes: Int64 = 110 * 1024 * 1024
+        private static let pruneWriteInterval = 32
+
+        private let directoryURL: URL
+        private var didCreateDirectory = false
+        private var didInitialPrune = false
+        private var writesSincePrune = 0
+
+        init() {
+            let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+            self.directoryURL = base.appendingPathComponent("RemoteImages", isDirectory: true)
+        }
+
+        func readData(forKey key: String) -> Data? {
+            let fileURL = fileURL(forKey: key)
+            guard let values = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]),
+                  let modifiedAt = values.contentModificationDate else {
+                return nil
+            }
+            let age = Date().timeIntervalSince(modifiedAt)
+            if age > Self.ttlSeconds {
+                try? FileManager.default.removeItem(at: fileURL)
+                return nil
+            }
+            guard let data = try? Data(contentsOf: fileURL), !data.isEmpty else {
+                return nil
+            }
+            if age > Self.touchIntervalSeconds {
+                try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: fileURL.path)
+            }
+            return data
+        }
+
+        func writeData(_ data: Data, forKey key: String) {
+            guard !data.isEmpty else { return }
+            ensureDirectory()
+            let fileURL = fileURL(forKey: key)
+            try? data.write(to: fileURL, options: .atomic)
+            writesSincePrune += 1
+            guard !didInitialPrune || writesSincePrune >= Self.pruneWriteInterval else { return }
+            didInitialPrune = true
+            writesSincePrune = 0
+            pruneIfNeeded()
+        }
+
+        private func ensureDirectory() {
+            guard !didCreateDirectory else { return }
+            try? FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+            didCreateDirectory = true
+        }
+
+        private func fileURL(forKey key: String) -> URL {
+            directoryURL.appendingPathComponent("\(Self.sha256Hex(key)).img", isDirectory: false)
+        }
+
+        private func pruneIfNeeded() {
+            let keys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey]
+            guard let urls = try? FileManager.default.contentsOfDirectory(
+                at: directoryURL,
+                includingPropertiesForKeys: Array(keys),
+                options: [.skipsHiddenFiles]
+            ) else {
+                return
+            }
+            let now = Date()
+            var liveEntries: [DiskEntry] = []
+            var totalBytes: Int64 = 0
+            for url in urls {
+                appendOrEvictExpired(url, keys: keys, now: now, live: &liveEntries, totalBytes: &totalBytes)
+            }
+            guard totalBytes > Self.maxDiskBytes else { return }
+            evictOldestEntries(&liveEntries, totalBytes: totalBytes)
+        }
+
+        private func appendOrEvictExpired(
+            _ url: URL,
+            keys: Set<URLResourceKey>,
+            now: Date,
+            live: inout [DiskEntry],
+            totalBytes: inout Int64
+        ) {
+            guard let values = try? url.resourceValues(forKeys: keys) else { return }
+            let modifiedAt = values.contentModificationDate ?? .distantPast
+            if now.timeIntervalSince(modifiedAt) > Self.ttlSeconds {
+                try? FileManager.default.removeItem(at: url)
+                return
+            }
+            let size = Int64(values.fileSize ?? 0)
+            live.append(DiskEntry(url: url, modifiedAt: modifiedAt, size: size))
+            totalBytes += size
+        }
+
+        private func evictOldestEntries(_ entries: inout [DiskEntry], totalBytes: Int64) {
+            entries.sort { $0.modifiedAt < $1.modifiedAt }
+            var remainingBytes = totalBytes
+            for entry in entries {
+                guard remainingBytes > Self.trimTargetBytes else { break }
+                try? FileManager.default.removeItem(at: entry.url)
+                remainingBytes -= entry.size
+            }
+        }
+
+        private static func sha256Hex(_ input: String) -> String {
+            let digest = SHA256.hash(data: Data(input.utf8))
+            return digest.map { String(format: "%02x", $0) }.joined()
+        }
+
+        private struct DiskEntry {
+            let url: URL
+            let modifiedAt: Date
+            let size: Int64
+        }
     }
 
     private actor DecodeLimiter {

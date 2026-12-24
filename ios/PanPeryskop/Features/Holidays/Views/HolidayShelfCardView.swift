@@ -56,7 +56,8 @@ struct HolidayShelfCardView: View, Equatable {
             alignment: .center,
             maxPixelSize: Self.artworkMaxPixelSize,
             clipsToBounds: false,
-            onFailure: { imageFailed = true }
+            onFailure: { imageFailed = true },
+            onSuccess: { if imageFailed { imageFailed = false } }
         ) {
             artworkPlaceholder
         }
@@ -79,7 +80,6 @@ struct HolidayShelfCardView: View, Equatable {
             }
         } else {
             Color(.tertiarySystemFill)
-                .skeletonPulse()
         }
     }
 

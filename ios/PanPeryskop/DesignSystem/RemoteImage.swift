@@ -7,6 +7,7 @@ struct RemoteImage<Placeholder: View>: View {
     let maxPixelSize: Int?
     let clipsToBounds: Bool
     let onFailure: (() -> Void)?
+    let onSuccess: (() -> Void)?
     let placeholder: Placeholder
 
     private static var fadeDuration: Double { 0.14 }
@@ -14,6 +15,7 @@ struct RemoteImage<Placeholder: View>: View {
     @State private var image: UIImage?
     @State private var loadedURL: URL?
     @State private var loadedMaxPixelSize: Int?
+    @State private var shouldAnimateInsertion = false
 
     init(
         url: URL?,
@@ -22,6 +24,7 @@ struct RemoteImage<Placeholder: View>: View {
         maxPixelSize: Int? = nil,
         clipsToBounds: Bool = true,
         onFailure: (() -> Void)? = nil,
+        onSuccess: (() -> Void)? = nil,
         @ViewBuilder placeholder: () -> Placeholder
     ) {
         self.url = url
@@ -30,6 +33,7 @@ struct RemoteImage<Placeholder: View>: View {
         self.maxPixelSize = maxPixelSize
         self.clipsToBounds = clipsToBounds
         self.onFailure = onFailure
+        self.onSuccess = onSuccess
         self.placeholder = placeholder()
 
         let initialHit = url.flatMap { RemoteImageStore.shared.cached($0, maxPixelSize: maxPixelSize) }
@@ -69,7 +73,7 @@ struct RemoteImage<Placeholder: View>: View {
     }
 
     private var insertionTransition: AnyTransition {
-        fadesIn ? .asymmetric(insertion: .opacity, removal: .identity) : .identity
+        shouldAnimateInsertion ? .asymmetric(insertion: .opacity, removal: .identity) : .identity
     }
 
     private var displayedImage: UIImage? {
@@ -88,20 +92,27 @@ struct RemoteImage<Placeholder: View>: View {
             return
         }
         if loadedURL == url && loadedMaxPixelSize == maxPixelSize, image != nil {
+            onSuccess?()
             return
         }
-        if let hit = RemoteImageStore.shared.cached(url, maxPixelSize: maxPixelSize) {
-            applyImmediate(hit, for: url)
+        if let ramHit = RemoteImageStore.shared.cached(url, maxPixelSize: maxPixelSize) {
+            applyImmediate(ramHit, for: url)
             return
         }
-        resetState()
-        let loaded = await RemoteImageStore.shared.load(url, maxPixelSize: maxPixelSize)
+        if let diskHit = await RemoteImageStore.shared.cachedOnDisk(url, maxPixelSize: maxPixelSize) {
+            guard !Task.isCancelled else { return }
+            applyImmediate(diskHit, for: url)
+            return
+        }
         guard !Task.isCancelled else { return }
-        if Self.shouldMarkFailed(for: loaded) {
+        resetState()
+        let result = await RemoteImageStore.shared.loadWithOrigin(url, maxPixelSize: maxPixelSize)
+        guard !Task.isCancelled else { return }
+        guard let result else {
             markFailed(for: url)
             return
         }
-        applyLoaded(loaded, for: url)
+        applyResult(result, for: url)
     }
 
     private func markFailed(for url: URL) {
@@ -110,29 +121,39 @@ struct RemoteImage<Placeholder: View>: View {
     }
 
     private func resetState() {
-        guard loadedURL != nil || loadedMaxPixelSize != nil || image != nil else { return }
+        guard loadedURL != nil || loadedMaxPixelSize != nil || image != nil || shouldAnimateInsertion else { return }
+        shouldAnimateInsertion = false
         loadedURL = nil
         loadedMaxPixelSize = nil
         image = nil
     }
 
     private func applyImmediate(_ hit: UIImage?, for url: URL) {
-        guard loadedURL != url || loadedMaxPixelSize != maxPixelSize || image !== hit else { return }
-        loadedURL = url
-        loadedMaxPixelSize = maxPixelSize
-        image = hit
+        if shouldAnimateInsertion {
+            shouldAnimateInsertion = false
+        }
+        if loadedURL != url || loadedMaxPixelSize != maxPixelSize || image !== hit {
+            loadedURL = url
+            loadedMaxPixelSize = maxPixelSize
+            image = hit
+        }
+        if hit != nil {
+            onSuccess?()
+        }
     }
 
-    private func applyLoaded(_ loaded: UIImage?, for url: URL) {
-        guard fadesIn, loaded != nil else {
-            applyImmediate(loaded, for: url)
+    private func applyResult(_ result: RemoteImageStore.LoadResult, for url: URL) {
+        guard fadesIn, result.origin == .network else {
+            applyImmediate(result.image, for: url)
             return
         }
+        shouldAnimateInsertion = true
         withAnimation(.easeInOut(duration: Self.fadeDuration)) {
             loadedURL = url
             loadedMaxPixelSize = maxPixelSize
-            image = loaded
+            image = result.image
         }
+        onSuccess?()
     }
 
     private struct LoadKey: Equatable {
@@ -148,7 +169,8 @@ extension RemoteImage where Placeholder == EmptyView {
         alignment: Alignment = .center,
         maxPixelSize: Int? = nil,
         clipsToBounds: Bool = true,
-        onFailure: (() -> Void)? = nil
+        onFailure: (() -> Void)? = nil,
+        onSuccess: (() -> Void)? = nil
     ) {
         self.init(
             url: url,
@@ -156,7 +178,8 @@ extension RemoteImage where Placeholder == EmptyView {
             alignment: alignment,
             maxPixelSize: maxPixelSize,
             clipsToBounds: clipsToBounds,
-            onFailure: onFailure
+            onFailure: onFailure,
+            onSuccess: onSuccess
         ) {
             EmptyView()
         }

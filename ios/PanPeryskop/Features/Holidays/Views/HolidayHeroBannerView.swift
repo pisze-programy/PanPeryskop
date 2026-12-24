@@ -20,9 +20,9 @@ struct HolidayHeroBannerView: View, Equatable {
     @State private var loadedImage: UIImage?
     @State private var loadedURL: URL?
     @State private var loadedKey: String?
-    @State private var failedKey: String?
     @State private var blurredBackdrop: UIImage?
     @State private var blurredBackdropURL: URL?
+    @State private var shouldAnimateArtwork = false
 
     init(banner: HolidayHeroBanner, onTap: @escaping () -> Void) {
         self.banner = banner
@@ -76,12 +76,10 @@ struct HolidayHeroBannerView: View, Equatable {
     }
 
     var body: some View {
-        if failedKey != taskKey {
-            bannerButton
-                .padding(.horizontal, Theme.Spacing.l)
-                .padding(.vertical, Theme.Spacing.s)
-                .task(id: taskKey) { await loadImages() }
-        }
+        bannerButton
+            .padding(.horizontal, Theme.Spacing.l)
+            .padding(.vertical, Theme.Spacing.s)
+            .task(id: taskKey) { await loadImages() }
     }
 
     private var bannerButton: some View {
@@ -123,10 +121,9 @@ struct HolidayHeroBannerView: View, Equatable {
     private var artworkLayer: some View {
         if let image = displayedImage {
             framedArtwork(for: image)
-                .transition(.opacity)
+                .transition(shouldAnimateArtwork ? .opacity : .identity)
         } else {
             loadingBackdrop
-                .skeletonPulse()
         }
     }
 
@@ -307,7 +304,7 @@ struct HolidayHeroBannerView: View, Equatable {
         guard !Task.isCancelled else { return }
         if let fallbackURL, await loadCandidate(fallbackURL, key: key) { return }
         guard !Task.isCancelled else { return }
-        markFailed(key: key)
+        clearStaleArtwork(for: key)
     }
 
     private func loadCandidate(_ url: URL, key: String) async -> Bool {
@@ -316,17 +313,22 @@ struct HolidayHeroBannerView: View, Equatable {
             return true
         }
         if let hit = RemoteImageStore.shared.cached(url, maxPixelSize: Self.maxPixelSize) {
-            applyImmediate(hit, url: url, key: key)
+            let cachedBlur = Self.isPortraitAspect(hit) ? RemoteImageStore.shared.cachedBlurredBackdrop(for: url) : nil
+            applyImmediate(hit, url: url, key: key, backdrop: cachedBlur)
             await ensureBlurredBackdropIfNeeded(for: hit, url: url, key: key)
             return true
         }
-        guard let fetched = await RemoteImageStore.shared.load(url, maxPixelSize: Self.maxPixelSize) else {
+        guard let result = await RemoteImageStore.shared.loadWithOrigin(url, maxPixelSize: Self.maxPixelSize) else {
             return false
         }
         guard !Task.isCancelled else { return true }
-        let blur = await loadBackdropIfPortrait(fetched, url: url)
+        let blur = await loadBackdropIfPortrait(result.image, url: url)
         guard !Task.isCancelled else { return true }
-        applyLoaded(fetched, url: url, key: key, backdrop: blur)
+        if result.origin == .network {
+            applyLoaded(result.image, url: url, key: key, backdrop: blur)
+        } else {
+            applyImmediate(result.image, url: url, key: key, backdrop: blur)
+        }
         return true
     }
 
@@ -350,19 +352,24 @@ struct HolidayHeroBannerView: View, Equatable {
         return await RemoteImageStore.shared.blurredBackdrop(for: url, sourceImage: image)
     }
 
-    private func applyImmediate(_ image: UIImage, url: URL, key: String) {
-        guard failedKey != nil || loadedKey != key || loadedURL != url || loadedImage !== image else {
+    private func applyImmediate(_ image: UIImage, url: URL, key: String, backdrop: UIImage?) {
+        if shouldAnimateArtwork {
+            shouldAnimateArtwork = false
+        }
+        let targetBlurURL = backdrop == nil ? nil : url
+        guard loadedKey != key || loadedURL != url || loadedImage !== image || blurredBackdropURL != targetBlurURL || blurredBackdrop !== backdrop else {
             return
         }
-        failedKey = nil
         loadedKey = key
         loadedURL = url
         loadedImage = image
+        blurredBackdropURL = targetBlurURL
+        blurredBackdrop = backdrop
     }
 
     private func applyLoaded(_ image: UIImage, url: URL, key: String, backdrop: UIImage?) {
+        shouldAnimateArtwork = true
         withAnimation(.easeInOut(duration: Self.fadeDuration)) {
-            failedKey = nil
             loadedKey = key
             loadedURL = url
             loadedImage = image
@@ -377,16 +384,14 @@ struct HolidayHeroBannerView: View, Equatable {
         blurredBackdrop = image
     }
 
-    private func markFailed(key: String) {
-        guard failedKey != key || loadedKey != nil || loadedURL != nil || loadedImage != nil else {
-            return
-        }
+    private func clearStaleArtwork(for key: String) {
+        guard loadedKey != key || loadedImage != nil else { return }
+        shouldAnimateArtwork = false
         loadedKey = nil
         loadedURL = nil
         loadedImage = nil
         blurredBackdropURL = nil
         blurredBackdrop = nil
-        failedKey = key
     }
 
     private static func makeTaskKey(primary: URL, fallback: URL?) -> String {

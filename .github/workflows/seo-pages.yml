@@ -2,7 +2,7 @@ name: SEO Static Pages
 
 on:
   schedule:
-    - cron: '30 5 * * *'
+    - cron: '0 6 * * *'
   workflow_dispatch:
     inputs:
       submit_indexnow:

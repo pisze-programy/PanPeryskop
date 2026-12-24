@@ -1,3 +1,4 @@
+import process from 'node:process';
 import type { DatabaseSync } from 'node:sqlite';
 import {
   isAllowedHolidayImageUrl,
@@ -19,22 +20,39 @@ import type { HolidayRawOffer } from '../../../../holidays/types';
 import { logHolidays } from './log';
 import type { HolidaysJobOptions, HolidaysProviderLanes } from './types';
 
+function readEnvNonNegativeInt(
+  env: Readonly<Record<string, string | undefined>>,
+  name: string,
+): number | undefined {
+  const raw = env[name]?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return undefined;
+  return Number.parseInt(raw, 10);
+}
+
 export function resolvePlanMode(raw: string | undefined): HolidayPlanMode {
   return raw?.trim().toLowerCase() === 'plan_a' ? 'plan_a' : 'plan_b';
 }
 
 export function createPlanBProviderLanes(
   planMode: HolidayPlanMode = 'plan_b',
+  env: Readonly<Record<string, string | undefined>> = process.env,
 ): HolidaysProviderLanes {
   return {
-    laneA: [new FlyProvider({ planMode, pageSize: FLY_DEFAULT_PAGE_SIZE })],
+    laneA: [
+      new FlyProvider({
+        planMode,
+        pageSize: FLY_DEFAULT_PAGE_SIZE,
+        concurrency: readEnvNonNegativeInt(env, 'HOLIDAYS_FLY_CONCURRENCY'),
+        maxRetries: readEnvNonNegativeInt(env, 'HOLIDAYS_FLY_MAX_RETRIES'),
+      }),
+    ],
     laneB: [new RainbowProvider(), new DreamtoursProvider(), new WakacjeTuiProvider()],
   };
 }
 
 export function resolveProviderLanes(opts: HolidaysJobOptions): HolidaysProviderLanes {
   if (!opts.providers) {
-    return createPlanBProviderLanes(opts.planMode ?? 'plan_b');
+    return createPlanBProviderLanes(opts.planMode ?? 'plan_b', opts.cdnEnv ?? process.env);
   }
   if (Array.isArray(opts.providers)) {
     return {

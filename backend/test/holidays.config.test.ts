@@ -15,6 +15,7 @@ import {
   isAllowedHolidayImageUrl,
   isAllowedHolidayOfferUrl,
   isBlockedHolidayUrl,
+  RAINBOW_OFFER_TOKEN_RE,
   type HolidaySourceHost,
 } from '../src/config/holidayProviders';
 import {
@@ -39,12 +40,17 @@ import {
   type HolidayOfferWire,
 } from '../src/config/holidays';
 import {
+  addDaysIso,
+  computeDaysUntilDeparture,
+  diffIsoDays,
   FL_MAX_MASK,
   HOLIDAY_NIGHTS_BUCKET_1_5,
   HOLIDAY_NIGHTS_BUCKET_6_8,
   HOLIDAY_NIGHTS_BUCKET_9_15,
   HOLIDAY_NIGHTS_BUCKET_16_PLUS,
   HOLIDAY_SIGNAL_FIRST_MINUTE,
+  isUltraOr24hAllInclusive,
+  isValidIsoDate,
   nightsBucketMaskForNights,
 } from '../src/config/holidaySignals';
 import { validateOfferWire } from '../src/holidays/urlSanitizer';
@@ -415,4 +421,37 @@ test('Clean Architecture: seo/ has zero imports from holidays/ and holiday confi
   for (const file of configFiles) {
     assert.equal(nodeImportRe.test(readFileSync(file, 'utf8')), false, `Unexpected node:* import in ${file}`);
   }
+
+  const flyProviderSrc = readFileSync(
+    join(import.meta.dirname, '..', 'src', 'holidays', 'providers', 'flyProvider.ts'),
+    'utf8',
+  );
+  assert.equal(/process\.env/.test(flyProviderSrc), false, 'flyProvider.ts must not read process.env');
+});
+
+test('shared holidaySignals ISO date helpers, UAI matcher, and RAINBOW_OFFER_TOKEN_RE work consistently', () => {
+  assert.equal(isValidIsoDate('2027-07-15'), true);
+  assert.equal(isValidIsoDate('2028-02-29'), true);
+  assert.equal(isValidIsoDate('2027-02-29'), false);
+  assert.equal(isValidIsoDate('2027-02-30'), false);
+  assert.equal(isValidIsoDate('not-a-date'), false);
+  assert.equal(isValidIsoDate(null), false);
+
+  assert.equal(addDaysIso('2027-01-24', 7), '2027-01-31');
+  assert.equal(addDaysIso('2028-02-28', 1), '2028-02-29');
+  assert.equal(addDaysIso('2027-12-31', 1), '2028-01-01');
+  assert.equal(diffIsoDays('2027-01-24', '2027-01-31'), 7);
+  assert.equal(diffIsoDays('2027-02-30', '2027-03-05'), null);
+  assert.equal(computeDaysUntilDeparture('2027-05-15', '2027-05-01'), 14);
+  assert.equal(computeDaysUntilDeparture('2027-02-30', '2027-05-01'), 999);
+
+  for (const label of ['UAI', 'Ultra AI', 'All Inclusive Ultra', 'AI+', 'All Inclusive+', 'All Inclusive 24h']) {
+    assert.equal(isUltraOr24hAllInclusive('all_inclusive', label), true, `Expected UAI for ${label}`);
+  }
+  assert.equal(isUltraOr24hAllInclusive('all_inclusive', 'All Inclusive'), false);
+  assert.equal(isUltraOr24hAllInclusive('hb', 'UAI'), false);
+  assert.equal(isUltraOr24hAllInclusive('hb', 'HB Plus'), false);
+
+  assert.equal(RAINBOW_OFFER_TOKEN_RE.test('TOKEN_HILTON_1335'), true);
+  assert.equal(RAINBOW_OFFER_TOKEN_RE.test('bad#fragment'), false);
 });

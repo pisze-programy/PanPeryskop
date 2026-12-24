@@ -7,6 +7,7 @@ import {
   computeDaysUntilDeparture,
   HOLIDAY_SIGNAL_HIST_DROP,
   HOLIDAY_SIGNAL_LOWEST_30D,
+  isValidIsoDate,
   TG_EXOTIC,
   TG_FAMILY,
   TG_ROUND_TRIP,
@@ -14,7 +15,6 @@ import {
 import {
   BOARD_GROUPS,
   isExoticCountry,
-  ISO_DATE_RE,
   KNOWN_ORIGIN_IATAS,
   type HolidayOfferWire,
 } from '../../../config/holidays';
@@ -60,13 +60,6 @@ function hasValidOfferIdentity(offer: HolidayOfferWire): boolean {
   if (!isNonEmptyString(offer.c) || !isNonEmptyString(offer.r)) return false;
   if (typeof offer.o !== 'string') return false;
   return typeof offer.or === 'string' && KNOWN_ORIGIN_IATAS.has(offer.or.toUpperCase());
-}
-
-function isValidIsoDate(value: unknown): value is string {
-  if (typeof value !== 'string' || !ISO_DATE_RE.test(value)) return false;
-  const parsed = Date.parse(`${value}T00:00:00Z`);
-  if (!Number.isFinite(parsed)) return false;
-  return new Date(parsed).toISOString().slice(0, 10) === value;
 }
 
 function hasValidOfferMetrics(offer: HolidayOfferWire): boolean {

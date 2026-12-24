@@ -1552,10 +1552,77 @@ test('DreamtoursProvider and RainbowProvider normalize country aliases and tag e
     { rawCountry: 'Tuerkei', expectedCountry: 'Turcja', expectedExotic: false },
     { rawCountry: 'Kroatien', expectedCountry: 'Chorwacja', expectedExotic: false },
     { rawCountry: 'IE', expectedCountry: 'Irlandia', expectedExotic: false },
+    { rawCountry: 'Spain', expectedCountry: 'Hiszpania', expectedExotic: false },
+    { rawCountry: 'Stany-Zjednoczone', expectedCountry: 'USA', expectedExotic: false },
+    { rawCountry: 'USA', expectedCountry: 'USA', expectedExotic: false },
+    { rawCountry: 'SE', expectedCountry: 'Szwecja', expectedExotic: false },
+    { rawCountry: 'madera', expectedCountry: 'Portugalia', expectedExotic: false },
   ];
 
   cases.forEach(assertDreamtoursCountryNormalization);
   cases.forEach(assertRainbowCountryNormalization);
+
+  assert.equal(
+    mapDreamtoursOffer(
+      makeDreamtoursRaw({
+        hotel: {
+          ...makeDreamtoursRaw().hotel,
+          country: '&nbsp;',
+          providerOriginalCountry: undefined,
+          destination: undefined,
+        },
+      }),
+      'WAW',
+      '2026-12-31',
+    ),
+    null,
+  );
+  assert.equal(
+    extractRainbowHotelMeta(
+      makeRainbowBloczek({
+        BazoweInformacje: {
+          ...makeRainbowBloczek().BazoweInformacje,
+          Panstwa: ['&nbsp;'],
+        },
+      }),
+    ),
+    null,
+  );
+
+  for (const uaiLabel of ['UAI', 'AI+', 'All Inclusive+']) {
+    const dtUai = mapDreamtoursOffer(
+      makeDreamtoursRaw({
+        accommodation: { boardType: 'AI', boardDescription: uaiLabel },
+      }),
+      'WAW',
+      '2026-12-31',
+    );
+    assert.ok(dtUai, `Expected Dreamtours offer for ${uaiLabel}`);
+    assert.notEqual(dtUai.tagsMask & TG_ULTRA_OR_24H_ALL_INCLUSIVE, 0);
+
+    const rplMeta = extractRainbowHotelMeta(
+      makeRainbowBloczek({
+        Wyzywienia: [{ Nazwa: uaiLabel, Url: 'all-inclusive', UslugiId: [51] }],
+      }),
+    )!;
+    const rplUai = buildRainbowOffer(
+      {
+        originIata: 'WAW',
+        hotelKey: rplMeta.hotelKey,
+        token: 'TOKEN_UAI_SHARED',
+        rawItem: makeRainbowSearchItem({ UnikalnyKluczOferty: 'TOKEN_UAI_SHARED' }),
+        departureDate: '2027-07-10',
+        nights: 7,
+        pricePln: 3300,
+        operatorRefPln: null,
+        boardServiceId: 51,
+        category: 'wypoczynek',
+        promos: [],
+      },
+      rplMeta,
+    );
+    assert.notEqual(rplUai.tagsMask & TG_ULTRA_OR_24H_ALL_INCLUSIVE, 0);
+  }
 
   const dtFallback = mapDreamtoursOffer(
     makeDreamtoursRaw({

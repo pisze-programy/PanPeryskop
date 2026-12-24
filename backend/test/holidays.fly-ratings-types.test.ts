@@ -26,6 +26,10 @@ import {
 } from '../src/holidays/signals';
 import type { HolidayRawOffer } from '../src/holidays/types';
 import { toV2BoardIndex } from '../src/holidays/v2';
+import {
+  createPlanBProviderLanes,
+  resolveProviderLanes,
+} from '../src/seed/executors/vps/holidays/providerRunner';
 
 const TODAY_ISO = '2026-12-31';
 const SAMPLE_TOKEN = 'pcIXoyTq4bfBwUAX_BLGwcAAogPvEux4w-UpPPko1sBeIcz-6bwcHaIOyMQ';
@@ -158,7 +162,15 @@ test('parseFlyCmsRating falls back to Google 0-5 rating and then legacy rating w
 });
 
 test('mapFlyOffer resolves serviceDesc for boardGroup, boardDesc, and UAI detection', () => {
-  const uaiCases = ['Ultra AI', 'All Inclusive Ultra', 'All Inclusive 24h', 'All Inclusive Plus', 'AI+'];
+  const uaiCases = [
+    'UAI',
+    'Ultra AI',
+    'All Inclusive Ultra',
+    'All Inclusive 24h',
+    'All Inclusive Plus',
+    'All Inclusive+',
+    'AI+',
+  ];
   for (const serviceDesc of uaiCases) {
     const mapped = mapFlyOffer(
       makeFlyRaw({ catering: 'all_inclusive', serviceDesc }),
@@ -184,8 +196,12 @@ test('mapFlyOffer resolves serviceDesc for boardGroup, boardDesc, and UAI detect
   assert.ok(serviceDescWithoutCatering);
   assert.equal(serviceDescWithoutCatering.boardGroup, 'all_inclusive');
   assert.equal((serviceDescWithoutCatering.tagsMask & TG_ULTRA_OR_24H_ALL_INCLUSIVE) !== 0, true);
+  assert.equal(normalizeBoardGroup(undefined, 'UAI'), 'all_inclusive');
   assert.equal(normalizeBoardGroup(undefined, 'Ultra AI'), 'all_inclusive');
   assert.equal(normalizeBoardGroup(undefined, 'AI+'), 'all_inclusive');
+  assert.equal(normalizeBoardGroup(undefined, 'All Inclusive+'), 'all_inclusive');
+  assert.equal(normalizeBoardGroup(undefined, 'Half Board Plus'), 'hb');
+  assert.equal(normalizeBoardGroup(undefined, 'Full Board Plus'), 'fb');
 
   const serviceDescOverridesCateringName = mapFlyOffer(
     makeFlyRaw({
@@ -266,24 +282,24 @@ test('mapFlyOffer sets TG_ROUND_TRIP, TG_CITY_BREAK, TG_FAMILY, and TG_BEACHFRON
   assert.ok(cityBreakByAttr);
   assert.equal((cityBreakByAttr.tagsMask & TG_CITY_BREAK) !== 0, true);
 
-  const familyAndBeachByAttrs = mapFlyOffer(
+  const beachAttrWithoutCmsFamily = mapFlyOffer(
     makeFlyRaw({
       attributes: ['family_with_child', 'beach_access', 'adults_only', 'water_slides'],
     }),
     'WAW',
     TODAY_ISO,
   );
-  assert.ok(familyAndBeachByAttrs);
-  assert.equal((familyAndBeachByAttrs.tagsMask & TG_FAMILY) !== 0, true);
-  assert.equal((familyAndBeachByAttrs.tagsMask & TG_BEACHFRONT) !== 0, true);
-  assert.equal(familyAndBeachByAttrs.tagsMask & ~TG_MAX_MASK, 0);
+  assert.ok(beachAttrWithoutCmsFamily);
+  assert.equal((beachAttrWithoutCmsFamily.tagsMask & TG_FAMILY) !== 0, false);
+  assert.equal((beachAttrWithoutCmsFamily.tagsMask & TG_BEACHFRONT) !== 0, true);
+  assert.equal(beachAttrWithoutCmsFamily.tagsMask & ~TG_MAX_MASK, 0);
 
   const familyByCmsAttr = mapFlyOffer(
     makeFlyRaw({
       cmsData: {
         tripadvisorRating: 4.6,
         tripadvisorNumReviews: 240,
-        flyAttributes: [{ name: 'Wakacje dla rodzin' }],
+        flyAttributes: [{ name: 'Dla rodzin z dziećmi' }],
       },
     }),
     'WAW',
@@ -309,6 +325,17 @@ test('normalizeHolidayCountryName collapses aliases and EXOTIC_COUNTRY_NORMS cov
     ['Kroatien', 'Chorwacja'],
     ['OM', 'Oman'],
     ['IE', 'Irlandia'],
+    ['Spain', 'Hiszpania'],
+    ['Stany-Zjednoczone', 'USA'],
+    ['Stany Zjednoczone', 'USA'],
+    ['USA', 'USA'],
+    ['SE', 'Szwecja'],
+    ['madera', 'Portugalia'],
+    ['Madera', 'Portugalia'],
+    ['&nbsp;', ''],
+    ['&nbsp;Spain&nbsp;', 'Hiszpania'],
+    ['Stany&nbsp;Zjednoczone', 'USA'],
+    ['&#160;', ''],
     ['  Grecja  ', 'Grecja'],
     ['Karaiby', 'Karaiby'],
     ['   ', ''],
@@ -318,6 +345,7 @@ test('normalizeHolidayCountryName collapses aliases and EXOTIC_COUNTRY_NORMS cov
   }
   assert.equal(normalizeHolidayCountryName(undefined), '');
   assert.equal(normalizeHolidayCountryName(null), '');
+  assert.equal(mapFlyOffer(makeFlyRaw({ country: '&nbsp;' }), 'WAW', TODAY_ISO), null);
 
   assert.equal(EXOTIC_COUNTRY_NORMS.has('karaiby'), true);
   assert.equal(isExoticCountry('Karaiby'), true);
@@ -342,7 +370,7 @@ test('normalizeHolidayCountryName collapses aliases and EXOTIC_COUNTRY_NORMS cov
   }
 });
 
-test('FlyProvider runs bounded concurrency with shared pacing and respects HOLIDAYS_FLY_CONCURRENCY env', async () => {
+test('FlyProvider runs bounded concurrency via options while providerRunner wires HOLIDAYS_FLY_* env vars', async () => {
   assert.equal(FLY_DEFAULT_CONCURRENCY, 2);
   assert.equal(FLY_DEFAULT_MAX_RETRIES, 2);
 
@@ -381,27 +409,27 @@ test('FlyProvider runs bounded concurrency with shared pacing and respects HOLID
   const prevEnv = process.env.HOLIDAYS_FLY_CONCURRENCY;
   try {
     process.env.HOLIDAYS_FLY_CONCURRENCY = '99';
-    let envInFlight = 0;
-    let envPeak = 0;
-    const envProvider = new FlyProvider({
+    let directInFlight = 0;
+    let directPeak = 0;
+    const directProvider = new FlyProvider({
       planMode: 'plan_a',
       origins: ['SZY'],
       paceMs: 0,
     });
-    const envRes = await envProvider.fetchOffers({
+    const directRes = await directProvider.fetchOffers({
       todayIso: TODAY_ISO,
       sleepMs: async () => {},
       onOfferBatch: () => {},
       fetchImpl: async () => {
-        envInFlight += 1;
-        envPeak = Math.max(envPeak, envInFlight);
+        directInFlight += 1;
+        directPeak = Math.max(directPeak, directInFlight);
         await new Promise((resolve) => setTimeout(resolve, 15));
-        envInFlight -= 1;
+        directInFlight -= 1;
         return new Response(JSON.stringify({ data: { count: 0, offers: [] } }), { status: 200 });
       },
     });
-    assert.equal(envRes.requestsSent, 12);
-    assert.equal(envPeak, FLY_MAX_CONCURRENCY);
+    assert.equal(directRes.requestsSent, 12);
+    assert.equal(directPeak, FLY_DEFAULT_CONCURRENCY);
   } finally {
     if (prevEnv === undefined) {
       delete process.env.HOLIDAYS_FLY_CONCURRENCY;
@@ -409,6 +437,56 @@ test('FlyProvider runs bounded concurrency with shared pacing and respects HOLID
       process.env.HOLIDAYS_FLY_CONCURRENCY = prevEnv;
     }
   }
+
+  const lanesFromEnv = createPlanBProviderLanes('plan_a', {
+    HOLIDAYS_FLY_CONCURRENCY: '99',
+    HOLIDAYS_FLY_MAX_RETRIES: '0',
+  });
+  let envInFlight = 0;
+  let envPeak = 0;
+  const envFly = lanesFromEnv.laneA[0] as FlyProvider;
+  const envRes = await envFly.fetchOffers({
+    todayIso: TODAY_ISO,
+    sleepMs: async () => {},
+    onOfferBatch: () => {},
+    fetchImpl: async () => {
+      envInFlight += 1;
+      envPeak = Math.max(envPeak, envInFlight);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      envInFlight -= 1;
+      return new Response('unavailable', { status: 503 });
+    },
+  });
+  assert.equal(envPeak, FLY_MAX_CONCURRENCY);
+  assert.equal(envRes.requestsSent, 204);
+
+  const resolvedLanes = resolveProviderLanes({
+    baseUrl: '',
+    token: '',
+    dbPath: ':memory:',
+    todayIso: TODAY_ISO,
+    nowMs: Date.parse('2026-12-31T00:00:00Z'),
+    dryRun: true,
+    skipImageHead: true,
+    snitchEnv: {},
+    planMode: 'plan_a',
+    cdnEnv: { HOLIDAYS_FLY_CONCURRENCY: '3', HOLIDAYS_FLY_MAX_RETRIES: '0' },
+  });
+  let resolvedInFlight = 0;
+  let resolvedPeak = 0;
+  await resolvedLanes.laneA[0].fetchOffers({
+    todayIso: TODAY_ISO,
+    sleepMs: async () => {},
+    onOfferBatch: () => {},
+    fetchImpl: async () => {
+      resolvedInFlight += 1;
+      resolvedPeak = Math.max(resolvedPeak, resolvedInFlight);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      resolvedInFlight -= 1;
+      return new Response(JSON.stringify({ data: { count: 0, offers: [] } }), { status: 200 });
+    },
+  });
+  assert.equal(resolvedPeak, 3);
 });
 
 test('FlyProvider retries transient 5xx, network ECONNRESET, and AbortError with exponential backoff', async () => {

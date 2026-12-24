@@ -1,6 +1,7 @@
 import {
   isAllowedHolidayImageUrl,
   isAllowedHolidayOfferUrl,
+  RAINBOW_OFFER_TOKEN_RE,
 } from '../../config/holidayProviders';
 import { isExoticCountry, normalizeOriginCode } from '../airports';
 import { normalizeRegionCluster } from '../dedup';
@@ -216,8 +217,6 @@ export function extractRainbowHotelKey(rawId: string | undefined): string | null
   const key = trimmed.split(':')[0].trim();
   return key.length > 0 ? key : null;
 }
-
-const RAINBOW_OFFER_TOKEN_RE = /^[A-Za-z0-9_.:+/=-]{1,200}$/;
 
 export function canonicalizeRainbowOfferUrl(
   urlNoParams: string | undefined,

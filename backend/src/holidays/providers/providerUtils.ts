@@ -1,6 +1,14 @@
+import {
+  addDaysIso,
+  diffIsoDays,
+  isUltraOr24hAllInclusive,
+  isValidIsoDate,
+} from '../../config/holidaySignals';
 import { normalizeOriginCode, stripDiacriticsLower } from '../airports';
 import type { HolidayProviderContext } from '../provider';
 import type { BoardGroup, HolidaySourceHost } from '../types';
+
+export { addDaysIso, diffIsoDays, isValidIsoDate };
 
 export const DEFAULT_PROVIDER_PACE_MS = 1_200;
 export const DEFAULT_REQUEST_TIMEOUT_MS = 45_000;
@@ -46,8 +54,6 @@ export interface JsonFetchResult<T> {
   error: string | null;
 }
 
-const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-
 const BOARD_ENUM_MAP: Readonly<Record<string, BoardGroup>> = {
   ai: 'all_inclusive',
   uai: 'all_inclusive',
@@ -81,9 +87,15 @@ const HOLIDAY_COUNTRY_ALIAS_MAP: Readonly<Record<string, string>> = {
   kroatien: 'Chorwacja',
   om: 'Oman',
   ie: 'Irlandia',
+  spain: 'Hiszpania',
+  'stany zjednoczone': 'USA',
+  usa: 'USA',
+  se: 'Szwecja',
+  madera: 'Portugalia',
 };
 
-const ULTRA_AI_BOARD_RE = /\b(?:ultra\s+ai|ai\s*24\s*h|uai)\b|\bai\s*\+/;
+const HTML_SPACE_ENTITY_RE = /&(?:nbsp|#160|#x0*a0);?/gi;
+const AI_ABBREV_RE = /\bu?ai(?:\b|(?=\d))/;
 
 const DEFAULT_BOARD_LABELS: Readonly<Record<BoardGroup, string>> = {
   all_inclusive: 'All Inclusive',
@@ -98,21 +110,8 @@ function padTwo(value: number): string {
   return String(value).padStart(2, '0');
 }
 
-export function addDaysIso(isoDate: string, days: number): string {
-  const [y, m, d] = isoDate.split('-').map(Number);
-  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
-}
-
 export function daysInMonth(year: number, month1To12: number): number {
   return new Date(Date.UTC(year, month1To12, 0)).getUTCDate();
-}
-
-export function diffIsoDays(fromIso: string, toIso: string): number | null {
-  if (!ISO_DATE_RE.test(fromIso) || !ISO_DATE_RE.test(toIso)) return null;
-  const fromMs = Date.parse(`${fromIso}T00:00:00Z`);
-  const toMs = Date.parse(`${toIso}T00:00:00Z`);
-  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs)) return null;
-  return Math.round((toMs - fromMs) / 86_400_000);
 }
 
 function buildSingleMonthRange(
@@ -309,16 +308,22 @@ export async function fetchJsonWithWafGuard<T>(
   }
 }
 
+function isAllInclusiveBoardText(norm: string): boolean {
+  if (
+    norm.startsWith('all_inclusive') ||
+    norm.includes('all inclusive') ||
+    norm.includes('all-inclusive')
+  ) {
+    return true;
+  }
+  return AI_ABBREV_RE.test(norm) && isUltraOr24hAllInclusive('all_inclusive', norm);
+}
+
 function classifyNormalizedBoardText(norm: string): BoardGroup | null {
   if (!norm) return null;
   const exact = BOARD_ENUM_MAP[norm];
   if (exact) return exact;
-  if (
-    norm.startsWith('all_inclusive') ||
-    norm.includes('all inclusive') ||
-    norm.includes('all-inclusive') ||
-    ULTRA_AI_BOARD_RE.test(norm)
-  ) {
+  if (isAllInclusiveBoardText(norm)) {
     return 'all_inclusive';
   }
   if (norm.includes('full_board') || norm.includes('full board') || norm.includes('trzy posilki') || norm.includes('3 posilki') || norm.includes('pelne wyzywienie')) {
@@ -338,7 +343,10 @@ function classifyNormalizedBoardText(norm: string): BoardGroup | null {
 }
 
 export function normalizeHolidayCountryName(raw: string | null | undefined): string {
-  const collapsed = (raw ?? '').trim().replace(/\s+/g, ' ');
+  const collapsed = (raw ?? '')
+    .replace(HTML_SPACE_ENTITY_RE, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
   if (!collapsed) return '';
   const key = stripDiacriticsLower(collapsed).replace(/[-_]+/g, ' ').replace(/\s+/g, ' ');
   return HOLIDAY_COUNTRY_ALIAS_MAP[key] ?? collapsed;
@@ -363,7 +371,7 @@ export function stripUrlQueryAndHash(rawUrl: string): string {
 }
 
 export function isValidFutureIsoDate(isoDate: string, todayIso: string): boolean {
-  return ISO_DATE_RE.test(isoDate) && isoDate > todayIso;
+  return isValidIsoDate(isoDate) && isoDate > todayIso;
 }
 
 export function clampStars(rawStars: number): number {

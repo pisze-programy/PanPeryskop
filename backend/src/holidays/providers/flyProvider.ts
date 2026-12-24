@@ -47,7 +47,6 @@ export const FLY_DEFAULT_RETRY_BASE_DELAY_MS = 1_000;
 
 const FLY_ROUND_TRIP_REGION_RE = /^(?:wyc\.?|wycieczk[ai])\s*objazdow[ae]$/i;
 const FLY_FAMILY_ATTR_RE = /rodzin/i;
-const FLY_AI_PLUS_RE = /\b(?:all[\s-]*inclusive|ai)\s*\+/i;
 
 export const FLY_DEPARTURE_LOCATION_BY_IATA: Readonly<Record<string, string>> = {
   WAW: 'Warszawa',
@@ -150,21 +149,14 @@ interface FlyApiSearchResponse {
   };
 }
 
-function readEnvNonNegativeInt(name: string): number | undefined {
-  if (typeof process === 'undefined' || !process.env) return undefined;
-  const raw = process.env[name]?.trim();
-  if (!raw || !/^\d+$/.test(raw)) return undefined;
-  return Number.parseInt(raw, 10);
-}
-
 function resolveFlyConcurrency(optionValue: number | undefined): number {
-  const raw = optionValue ?? readEnvNonNegativeInt('HOLIDAYS_FLY_CONCURRENCY') ?? FLY_DEFAULT_CONCURRENCY;
+  const raw = optionValue ?? FLY_DEFAULT_CONCURRENCY;
   if (!Number.isFinite(raw)) return FLY_DEFAULT_CONCURRENCY;
   return Math.min(FLY_MAX_CONCURRENCY, Math.max(1, Math.floor(raw)));
 }
 
 function resolveFlyMaxRetries(optionValue: number | undefined): number {
-  const raw = optionValue ?? readEnvNonNegativeInt('HOLIDAYS_FLY_MAX_RETRIES') ?? FLY_DEFAULT_MAX_RETRIES;
+  const raw = optionValue ?? FLY_DEFAULT_MAX_RETRIES;
   if (!Number.isFinite(raw)) return FLY_DEFAULT_MAX_RETRIES;
   return Math.min(FLY_MAX_RETRIES, Math.max(0, Math.floor(raw)));
 }
@@ -304,11 +296,6 @@ function resolveFlyBoardName(
   return cateringName || undefined;
 }
 
-function isFlyUltraAllInclusive(boardGroup: BoardGroup, boardCheckText: string): boolean {
-  if (isUltraOr24hAllInclusive(boardGroup, boardCheckText)) return true;
-  return boardGroup === 'all_inclusive' && FLY_AI_PLUS_RE.test(boardCheckText);
-}
-
 function hasFlyAttribute(raw: Pick<FlyRawApiOffer, 'attributes'>, target: string): boolean {
   if (!Array.isArray(raw.attributes)) return false;
   return raw.attributes.some((entry) => typeof entry === 'string' && entry.trim().toLowerCase() === target);
@@ -360,7 +347,7 @@ function buildFlyTags(
   let mask = 0;
   if (raw.isLastMinute === true) mask |= TG_LAST_MINUTE;
   if (raw.isFirstMinute === true) mask |= TG_FIRST_MINUTE;
-  if (isFlyUltraAllInclusive(boardGroup, boardCheckText)) mask |= TG_ULTRA_OR_24H_ALL_INCLUSIVE;
+  if (isUltraOr24hAllInclusive(boardGroup, boardCheckText)) mask |= TG_ULTRA_OR_24H_ALL_INCLUSIVE;
   if (isExoticCountry(country)) mask |= TG_EXOTIC;
   if (objectType === 'round_trip' || FLY_ROUND_TRIP_REGION_RE.test(region.trim())) {
     mask |= TG_ROUND_TRIP;
@@ -368,7 +355,7 @@ function buildFlyTags(
   if (objectType === 'city_break' || hasFlyAttribute(raw, 'city_break')) {
     mask |= TG_CITY_BREAK;
   }
-  if (hasFlyAttribute(raw, 'family_with_child') || hasFlyCmsAttributeMatch(raw, FLY_FAMILY_ATTR_RE)) {
+  if (hasFlyCmsAttributeMatch(raw, FLY_FAMILY_ATTR_RE)) {
     mask |= TG_FAMILY;
   }
   if (hasFlyAttribute(raw, 'beach_access')) {

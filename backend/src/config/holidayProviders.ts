@@ -1,3 +1,5 @@
+import { addDaysIso, isValidIsoDate } from './holidaySignals';
+
 export type HolidaySourceHost =
   | 'fly.pl'
   | 'dreamtours.pl'
@@ -27,8 +29,10 @@ export interface HolidayProviderSpec {
 const BLOCKED_HOLIDAY_HOSTS: readonly string[] = ['fbsmaster.fly.pl'];
 const BLOCKED_HOLIDAY_PATH_RE = /(?:^|\/)tester(?:\/|$)/i;
 
+export const RAINBOW_OFFER_TOKEN_RE = /^[A-Za-z0-9_.:+/=-]{1,200}$/;
+
 const RAINBOW_ALLOWED_QUERY_PARAMS: HolidayQueryWhitelist = {
-  unikalnyKluczOferty: /^[A-Za-z0-9_.:+/=-]{1,200}$/,
+  unikalnyKluczOferty: RAINBOW_OFFER_TOKEN_RE,
 };
 
 const DREAMTOURS_ALLOWED_QUERY_PARAMS: HolidayQueryWhitelist = {
@@ -369,21 +373,7 @@ export const DREAMTOURS_BOARD_QUERY_TOKEN: Readonly<Record<DreamtoursBoardKey, s
   prog: 'PROG',
 };
 
-const MS_PER_DAY = 86_400_000;
 const DREAMTOURS_IATA_RE = /^[A-Z]{3}$/;
-const DREAMTOURS_ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-
-function isValidIsoCalendarDate(value: string): boolean {
-  if (!DREAMTOURS_ISO_DATE_RE.test(value)) return false;
-  const parsed = Date.parse(`${value}T00:00:00Z`);
-  if (!Number.isFinite(parsed)) return false;
-  return new Date(parsed).toISOString().slice(0, 10) === value;
-}
-
-function addIsoDaysUtc(isoDate: string, days: number): string {
-  const baseMs = Date.parse(`${isoDate}T00:00:00Z`);
-  return new Date(baseMs + days * MS_PER_DAY).toISOString().slice(0, 10);
-}
 
 function resolveDreamtoursAdults(adults: number | undefined): number | null {
   if (adults === undefined) return 2;
@@ -402,11 +392,11 @@ export function buildDreamtoursDeepLinkUrl(
   const nights = Math.round(params.nights);
   const adults = resolveDreamtoursAdults(params.adults);
   const board = DREAMTOURS_BOARD_QUERY_TOKEN[params.boardGroup];
-  if (!DREAMTOURS_IATA_RE.test(origin) || !isValidIsoCalendarDate(dateF) || !board) return null;
+  if (!DREAMTOURS_IATA_RE.test(origin) || !isValidIsoDate(dateF) || !board) return null;
   if (!Number.isFinite(nights) || nights < 1 || nights > 60 || adults === null) return null;
   const query = new URLSearchParams();
   query.set('dateF', dateF);
-  query.set('dateT', addIsoDaysUtc(dateF, nights));
+  query.set('dateT', addDaysIso(dateF, nights));
   query.set('durF', String(nights));
   query.set('durT', String(nights));
   query.set('dep', origin);

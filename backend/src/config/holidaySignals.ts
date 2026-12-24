@@ -1,4 +1,9 @@
-import type { BoardGroup, HolidayCornerBadge, HolidayDiscountSource } from './holidays';
+import {
+  ISO_DATE_RE,
+  type BoardGroup,
+  type HolidayCornerBadge,
+  type HolidayDiscountSource,
+} from './holidays';
 
 export const HOLIDAY_SIGNAL_OP_PROMO = 1;
 export const HOLIDAY_SIGNAL_HIST_DROP = 2;
@@ -36,7 +41,9 @@ export function nightsBucketMaskForNights(nights: number): number {
   return HOLIDAY_NIGHTS_BUCKET_16_PLUS;
 }
 
-const ULTRA_OR_24H_RE = /24\s*h|ultra|luxury|maxx|plus|dine\s+around/i;
+const ULTRA_OR_24H_RE =
+  /24\s*h|ultra|\buai\b|\b(?:all[\s_-]*inclusive|u?ai)\s*\+|luxury|maxx|plus|dine\s+around/i;
+const MS_PER_DAY = 86_400_000;
 
 export function isUltraOr24hAllInclusive(boardGroup: BoardGroup, boardDesc: string): boolean {
   if (boardGroup !== 'all_inclusive') return false;
@@ -72,9 +79,25 @@ export function resolveCornerBadge(input: CornerBadgeInput): HolidayCornerBadge 
   return null;
 }
 
+export function isValidIsoDate(value: unknown): value is string {
+  if (typeof value !== 'string' || !ISO_DATE_RE.test(value)) return false;
+  const parsed = Date.parse(`${value}T00:00:00Z`);
+  if (!Number.isFinite(parsed)) return false;
+  return new Date(parsed).toISOString().slice(0, 10) === value;
+}
+
+export function addDaysIso(isoDate: string, days: number): string {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
+}
+
+export function diffIsoDays(fromIso: string, toIso: string): number | null {
+  if (!isValidIsoDate(fromIso) || !isValidIsoDate(toIso)) return null;
+  const fromMs = Date.parse(`${fromIso}T00:00:00Z`);
+  const toMs = Date.parse(`${toIso}T00:00:00Z`);
+  return Math.round((toMs - fromMs) / MS_PER_DAY);
+}
+
 export function computeDaysUntilDeparture(departureIso: string, todayIso: string): number {
-  const depMs = Date.parse(`${departureIso}T00:00:00Z`);
-  const todayMs = Date.parse(`${todayIso}T00:00:00Z`);
-  if (!Number.isFinite(depMs) || !Number.isFinite(todayMs)) return 999;
-  return Math.round((depMs - todayMs) / 86_400_000);
+  return diffIsoDays(todayIso, departureIso) ?? 999;
 }

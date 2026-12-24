@@ -9,6 +9,7 @@ struct HolidayTermPillPresentation: Identifiable, Equatable, Hashable, Sendable 
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.id == rhs.id
+            && lhs.offer.offerURL == rhs.offer.offerURL
             && lhs.label == rhs.label
             && lhs.isPrimary == rhs.isPrimary
             && lhs.accessibilityLabel == rhs.accessibilityLabel
@@ -16,6 +17,7 @@ struct HolidayTermPillPresentation: Identifiable, Equatable, Hashable, Sendable 
 
     func hash(into hasher: inout Hasher) {
         hasher.combine(id)
+        hasher.combine(offer.offerURL)
         hasher.combine(label)
         hasher.combine(isPrimary)
         hasher.combine(accessibilityLabel)
@@ -127,6 +129,8 @@ struct HolidayRowPresentation: Equatable, Hashable, Sendable {
             && lhs.overflowTermsCount == rhs.overflowTermsCount
             && lhs.allTerms.count == rhs.allTerms.count
             && lhs.allTerms.first?.id == rhs.allTerms.first?.id
+            && lhs.allTerms.first?.offerURL == rhs.allTerms.first?.offerURL
+            && Self.termsMatch(lhs.allTerms, rhs.allTerms)
             && lhs.termPills == rhs.termPills
             && lhs.accessibilitySummary == rhs.accessibilitySummary
     }
@@ -143,10 +147,24 @@ struct HolidayRowPresentation: Equatable, Hashable, Sendable {
         hasher.combine(cornerBadge)
         hasher.combine(hasVerifiedDiscount)
         hasher.combine(overflowTermsCount)
-        hasher.combine(allTerms.count)
-        hasher.combine(allTerms.first?.id)
+        hashTerms(into: &hasher)
         hasher.combine(termPills)
         hasher.combine(accessibilitySummary)
+    }
+
+    private static func termsMatch(_ lhs: [HolidayOffer], _ rhs: [HolidayOffer]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        return zip(lhs, rhs).allSatisfy { left, right in
+            left.id == right.id && left.offerURL == right.offerURL
+        }
+    }
+
+    private func hashTerms(into hasher: inout Hasher) {
+        hasher.combine(allTerms.count)
+        for term in allTerms {
+            hasher.combine(term.id)
+            hasher.combine(term.offerURL)
+        }
     }
 
     var moreTermsLabel: String? {

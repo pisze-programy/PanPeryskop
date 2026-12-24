@@ -21,6 +21,7 @@ struct HolidayShelfCardView: View, Equatable {
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.offer.id == rhs.offer.id
             && lhs.offer.imageURL == rhs.offer.imageURL
+            && lhs.offer.offerURL == rhs.offer.offerURL
             && lhs.presentation == rhs.presentation
     }
 

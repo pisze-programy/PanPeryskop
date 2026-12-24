@@ -69,7 +69,8 @@ EOF
 
 chmod 0644 "$UNIT_PATH"
 systemctl daemon-reload
-systemctl enable --now "${SERVICE_NAME}.service"
+systemctl enable "${SERVICE_NAME}.service"
+systemctl restart "${SERVICE_NAME}.service"
 
 if command -v curl >/dev/null 2>&1; then
   sleep 1

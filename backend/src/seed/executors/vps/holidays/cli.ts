@@ -101,6 +101,7 @@ export async function runHolidaysCli(
   argv: readonly string[] = process.argv.slice(2),
   envOverride?: Readonly<Record<string, string | undefined>>,
   fetchImpl?: typeof fetch,
+  runJobImpl: typeof runHolidaysJob = runHolidaysJob,
 ): Promise<void> {
   assertDirectNoProxy('holidays-job');
   const cliArgs = parseHolidaysCliArgs(argv);
@@ -130,7 +131,7 @@ export async function runHolidaysCli(
     logHolidays('legacy v1 D1 upload skipped (HOLIDAYS_V1_D1_UPLOAD not enabled)');
   }
 
-  const result = await runHolidaysJob({
+  const result = await runJobImpl({
     baseUrl,
     token,
     dbPath: env.HOLIDAYS_DB_PATH ?? DEFAULT_HOLIDAYS_DB_PATH,
@@ -149,4 +150,8 @@ export async function runHolidaysCli(
     },
   });
   if (result.wafBlocked) process.exit(2);
+  if (!cliArgs.dryRun && result.v2Publish === null) {
+    logHolidays('ERROR: v2 CDN publish did not complete; exiting non-zero');
+    process.exitCode = 1;
+  }
 }

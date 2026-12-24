@@ -1,6 +1,36 @@
-import { createHash, type Hash } from 'node:crypto';
+import { createHash, randomBytes, type Hash } from 'node:crypto';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { join, resolve, sep } from 'node:path';
 import process from 'node:process';
 import type { DatabaseSync } from 'node:sqlite';
+import { gunzipSync } from 'node:zlib';
+import type { HolidaySourceHost } from '../../../../config/holidayProviders';
+import {
+  ISO_DATE_RE,
+  v2SingleOriginTermsPath,
+  type BoardGroup,
+  type HolidayDiscountSource,
+  type HolidayV2BoardCode,
+  type HolidayV2Catalog,
+  type HolidayV2Manifest,
+  type HolidayV2OriginManifestEntry,
+  type HolidayV2TermsShard,
+} from '../../../../config/holidays';
+import {
+  HOLIDAY_SIGNAL_FIRST_MINUTE,
+  HOLIDAY_SIGNAL_HIST_DROP,
+  HOLIDAY_SIGNAL_OP_PROMO,
+  TG_FIRST_MINUTE,
+  TG_ULTRA_OR_24H_ALL_INCLUSIVE,
+} from '../../../../config/holidaySignals';
 import {
   countStagedScoredOffers,
   iterateStagedScoredAggregateDecade,
@@ -8,10 +38,12 @@ import {
   iterateStagedScoredOriginMonth,
   listStagedScoredAggregateDecades,
   listStagedScoredOriginMonths,
+  stageScoredOfferBatch,
   type HolidaysLocalDb,
 } from '../../../../holidays/holidaysLocalDb';
 import {
   createHolidayCdnPublisher,
+  DEFAULT_HOLIDAYS_CDN_DIR,
   DEFAULT_MIN_KEPT_GENERATIONS,
   MANIFEST_OBJECT_PATH,
   selectKeptGenerations,
@@ -22,6 +54,7 @@ import {
 import type { HolidayProviderResult } from '../../../../holidays/provider';
 import type { HolidayScoredOffer } from '../../../../holidays/types';
 import {
+  decodeV2OfferUrl,
   iterateHolidayV2ArtifactsFromSource,
   rebuildManifestJsonWithEnabledState,
   type HolidayV2OfferSource,
@@ -41,8 +74,28 @@ import {
   resolveV2BaselineSnapshot,
 } from './v2ManifestStore';
 
+export const DEGRADED_MARKER_FILENAME = '.v2-degraded-gen';
+
 const VALID_GENERATION_RE = /^[A-Za-z0-9_-]+$/;
 const SCORED_STREAM_BATCH_SIZE = 2_000;
+const MARKER_DIR_MODE = 0o755;
+const MARKER_FILE_MODE = 0o644;
+
+const BOARD_METADATA_BY_CODE: Readonly<
+  Record<HolidayV2BoardCode, { group: BoardGroup; desc: string; extraTags: number }>
+> = {
+  AI: { group: 'all_inclusive', desc: 'All Inclusive', extraTags: 0 },
+  UAI: {
+    group: 'all_inclusive',
+    desc: 'Ultra All Inclusive',
+    extraTags: TG_ULTRA_OR_24H_ALL_INCLUSIVE,
+  },
+  HB: { group: 'hb', desc: 'Śniadania i obiadokolacje', extraTags: 0 },
+  BB: { group: 'bb', desc: 'Śniadania', extraTags: 0 },
+  FB: { group: 'fb', desc: 'Pełne wyżywienie', extraTags: 0 },
+  RO: { group: 'ro', desc: 'Bez wyżywienia', extraTags: 0 },
+  PROG: { group: 'prog', desc: 'Wg programu', extraTags: 0 },
+};
 
 export function computeKeptGenerations(
   currentGen: string,
@@ -163,6 +216,364 @@ async function reportV2PublishDegradedWarning(
   });
 }
 
+function resolveLocalCdnDir(
+  opts: Pick<HolidaysJobOptions, 'cdnEnv' | 'cdnPublisher'>,
+): string | null {
+  const mode = (opts.cdnEnv?.HOLIDAYS_CDN_MODE ?? process.env.HOLIDAYS_CDN_MODE ?? '')
+    .trim()
+    .toLowerCase();
+  if (mode && mode !== 'local') return null;
+  const dir = opts.cdnEnv?.HOLIDAYS_CDN_DIR?.trim() || process.env.HOLIDAYS_CDN_DIR?.trim();
+  if (dir) return dir;
+  if (!opts.cdnPublisher && mode === 'local') return DEFAULT_HOLIDAYS_CDN_DIR;
+  return null;
+}
+
+function writeDegradedMarker(cdnDir: string, gen: string): void {
+  mkdirSync(cdnDir, { recursive: true, mode: MARKER_DIR_MODE });
+  chmodSync(cdnDir, MARKER_DIR_MODE);
+  const markerPath = join(cdnDir, DEGRADED_MARKER_FILENAME);
+  const tmpPath = `${markerPath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
+  writeFileSync(tmpPath, `${gen}\n`, { mode: MARKER_FILE_MODE });
+  chmodSync(tmpPath, MARKER_FILE_MODE);
+  renameSync(tmpPath, markerPath);
+}
+
+function clearDegradedMarker(cdnDir: string): void {
+  const markerPath = join(cdnDir, DEGRADED_MARKER_FILENAME);
+  try {
+    unlinkSync(markerPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | null)?.code !== 'ENOENT') throw err;
+  }
+}
+
+function syncDegradedMarker(cdnDir: string | null, gen: string, isDegraded: boolean): void {
+  if (!cdnDir) return;
+  if (isDegraded) {
+    writeDegradedMarker(cdnDir, gen);
+    return;
+  }
+  clearDegradedMarker(cdnDir);
+}
+
+export function mergeDegradedOriginCounts(
+  previousCounts: ReadonlyMap<string, number>,
+  nextCounts: ReadonlyMap<string, number>,
+): Map<string, number> {
+  const merged = new Map<string, number>();
+  for (const [code, prev] of previousCounts) {
+    merged.set(code, prev);
+  }
+  for (const [code, next] of nextCounts) {
+    const prev = merged.get(code) ?? 0;
+    merged.set(code, Math.max(prev, next));
+  }
+  return merged;
+}
+
+function mergeOriginCountsWithCarried(
+  nextCounts: ReadonlyMap<string, number>,
+  carriedCounts: ReadonlyMap<string, number>,
+): Map<string, number> {
+  const merged = new Map<string, number>();
+  for (const [code, count] of nextCounts) {
+    merged.set(code, count);
+  }
+  for (const [code, count] of carriedCounts) {
+    merged.set(code, (merged.get(code) ?? 0) + count);
+  }
+  return merged;
+}
+
+export function resolvePersistedV2Baseline(
+  isDegraded: boolean,
+  previousOfferCount: number,
+  nextOfferCount: number,
+  previousOriginCounts: ReadonlyMap<string, number>,
+  nextOriginCounts: ReadonlyMap<string, number>,
+): { offerCount: number; originCounts: ReadonlyMap<string, number> } {
+  if (!isDegraded) {
+    return { offerCount: nextOfferCount, originCounts: nextOriginCounts };
+  }
+  return {
+    offerCount: Math.max(previousOfferCount, nextOfferCount),
+    originCounts: mergeDegradedOriginCounts(previousOriginCounts, nextOriginCounts),
+  };
+}
+
+function readLocalFileOrGzip(absPlain: string): string | null {
+  if (existsSync(absPlain)) return readFileSync(absPlain, 'utf8');
+  const absGz = `${absPlain}.gz`;
+  if (existsSync(absGz)) return gunzipSync(readFileSync(absGz)).toString('utf8');
+  return null;
+}
+
+function readLocalJsonArtifact<T>(cdnDir: string, relativePath: string): T | null {
+  const absRoot = resolve(cdnDir);
+  const absPlain = resolve(absRoot, relativePath);
+  if (!absPlain.startsWith(`${absRoot}${sep}`)) return null;
+  const raw = readLocalFileOrGzip(absPlain);
+  if (raw === null) return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+function parseCatalogHotelKey(
+  hotelId: string,
+  sourceHost: HolidaySourceHost,
+): { hotelKey: string; giataCode: string | null } {
+  if (hotelId.startsWith('giata:')) {
+    const giataCode = hotelId.slice('giata:'.length).trim();
+    return { hotelKey: giataCode || hotelId, giataCode: giataCode || null };
+  }
+  const hostPrefix = `${sourceHost}:`;
+  if (hotelId.startsWith(hostPrefix)) {
+    return { hotelKey: hotelId.slice(hostPrefix.length).trim() || hotelId, giataCode: null };
+  }
+  const colonIdx = hotelId.indexOf(':');
+  const suffix = colonIdx >= 0 ? hotelId.slice(colonIdx + 1).trim() : hotelId.trim();
+  return { hotelKey: suffix || hotelId, giataCode: null };
+}
+
+function resolveCarriedDiscountSource(flagsMask: number): HolidayDiscountSource | null {
+  if ((flagsMask & HOLIDAY_SIGNAL_OP_PROMO) !== 0) return 'op';
+  if ((flagsMask & HOLIDAY_SIGNAL_HIST_DROP) !== 0) return 'hist';
+  return null;
+}
+
+function resolveCarriedDiscount(
+  pricePln: number,
+  refPricePln: number,
+  flagsMask: number,
+): Pick<
+  HolidayScoredOffer,
+  'previousPricePln' | 'discountPercent' | 'discountSource' | 'operatorRefPln'
+> {
+  if (!Number.isFinite(refPricePln) || refPricePln <= pricePln) {
+    return {
+      previousPricePln: null,
+      discountPercent: null,
+      discountSource: null,
+      operatorRefPln: null,
+    };
+  }
+  const discountPercent = Math.round(((refPricePln - pricePln) / refPricePln) * 100);
+  const discountSource = resolveCarriedDiscountSource(flagsMask);
+  return {
+    previousPricePln: refPricePln,
+    discountPercent,
+    discountSource,
+    operatorRefPln: discountSource === 'op' ? refPricePln : null,
+  };
+}
+
+function buildDepartureIso(baseDay: string, dayOffset: number): string | null {
+  if (!ISO_DATE_RE.test(baseDay)) return null;
+  const day = Math.floor(dayOffset) + 1;
+  if (day < 1 || day > 31) return null;
+  const iso = `${baseDay.slice(0, 8)}${String(day).padStart(2, '0')}`;
+  return ISO_DATE_RE.test(iso) ? iso : null;
+}
+
+function decodeCarriedTermsRow(
+  shard: HolidayV2TermsShard,
+  catalog: HolidayV2Catalog,
+  originCode: string,
+  idx: number,
+  todayIso: string,
+  nowMs: number,
+): HolidayScoredOffer | null {
+  const hotel = catalog.hotels[shard.h[idx]];
+  const sourceHost = catalog.sources[shard.src[idx]];
+  const tourOperator = catalog.operators[shard.op[idx]];
+  const boardCode = catalog.boards[shard.b[idx]];
+  if (!hotel || !sourceHost || !tourOperator || !boardCode) return null;
+
+  const country = catalog.countries[hotel[2]];
+  const region = catalog.regions[hotel[3]];
+  const boardMeta = BOARD_METADATA_BY_CODE[boardCode];
+  const departureDate = buildDepartureIso(shard.baseDay, shard.d[idx]);
+  if (!country || !region || !boardMeta || !departureDate || departureDate < todayIso) {
+    return null;
+  }
+
+  const token = shard.u[idx];
+  const offerUrl = token ? decodeV2OfferUrl(sourceHost, hotel[8], token) : null;
+  if (!offerUrl) return null;
+
+  const pricePln = shard.z[idx];
+  const flagsMask = shard.fl[idx] ?? 0;
+  const firstMinuteTag = (flagsMask & HOLIDAY_SIGNAL_FIRST_MINUTE) !== 0 ? TG_FIRST_MINUTE : 0;
+  const tagsMask = (hotel[9] ?? 0) | boardMeta.extraTags | firstMinuteTag;
+  const { hotelKey, giataCode } = parseCatalogHotelKey(hotel[0], sourceHost);
+  const discount = resolveCarriedDiscount(pricePln, shard.r[idx] ?? 0, flagsMask);
+  const rawMaxOp = shard.mp?.[idx] ?? 0;
+  const sourceOfferId = `${originCode}:${shard.shardKey}:${idx}:${token}`;
+
+  return {
+    sourceHost,
+    sourceOfferId,
+    offerKey: `${sourceHost}:${sourceOfferId}`,
+    routeMonthKey: `${hotelKey}:${originCode}:${departureDate.slice(0, 7)}`,
+    hotelKey,
+    hotelName: hotel[1],
+    country,
+    region,
+    city: null,
+    tourOperator,
+    operatorCode: '',
+    stars: hotel[4],
+    rating5: hotel[5] > 0 ? hotel[5] / 100 : null,
+    reviewsCount: hotel[6] > 0 ? hotel[6] : null,
+    originIata: originCode,
+    departureDate,
+    nights: shard.ni[idx],
+    boardGroup: boardMeta.group,
+    boardDesc: boardMeta.desc,
+    pricePln,
+    operatorRefPln: discount.operatorRefPln,
+    imageUrl: hotel[7],
+    offerUrl,
+    tagsMask,
+    flagsMask,
+    giataCode,
+    regionCluster: region.toLowerCase(),
+    firstSeenAt: catalog.updatedAt || nowMs,
+    discountPercent: discount.discountPercent,
+    previousPricePln: discount.previousPricePln,
+    discountSource: discount.discountSource,
+    cornerBadge: null,
+    operatorCount: Math.max(1, shard.oc[idx] ?? 1),
+    maxOperatorPricePln: rawMaxOp > pricePln ? rawMaxOp : null,
+    score: (shard.sc[idx] ?? 0) / 10,
+  };
+}
+
+function stageCarriedTermsShard(
+  sqlite: DatabaseSync,
+  shard: HolidayV2TermsShard,
+  catalog: HolidayV2Catalog,
+  originCode: string,
+  todayIso: string,
+  nowMs: number,
+): number {
+  const batch: HolidayScoredOffer[] = [];
+  let stagedCount = 0;
+  for (let idx = 0; idx < shard.count; idx += 1) {
+    const offer = decodeCarriedTermsRow(shard, catalog, originCode, idx, todayIso, nowMs);
+    if (!offer) continue;
+    batch.push(offer);
+    if (batch.length < SCORED_STREAM_BATCH_SIZE) continue;
+    stageScoredOfferBatch(sqlite, batch);
+    stagedCount += batch.length;
+    batch.length = 0;
+  }
+  if (batch.length > 0) {
+    stageScoredOfferBatch(sqlite, batch);
+    stagedCount += batch.length;
+  }
+  return stagedCount;
+}
+
+function carryForwardSingleOrigin(
+  sqlite: DatabaseSync,
+  cdnDir: string,
+  priorGen: string,
+  catalog: HolidayV2Catalog,
+  originEntry: HolidayV2OriginManifestEntry,
+  todayIso: string,
+  nowMs: number,
+): number {
+  let originCount = 0;
+  for (const yearMonth of originEntry.termShards) {
+    const shardPath = v2SingleOriginTermsPath(originEntry.code, yearMonth, priorGen);
+    const shard = readLocalJsonArtifact<HolidayV2TermsShard>(cdnDir, shardPath);
+    if (!shard || shard.v !== 2 || !Array.isArray(shard.h)) continue;
+    originCount += stageCarriedTermsShard(sqlite, shard, catalog, originEntry.code, todayIso, nowMs);
+  }
+  return originCount;
+}
+
+function selectCarryForwardTargets(
+  sqlite: DatabaseSync,
+  missingOrigins: readonly string[],
+  priorManifest: HolidayV2Manifest,
+): HolidayV2OriginManifestEntry[] {
+  const missingSet = new Set(missingOrigins);
+  return priorManifest.origins.filter(
+    (entry) =>
+      missingSet.has(entry.code) &&
+      entry.termShards.length > 0 &&
+      listStagedScoredOriginMonths(sqlite, entry.code).length === 0,
+  );
+}
+
+function carryForwardMissingOrigins(
+  sqlite: DatabaseSync,
+  cdnDir: string | null,
+  missingOrigins: readonly string[],
+  todayIso: string,
+  nowMs: number,
+): Map<string, number> {
+  const carried = new Map<string, number>();
+  if (!cdnDir || missingOrigins.length === 0) return carried;
+  const priorManifest = readLocalJsonArtifact<HolidayV2Manifest>(cdnDir, MANIFEST_OBJECT_PATH);
+  if (!priorManifest || priorManifest.v !== 2 || !Array.isArray(priorManifest.origins)) {
+    return carried;
+  }
+  const targets = selectCarryForwardTargets(sqlite, missingOrigins, priorManifest);
+  if (targets.length === 0) return carried;
+  const priorCatalog = readLocalJsonArtifact<HolidayV2Catalog>(cdnDir, priorManifest.catalogPath);
+  if (!priorCatalog || priorCatalog.v !== 2 || !Array.isArray(priorCatalog.hotels)) {
+    return carried;
+  }
+  for (const entry of targets) {
+    const count = carryForwardSingleOrigin(
+      sqlite,
+      cdnDir,
+      priorManifest.gen,
+      priorCatalog,
+      entry,
+      todayIso,
+      nowMs,
+    );
+    if (count > 0) carried.set(entry.code, count);
+  }
+  return carried;
+}
+
+function logCarriedOriginsIfAny(carried: ReadonlyMap<string, number>): void {
+  if (carried.size === 0) return;
+  const summary = [...carried.entries()].map(([code, count]) => `${code}=${count}`).join(', ');
+  logHolidays(`carried forward prior-generation v2 offers for missing origins: ${summary}`);
+}
+
+function prepareEffectivePublishCounts(
+  sqlite: DatabaseSync,
+  localCdnDir: string | null,
+  warning: string | null,
+  missingOrigins: readonly string[],
+  nextOfferCount: number,
+  nextOriginCounts: ReadonlyMap<string, number>,
+  todayIso: string,
+  nowMs: number,
+): { offerCount: number; originCounts: ReadonlyMap<string, number> } {
+  if (!warning) {
+    return { offerCount: nextOfferCount, originCounts: nextOriginCounts };
+  }
+  logHolidays(`WARN: ${warning}; proceeding with degraded v2 CDN publish`);
+  const carried = carryForwardMissingOrigins(sqlite, localCdnDir, missingOrigins, todayIso, nowMs);
+  logCarriedOriginsIfAny(carried);
+  return {
+    offerCount: countStagedScoredOffers(sqlite),
+    originCounts: mergeOriginCountsWithCarried(nextOriginCounts, carried),
+  };
+}
+
 export async function publishV2Shards(
   db: HolidaysLocalDb,
   contentHashHex: string,
@@ -194,9 +605,19 @@ export async function publishV2Shards(
     );
     return { publish: null, prune: null, warning: null };
   }
-  if (guard.warning) {
-    logHolidays(`WARN: ${guard.warning}; proceeding with degraded v2 CDN publish`);
-  }
+
+  const isDegraded = guard.warning !== null;
+  const localCdnDir = resolveLocalCdnDir(opts);
+  const effective = prepareEffectivePublishCounts(
+    db.sqlite,
+    localCdnDir,
+    guard.warning,
+    guard.flyGuard.missingOrigins,
+    nextOfferCount,
+    nextOriginCounts,
+    opts.todayIso,
+    opts.nowMs,
+  );
 
   const killSwitch = await fetchWorkerKillSwitchStatus(
     opts,
@@ -218,8 +639,22 @@ export async function publishV2Shards(
     computeEtag: computeArtifactEtag,
   });
   const publish = await publisher.publishGeneration(gen, artifacts);
+  syncDegradedMarker(localCdnDir, publish.generation, isDegraded);
   const keepGens = computeKeptGenerations(gen, baseline.previousGens);
-  persistV2PublishedBaseline(db.sqlite, keepGens, nextOfferCount, nextOriginCounts, opts.nowMs);
+  const persistedBaseline = resolvePersistedV2Baseline(
+    isDegraded,
+    baseline.previousOfferCount,
+    effective.offerCount,
+    baseline.previousOriginCounts,
+    effective.originCounts,
+  );
+  persistV2PublishedBaseline(
+    db.sqlite,
+    keepGens,
+    persistedBaseline.offerCount,
+    persistedBaseline.originCounts,
+    opts.nowMs,
+  );
   const prune = await publisher.pruneOldGenerations(keepGens, {
     minKeepGenerations: DEFAULT_MIN_KEPT_GENERATIONS,
   });
@@ -231,7 +666,7 @@ export async function publishV2Shards(
       guard.warning,
       guard.flyGuard,
       publish.generation,
-      nextOfferCount,
+      effective.offerCount,
       opts.snitchEnv,
     );
   }

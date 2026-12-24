@@ -623,6 +623,21 @@ export class FlyProvider implements HolidayProvider {
     if (delayMs > 0) await paceRequest(ctx, delayMs);
   }
 
+  private escalateExhaustedRateLimit(
+    slice: FlySliceSpec,
+    page: number,
+    res: JsonFetchResult<FlyApiSearchResponse>,
+    ctx: HolidayProviderContext,
+    state: FlyRunState,
+  ): void {
+    if (state.wafBlocked) return;
+    state.wafBlocked = true;
+    ctx.onWafBlock?.(this.host, res.status, res.xIsBot);
+    state.errors.push(
+      `${slice.originIata}/${slice.label}/p${page}: WAF block (${res.status}, x-is-bot=${res.xIsBot})`,
+    );
+  }
+
   private async fetchPageAttempt(
     slice: FlySliceSpec,
     page: number,
@@ -640,6 +655,7 @@ export class FlyProvider implements HolidayProvider {
     const url = buildFlySearchUrl(slice, page, this.pageSize);
     const res = await fetchJsonWithWafGuard<FlyApiSearchResponse>(this.host, url, ctx, {
       timeoutMs: this.timeoutMs,
+      treat429AsTransient: true,
     });
     if (res.wafBlocked) {
       state.wafBlocked = true;
@@ -651,6 +667,10 @@ export class FlyProvider implements HolidayProvider {
     }
     if (attempt < this.maxRetries && isTransientFlyFetchError(res)) {
       return this.retryPageAttempt(slice, page, fetchedRaw, knownTotal, attempt, ctx, state);
+    }
+    if (res.status === 429) {
+      this.escalateExhaustedRateLimit(slice, page, res, ctx, state);
+      return { stop: true, failed: true, nextFetchedRaw: fetchedRaw, reportedTotal: knownTotal };
     }
     state.errors.push(`${slice.originIata}/${slice.label}/p${page}: ${res.error ?? 'empty response'}`);
     return { stop: true, failed: true, nextFetchedRaw: fetchedRaw, reportedTotal: knownTotal };

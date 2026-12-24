@@ -14,6 +14,7 @@ import {
 import {
   normalizeBoardGroup,
   normalizeHolidayCountryName,
+  resolveOfferOriginIata,
 } from '../src/holidays/providers/providerUtils';
 import {
   TG_BEACHFRONT,
@@ -200,8 +201,22 @@ test('mapFlyOffer resolves serviceDesc for boardGroup, boardDesc, and UAI detect
   assert.equal(normalizeBoardGroup(undefined, 'Ultra AI'), 'all_inclusive');
   assert.equal(normalizeBoardGroup(undefined, 'AI+'), 'all_inclusive');
   assert.equal(normalizeBoardGroup(undefined, 'All Inclusive+'), 'all_inclusive');
+  assert.equal(normalizeBoardGroup(undefined, 'AI Soft'), 'all_inclusive');
+  assert.equal(normalizeBoardGroup(undefined, 'AI Light'), 'all_inclusive');
+  assert.equal(normalizeBoardGroup(undefined, 'AI 10-23'), 'all_inclusive');
+  assert.equal(normalizeBoardGroup(undefined, 'AI_Soft'), 'all_inclusive');
   assert.equal(normalizeBoardGroup(undefined, 'Half Board Plus'), 'hb');
   assert.equal(normalizeBoardGroup(undefined, 'Full Board Plus'), 'fb');
+  assert.equal(normalizeBoardGroup(undefined, 'Thai Menu'), 'prog');
+
+  const aiSoftOffer = mapFlyOffer(
+    makeFlyRaw({ catering: undefined, serviceDesc: 'AI Soft' }),
+    'WAW',
+    TODAY_ISO,
+  );
+  assert.ok(aiSoftOffer);
+  assert.equal(aiSoftOffer.boardGroup, 'all_inclusive');
+  assert.equal((aiSoftOffer.tagsMask & TG_ULTRA_OR_24H_ALL_INCLUSIVE) !== 0, false);
 
   const serviceDescOverridesCateringName = mapFlyOffer(
     makeFlyRaw({
@@ -493,6 +508,7 @@ test('FlyProvider retries transient 5xx, network ECONNRESET, and AbortError with
   assert.equal(isTransientFlyFetchError({ ok: true, status: 200, wafBlocked: false }), false);
   assert.equal(isTransientFlyFetchError({ ok: false, status: 403, wafBlocked: true }), false);
   assert.equal(isTransientFlyFetchError({ ok: false, status: 429, wafBlocked: true }), false);
+  assert.equal(isTransientFlyFetchError({ ok: false, status: 429, wafBlocked: false }), true);
   assert.equal(isTransientFlyFetchError({ ok: false, status: 404, wafBlocked: false }), false);
   assert.equal(isTransientFlyFetchError({ ok: false, status: 500, wafBlocked: false }), true);
   assert.equal(isTransientFlyFetchError({ ok: false, status: 503, wafBlocked: false }), true);
@@ -653,4 +669,86 @@ test('FlyProvider never retries WAF 403 or non-transient 404 and records error a
   assert.deepEqual(nonTransientSleeps, [250, 500]);
   assert.equal(exhaustRes.errors.length, 2);
   assert.deepEqual(exhaustRes.completedOrigins, ['IEG']);
+});
+
+test('P1-10: FlyProvider retries transient HTTP 429 with backoff, escalates exhausted 429 to WAF, and aliases TXL/SXF to BER', async () => {
+  assert.equal(resolveOfferOriginIata('TXL', 'WAW'), 'BER');
+  assert.equal(resolveOfferOriginIata('sxf ', 'WAW'), 'BER');
+  assert.equal(resolveOfferOriginIata('FRA', 'BER'), null);
+  assert.equal(resolveOfferOriginIata('VIE', 'BER'), null);
+
+  const txlOffer = mapFlyOffer(makeFlyRaw({ departureCode: 'TXL' }), 'BER', TODAY_ISO);
+  const sxfOffer = mapFlyOffer(makeFlyRaw({ departureCode: 'SXF' }), 'BER', TODAY_ISO);
+  assert.equal(txlOffer?.originIata, 'BER');
+  assert.equal(sxfOffer?.originIata, 'BER');
+
+  const retrySleeps: number[] = [];
+  const retryWafBlocks: number[] = [];
+  let julyAttempts = 0;
+  const recoverProvider = new FlyProvider({
+    planMode: 'plan_a',
+    origins: ['SZY'],
+    concurrency: 2,
+    paceMs: 0,
+    maxRetries: 2,
+    retryBaseDelayMs: 300,
+  });
+  const recoverRes = await recoverProvider.fetchOffers({
+    todayIso: TODAY_ISO,
+    sleepMs: async (ms) => {
+      retrySleeps.push(ms);
+    },
+    onOfferBatch: () => {},
+    onWafBlock: (_host, status) => retryWafBlocks.push(status),
+    fetchImpl: async (url) => {
+      const min = new URL(String(url)).searchParams.get('startDate[min]') ?? '';
+      if (min.startsWith('2027-07')) {
+        julyAttempts += 1;
+        if (julyAttempts <= 2) return new Response('rate limited', { status: 429 });
+      }
+      return new Response(JSON.stringify({ data: { count: 0, offers: [] } }), { status: 200 });
+    },
+  });
+  assert.equal(recoverRes.wafBlocked, false);
+  assert.deepEqual(retryWafBlocks, []);
+  assert.deepEqual(retrySleeps, [300, 600]);
+  assert.equal(julyAttempts, 3);
+  assert.deepEqual(recoverRes.completedOrigins, ['SZY']);
+
+  const exhaustSleeps: number[] = [];
+  const exhaustBlocks: Array<{ host: string; status: number }> = [];
+  const exhaustProvider = new FlyProvider({
+    planMode: 'plan_a',
+    origins: ['SZY', 'IEG'],
+    concurrency: 2,
+    paceMs: 0,
+    maxRetries: 2,
+    retryBaseDelayMs: 100,
+  });
+  const exhaustRes = await exhaustProvider.fetchOffers({
+    todayIso: TODAY_ISO,
+    sleepMs: async (ms) => {
+      exhaustSleeps.push(ms);
+    },
+    onOfferBatch: () => {},
+    onWafBlock: (host, status) => exhaustBlocks.push({ host, status }),
+    fetchImpl: async () => new Response('too many requests', { status: 429 }),
+  });
+  assert.equal(exhaustRes.wafBlocked, true);
+  assert.equal(exhaustRes.requestsSent, 3);
+  assert.deepEqual(exhaustSleeps, [100, 200]);
+  assert.deepEqual(exhaustBlocks, [{ host: 'fly.pl', status: 429 }]);
+  assert.deepEqual(exhaustRes.completedOrigins, []);
+
+  const botBlocks: number[] = [];
+  const botRes = await exhaustProvider.fetchOffers({
+    todayIso: TODAY_ISO,
+    sleepMs: async () => {},
+    onOfferBatch: () => {},
+    onWafBlock: (_host, status) => botBlocks.push(status),
+    fetchImpl: async () => new Response('bot blocked', { status: 429, headers: { 'x-is-bot': '1' } }),
+  });
+  assert.equal(botRes.wafBlocked, true);
+  assert.equal(botRes.requestsSent, 1);
+  assert.deepEqual(botBlocks, [429]);
 });

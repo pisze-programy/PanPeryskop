@@ -1,7 +1,6 @@
 import {
   addDaysIso,
   diffIsoDays,
-  isUltraOr24hAllInclusive,
   isValidIsoDate,
 } from '../../config/holidaySignals';
 import { normalizeOriginCode, stripDiacriticsLower } from '../airports';
@@ -43,6 +42,7 @@ export interface JsonFetchOptions {
   body?: string;
   headers?: Record<string, string>;
   timeoutMs?: number;
+  treat429AsTransient?: boolean;
 }
 
 export interface JsonFetchResult<T> {
@@ -95,7 +95,11 @@ const HOLIDAY_COUNTRY_ALIAS_MAP: Readonly<Record<string, string>> = {
 };
 
 const HTML_SPACE_ENTITY_RE = /&(?:nbsp|#160|#x0*a0);?/gi;
-const AI_ABBREV_RE = /\bu?ai(?:\b|(?=\d))/;
+const AI_ABBREV_RE = /(?:^|[^a-z0-9])u?ai(?:$|[^a-z])/;
+const LEGACY_ORIGIN_IATA_ALIASES: ReadonlyMap<string, string> = new Map([
+  ['TXL', 'BER'],
+  ['SXF', 'BER'],
+]);
 
 const DEFAULT_BOARD_LABELS: Readonly<Record<BoardGroup, string>> = {
   all_inclusive: 'All Inclusive',
@@ -215,8 +219,13 @@ export async function paceRequest(
   await sleepFn(delayMs);
 }
 
-export function isWafResponse(status: number, xIsBot: string | null): boolean {
-  if (status === 403 || status === 429 || status === 202) return true;
+export function isWafResponse(
+  status: number,
+  xIsBot: string | null,
+  treat429AsTransient = false,
+): boolean {
+  if (status === 403 || status === 202) return true;
+  if (status === 429 && !treat429AsTransient) return true;
   if (xIsBot === null) return false;
   const trimmed = xIsBot.trim();
   return trimmed.length > 0 && trimmed !== '0';
@@ -255,9 +264,10 @@ async function handleJsonHttpResponse<T>(
   host: HolidaySourceHost,
   res: Response,
   ctx: HolidayProviderContext,
+  treat429AsTransient: boolean,
 ): Promise<JsonFetchResult<T>> {
   const xIsBot = res.headers.get('x-is-bot');
-  if (isWafResponse(res.status, xIsBot)) {
+  if (isWafResponse(res.status, xIsBot, treat429AsTransient)) {
     ctx.onWafBlock?.(host, res.status, xIsBot);
     return {
       ok: false,
@@ -295,7 +305,7 @@ export async function fetchJsonWithWafGuard<T>(
       body: options.body,
       signal: AbortSignal.timeout(options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS),
     });
-    return handleJsonHttpResponse<T>(host, res, ctx);
+    return handleJsonHttpResponse<T>(host, res, ctx, options.treat429AsTransient === true);
   } catch (err) {
     return {
       ok: false,
@@ -316,7 +326,7 @@ function isAllInclusiveBoardText(norm: string): boolean {
   ) {
     return true;
   }
-  return AI_ABBREV_RE.test(norm) && isUltraOr24hAllInclusive('all_inclusive', norm);
+  return AI_ABBREV_RE.test(norm);
 }
 
 function classifyNormalizedBoardText(norm: string): BoardGroup | null {
@@ -392,8 +402,10 @@ export function resolveOfferOriginIata(
   rawDepartureCode: string | null | undefined,
   fallbackOrigin: string,
 ): string | null {
-  const trimmed = (rawDepartureCode ?? '').trim();
-  if (trimmed.length > 0) return normalizeOriginCode(trimmed);
+  const trimmed = (rawDepartureCode ?? '').trim().toUpperCase();
+  if (trimmed.length > 0) {
+    return normalizeOriginCode(LEGACY_ORIGIN_IATA_ALIASES.get(trimmed) ?? trimmed);
+  }
   return normalizeOriginCode(fallbackOrigin);
 }
 

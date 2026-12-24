@@ -1032,8 +1032,8 @@ test('WakacjeTuiProvider queries 11 PL airports with tourId [740], caps pages at
 
 test('All Plan B providers abort cleanly on WAF blocks (403, 429, 202) and notify onWafBlock', async () => {
   const scenarios = [
-    { provider: new FlyProvider({ origins: ['WAW', 'KTW'], paceMs: 0 }), status: 429, host: 'fly.pl' },
-    { provider: new RainbowProvider({ origins: ['WAW', 'KTW'], paceMs: 0 }), status: 403, host: 'r.pl' },
+    { provider: new FlyProvider({ origins: ['WAW', 'KTW'], paceMs: 0 }), status: 403, host: 'fly.pl' },
+    { provider: new RainbowProvider({ origins: ['WAW', 'KTW'], paceMs: 0 }), status: 429, host: 'r.pl' },
     { provider: new DreamtoursProvider({ origins: ['WAW', 'KTW'], paceMs: 0 }), status: 202, host: 'dreamtours.pl' },
     { provider: new WakacjeTuiProvider({ origins: ['WAW', 'KTW'], paceMs: 0 }), status: 403, host: 'wakacje.pl' },
   ] as const;

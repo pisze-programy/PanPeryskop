@@ -4,6 +4,7 @@ struct HolidaysScreen: View {
     @Bindable var viewModel: HolidaysViewModel
     let resetToken: Int
 
+    @Environment(\.region) private var region
     @FocusState private var isSearchFocused: Bool
 
     @State private var showAirportSheet = false
@@ -22,7 +23,6 @@ struct HolidaysScreen: View {
     @State private var termsSheetGroup: HolidayHotelGroup? = nil
     @State private var pendingTermsAction: PendingTermsAction? = nil
 
-    private static let topAnchorID = "holidays-top"
     private static let bottomContentInset: CGFloat = 140
 
     private var searchQueryBinding: Binding<String> {
@@ -44,6 +44,8 @@ struct HolidaysScreen: View {
         rootContent
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .task {
+                await viewModel.refreshManifestIfNeeded(region: region)
+                guard !Task.isCancelled, viewModel.originFetchTask == nil else { return }
                 await viewModel.loadCurrentOriginIfNeeded()
             }
             .onChange(of: resetToken) { _, _ in
@@ -122,7 +124,9 @@ struct HolidaysScreen: View {
     private var rootContent: some View {
         VStack(spacing: 0) {
             filterBar
+                .zIndex(1)
             activeFeedContent
+                .clipped()
         }
         .background(Color(.systemGroupedBackground).ignoresSafeArea())
     }
@@ -188,24 +192,27 @@ struct HolidaysScreen: View {
 
     private var feedScrollView: some View {
         ScrollViewReader { proxy in
-            ScrollView(.vertical, showsIndicators: true) {
-                LazyVStack(alignment: .leading, spacing: Theme.Spacing.s) {
-                    Color.clear
-                        .frame(height: 0)
-                        .id(Self.topAnchorID)
-                    feedContent
-                }
-                .padding(.top, Theme.Spacing.xs)
-                .padding(.bottom, Self.bottomContentInset)
+            List {
+                feedContent
             }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .environment(\.defaultMinListRowHeight, 1)
+            .contentMargins(.top, Theme.Spacing.xs, for: .scrollContent)
+            .contentMargins(.bottom, Self.bottomContentInset, for: .scrollContent)
             .refreshable {
                 await viewModel.refreshByPull()
             }
             .onChange(of: scrollRootToTopToken) { _, _ in
-                withAnimation(AppConstants.springStandard) {
-                    proxy.scrollTo(Self.topAnchorID, anchor: .top)
-                }
+                scrollToFirstEntry(using: proxy)
             }
+        }
+    }
+
+    private func scrollToFirstEntry(using proxy: ScrollViewProxy) {
+        guard let firstEntryID = viewModel.loadMoreState.entries.first?.id else { return }
+        withAnimation(AppConstants.springStandard) {
+            proxy.scrollTo(firstEntryID, anchor: .top)
         }
     }
 
@@ -217,12 +224,19 @@ struct HolidaysScreen: View {
     private var feedContent: some View {
         if shouldShowSkeleton {
             HolidaySkeletonFeedView()
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets())
         } else if let error = viewModel.errorMessage, viewModel.currentOriginOffers.isEmpty {
             ErrorState(message: error) {
                 viewModel.retryLoad()
             }
+            .buttonStyle(.borderless)
             .padding(.horizontal, Theme.Spacing.l)
             .padding(.top, Theme.Spacing.xl)
+            .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
+            .listRowInsets(EdgeInsets())
         } else if viewModel.feedPlan.filteredOffers.isEmpty {
             HolidayEmptyStateView(
                 fallbackShelves: viewModel.feedPlan.emptyFallbackShelves,
@@ -230,6 +244,9 @@ struct HolidaysScreen: View {
                 onClearFilters: { viewModel.clearAllFilters() },
                 onSelectOffer: openOfferInBrowser
             )
+            .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
+            .listRowInsets(EdgeInsets())
         } else {
             populatedFeed
         }
@@ -238,7 +255,6 @@ struct HolidaysScreen: View {
     @ViewBuilder
     private var populatedFeed: some View {
         HolidayFeedEntriesView(
-            feedPlan: viewModel.feedPlan,
             loadMoreState: viewModel.loadMoreState,
             onLoadNextPage: { viewModel.loadNextPage() },
             onSelectOffer: openOfferInBrowser,

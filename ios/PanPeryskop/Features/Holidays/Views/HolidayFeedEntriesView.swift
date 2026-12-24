@@ -1,7 +1,6 @@
 import SwiftUI
 
 struct HolidayFeedEntriesView: View {
-    let feedPlan: HolidayFeedPlan
     @ObservedObject var loadMoreState: HolidayLoadMoreState
     let onLoadNextPage: () -> Void
     let onSelectOffer: (HolidayOffer) -> Void
@@ -10,17 +9,27 @@ struct HolidayFeedEntriesView: View {
     let onShowAllTerms: (HolidayHotelGroup) -> Void
     let onSelectCountry: (String) -> Void
 
+    private static let offerRowInsets = EdgeInsets(
+        top: Theme.Spacing.xs,
+        leading: Theme.Spacing.l,
+        bottom: Theme.Spacing.xs,
+        trailing: Theme.Spacing.l
+    )
+    private static let moduleRowInsets = EdgeInsets(
+        top: Theme.Spacing.m + Theme.Spacing.xs,
+        leading: 0,
+        bottom: Theme.Spacing.xs,
+        trailing: 0
+    )
+
     var body: some View {
-        let visibleCount = loadMoreState.visibleRowCount
-        let entries = HolidaysViewModel.sliceVerticalEntries(feedPlan.verticalEntries, maxOfferRows: visibleCount)
-        let prefetchIDs = prefetchOfferIDs(visibleCount: visibleCount)
-        ForEach(entries) { entry in
-            entryView(entry, prefetchIDs: prefetchIDs)
+        ForEach(loadMoreState.entries) { entry in
+            entryRow(entry)
         }
     }
 
     @ViewBuilder
-    private func entryView(_ entry: HolidayFeedEntry, prefetchIDs: Set<String>) -> some View {
+    private func entryRow(_ entry: HolidayFeedEntry) -> some View {
         switch entry {
         case .offer(let offer, let presentation, let isHighlighted):
             HolidayOfferRow(
@@ -33,13 +42,17 @@ struct HolidayFeedEntriesView: View {
                 onShowAllTerms: onShowAllTerms
             )
             .equatable()
-            .padding(.horizontal, Theme.Spacing.l)
+            .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
+            .listRowInsets(Self.offerRowInsets)
             .onAppear {
-                prefetchNextPageIfNeeded(offerID: offer.id, prefetchIDs: prefetchIDs)
+                prefetchNextPageIfNeeded(offerID: offer.id)
             }
         case .module(let module):
             moduleView(module)
-                .padding(.top, Theme.Spacing.m)
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
+                .listRowInsets(Self.moduleRowInsets)
         }
     }
 
@@ -60,14 +73,8 @@ struct HolidayFeedEntriesView: View {
         }
     }
 
-    private func prefetchOfferIDs(visibleCount: Int) -> Set<String> {
-        guard loadMoreState.hasMore else { return [] }
-        let visibleGroups = feedPlan.groupedHotels.prefix(visibleCount)
-        return Set(visibleGroups.suffix(HolidaysViewModel.prefetchThreshold).map(\.primaryOffer.id))
-    }
-
-    private func prefetchNextPageIfNeeded(offerID: String, prefetchIDs: Set<String>) {
-        guard prefetchIDs.contains(offerID) else { return }
+    private func prefetchNextPageIfNeeded(offerID: String) {
+        guard loadMoreState.prefetchIDs.contains(offerID) else { return }
         onLoadNextPage()
     }
 }

@@ -1,30 +1,20 @@
 import SwiftUI
 
-struct HolidaySkeletonFeedView: View {
-    private static let cardCount = 6
+struct HolidaySkeletonCardView: View {
+    var showsPills: Bool = true
+
     private static let borderOpacity: Double = 0.06
     private static let pillCornerRadius: CGFloat = 8
+    private static let pillHeight: CGFloat = 26
 
     var body: some View {
-        VStack(spacing: Theme.Spacing.s) {
-            ForEach(0..<Self.cardCount, id: \.self) { index in
-                skeletonCard(showsPills: index != 3)
-            }
-        }
-        .padding(.horizontal, Theme.Spacing.l)
-        .padding(.top, Theme.Spacing.xs)
-        .accessibilityHidden(true)
-    }
-
-    private func skeletonCard(showsPills: Bool) -> some View {
         let shape = RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
-        return VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 10) {
             cardTopRow
             if showsPills {
                 cardPillsRow
             }
         }
-        .skeletonPulse()
         .padding(Theme.Spacing.m)
         .background(Color(.secondarySystemGroupedBackground), in: shape)
         .overlay(shape.stroke(Color.primary.opacity(Self.borderOpacity), lineWidth: 0.5))
@@ -53,10 +43,26 @@ struct HolidaySkeletonFeedView: View {
     }
 
     private var cardPillsRow: some View {
-        HStack(spacing: 6) {
-            SkeletonBlock(width: 144, height: 24, radius: Self.pillCornerRadius)
-            SkeletonBlock(width: 132, height: 24, radius: Self.pillCornerRadius)
+        HStack(spacing: 8) {
+            SkeletonBlock(width: 144, height: Self.pillHeight, radius: Self.pillCornerRadius)
+            SkeletonBlock(width: 124, height: Self.pillHeight, radius: Self.pillCornerRadius)
             Spacer(minLength: 0)
         }
+    }
+}
+
+struct HolidaySkeletonFeedView: View {
+    private static let cardCount = 6
+
+    var body: some View {
+        VStack(spacing: Theme.Spacing.s) {
+            ForEach(0..<Self.cardCount, id: \.self) { index in
+                HolidaySkeletonCardView(showsPills: index != 3)
+            }
+        }
+        .skeletonPulse()
+        .padding(.horizontal, Theme.Spacing.l)
+        .padding(.vertical, Theme.Spacing.xs)
+        .accessibilityHidden(true)
     }
 }

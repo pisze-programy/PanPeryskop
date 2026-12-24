@@ -76,7 +76,7 @@ final class HolidaysV2Tests: XCTestCase {
           "countries": ["Egipt", "Grecja", "Turcja", "Malta", "Portugalia", "Hiszpania"],
           "regions": ["Hurghada", "Kreta", "Antalya", "Mellieha", "Azory", "Majorka"],
           "operators": ["Itaka", "Rainbow", "Coral Travel", "TUI", "Exim Tours"],
-          "boards": ["AI", "HB", "BB", "FB", "RO", "UAI"],
+          "boards": ["AI", "HB", "BB", "FB", "RO", "UAI", "PROG"],
           "origins": ["WAW", "POZ", "BER", "PRG"],
           "sources": ["fly.pl", "dreamtours.pl", "r.pl", "wakacje.pl", "urlop.pl", "tui.pl"],
           "hotels": [
@@ -278,8 +278,13 @@ final class HolidaysV2Tests: XCTestCase {
           ],
           "fl": [2, 0, 8, 0, 0, 1, 0, 0],
           "oc": [1, 1, 1, 1, 1, 3, 1, 1],
-          "sc": [91.5, 85.0, 82.0, 75.0, 74.0, 88.0, 99.0, 99.0],
-          "tc": [12, 4, 8, 2, 3, 6, 1, 1]
+          "sc": [915, 850, 820, 750, 740, 880, 990, 990],
+          "mp": [0, 0, 0, 0, 0, 4200, 0, 0],
+          "tc": [12, 4, 8, 2, 3, 6, 1, 1],
+          "bm": [1, 2, 4, 8, 16, 32, 1, 1],
+          "fm": [2, 0, 8, 0, 0, 1, 0, 0],
+          "nm": [2, 2, 4, 1, 2, 2, 2, 2],
+          "lm": [1, 0, 0, 1, 1, 1, 1, 1]
         }
         """.data(using: .utf8)!
 
@@ -591,7 +596,7 @@ final class HolidaysV2Tests: XCTestCase {
                   "h":[0,1],"or":[0,1],"src":[0,1],"d":[32,45],"ni":[7,7],"b":[0,1],"op":[0,1],
                   "z":[1999,2399],"r":[0,0],
                   "u":["browseTokenABCDEF1234567890","/wakacje/grecja/kreta/creta-maris-102051"],
-                  "fl":[0,0],"oc":[1,1],"sc":[90.0,82.0],"tc":[10,5]}
+                  "fl":[0,0],"oc":[1,1],"sc":[900,820],"tc":[10,5],"bm":[1,2],"fm":[0,0],"nm":[2,2],"lm":[0,0]}
                 """.data(using: .utf8)!
                 return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
             }
@@ -971,7 +976,7 @@ final class HolidaysV2Tests: XCTestCase {
                 let body = """
                 {"v":2,"gen":"20270501","origin":"PL15","baseDay":"2027-05-01","count":1,
                   "h":[0],"or":[1],"src":[0],"d":[35],"ni":[7],"b":[0],"op":[0],
-                  "z":[1999],"r":[0],"u":["pl15PullToken1234567890"],"fl":[0],"oc":[1],"sc":[88.0],"tc":[5]}
+                  "z":[1999],"r":[0],"u":["pl15PullToken1234567890"],"fl":[0],"oc":[1],"sc":[880],"tc":[5],"bm":[1],"fm":[0],"nm":[2],"lm":[0]}
                 """.data(using: .utf8)!
                 return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
             }
@@ -1081,7 +1086,7 @@ final class HolidaysV2Tests: XCTestCase {
         }
 
         let cache = HolidayV2ShardCache(diskCache: HolidayDiskCache(directoryURL: tempDir))
-        let outcome = await HolidayV2Loader.loadTermsOffers(
+        let fullOutcome = await HolidayV2Loader.loadTermsOffers(
             origins: ["BER", "PRG"],
             dateWindow: HolidayDateWindow(fromIso: "2027-06-01", toIso: nil),
             manifest: manifest,
@@ -1091,8 +1096,46 @@ final class HolidaysV2Tests: XCTestCase {
             now: Date(timeIntervalSince1970: 1_809_129_600)
         )
 
+        XCTAssertTrue(fullOutcome.succeeded)
+        XCTAssertFalse(fullOutcome.isTruncated)
+        XCTAssertEqual(requestedPaths.values.count, 12)
+        XCTAssertEqual(Set(fullOutcome.offers.map(\.originCode)), ["BER", "PRG"])
+
+        let cappedPaths = LockedList<String>()
+        StubURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            cappedPaths.append(path)
+            let isPrg = path.contains("/PRG/")
+            let origin = isPrg ? "PRG" : "BER"
+            let month = path.contains("2027-07") ? "2027-07" : "2027-06"
+            let hotelIdx = isPrg ? 2 : 0
+            let srcIdx = isPrg ? 2 : 0
+            let token = isPrg ? "/turcja-antalya/delphin-imperial" : "openEndedBerToken12345678"
+            let body = """
+            {"v":2,"gen":"20270501","origin":"\(origin)","shardKey":"\(month)","baseDay":"\(month)-01","count":1,
+              "h":[\(hotelIdx)],"src":[\(srcIdx)],"d":[4],"ni":[7],"b":[0],"op":[0],
+              "z":[2000],"r":[0],"u":["\(token)"],"fl":[0],"oc":[1],"sc":[800]}
+            """.data(using: .utf8)!
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+        }
+
+        let cappedCache = HolidayV2ShardCache(
+            diskCache: HolidayDiskCache(directoryURL: tempDir.appendingPathComponent("capped", isDirectory: true))
+        )
+        let outcome = await HolidayV2Loader.loadTermsOffers(
+            origins: ["BER", "PRG"],
+            dateWindow: HolidayDateWindow(fromIso: "2027-06-01", toIso: nil),
+            maxShards: 4,
+            manifest: manifest,
+            catalog: catalog,
+            client: makeHTTPClient(baseURL: "https://cdn.test.local"),
+            cache: cappedCache,
+            now: Date(timeIntervalSince1970: 1_809_129_600)
+        )
+
         XCTAssertTrue(outcome.succeeded)
-        let fetched = Set(requestedPaths.values)
+        XCTAssertTrue(outcome.isTruncated)
+        let fetched = Set(cappedPaths.values)
         XCTAssertEqual(fetched, [
             "/v2/terms/BER/2027-06.20270501.json",
             "/v2/terms/PRG/2027-06.20270501.json",

@@ -1293,10 +1293,11 @@ final class HolidaysTests: XCTestCase {
                 makeOffer(id: "waw:\(index)", hotel: "Grand Palace Resort \(index)", origin: "WAW")
             }
         )
-        let encodedSampleSize = (try? JSONEncoder().encode(
+        let rawSample = (try? JSONEncoder().encode(
             CachedHolidaySnapshot(snapshot: probeSnapshot, etag: "\"e1\"", savedAt: baseDate)
-        ).count) ?? 4096
-        let capBytes = encodedSampleSize * 2 + 512
+        )) ?? Data(repeating: 0x41, count: 4096)
+        let encodedSampleSize = HolidayDiskCache.compressPayload(rawSample).count
+        let capBytes = encodedSampleSize * 2 + 64
 
         let cache = HolidayDiskCache(
             directoryURL: tempDir.appendingPathComponent("lru-cache", isDirectory: true),

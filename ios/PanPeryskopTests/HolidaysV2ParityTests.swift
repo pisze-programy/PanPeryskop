@@ -1,0 +1,746 @@
+import Foundation
+import XCTest
+@testable import PanPeryskop
+
+private final class ParityLockedList<Element: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [Element] = []
+
+    func append(_ value: Element) {
+        lock.lock()
+        items.append(value)
+        lock.unlock()
+    }
+
+    var values: [Element] {
+        lock.lock()
+        defer { lock.unlock() }
+        return items
+    }
+}
+
+@MainActor
+final class HolidaysV2ParityTests: XCTestCase {
+    private nonisolated(unsafe) var tempDir: URL!
+    private nonisolated(unsafe) var defaultsSuiteName: String!
+
+    override func setUp() {
+        super.setUp()
+        tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("HolidaysV2ParityTests-\(UUID().uuidString)", isDirectory: true)
+        defaultsSuiteName = "HolidaysV2ParityTests.\(UUID().uuidString)"
+    }
+
+    override func tearDown() {
+        StubURLProtocol.handler = nil
+        if let tempDir {
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+        if let defaultsSuiteName {
+            UserDefaults(suiteName: defaultsSuiteName)?.removePersistentDomain(forName: defaultsSuiteName)
+        }
+        super.tearDown()
+    }
+
+    private func makeHTTPClient(baseURL: String) -> HTTPClient {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubURLProtocol.self]
+        return HTTPClient(baseURL: baseURL, session: URLSession(configuration: config))
+    }
+
+    private func makeStore(maxCacheBytes: Int = HolidayDiskCache.defaultMaxBytes) -> HolidayStore {
+        HolidayStore(
+            directoryURL: tempDir,
+            defaultsSuiteName: defaultsSuiteName,
+            maxCacheBytes: maxCacheBytes
+        )
+    }
+
+    private func makeViewModel(
+        store: HolidayStore? = nil,
+        nowProvider: @escaping () -> Date = { Date(timeIntervalSince1970: 1_809_129_600) },
+        defaultCityId: String? = nil
+    ) -> HolidaysViewModel {
+        HolidaysViewModel(
+            httpClient: makeHTTPClient(baseURL: "https://api.test.local"),
+            v2Client: makeHTTPClient(baseURL: "https://cdn.test.local"),
+            store: store ?? makeStore(),
+            nowProvider: nowProvider,
+            defaultCityIdProvider: { defaultCityId },
+            analytics: .live
+        )
+    }
+
+    private func makeWave1CatalogData() -> Data {
+        """
+        {
+          "v": 2,
+          "gen": "20270501",
+          "updatedAt": 1809129600000,
+          "countries": ["Maroko", "Egipt", "Malta", "Grecja"],
+          "regions": ["Wycieczka objazdowa", "Marsa Alam", "St Julians", "Kreta"],
+          "operators": ["Rainbow", "Itaka", "Coral Travel"],
+          "boards": ["AI", "HB", "BB", "FB", "RO", "UAI", "PROG"],
+          "origins": ["WAW", "POZ", "BER", "PRG"],
+          "sources": ["fly.pl", "dreamtours.pl", "r.pl", "wakacje.pl", "urlop.pl", "tui.pl"],
+          "hotels": [
+            ["r.pl:tour-1", "Cesarskie Miasta", 0, 0, 4, 450, 120, "https://grafiki.r.pl/img/maroko.jpg", "", 1024],
+            ["giata:1335", "Hilton Nubian", 1, 1, 5, 480, 410, "https://cdn-1.fly.pl/img/hilton.jpg", "egipt,marsa-alam/hilton-nubian", 4],
+            ["giata:648529", "The District", 2, 2, 4, 440, 220, "https://cdn.dreamtours.pl/img/district.jpg", "", 8],
+            ["fly.pl:crete-9", "Creta Blue", 3, 3, 5, 470, 300, "https://cdn-2.fly.pl/img/crete.jpg", "grecja,kreta/creta-blue", 0]
+          ]
+        }
+        """.data(using: .utf8)!
+    }
+
+    func testGoldenWave1V2TermsAndBrowseWireParity() throws {
+        let catalog = try JSONDecoder().decode(HolidayV2Catalog.self, from: makeWave1CatalogData())
+        XCTAssertEqual(catalog.boards, ["AI", "HB", "BB", "FB", "RO", "UAI", "PROG"])
+
+        let termsJSON = """
+        {
+          "v": 2,
+          "gen": "20270501",
+          "origin": "ALL",
+          "shardKey": "2027-07-d1",
+          "baseDay": "2027-07-01",
+          "count": 8,
+          "h":   [0, 1, 2, 3, 0, 0, 0, 0],
+          "or":  [0, 1, 0, 2, 0, 0, 0, 0],
+          "src": [2, 0, 1, 0, 0, 0, 0, 0],
+          "d":   [4, 7, 7, 9, -31, 451, 5, 5],
+          "ni":  [7, 7, 7, 10, 7, 7, 0, 61],
+          "b":   [6, 0, 2, 5, 0, 0, 0, 0],
+          "op":  [0, 1, 2, 1, 0, 0, 0, 0],
+          "z":   [2899, 2500, 1999, 3100, 1500, 1500, 1500, 1500],
+          "r":   [0, 3300, 2400, 0, 0, 0, 0, 0],
+          "u":   [
+            "/maroko-objazd/cesarskie-miasta?unikalnyKluczOferty=TOKEN%3AHILTON_1335",
+            "flyValidTokenABCDEF123456",
+            "/wakacje/malta,st-julians,the-district/648529?departureAirports=WAW&dateF=2027-07-08&dateT=2027-07-15&duration=7&board=BB&TO=TOPT&offerId=m%3A991",
+            "flyUltraTokenABCDEF123456",
+            "flyLowDayTokenABCDEF12345",
+            "flyHighDayTokenABCDEF1234",
+            "flyZeroNightsTokenABCDEF1",
+            "flyTooManyNightsTokenABCD"
+          ],
+          "fl":  [64, 1, 18, 0, 0, 0, 0, 0],
+          "oc":  [1, 3, 2, 1, 1, 1, 1, 1],
+          "sc":  [743, 895, 612, 0, 500, 500, 500, 500],
+          "mp":  [0, 0, 2350, 0, 0, 0, 0, 0]
+        }
+        """.data(using: .utf8)!
+
+        let termsShard = try JSONDecoder().decode(HolidayV2TermsShard.self, from: termsJSON)
+        let decodedTerms = HolidayV2ShardDecoder.decode(termsShard: termsShard, catalog: catalog)
+
+        XCTAssertEqual(decodedTerms.count, 4)
+
+        let progFirstMinute = decodedTerms[0]
+        XCTAssertEqual(progFirstMinute.boardGroup, .prog)
+        XCTAssertTrue(HolidayBoardFilter.program.matches(progFirstMinute))
+        XCTAssertTrue(progFirstMinute.signalFlags.contains(.firstMinute))
+        XCTAssertTrue(progFirstMinute.tagFlags.contains(.firstMinute))
+        XCTAssertTrue(HolidayFiltering.matchesTripType(progFirstMinute, type: .firstMinute))
+        XCTAssertEqual(progFirstMinute.score, 74.3, accuracy: 0.001)
+        XCTAssertNil(progFirstMinute.operatorCount)
+        XCTAssertNil(progFirstMinute.maxOperatorPricePLN)
+        XCTAssertEqual(
+            progFirstMinute.offerURL.absoluteString,
+            "https://r.pl/maroko-objazd/cesarskie-miasta?unikalnyKluczOferty=TOKEN%3AHILTON_1335"
+        )
+
+        let promoNoMp = decodedTerms[1]
+        XCTAssertEqual(promoNoMp.operatorCount, 3)
+        XCTAssertEqual(promoNoMp.referencePricePLN, 3300)
+        XCTAssertEqual(promoNoMp.discountSource, "op")
+        XCTAssertNil(promoNoMp.maxOperatorPricePLN)
+        XCTAssertNil(promoNoMp.operatorSpreadSavingsPLN)
+        XCTAssertEqual(promoNoMp.score, 89.5, accuracy: 0.001)
+
+        let withExplicitMp = decodedTerms[2]
+        XCTAssertEqual(withExplicitMp.operatorCount, 2)
+        XCTAssertEqual(withExplicitMp.referencePricePLN, 2400)
+        XCTAssertEqual(withExplicitMp.discountSource, "hist")
+        XCTAssertEqual(withExplicitMp.maxOperatorPricePLN, 2350)
+        XCTAssertEqual(withExplicitMp.operatorSpreadSavingsPLN, 351)
+        XCTAssertEqual(withExplicitMp.score, 61.2, accuracy: 0.001)
+        XCTAssertTrue(withExplicitMp.offerURL.absoluteString.contains("offerId=m%3A991"))
+
+        let zeroScoreRow = decodedTerms[3]
+        XCTAssertEqual(zeroScoreRow.score, 0.0, accuracy: 0.001)
+        XCTAssertNil(zeroScoreRow.operatorCount)
+
+        let browseJSON = """
+        {
+          "v": 2,
+          "gen": "20270501",
+          "origin": "ALL",
+          "baseDay": "2027-05-01",
+          "count": 2,
+          "h":   [2, 1],
+          "or":  [0, 1],
+          "src": [1, 0],
+          "d":   [40, 20],
+          "ni":  [3, 7],
+          "b":   [2, 0],
+          "op":  [1, 1],
+          "z":   [1299, 2599],
+          "r":   [0, 3200],
+          "u":   [
+            "/wakacje/malta,st-julians,the-district/648529?departureAirports=WAW&dateF=2027-06-10&dateT=2027-06-13&duration=3&board=BB&TO=TOPT&offerId=b-1",
+            "hiltonBrowseToken12345678"
+          ],
+          "fl":  [0, 2],
+          "oc":  [1, 2],
+          "sc":  [725, 910],
+          "mp":  [0, 2999],
+          "tc":  [12, 1],
+          "bm":  [5, 33],
+          "fm":  [65, 2],
+          "nm":  [3, 2],
+          "lm":  [1, 0]
+        }
+        """.data(using: .utf8)!
+
+        let browseShard = try JSONDecoder().decode(HolidayV2BrowseShard.self, from: browseJSON)
+        let decodedBrowse = HolidayV2ShardDecoder.decode(browseShard: browseShard, catalog: catalog)
+
+        XCTAssertEqual(decodedBrowse.count, 2)
+        let cheapestBrowse = decodedBrowse[0]
+        XCTAssertEqual(cheapestBrowse.pricePerPerson, 1299)
+        XCTAssertEqual(cheapestBrowse.boardGroup, .bb)
+        XCTAssertEqual(cheapestBrowse.nights, 3)
+        XCTAssertEqual(cheapestBrowse.score, 72.5, accuracy: 0.001)
+        XCTAssertEqual(cheapestBrowse.browseCapabilities?.termCount, 12)
+        XCTAssertTrue(HolidayBoardFilter.allInclusive.matches(cheapestBrowse))
+        XCTAssertFalse(HolidayBoardFilter.program.matches(cheapestBrowse))
+        XCTAssertTrue(HolidayNightsBucket.week.matches(cheapestBrowse))
+        XCTAssertFalse(HolidayNightsBucket.longStay.matches(cheapestBrowse))
+        XCTAssertTrue(HolidayFiltering.matchesTripType(cheapestBrowse, type: .firstMinute))
+        XCTAssertTrue(HolidayFiltering.matchesTripType(cheapestBrowse, type: .deals))
+        XCTAssertTrue(HolidayFiltering.matchesTripType(cheapestBrowse, type: .lastMinute))
+
+        let browseGroup = HolidayHotelGroup.group([cheapestBrowse]).first!
+        XCTAssertEqual(browseGroup.totalTermsCount, 12)
+        XCTAssertTrue(browseGroup.needsLazyTermsFetch)
+        let presentation = HolidayRowPresentation.make(
+            for: browseGroup,
+            todayIso: "2027-05-01",
+            referenceYear: 2027,
+            showsOriginTag: true,
+            originCityByCode: ["WAW": "Warszawa"],
+            region: .europePoland
+        )
+        XCTAssertEqual(presentation.overflowTermsCount, 11)
+        XCTAssertEqual(presentation.moreTermsLabel, "+11 więcej")
+
+        let singleTermGroup = HolidayHotelGroup.group([decodedBrowse[1]]).first!
+        XCTAssertEqual(singleTermGroup.totalTermsCount, 1)
+        XCTAssertFalse(singleTermGroup.needsLazyTermsFetch)
+        let singlePresentation = HolidayRowPresentation.make(
+            for: singleTermGroup,
+            todayIso: "2027-05-01",
+            referenceYear: 2027,
+            showsOriginTag: false,
+            originCityByCode: [:],
+            region: .europePoland
+        )
+        XCTAssertEqual(singlePresentation.overflowTermsCount, 0)
+        XCTAssertNil(singlePresentation.moreTermsLabel)
+    }
+
+    func testHolidayURLValidatorWave1WhitelistAndTwoPassTesterBlocking() {
+        let allowed = [
+            "https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=TOKEN_HILTON_1335",
+            "https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=TOKEN%3A1335",
+            "https://www.r.pl/egipt/hotel?unikalnyKluczOferty=A.B_C-1:2",
+            "https://dreamtours.pl/wakacje/malta,st-julians/648529?departureAirports=WAW&dateF=2027-07-08&dateT=2027-07-15&duration=7&board=AI&TO=TOPT&offerId=m%3A991",
+            "https://dreamtours.pl/wakacje/egipt/100?duration=60&TO=AB_12",
+            "https://fly.pl/wycieczka/egipt,hurghada/my-tester/abcDEF1234567890/",
+        ]
+        for raw in allowed {
+            XCTAssertNotNil(HolidayURLValidator.validatedOfferURL(raw), "Expected allowed: \(raw)")
+        }
+
+        let blocked = [
+            "https://fly.pl/wycieczka/%74ester/4/offer/abcDEF1234567890/",
+            "https://fly.pl/wycieczka/%2574ester/4/offer/abcDEF1234567890/",
+            "https://fly.pl/wycieczka%2ftester%2foffer/abcDEF1234567890/",
+            "https://r.pl/%74ester/hilton?unikalnyKluczOferty=TOKEN_1",
+            "https://r.pl/marsa-alam/hilton?toString=1",
+            "https://r.pl/marsa-alam/hilton?unikalnyKluczOferty=A&unikalnyKluczOferty=B",
+            "https://r.pl/marsa-alam/hilton?unikalnyKluczOferty=A%253AB",
+            "https://r.pl/marsa-alam/hilton?unikalnyKluczOferty=A%ZZ",
+            "https://r.pl/marsa-alam/hilton?unikalnyKluczOferty=A#frag",
+            "https://r.pl/marsa-alam/hilton?",
+            "https://dreamtours.pl/wakacje/malta/648529?toString=1",
+            "https://dreamtours.pl/wakacje/malta/648529?duration=0",
+            "https://dreamtours.pl/wakacje/malta/648529?duration=07",
+            "https://dreamtours.pl/wakacje/malta/648529?duration=61",
+            "https://dreamtours.pl/wakacje/malta/648529?departureAirports=waw",
+            "https://dreamtours.pl/wakacje/malta/648529?offerId=m-1#top",
+            "https://fly.pl/wycieczka/egipt/sunrise/abcDEF1234567890/?unikalnyKluczOferty=1",
+            "https://www.wakacje.pl/oferty/egipt/hurghada/sunrise-1.html?offerId=1",
+            "https://urlop.pl/wakacje/egipt/hotel/ftr-1?board=AI",
+            "https://www.tui.pl/wypoczynek/egipt/hotel/OfferCodeWS/ABC12345678901234?TO=TUI",
+        ]
+        for raw in blocked {
+            XCTAssertNil(HolidayURLValidator.validatedOfferURL(raw), "Expected blocked: \(raw)")
+        }
+
+        XCTAssertNotNil(
+            HolidayV2ShardDecoder.reconstructOfferURL(
+                sourceIndex: 2,
+                hotelSlug: "",
+                token: "/marsa-alam/hilton?unikalnyKluczOferty=KEY%3A42"
+            )
+        )
+        XCTAssertNil(
+            HolidayV2ShardDecoder.reconstructOfferURL(
+                sourceIndex: 2,
+                hotelSlug: "",
+                token: "/%74ester/hilton?unikalnyKluczOferty=KEY%3A42"
+            )
+        )
+        XCTAssertNil(
+            HolidayV2ShardDecoder.reconstructOfferURL(
+                sourceIndex: 2,
+                hotelSlug: "",
+                token: "/marsa-alam/hilton?toString=1"
+            )
+        )
+    }
+
+    func testAllowedWebDomainsHardBlocksFbsmasterAndTesterURLs() {
+        XCTAssertTrue(AllowedWebDomains.isBlocked("fbsmaster.fly.pl"))
+        XCTAssertTrue(AllowedWebDomains.isBlocked("SUB.FBSMASTER.FLY.PL"))
+        XCTAssertFalse(AllowedWebDomains.isAllowed("fbsmaster.fly.pl"))
+
+        let blockedHostURL = URL(string: "https://fbsmaster.fly.pl/tester/4/offer/TOPT/2/0/abc")!
+        let encodedTesterURL = URL(string: "https://fly.pl/%74ester/4/offer/TOPT/2/0/abc")!
+        let normalOfferURL = URL(string: "https://fly.pl/wycieczka/egipt/sunrise/abc1234567890123/")!
+        let mailtoURL = URL(string: "mailto:support@panperyskop.app")!
+
+        XCTAssertTrue(AllowedWebDomains.isHardBlockedURL(blockedHostURL))
+        XCTAssertTrue(AllowedWebDomains.isHardBlockedURL(encodedTesterURL))
+        XCTAssertFalse(AllowedWebDomains.isHardBlockedURL(normalOfferURL))
+        XCTAssertFalse(AllowedWebDomains.isHardBlockedURL(mailtoURL))
+
+        XCTAssertFalse(ExternalSchemePolicy.canOpen(blockedHostURL, isUserLinkTap: false))
+        XCTAssertFalse(ExternalSchemePolicy.canOpen(blockedHostURL, isUserLinkTap: true))
+        XCTAssertFalse(ExternalSchemePolicy.canOpen(encodedTesterURL, isUserLinkTap: true))
+        XCTAssertTrue(ExternalSchemePolicy.canOpen(normalOfferURL, isUserLinkTap: true))
+        XCTAssertTrue(ExternalSchemePolicy.canOpen(mailtoURL, isUserLinkTap: true))
+    }
+
+    func testDiskCachePinsManifestAndActiveCatalogAndCompressesWithLZFSE() async throws {
+        let baseDate = Date(timeIntervalSince1970: 1_809_129_600)
+        let manifest = HolidayV2Manifest(
+            v: 2,
+            enabled: true,
+            disabledMessage: nil,
+            gen: "gen2",
+            updatedAt: 1_809_129_600_000,
+            catalogPath: "v2/hotels/catalog.gen2.json",
+            catalogEtag: "\"cat2\"",
+            seoSummaryPath: "v2/seo/summary.gen2.json",
+            totalOffers: 1000,
+            totalHotels: 100,
+            activeSources: ["fly.pl"],
+            origins: []
+        )
+
+        let rawCatalog = Data(String(repeating: "{\"hotel\":\"Sunrise Resort\",\"country\":\"Egipt\"},", count: 80).utf8)
+        let compressedCatalogSize = HolidayDiskCache.compressPayload(rawCatalog).count
+        XCTAssertLessThan(compressedCatalogSize, rawCatalog.count)
+
+        let cacheDir = tempDir.appendingPathComponent("pin-lzfse", isDirectory: true)
+        let cache = HolidayDiskCache(
+            directoryURL: cacheDir,
+            maxBytes: compressedCatalogSize + 256,
+            ttlSeconds: HolidayDiskCache.defaultTTLSeconds
+        )
+
+        await cache.saveV2Manifest(manifest, etag: "\"m2\"", now: baseDate)
+        await cache.saveV2Payload(rawCatalog, key: "catalog_gen1", now: baseDate.addingTimeInterval(1))
+        await cache.saveV2Payload(rawCatalog, key: "catalog_gen2", now: baseDate.addingTimeInterval(2))
+
+        for index in 0..<4 {
+            let uniqueShard = Data((String(repeating: "shard-\(index)-", count: 200) + UUID().uuidString).utf8)
+            await cache.saveV2Payload(
+                uniqueShard,
+                key: "terms_ALL_2027-0\(index + 1)_gen2",
+                now: baseDate.addingTimeInterval(Double(10 + index))
+            )
+        }
+
+        let files = await cache.cachedFileNames()
+        XCTAssertTrue(files.contains(HolidayDiskCache.v2ManifestFileName))
+        XCTAssertTrue(files.contains("v2_catalog_gen2.json"))
+        XCTAssertFalse(files.contains("v2_catalog_gen1.json"))
+
+        let manifestOnDisk = try Data(contentsOf: cacheDir.appendingPathComponent(HolidayDiskCache.v2ManifestFileName))
+        XCTAssertTrue(manifestOnDisk.starts(with: HolidayDiskCache.lzfseMagic))
+
+        let reloadedManifest = await cache.loadV2Manifest(now: baseDate.addingTimeInterval(30))
+        XCTAssertEqual(reloadedManifest?.manifest.gen, "gen2")
+        let reloadedCatalog = await cache.loadV2Payload(key: "catalog_gen2", now: baseDate.addingTimeInterval(30))
+        XCTAssertEqual(reloadedCatalog, rawCatalog)
+
+        let legacyPayload = Data("{\"v\":2,\"legacy\":true}".utf8)
+        let legacyURL = cacheDir.appendingPathComponent(HolidayDiskCache.v2PayloadFileName(for: "legacy_uncompressed"))
+        try legacyPayload.write(to: legacyURL)
+        let readLegacy = await cache.loadV2Payload(key: "legacy_uncompressed", now: baseDate.addingTimeInterval(30))
+        XCTAssertEqual(readLegacy, legacyPayload)
+    }
+
+    func testHolidayStoreClearsExpiredMultiDayRangeOnEndDay() {
+        let store = makeStore()
+        let multiDay = HolidayDateWindow(fromIso: "2027-01-01", toIso: "2027-01-10")
+        store.saveDateWindow(multiDay)
+
+        XCTAssertEqual(
+            store.loadDateWindow(todayIso: "2027-01-09"),
+            HolidayDateWindow(fromIso: "2027-01-09", toIso: "2027-01-10")
+        )
+        XCTAssertNil(store.loadDateWindow(todayIso: "2027-01-10"))
+        XCTAssertNil(store.loadDateWindow(todayIso: "2027-01-05"))
+
+        let singleDay = HolidayDateWindow(fromIso: "2027-01-10", toIso: "2027-01-10")
+        store.saveDateWindow(singleDay)
+        XCTAssertEqual(store.loadDateWindow(todayIso: "2027-01-10"), singleDay)
+        XCTAssertNil(store.loadDateWindow(todayIso: "2027-01-11"))
+    }
+
+    func testSelectOriginPL15ResolvesAllFifteenPolishAirports() async {
+        let vm = makeViewModel(defaultCityId: "poznan")
+        vm.selectOrigin("PL15")
+
+        XCTAssertEqual(vm.selectedOriginCodes, HolidayCatalog.polishOriginCodes)
+        XCTAssertEqual(vm.selectedOriginCodes.count, 15)
+        XCTAssertEqual(vm.activeAirportPreset, .poland)
+        XCTAssertEqual(vm.effectiveV2OriginCodes, ["PL15"])
+        XCTAssertEqual(vm.selectedOriginCityLabel, "Cała Polska")
+
+        let store = makeStore()
+        store.saveOriginCode("PL15")
+        XCTAssertEqual(store.loadSavedOriginCodes(), HolidayCatalog.polishOriginCodes)
+    }
+
+    func testLoadNextPageRacePreservesExpandedVisibleRowsAcrossDetachedPlan() async {
+        let vm = makeViewModel(defaultCityId: "poznan")
+        let offers: [HolidayOffer] = (0..<60).map { index in
+            HolidayOffer(
+                id: "race:\(index)",
+                hotelName: "Hotel Race \(index)",
+                country: "Egipt",
+                region: "Hurghada",
+                operatorName: "Itaka",
+                stars: 5,
+                originCode: "POZ",
+                departureDate: "2027-06-05",
+                nights: 7,
+                boardGroup: .allInclusive,
+                boardDescription: "All Inclusive",
+                pricePerPerson: 2000 + index * 10,
+                imageURL: URL(string: "https://cdn-1.fly.pl/img/hotel.jpg")!,
+                offerURL: URL(string: "https://fly.pl/wycieczka/egipt,hurghada/hotel/token123456789012/")!,
+                sourceHost: "fly.pl",
+                score: 80.0
+            )
+        }
+        vm.setLoadedOffersForTesting(offers, originCode: "POZ")
+        XCTAssertEqual(vm.feedPlan.materializedRowCount, 25)
+        XCTAssertTrue(vm.loadMoreState.hasMore)
+
+        vm.schedulePlanRebuild()
+        vm.loadNextPage()
+        XCTAssertEqual(vm.loadMoreState.visibleRowCount, 50)
+
+        await vm.waitForPlanForTesting()
+        XCTAssertEqual(vm.loadMoreState.visibleRowCount, 50)
+        XCTAssertEqual(vm.feedPlan.materializedRowCount, 50)
+        XCTAssertTrue(vm.loadMoreState.hasMore)
+    }
+
+    func testLastMinuteRoutingLazyHotelTermsPartialFailureAndEmptyShelves() async {
+        let catalogData = makeWave1CatalogData()
+        let requestedPaths = ParityLockedList<String>()
+        let shouldFailSecondTermShard = ParityLockedList<Bool>()
+        shouldFailSecondTermShard.append(false)
+
+        StubURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            requestedPaths.append(path)
+
+            if path == "/manifest.json" {
+                let body = """
+                {
+                  "v": 2, "enabled": true, "disabledMessage": null, "gen": "20270501",
+                  "updatedAt": 1809129600000,
+                  "catalogPath": "v2/hotels/catalog.20270501.json",
+                  "catalogEtag": "\\"cat1\\"",
+                  "seoSummaryPath": "v2/seo/summary.20270501.json",
+                  "totalOffers": 5000, "totalHotels": 400, "activeSources": ["fly.pl", "dreamtours.pl"],
+                  "origins": [
+                    {"code":"ALL","city":"Wszystkie","name":"Wszystkie","country":"ALL","tier":0,"offerCount":5000,"hotelCount":400,"minPricePln":1200,"browsePath":"v2/browse/ALL.20270501.json","calendarPath":"v2/calendar/ALL.20270501.json","termShards":["2027-05-d1","2027-05-d2","2027-05-d3","2027-06-d1","2027-07-d1"]},
+                    {"code":"POZ","city":"Poznań","name":"Poznań","country":"PL","tier":1,"offerCount":1000,"hotelCount":200,"minPricePln":1200,"browsePath":"v2/browse/POZ.20270501.json","calendarPath":"v2/calendar/POZ.20270501.json","termShards":["2027-05","2027-06","2027-07"]}
+                  ]
+                }
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if path == "/v2/hotels/catalog.20270501.json" {
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, catalogData)
+            }
+            if path.hasPrefix("/v2/calendar/") {
+                let body = """
+                {"v":2,"gen":"20270501","origin":"POZ","updatedAt":1809129600000,"days":{"2027-05-29":{"count":5,"minPrice":1500,"minAiPrice":1500}}}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if path == "/v2/browse/POZ.20270501.json" || path == "/v2/browse/ALL.20270501.json" {
+                let body = """
+                {"v":2,"gen":"20270501","origin":"POZ","baseDay":"2027-05-01","count":3,
+                  "h":[1,2,3],"src":[0,1,0],"d":[28,40,45],"ni":[7,7,7],"b":[0,2,0],"op":[1,2,1],
+                  "z":[1899,1499,2299],"r":[0,0,0],
+                  "u":["hiltonBrowseToken12345678","/wakacje/malta/648529?departureAirports=POZ&dateF=2027-06-10&dateT=2027-06-17&duration=7&board=BB&TO=TOPT&offerId=dt-1","creteBrowseToken123456789"],
+                  "fl":[0,0,0],"oc":[1,1,1],"sc":[880,760,820],"tc":[5,1,1],"bm":[1,4,1],"fm":[0,0,0],"nm":[2,2,2],"lm":[1,0,0]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if path == "/v2/terms/POZ/2027-05.20270501.json" {
+                let body = """
+                {"v":2,"gen":"20270501","origin":"POZ","shardKey":"2027-05","baseDay":"2027-05-01","count":2,
+                  "h":[1,1],"src":[0,0],"d":[27,28],"ni":[7,7],"b":[0,0],"op":[1,1],
+                  "z":[1899,1999],"r":[0,0],
+                  "u":["hiltonMay28Token123456789","hiltonMay29Token123456789"],
+                  "fl":[0,0],"oc":[1,1],"sc":[880,860]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if path == "/v2/terms/POZ/2027-06.20270501.json" {
+                if shouldFailSecondTermShard.values.last == true {
+                    return (HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!, Data())
+                }
+                let body = """
+                {"v":2,"gen":"20270501","origin":"POZ","shardKey":"2027-06","baseDay":"2027-06-01","count":1,
+                  "h":[1],"src":[0],"d":[14],"ni":[7],"b":[0],"op":[1],
+                  "z":[2199],"r":[0],"u":["hiltonJun15Token123456789"],"fl":[0],"oc":[1],"sc":[850]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if path == "/v2/terms/POZ/2027-07.20270501.json" {
+                let body = """
+                {"v":2,"gen":"20270501","origin":"POZ","shardKey":"2027-07","baseDay":"2027-07-01","count":0,
+                  "h":[],"src":[],"d":[],"ni":[],"b":[],"op":[],"z":[],"r":[],"u":[],"fl":[],"oc":[],"sc":[]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            return (HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+
+        let may1 = Date(timeIntervalSince1970: 1_809_129_600)
+        let vm = makeViewModel(nowProvider: { may1 }, defaultCityId: "poznan")
+        await vm.refreshManifestIfNeeded(region: .europePoland, preferredCityId: "poznan", force: true)
+        await vm.loadCurrentOriginIfNeeded()
+        await vm.waitForPlanForTesting()
+        XCTAssertEqual(vm.currentOriginOffers.count, 3)
+
+        let hiltonGroup = vm.feedPlan.groupedHotels.first { $0.primaryOffer.hotelName == "Hilton Nubian" }!
+        XCTAssertTrue(hiltonGroup.needsLazyTermsFetch)
+        let lazyTerms = await vm.loadHotelTerms(for: hiltonGroup)
+        XCTAssertEqual(lazyTerms.count, 3)
+
+        vm.toggleTripType(.lastMinute)
+        await vm.waitForOriginFetchForTesting()
+        await vm.waitForPlanForTesting()
+        XCTAssertNil(vm.filter.dateWindow)
+        XCTAssertTrue(requestedPaths.values.contains("/v2/terms/POZ/2027-05.20270501.json"))
+        XCTAssertEqual(vm.feedPlan.filteredOffers.count, 2)
+        XCTAssertTrue(vm.feedPlan.filteredOffers.contains { $0.departureDate == "2027-05-29" })
+
+        vm.toggleTripType(.lastMinute)
+        await vm.waitForOriginFetchForTesting()
+        await vm.waitForPlanForTesting()
+
+        let jul1 = HolidayFormatters.daysBetween(fromIso: vm.todayIso, toIso: "2027-07-01")!
+        let jul5 = HolidayFormatters.daysBetween(fromIso: vm.todayIso, toIso: "2027-07-05")!
+        vm.updateDateRange(DayRange(startOffset: jul1, endOffset: jul5))
+        await vm.waitForOriginFetchForTesting()
+        await vm.waitForPlanForTesting()
+        XCTAssertTrue(vm.feedPlan.filteredOffers.isEmpty)
+        XCTAssertFalse(vm.feedPlan.emptyFallbackShelves.isEmpty)
+
+        shouldFailSecondTermShard.append(true)
+        await vm.shardCacheForTesting.clearMemory()
+        try? FileManager.default.removeItem(
+            at: tempDir.appendingPathComponent("v2_terms_POZ_2027-06_20270501.json")
+        )
+        let may25 = HolidayFormatters.daysBetween(fromIso: vm.todayIso, toIso: "2027-05-25")!
+        let jun20 = HolidayFormatters.daysBetween(fromIso: vm.todayIso, toIso: "2027-06-20")!
+        vm.updateDateRange(DayRange(startOffset: may25, endOffset: jun20))
+        await vm.waitForOriginFetchForTesting()
+        await vm.waitForPlanForTesting()
+        XCTAssertNil(vm.loadedV2SelectionSignatureForTesting)
+        XCTAssertEqual(vm.currentOriginOffers.count, 2)
+    }
+
+    func testV2ToV1FallbackClearsStaleV2ManifestAndChecksV1DiskCache() async {
+        let store = makeStore()
+        let v1Manifest = HolidayManifest(
+            v: 1,
+            enabled: true,
+            disabledMessage: nil,
+            updatedAt: 1_809_129_600_000,
+            origins: [
+                HolidayOriginMeta(
+                    code: "POZ",
+                    city: "Poznań",
+                    name: "Poznań",
+                    country: "PL",
+                    tier: 1,
+                    gen: "v1disk",
+                    etag: "\"ev1\"",
+                    offerCount: 1,
+                    updatedAt: 1_809_129_600_000
+                ),
+            ]
+        )
+        let cachedOffer = HolidayOffer(
+            id: "v1disk:1",
+            hotelName: "Disk Cached V1 Hotel",
+            country: "Egipt",
+            region: "Hurghada",
+            operatorName: "Itaka",
+            stars: 5,
+            originCode: "POZ",
+            departureDate: "2027-06-10",
+            nights: 7,
+            boardGroup: .allInclusive,
+            boardDescription: "All Inclusive",
+            pricePerPerson: 2050,
+            imageURL: URL(string: "https://i.wakacje.pl/no-index/hotel/a-570-428.jpg")!,
+            offerURL: URL(string: "https://www.wakacje.pl/oferty/egipt/hurghada/hurghada/disk-1.html")!,
+            sourceHost: "wakacje.pl",
+            score: 80.0
+        )
+        let now = Date(timeIntervalSince1970: 1_809_129_600)
+        await store.saveManifest(v1Manifest, etag: "\"mv1\"", now: now)
+        await store.saveSnapshot(
+            HolidayOriginSnapshot(origin: "POZ", gen: "v1disk", updatedAt: 1_809_129_600_000, offers: [cachedOffer]),
+            originCode: "POZ",
+            etag: "\"ev1\"",
+            now: now
+        )
+
+        StubURLProtocol.handler = { request in
+            let host = request.url?.host ?? ""
+            let path = request.url?.path ?? ""
+            if host == "cdn.test.local" && path == "/manifest.json" {
+                let body = """
+                {
+                  "v": 2, "enabled": true, "disabledMessage": null, "gen": "20270501",
+                  "updatedAt": 1809129600000,
+                  "catalogPath": "v2/hotels/catalog.20270501.json",
+                  "catalogEtag": "\\"cat1\\"",
+                  "seoSummaryPath": "v2/seo/summary.20270501.json",
+                  "totalOffers": 500, "totalHotels": 50, "activeSources": ["fly.pl"],
+                  "origins": [
+                    {"code":"POZ","city":"Poznań","name":"Poznań","country":"PL","tier":1,"offerCount":500,"hotelCount":50,"minPricePln":1500,"browsePath":"v2/browse/POZ.20270501.json","calendarPath":"v2/calendar/POZ.20270501.json","termShards":["2027-06"]}
+                  ]
+                }
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if host == "cdn.test.local" {
+                return (HTTPURLResponse(url: request.url!, statusCode: 503, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            if path == "/holidays/manifest" {
+                return (HTTPURLResponse(url: request.url!, statusCode: 304, httpVersion: nil, headerFields: ["ETag": "\"mv1\""])!, Data())
+            }
+            return (HTTPURLResponse(url: request.url!, statusCode: 503, httpVersion: nil, headerFields: nil)!, Data())
+        }
+
+        let vm = makeViewModel(store: store, nowProvider: { now }, defaultCityId: "poznan")
+        await vm.refreshManifestIfNeeded(region: .europePoland, preferredCityId: "poznan", force: true)
+        XCTAssertTrue(vm.isV2Active)
+
+        await vm.loadCurrentOriginIfNeeded()
+        await vm.waitForPlanForTesting()
+
+        XCTAssertFalse(vm.isV2Active)
+        XCTAssertEqual(vm.manifest?.v, 1)
+        XCTAssertEqual(vm.currentOriginOffers.map(\.id), ["v1disk:1"])
+    }
+
+    func testColumnarPreFilterRowCapExoticCountriesAndAsyncFilterCount() async throws {
+        let catalog = try JSONDecoder().decode(HolidayV2Catalog.self, from: makeWave1CatalogData())
+        let termsJSON = """
+        {
+          "v": 2, "gen": "20270501", "origin": "ALL", "shardKey": "2027-07-d1", "baseDay": "2027-07-01",
+          "count": 4,
+          "h": [1, 1, 2, 3],
+          "or": [0, 1, 0, 2],
+          "src": [0, 0, 1, 0],
+          "d": [1, 2, 3, 4],
+          "ni": [7, 14, 7, 7],
+          "b": [0, 0, 2, 0],
+          "op": [1, 1, 2, 1],
+          "z": [2000, 2100, 1800, 2300],
+          "r": [0, 0, 0, 0],
+          "u": [
+            "tokenOneABCDEF1234567890",
+            "tokenTwoABCDEF1234567890",
+            "/wakacje/malta/648529?departureAirports=WAW&dateF=2027-07-04&dateT=2027-07-11&duration=7&board=BB&TO=TOPT&offerId=o-1",
+            "tokenFourABCDEF123456789"
+          ],
+          "fl": [0, 0, 0, 0],
+          "oc": [1, 1, 1, 1],
+          "sc": [800, 810, 750, 820]
+        }
+        """.data(using: .utf8)!
+        let shard = try JSONDecoder().decode(HolidayV2TermsShard.self, from: termsJSON)
+
+        let filter = HolidayV2DecodeFilter(
+            dateWindow: HolidayDateWindow(fromIso: "2027-07-01", toIso: "2027-07-12"),
+            matchReturnDate: true,
+            allowedOrigins: ["WAW"],
+            allowedHotelIndices: nil,
+            maxRows: 1
+        )
+        let prefiltered = HolidayV2ShardDecoder.decode(termsShard: shard, catalog: catalog, filter: filter)
+        XCTAssertEqual(prefiltered.count, 1)
+        XCTAssertEqual(prefiltered[0].originCode, "WAW")
+        XCTAssertEqual(prefiltered[0].departureDate, "2027-07-02")
+
+        let syncedExotics = [
+            "Bahrajn",
+            "Brazylia",
+            "Indie",
+            "Kolumbia",
+            "Kostaryka",
+            "Malezja",
+            "Panama",
+            "Polinezja Francuska",
+            "Senegal",
+            "ZEA",
+            "Zielony Przylądek",
+        ]
+        for country in syncedExotics {
+            XCTAssertTrue(HolidayCatalog.isExoticCountry(country), "Expected exotic: \(country)")
+            XCTAssertTrue(HolidayCatalog.exoticCountries.contains(country), "Missing from set: \(country)")
+        }
+
+        let allDecoded = HolidayV2ShardDecoder.decode(termsShard: shard, catalog: catalog)
+        var sheetFilter = HolidayFilterState()
+        sheetFilter.boards = [.allInclusive]
+        let asyncCount = await HolidayFilterSheet.countMatchingOffMainActor(
+            offers: allDecoded,
+            state: sheetFilter,
+            todayIso: "2027-05-01"
+        )
+        XCTAssertEqual(asyncCount, 3)
+    }
+}

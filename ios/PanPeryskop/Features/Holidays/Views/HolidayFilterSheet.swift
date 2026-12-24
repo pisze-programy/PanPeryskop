@@ -83,11 +83,7 @@ struct HolidayFilterSheet: View {
               let fallback = facetSourceOffers,
               !fallback.isEmpty
         else {
-            let scopedOffers = topBarScopedOffers(from: offers, filter: filter, todayIso: todayIso)
-            return (
-                collectAvailableTripTypes(from: scopedOffers, todayIso: todayIso),
-                collectAvailableBoards(from: scopedOffers)
-            )
+            return resolveUnbackedFacets(offers: offers, filter: filter, todayIso: todayIso)
         }
         let scopedFallback = topBarScopedOffers(from: fallback, filter: filter, todayIso: todayIso)
         let baseTripTypes = collectAvailableTripTypes(from: scopedFallback, todayIso: todayIso)
@@ -100,6 +96,37 @@ struct HolidayFilterSheet: View {
             collectAvailableTripTypes(from: scopedOffers, todayIso: todayIso, excluding: baseTripTypes),
             collectAvailableBoards(from: scopedOffers, excluding: baseBoards)
         )
+    }
+
+    static func isUnbackedLastMinuteSlice(
+        filter: HolidayFilterState,
+        facetSourceOffers: [HolidayOffer]?
+    ) -> Bool {
+        filter.dateWindow == nil
+            && filter.tripTypes == [.lastMinute]
+            && (facetSourceOffers?.isEmpty ?? true)
+    }
+
+    static func shouldDeferCount(
+        initial: HolidayFilterState,
+        draft: HolidayFilterState,
+        facetSourceOffers: [HolidayOffer]?
+    ) -> Bool {
+        isUnbackedLastMinuteSlice(filter: initial, facetSourceOffers: facetSourceOffers)
+            && draft.tripTypes != [.lastMinute]
+    }
+
+    private static func resolveUnbackedFacets(
+        offers: [HolidayOffer],
+        filter: HolidayFilterState,
+        todayIso: String
+    ) -> (tripTypes: Set<HolidayTripTypeFilter>, boards: Set<HolidayBoardFilter>) {
+        let scopedOffers = topBarScopedOffers(from: offers, filter: filter, todayIso: todayIso)
+        var tripTypes = collectAvailableTripTypes(from: scopedOffers, todayIso: todayIso)
+        if isUnbackedLastMinuteSlice(filter: filter, facetSourceOffers: nil) {
+            tripTypes.insert(.firstMinute)
+        }
+        return (tripTypes, collectAvailableBoards(from: scopedOffers))
     }
 
     static func countSourceOffers(
@@ -249,6 +276,14 @@ struct HolidayFilterSheet: View {
     }
 
     private func recomputeMatchingCount() async {
+        guard !Self.shouldDeferCount(
+            initial: initialFilter,
+            draft: draft,
+            facetSourceOffers: facetSourceOffers
+        ) else {
+            matchingCount = nil
+            return
+        }
         let sourceOffers = Self.countSourceOffers(
             offers: offers,
             facetSourceOffers: facetSourceOffers,

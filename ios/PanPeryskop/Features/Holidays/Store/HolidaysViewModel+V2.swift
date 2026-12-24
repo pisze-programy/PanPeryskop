@@ -60,6 +60,7 @@ extension HolidaysViewModel {
         v2Manifest = nil
         v2ManifestEtag = nil
         v2CalendarSelectionKey = nil
+        v2RawCalendarMetrics = nil
         loadedV2SelectionSignature = nil
         loadedV2FetchTarget = nil
         hasLoadedV2OffersOnce = false
@@ -257,6 +258,7 @@ extension HolidaysViewModel {
         cancelOriginFetchTask()
         hasLoadedV2BrowseOnce = false
         v2CalendarSelectionKey = nil
+        v2RawCalendarMetrics = nil
         loadedV2SelectionSignature = nil
         v2OriginBrowseFallbackBySelection.removeAll()
     }
@@ -347,7 +349,7 @@ extension HolidaysViewModel {
         catalog: HolidayV2Catalog,
         client: HTTPClient
     ) async -> (HolidayV2CalendarMetrics?, HolidayV2LoadOutcome) {
-        let shouldFetchCalendar = v2CalendarSelectionKey != request.selectionKey || calendarDayCounts == nil
+        let shouldFetchCalendar = v2CalendarSelectionKey != request.selectionKey || v2RawCalendarMetrics == nil
         let cache = v2ShardCache
         let now = nowProvider()
         let allowedOrigins = selectedOriginCodes.isEmpty ? nil : selectedOriginCodes
@@ -392,8 +394,8 @@ extension HolidaysViewModel {
     ) {
         guard let metrics else { return }
         v2CalendarSelectionKey = selectionKey
-        calendarDayCounts = metrics.dayCounts
-        calendarDayMinPrices = metrics.dayMinPrices
+        v2RawCalendarMetrics = metrics
+        rebuildCalendarMetricsIfNeeded()
     }
 
     private func commitV2OffersOutcome(

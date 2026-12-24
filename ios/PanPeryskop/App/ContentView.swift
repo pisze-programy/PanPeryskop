@@ -246,6 +246,7 @@ struct ContentView: View {
         }
         guard phase == .active else { return }
         resumeForegroundScreenIfNeeded()
+        holidaysViewModel.refreshTodayCache()
         Task { await catalogueStore.refresh() }
         Task {
             await holidaysViewModel.refreshManifestIfNeeded(

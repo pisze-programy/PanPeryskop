@@ -208,14 +208,25 @@ struct HolidaysScreen: View {
                 await viewModel.refreshByPull()
             }
             .onChange(of: scrollRootToTopToken) { _, _ in
-                scrollToFirstEntry(using: proxy)
+                scrollToFirstEntry(using: proxy, animated: true)
+            }
+            .onChange(of: viewModel.feedScrollResetToken) { _, _ in
+                scrollToFirstEntry(using: proxy, animated: false)
             }
         }
     }
 
-    private func scrollToFirstEntry(using proxy: ScrollViewProxy) {
+    private func scrollToFirstEntry(using proxy: ScrollViewProxy, animated: Bool) {
         guard let firstEntryID = viewModel.loadMoreState.entries.first?.id else { return }
-        withAnimation(AppConstants.springStandard) {
+        if animated {
+            withAnimation(AppConstants.springStandard) {
+                proxy.scrollTo(firstEntryID, anchor: .top)
+            }
+            return
+        }
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
             proxy.scrollTo(firstEntryID, anchor: .top)
         }
     }

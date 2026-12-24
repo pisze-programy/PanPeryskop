@@ -52,6 +52,8 @@ enum HolidayV2FetchTarget: Equatable, Hashable, Sendable {
     }
 }
 
+typealias HolidayImagePrefetcher = @MainActor ([URL], Int) -> Void
+
 @MainActor
 struct HolidayAnalyticsSink {
     let holidayOfferOpened: @MainActor (String, String, String?, String?, String?) -> Void
@@ -123,6 +125,7 @@ final class HolidaysViewModel {
     let v2ShardCache: HolidayV2ShardCache
     let nowProvider: () -> Date
     let analytics: HolidayAnalyticsSink
+    let imagePrefetcher: HolidayImagePrefetcher
 
     @ObservationIgnored let loadMoreState = HolidayLoadMoreState()
 
@@ -138,6 +141,7 @@ final class HolidaysViewModel {
     var isRefreshing = false
     var errorMessage: String? = nil
     var isCustomOriginSelection = false
+    var feedScrollResetToken: Int = 0
 
     var isSearchPresented = false
     var searchQuery: String = ""
@@ -168,6 +172,7 @@ final class HolidaysViewModel {
     @ObservationIgnored var manifestEtag: String? = nil
     @ObservationIgnored var v2ManifestEtag: String? = nil
     @ObservationIgnored var v2CalendarSelectionKey: String? = nil
+    @ObservationIgnored var v2RawCalendarMetrics: HolidayV2CalendarMetrics? = nil
     @ObservationIgnored var loadedV2SelectionSignature: String? = nil
     @ObservationIgnored var loadedV2FetchTarget: HolidayV2FetchTarget? = nil
     @ObservationIgnored var hasLoadedV2OffersOnce = false
@@ -211,6 +216,7 @@ final class HolidaysViewModel {
     @ObservationIgnored var didAttemptAllFallbackFetch = false
     @ObservationIgnored var pendingSearchLogOnComplete = false
     @ObservationIgnored var lastLoggedSearchKey: String? = nil
+    @ObservationIgnored var pendingFeedScrollReset = false
 
     init(
         httpClient: HTTPClient = .shared,
@@ -218,7 +224,10 @@ final class HolidaysViewModel {
         store: HolidayStore = .shared,
         nowProvider: @escaping () -> Date = Date.init,
         defaultCityIdProvider: @MainActor () -> String? = HolidaysViewModel.defaultSavedCityId,
-        analytics: HolidayAnalyticsSink = .live
+        analytics: HolidayAnalyticsSink = .live,
+        imagePrefetcher: @escaping HolidayImagePrefetcher = { urls, maxPixelSize in
+            RemoteImageStore.shared.prefetch(urls, maxPixelSize: maxPixelSize)
+        }
     ) {
         self.httpClient = httpClient
         self.v2Client = Self.resolveV2Client(explicit: v2Client, v1Client: httpClient)
@@ -226,6 +235,7 @@ final class HolidaysViewModel {
         self.v2ShardCache = HolidayV2ShardCache(diskCache: store.diskCache)
         self.nowProvider = nowProvider
         self.analytics = analytics
+        self.imagePrefetcher = imagePrefetcher
 
         let initialToday = HolidayFormatters.todayIso(now: nowProvider())
         self.todayIso = initialToday
@@ -572,6 +582,7 @@ final class HolidaysViewModel {
 
     private func retryV2Load() {
         v2CalendarSelectionKey = nil
+        v2RawCalendarMetrics = nil
         loadedV2SelectionSignature = nil
         startOriginFetchTask { viewModel in
             _ = await viewModel.loadV2ActiveSelection(preservePagination: false)
@@ -582,6 +593,16 @@ final class HolidaysViewModel {
         scheduleNextPageLoad()
     }
 
+    func requestFeedScrollReset() {
+        pendingFeedScrollReset = true
+    }
+
+    func flushPendingFeedScrollResetIfNeeded() {
+        guard pendingFeedScrollReset else { return }
+        pendingFeedScrollReset = false
+        feedScrollResetToken += 1
+    }
+
     func updateDateRange(_ range: DayRange) {
         let previousTarget = effectiveV2FetchTarget
         let previousWindow = filter.dateWindow
@@ -589,6 +610,7 @@ final class HolidaysViewModel {
         filter.dateWindow = nextWindow
         store.saveDateWindow(nextWindow)
         if nextWindow != previousWindow {
+            requestFeedScrollReset()
             analytics.filterChanged("holidays", "date_range", HolidayAnalyticsFormatter.dateWindowValue(nextWindow))
         }
         handleV2FetchTargetMutation(previous: previousTarget)
@@ -609,6 +631,7 @@ final class HolidaysViewModel {
         let changed = filter.countries != countries
         filter.countries = countries
         if changed {
+            requestFeedScrollReset()
             analytics.filterChanged("holidays", "destination", HolidayAnalyticsFormatter.countriesValue(for: countries))
         }
         resetPaginationAndRebuild()
@@ -626,7 +649,11 @@ final class HolidaysViewModel {
     }
 
     func selectSingleCountry(_ country: String) {
-        filter.countries = [country]
+        let target: Set<String> = [country]
+        if filter.countries != target {
+            requestFeedScrollReset()
+        }
+        filter.countries = target
         analytics.filterChanged("holidays", "country_tile", country)
         resetPaginationAndRebuild()
     }
@@ -637,6 +664,7 @@ final class HolidaysViewModel {
         filter = updated
         store.saveDateWindow(updated.dateWindow)
         if changed {
+            requestFeedScrollReset()
             analytics.filterChanged("holidays", "filter_sheet", HolidayAnalyticsFormatter.filterSheetValue(for: updated))
         }
         handleV2FetchTargetMutation(previous: previousTarget)
@@ -658,6 +686,7 @@ final class HolidaysViewModel {
     func updateSort(_ option: HolidaySortOption) {
         guard filter.sort != option else { return }
         filter.sort = option
+        requestFeedScrollReset()
         analytics.filterChanged("holidays", "sort", option.rawValue)
         resetPaginationAndRebuild()
     }
@@ -740,9 +769,13 @@ final class HolidaysViewModel {
         let previousTarget = effectiveV2FetchTarget
         var next = HolidayFilterState()
         next.sort = filter.sort
+        let changed = filter != next
         filter = next
         store.saveDateWindow(nil)
         store.saveTravelers(.default)
+        if changed {
+            requestFeedScrollReset()
+        }
         analytics.filterChanged("holidays", "clear_all", "all")
         handleV2FetchTargetMutation(previous: previousTarget)
     }
@@ -822,6 +855,7 @@ final class HolidaysViewModel {
     func performPullRefreshReload() async -> Bool {
         if isV2Active {
             v2CalendarSelectionKey = nil
+            v2RawCalendarMetrics = nil
             loadedV2SelectionSignature = nil
             return await loadV2ActiveSelection(preservePagination: true)
         }
@@ -832,14 +866,43 @@ final class HolidaysViewModel {
     func refreshTodayCache() {
         let latest = HolidayFormatters.todayIso(now: nowProvider())
         guard latest != todayIso else { return }
+        let previousTarget = effectiveV2FetchTarget
         todayIso = latest
         referenceYear = HolidayFormatters.referenceYear(from: latest)
+        let prunedWindow = Self.prunedDateWindow(filter.dateWindow, todayIso: latest)
+        if prunedWindow != filter.dateWindow {
+            filter.dateWindow = prunedWindow
+            store.saveDateWindow(prunedWindow)
+            requestFeedScrollReset()
+        }
+        guard !mergedCurrentOffers.isEmpty || hasCompletedInitialPlan else { return }
+        if isV2Active && effectiveV2FetchTarget != previousTarget {
+            handleV2FetchTargetMutation(previous: previousTarget)
+            return
+        }
+        rebuildCalendarMetricsIfNeeded()
+        schedulePlanRebuild()
+        refreshSearchIndexIfPresented()
+    }
+
+    static func prunedDateWindow(_ window: HolidayDateWindow?, todayIso: String) -> HolidayDateWindow? {
+        guard let window else { return nil }
+        guard let toIso = window.toIso else {
+            return window.fromIso >= todayIso ? window : nil
+        }
+        guard toIso >= todayIso, toIso >= window.fromIso else { return nil }
+        let clampedFrom = max(window.fromIso, todayIso)
+        if window.fromIso < toIso && clampedFrom >= toIso {
+            return nil
+        }
+        return HolidayDateWindow(fromIso: clampedFrom, toIso: toIso)
     }
 
     func applyOriginSelection(_ target: Set<String>, persist: Bool) {
         selectedOriginCodes = target
         didSeedOriginFromCity = true
         didAttemptAllFallbackFetch = false
+        requestFeedScrollReset()
         allFallbackFetchTask?.cancel()
         allFallbackFetchTask = nil
         if persist {
@@ -857,6 +920,7 @@ final class HolidaysViewModel {
         isSearchInFlight = false
         pendingSearchLogOnComplete = false
         v2CalendarSelectionKey = nil
+        v2RawCalendarMetrics = nil
         loadedV2SelectionSignature = nil
         loadedV2FetchTarget = nil
         calendarDayCounts = nil

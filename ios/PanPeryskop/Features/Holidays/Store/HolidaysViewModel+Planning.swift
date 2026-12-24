@@ -3,18 +3,67 @@ import SwiftUI
 
 extension HolidaysViewModel {
     func rebuildCalendarMetricsIfNeeded() {
-        let currentV2Key = originSelectionKey(for: effectiveV2OriginCodes)
-        if isV2Active && v2CalendarSelectionKey == currentV2Key && calendarDayCounts != nil {
+        let hasCalendarFilter = !filter.countries.isEmpty || !filter.boards.isEmpty
+        if hasCalendarFilter {
+            rebuildFilteredCalendarMetrics()
             return
         }
-        guard !mergedCurrentOffers.isEmpty else {
+        if applyRawV2CalendarMetricsIfCurrent() {
+            return
+        }
+        applyOfferDerivedCalendarMetrics(from: mergedCurrentOffers, applyFilter: false)
+    }
+
+    private func applyRawV2CalendarMetricsIfCurrent() -> Bool {
+        let currentV2Key = originSelectionKey(for: effectiveV2OriginCodes)
+        guard isV2Active,
+              v2CalendarSelectionKey == currentV2Key,
+              let raw = v2RawCalendarMetrics
+        else {
+            return false
+        }
+        calendarDayCounts = raw.dayCounts.filter { $0.key >= todayIso }
+        calendarDayMinPrices = raw.dayMinPrices.filter { $0.key >= todayIso }
+        return true
+    }
+
+    private func rebuildFilteredCalendarMetrics() {
+        let sourceOffers = calendarMetricSourceOffers()
+        guard !sourceOffers.isEmpty else {
+            if !applyRawV2CalendarMetricsIfCurrent() {
+                calendarDayCounts = nil
+                calendarDayMinPrices = nil
+            }
+            return
+        }
+        applyOfferDerivedCalendarMetrics(from: sourceOffers, applyFilter: true)
+    }
+
+    private func calendarMetricSourceOffers() -> [HolidayOffer] {
+        guard isV2Active, filter.dateWindow != nil else {
+            return mergedCurrentOffers
+        }
+        let browseFallback = currentV2OriginFallbackOffers()
+        guard !browseFallback.isEmpty else {
+            return mergedCurrentOffers
+        }
+        var seenIDs: Set<String> = []
+        seenIDs.reserveCapacity(browseFallback.count + mergedCurrentOffers.count)
+        return (browseFallback + mergedCurrentOffers).filter { seenIDs.insert($0.id).inserted }
+    }
+
+    private func applyOfferDerivedCalendarMetrics(
+        from offers: [HolidayOffer],
+        applyFilter: Bool
+    ) {
+        guard !offers.isEmpty else {
             calendarDayCounts = nil
             calendarDayMinPrices = nil
             return
         }
         var counts: [String: Int] = [:]
         var minPrices: [String: Int] = [:]
-        for offer in mergedCurrentOffers {
+        for offer in offers where matchesCalendarMetricScope(offer, applyFilter: applyFilter) {
             let day = offer.departureDate
             counts[day, default: 0] += 1
             minPrices[day] = min(minPrices[day] ?? offer.pricePerPerson, offer.pricePerPerson)
@@ -23,11 +72,26 @@ extension HolidaysViewModel {
         calendarDayMinPrices = minPrices
     }
 
+    private func matchesCalendarMetricScope(_ offer: HolidayOffer, applyFilter: Bool) -> Bool {
+        guard HolidayFiltering.isDepartingOnOrAfterToday(offer, todayIso: todayIso) else {
+            return false
+        }
+        guard applyFilter else { return true }
+        if !filter.countries.isEmpty && !filter.countries.contains(offer.country) {
+            return false
+        }
+        if !filter.boards.isEmpty && !filter.boards.contains(where: { $0.matches(offer) }) {
+            return false
+        }
+        return true
+    }
+
     func cancelLoadMoreTask() {
         loadMoreGeneration += 1
         loadMoreTask?.cancel()
         loadMoreTask = nil
         isLoadMoreInFlight = false
+        loadMoreState.isLoadingMore = false
     }
 
     func resetLoadMorePagination(clearEntries: Bool = false) {
@@ -165,7 +229,7 @@ extension HolidaysViewModel {
             if urls.count == Self.thumbnailPrefetchCount { break }
         }
         guard !urls.isEmpty else { return }
-        RemoteImageStore.shared.prefetch(urls, maxPixelSize: Self.thumbnailPrefetchPixelSize)
+        imagePrefetcher(urls, Self.thumbnailPrefetchPixelSize)
     }
 
     static func makePrefetchIDs(
@@ -190,6 +254,8 @@ extension HolidaysViewModel {
     }
 
     func rebuildPlanSynchronously() {
+        cancelLoadMoreTask()
+        rebuildCalendarMetricsIfNeeded()
         planGeneration += 1
         planTask?.cancel()
         planTask = nil
@@ -209,9 +275,12 @@ extension HolidaysViewModel {
         feedPlan = plan
         hasCompletedInitialPlan = true
         syncLoadMoreState(from: plan)
+        flushPendingFeedScrollResetIfNeeded()
     }
 
     func schedulePlanRebuild() {
+        cancelLoadMoreTask()
+        rebuildCalendarMetricsIfNeeded()
         planGeneration += 1
         let generation = planGeneration
         let originOffers = currentOriginOffers
@@ -248,6 +317,7 @@ extension HolidaysViewModel {
                 self.hasCompletedInitialPlan = true
                 self.isPlanning = false
                 self.syncLoadMoreState(from: expandedPlan)
+                self.flushPendingFeedScrollResetIfNeeded()
                 self.prefetchUpcomingThumbnails(groups: expandedPlan.groupedHotels, startingAt: 0)
                 self.fetchAllFallbackIfNeeded(for: expandedPlan)
             }

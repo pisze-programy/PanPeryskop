@@ -57,7 +57,7 @@ enum HolidayCoverRanker: Sendable {
             index += 1
         }
         if state.hadCrossHotelURLCollision {
-            return rankCoverCandidatesExact(from: offers, maxStars: maxStars, limit: limit)
+            return rankCoverCandidatesIterative(from: offers, maxStars: maxStars, limit: limit)
         }
         return finalizeURLs(
             topUniqueHotels: state.topUniqueHotels,
@@ -121,49 +121,30 @@ enum HolidayCoverRanker: Sendable {
         insertDistinctURLCandidate(candidate, limit: state.limit, into: &state.topDistinctURLs)
     }
 
-    private static func rankCoverCandidatesExact(
+    private static func rankCoverCandidatesIterative(
         from offers: [HolidayOffer],
         maxStars: Int,
         limit: Int
     ) -> [URL] {
-        var candidates = offers.map { makeCandidate(from: $0, maxStars: maxStars) }
-        candidates.sort(by: isBetter)
-        return pickDistinctURLsExact(from: candidates, limit: limit)
-    }
-
-    private static func makeCandidate(from offer: HolidayOffer, maxStars: Int) -> RankedCandidate {
-        RankedCandidate(
-            offer: offer,
-            urlString: offer.imageURL.absoluteString,
-            hotelKey: hotelKey(for: offer),
-            starTier: starTier(for: offer, maxStars: maxStars),
-            ratingTier: ratingTier(for: offer),
-            imageTier: imageTier(for: offer.imageURL),
-            bayesian: HolidayScoring.bayesianRating(for: offer) ?? -1
-        )
-    }
-
-    private static func pickDistinctURLsExact(
-        from sorted: [RankedCandidate],
-        limit: Int
-    ) -> [URL] {
         var urls: [URL] = []
-        urls.reserveCapacity(min(limit, sorted.count))
+        urls.reserveCapacity(min(limit, offers.count))
         var seenURLs: Set<String> = []
         seenURLs.reserveCapacity(limit)
         var seenHotels: Set<String> = []
         seenHotels.reserveCapacity(limit)
 
-        collectExactPass(
-            from: sorted,
+        collectIterativePass(
+            from: offers,
+            maxStars: maxStars,
             requireUniqueHotel: true,
             limit: limit,
             seenURLs: &seenURLs,
             seenHotels: &seenHotels,
             into: &urls
         )
-        collectExactPass(
-            from: sorted,
+        collectIterativePass(
+            from: offers,
+            maxStars: maxStars,
             requireUniqueHotel: false,
             limit: limit,
             seenURLs: &seenURLs,
@@ -173,39 +154,110 @@ enum HolidayCoverRanker: Sendable {
         return urls
     }
 
-    private static func collectExactPass(
-        from sorted: [RankedCandidate],
+    private static func collectIterativePass(
+        from offers: [HolidayOffer],
+        maxStars: Int,
         requireUniqueHotel: Bool,
         limit: Int,
         seenURLs: inout Set<String>,
         seenHotels: inout Set<String>,
         into urls: inout [URL]
     ) {
-        var index = 0
-        while index < sorted.count && urls.count < limit {
-            appendExactCandidate(
-                sorted[index],
+        while urls.count < limit {
+            guard let best = findBestEligible(
+                in: offers,
+                maxStars: maxStars,
                 requireUniqueHotel: requireUniqueHotel,
-                seenURLs: &seenURLs,
-                seenHotels: &seenHotels,
-                into: &urls
-            )
-            index += 1
+                seenURLs: seenURLs,
+                seenHotels: seenHotels
+            ) else {
+                return
+            }
+            seenURLs.insert(best.urlString)
+            seenHotels.insert(best.hotelKey)
+            urls.append(best.offer.imageURL)
         }
     }
 
-    private static func appendExactCandidate(
-        _ candidate: RankedCandidate,
+    private static func findBestEligible(
+        in offers: [HolidayOffer],
+        maxStars: Int,
         requireUniqueHotel: Bool,
-        seenURLs: inout Set<String>,
-        seenHotels: inout Set<String>,
-        into urls: inout [URL]
+        seenURLs: Set<String>,
+        seenHotels: Set<String>
+    ) -> RankedCandidate? {
+        var best: RankedCandidate?
+        for offer in offers {
+            updateBestEligible(
+                offer,
+                maxStars: maxStars,
+                requireUniqueHotel: requireUniqueHotel,
+                seenURLs: seenURLs,
+                seenHotels: seenHotels,
+                best: &best
+            )
+        }
+        return best
+    }
+
+    private static func updateBestEligible(
+        _ offer: HolidayOffer,
+        maxStars: Int,
+        requireUniqueHotel: Bool,
+        seenURLs: Set<String>,
+        seenHotels: Set<String>,
+        best: inout RankedCandidate?
     ) {
-        guard !seenURLs.contains(candidate.urlString) else { return }
-        guard !requireUniqueHotel || !seenHotels.contains(candidate.hotelKey) else { return }
-        seenURLs.insert(candidate.urlString)
-        seenHotels.insert(candidate.hotelKey)
-        urls.append(candidate.offer.imageURL)
+        let stars = starTier(for: offer, maxStars: maxStars)
+        let rating = ratingTier(for: offer)
+        if let cutoff = best,
+           !canBeatCutoffByCheapFields(offer: offer, starTier: stars, ratingTier: rating, cutoff: cutoff)
+        {
+            return
+        }
+
+        let urlString = offer.imageURL.absoluteString
+        guard !seenURLs.contains(urlString) else { return }
+
+        let image = imageTier(forURLString: urlString)
+        if let cutoff = best,
+           !canBeatCutoffAfterImage(
+               offer: offer,
+               starTier: stars,
+               ratingTier: rating,
+               imageTier: image,
+               cutoff: cutoff
+           )
+        {
+            return
+        }
+
+        let bayesian = HolidayScoring.bayesianRating(for: offer) ?? -1
+        if let cutoff = best,
+           !canBeatCutoffFull(
+               offer: offer,
+               starTier: stars,
+               ratingTier: rating,
+               imageTier: image,
+               bayesian: bayesian,
+               cutoff: cutoff
+           )
+        {
+            return
+        }
+
+        let key = hotelKey(for: offer)
+        guard !requireUniqueHotel || !seenHotels.contains(key) else { return }
+
+        best = RankedCandidate(
+            offer: offer,
+            urlString: urlString,
+            hotelKey: key,
+            starTier: stars,
+            ratingTier: rating,
+            imageTier: image,
+            bayesian: bayesian
+        )
     }
 
     @inline(__always)
@@ -379,7 +431,11 @@ enum HolidayCoverRanker: Sendable {
     }
 
     private static func imageTier(for url: URL) -> Int {
-        withUTF8Bytes(of: url.absoluteString) { bytes in
+        imageTier(forURLString: url.absoluteString)
+    }
+
+    private static func imageTier(forURLString urlString: String) -> Int {
+        withUTF8Bytes(of: urlString) { bytes in
             let spans = locateURLSpans(in: bytes)
             if containsInteriorKeyword(in: bytes, range: spans.path) {
                 return 0

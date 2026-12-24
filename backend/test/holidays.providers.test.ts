@@ -33,16 +33,9 @@ import {
   stageRawOfferBatch,
 } from '../src/holidays/holidaysLocalDb';
 import { epochDayFromIso } from '../src/holidays/priceHistory';
-import {
-  extractTuiOffersFromHtml,
-  mapTuiOffer,
-  TUI_SSR_PATHS,
-  TuiSsrProvider,
-} from '../src/holidays/providers/tuiSsrProvider';
 import { selectStratifiedSnapshot, toWireOffer } from '../src/holidays/scoring';
 import { validateOfferWire } from '../src/holidays/urlSanitizer';
 import {
-  TG_CHARTER_DIRECT,
   TG_EXOTIC,
   TG_ROUND_TRIP,
   TG_ULTRA_OR_24H_ALL_INCLUSIVE,
@@ -56,7 +49,6 @@ test('Wakacje slice matrix matches exact 255 POST allocation including 17 round-
   assert.equal(AIRPORT_BY_CODE.get('WAW')?.wakacjeDepartureId, 10119);
   assert.equal(AIRPORT_BY_CODE.get('POZ')?.wakacjeDepartureId, 2632);
   assert.equal(matrix.length, 255);
-  assert.equal(TUI_SSR_PATHS.length, 50);
 
   const roundTripSlices = matrix.filter((slice) => slice.isRoundTrip);
   assert.equal(roundTripSlices.length, 17);
@@ -287,145 +279,33 @@ test('mapWakacjeOffer enforces all_inclusive guard on TG_ULTRA_OR_24H_ALL_INCLUS
   assert.equal((ultraAllInc.tagsMask & TG_EXOTIC) !== 0, true);
 });
 
-test('mapTuiOffer rejects self-drive, prefers departureFlight IATA, supports live object and string breadcrumbs', () => {
-  const selfDrive = mapTuiOffer(
-    {
-      offerCode: 'WAWSSH202701121505L07SSH12021',
-      hotelCode: 'SSH12021',
-      hotelName: 'Hotel Self Drive',
-      offerUrl: '/wypoczynek/egipt/sharm/hotel-ssh12021/OfferCodeWS/WAWSSH202701121505L07SSH12021',
-      discountPerPersonPrice: '1831',
-      duration: 7,
-      departureDate: '12.01.2027',
-      departureFlight: null,
-      breadcrumbs: [
-        { label: 'Egipt', url: '/wypoczynek/egipt' },
-        { label: 'Sharm el Sheikh', url: '/wypoczynek/egipt/sharm-el-sheikh' },
-      ],
-      boardCode: 'GT06-HB',
-      boardType: 'Dwa posiłki',
-      imageUrl: 'https://r.dcs.redcdn.pl/http/o2/TUI/hotels/SSH12021/w2324/25233117.jpg',
+test('P2-6: mapWakacjeOffer drops unrecognized non-empty departurePlaceCode and falls back only when empty', () => {
+  const baseOffer = {
+    id: 5003,
+    hotelId: 903,
+    name: 'Hotel Origin Guard',
+    urlName: 'hotel-origin-guard',
+    tourOperatorName: 'Itaka',
+    tourOpCode: 'ITAK',
+    price: 2200,
+    durationNights: 7,
+    departureDate: '2027-02-10',
+    departureType: 1,
+    service: 1,
+    serviceDesc: 'All Inclusive',
+    category: 4,
+    place: {
+      country: { name: 'Egipt', urlName: 'egipt' },
+      region: { name: 'Hurghada', urlName: 'hurghada' },
     },
-    '2026-12-09',
-  );
-  assert.equal(selfDrive, null);
-
-  const canary = mapTuiOffer(
-    {
-      offerCode: 'XXXTFS202701121505L07TFS12021',
-      hotelCode: 'TFS12021',
-      hotelName: 'Hotel Canary',
-      offerUrl: '/wypoczynek/wyspy-kanaryjskie/teneryfa/hotel-tfs12021/OfferCodeWS/XXXTFS202701121505L07TFS12021',
-      discountPerPersonPrice: '2499',
-      originalPerPersonPrice: '2499',
-      duration: 7,
-      departureDate: '12.01.2027',
-      departureFlight: { segments: [{ departureAirportCode: 'KTW', arrivalAirportCode: 'TFS' }] },
-      tags: ['CHARTER_FLIGHT'],
-      breadcrumbs: [
-        { label: 'Wyspy Kanaryjskie', url: '/wypoczynek/wyspy-kanaryjskie' },
-        { label: 'Teneryfa', url: '/wypoczynek/wyspy-kanaryjskie/teneryfa' },
-      ],
-      boardCode: 'GT06-AI',
-      boardType: 'All Inclusive',
-      hotelStandard: 4,
-      imageUrl: 'https://r.dcs.redcdn.pl/http/o2/TUI/hotels/TFS12021/w2324/111.jpg',
-    },
-    '2026-12-09',
-  );
-  assert.ok(canary);
-  assert.equal(canary.originIata, 'KTW');
-  assert.equal(canary.country, 'Hiszpania');
-  assert.equal(canary.region, 'Teneryfa');
-  assert.equal(canary.regionCluster, 'teneryfa');
-  assert.equal(canary.boardGroup, 'all_inclusive');
-  assert.equal((canary.tagsMask & TG_CHARTER_DIRECT) !== 0, true);
-
-  const legacyStringBreadcrumbs = mapTuiOffer(
-    {
-      offerCode: 'WAWHRG202701121505L07HRG12021',
-      hotelCode: 'HRG12021',
-      hotelName: 'Hotel String Crumb',
-      offerUrl: '/wypoczynek/egipt/hurghada/hotel-hrg12021/OfferCodeWS/WAWHRG202701121505L07HRG12021',
-      discountPerPersonPrice: '1999',
-      duration: 7,
-      departureDate: '12.01.2027',
-      departureFlight: { segments: [{ departureAirportCode: 'WAW', arrivalAirportCode: 'HRG' }] },
-      breadcrumbs: ['Egipt', 'Hurghada'],
-      boardCode: 'GT06-AI',
-      boardType: 'All Inclusive',
-      hotelStandard: 4,
-      imageUrl: 'https://r.dcs.redcdn.pl/http/o2/TUI/hotels/HRG12021/w2324/222.jpg',
-    },
-    '2026-12-09',
-  );
-  assert.ok(legacyStringBreadcrumbs);
-  assert.equal(legacyStringBreadcrumbs.country, 'Egipt');
-  assert.equal(legacyStringBreadcrumbs.region, 'Hurghada');
-  assert.equal(legacyStringBreadcrumbs.regionCluster, 'hurghada');
-
-  const nextData = Buffer.from(
-    JSON.stringify({ props: { pageProps: { initialOffersData: [{ offers: [{ hotelName: 'Decoded' }] }] } } }),
-    'utf8',
-  ).toString('base64');
-  const html = `<html><script id="__NEXT_DATA__" type="application/json">${nextData}</script></html>`;
-  const extracted = extractTuiOffersFromHtml(html);
-  assert.equal(extracted.length, 1);
-  assert.equal(extracted[0].hotelName, 'Decoded');
-});
-
-test('TuiSsrProvider isolates one malformed offer without dropping valid offers on the same page', async () => {
-  const malformedOffer = {
-    offerCode: 'BAD001',
-    hotelName: 'Broken Offer',
-    departureDate: 12345,
-    duration: 7,
-    discountPerPersonPrice: '1999',
-    departureFlight: { segments: [{ departureAirportCode: 'WAW' }] },
+    photos: { '570,428': ['/no-index/hotel/origin-570-428.jpg'] },
   };
-  const validOffer = {
-    offerCode: 'KTWHRG202701151200L07HRG55555',
-    hotelCode: 'HRG55555',
-    hotelName: 'Hotel Healthy',
-    offerUrl: '/wypoczynek/egipt/hurghada/hotel-healthy-hrg55555/OfferCodeWS/KTWHRG202701151200L07HRG55555',
-    discountPerPersonPrice: '2199',
-    duration: 7,
-    departureDate: '15.01.2027',
-    departureFlight: { segments: [{ departureAirportCode: 'KTW', arrivalAirportCode: 'HRG' }] },
-    breadcrumbs: [
-      { label: 'Egipt', url: '/wypoczynek/egipt' },
-      { label: 'Hurghada', url: '/wypoczynek/egipt/hurghada' },
-    ],
-    boardCode: 'GT06-AI',
-    boardType: 'All Inclusive',
-    hotelStandard: 5,
-    imageUrl: 'https://r.dcs.redcdn.pl/http/o2/TUI/hotels/HRG55555/w2324/333.jpg',
-  };
-  const nextData = Buffer.from(
-    JSON.stringify({
-      props: { pageProps: { initialOffersData: [{ offers: [malformedOffer, validOffer] }] } },
-    }),
-    'utf8',
-  ).toString('base64');
-  const html = `<html><script id="__NEXT_DATA__" type="application/json">${nextData}</script></html>`;
-  let emittedCount = 0;
-  let calls = 0;
-  const provider = new TuiSsrProvider();
-  const res = await provider.fetchOffers({
-    todayIso: '2026-12-09',
-    fetchImpl: async () => {
-      calls++;
-      if (calls === 1) return new Response(html, { status: 200 });
-      return new Response('<html></html>', { status: 200 });
-    },
-    onOfferBatch: (batch) => {
-      emittedCount += batch.length;
-    },
-    sleepMs: async () => {},
-  });
-  assert.equal(res.wafBlocked, false);
-  assert.equal(res.errors.length, 0);
-  assert.equal(emittedCount, 1);
+  assert.equal(mapWakacjeOffer({ ...baseOffer, departurePlaceCode: 'FRA' }, 'WAW', '2026-12-09'), null);
+  assert.equal(mapWakacjeOffer({ ...baseOffer, departurePlaceCode: 'MUC' }, 'WAW', '2026-12-09'), null);
+  const emptyFallback = mapWakacjeOffer({ ...baseOffer, departurePlaceCode: '  ' }, 'WAW', '2026-12-09');
+  assert.equal(emptyFallback?.originIata, 'WAW');
+  const missingFallback = mapWakacjeOffer(baseOffer, 'POZ', '2026-12-09');
+  assert.equal(missingFallback?.originIata, 'POZ');
 });
 
 test('Wakacje shared product ID 1222407 across WAW, KTW, and multiple dates survives staging without collisions', () => {
@@ -670,7 +550,7 @@ test('Stratified T1 selection guarantees >= 3 offers in every nights bucket (1-5
   assert.ok(selected.filter((o) => o.nights >= 16).length >= 3);
 });
 
-test('mapWakacjeOffer and mapTuiOffer preserve 2-decimal rating5 precision without inflating 9.9/10 to 5.0', () => {
+test('mapWakacjeOffer preserves 2-decimal rating5 precision without inflating 9.9/10 to 5.0', () => {
   const baseWakacje = {
     id: 7001,
     hotelId: 901,
@@ -701,32 +581,6 @@ test('mapWakacjeOffer and mapTuiOffer preserve 2-decimal rating5 precision witho
   assert.equal(rating95?.rating5, 4.75);
   assert.equal(rating92?.rating5, 4.6);
   assert.equal(rating100?.rating5, 5);
-
-  const tuiPrecise = mapTuiOffer(
-    {
-      offerCode: 'WAWAYT202704101200L07AYT99999',
-      hotelCode: 'AYT99999',
-      hotelName: 'Hotel TUI Precision',
-      offerUrl: '/wypoczynek/turcja/riwiera-turecka/hotel-tui-precision-ayt99999/OfferCodeWS/WAWAYT202704101200L07AYT99999',
-      discountPerPersonPrice: '3600',
-      duration: 7,
-      departureDate: '10.04.2027',
-      departureFlight: { segments: [{ departureAirportCode: 'WAW', arrivalAirportCode: 'AYT' }] },
-      breadcrumbs: [
-        { label: 'Turcja', url: '/wypoczynek/turcja' },
-        { label: 'Riwiera Turecka', url: '/wypoczynek/turcja/riwiera-turecka' },
-      ],
-      boardCode: 'GT06-AI',
-      boardType: 'All Inclusive',
-      hotelStandard: 5,
-      tripAdvisorRating: 4.75,
-      tripAdvisorReviewsNo: 420,
-      imageUrl: 'https://r.dcs.redcdn.pl/http/o2/TUI/hotels/AYT99999/w2324/111.jpg',
-    },
-    '2026-12-09',
-  );
-  assert.equal(tuiPrecise?.rating5, 4.75);
-  assert.equal(tuiPrecise?.reviewsCount, 420);
 });
 
 test('B3: runHolidaysJob does not invoke TuiSsrProvider (zero requests to tui.pl)', async () => {

@@ -30,6 +30,8 @@ command -v flock >/dev/null 2>&1 || { echo "Missing flock binary on host."; exit
 command -v timeout >/dev/null 2>&1 || { echo "Missing timeout binary on host."; exit 1; }
 
 mkdir -p "$REPO_DIR/backend/dist" "$REPO_DIR/admin/vps" "$LOGS_DIR" "$STATE_DIR" "$CDN_DIR" /var/lock
+chmod 0755 "$REPO_DIR" "$REPO_DIR/admin" "$REPO_DIR/admin/vps" "$STATE_DIR" "$CDN_DIR"
+chmod -R a+rX "$CDN_DIR"
 
 install -m 0644 /tmp/holidays-job.mjs "$REPO_DIR/backend/dist/holidays-job.mjs"
 install -m 0755 /tmp/holidays-run.sh "$REPO_DIR/admin/vps/holidays-run.sh"

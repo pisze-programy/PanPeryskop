@@ -103,6 +103,37 @@ extension HolidaysViewModel {
         isBuildingSearchHub = false
     }
 
+    private struct HubBuildInput: Sendable {
+        let offers: [HolidayOffer]
+        let originLabel: String
+        let showsOriginTag: Bool
+        let originCityByCode: [String: String]
+        let todayIso: String
+        let region: Region
+        let precomputedFacets: [HolidayCountryFacet]?
+    }
+
+    private struct SearchBuildInput: Sendable {
+        let query: String
+        let debounce: Bool
+        let docs: [PreparedHolidaySearchDocument]
+        let fallbackOffers: [HolidayOffer]
+        let filter: HolidayFilterState
+        let ignoreFilters: Bool
+        let todayIso: String
+        let referenceYear: Int
+        let showsOriginTag: Bool
+        let originCityByCode: [String: String]
+        let region: Region
+    }
+
+    private struct SearchBuildOutput: Sendable {
+        let effectiveDocs: [PreparedHolidaySearchDocument]
+        let rows: [HolidaySearchResultRow]
+        let inFilterHotelCount: Int
+        let outsideFilterHotelCount: Int
+    }
+
     func scheduleHubAndIndexRebuild(forceHubRebuild: Bool = false) {
         guard isSearchPresented else { return }
         let offers = currentOriginOffers
@@ -113,45 +144,65 @@ extension HolidaysViewModel {
         let shouldRebuildHub = forceHubRebuild || searchDiscoveryHub.isEmpty
         let shouldRebuildIndex = forceHubRebuild || preparedSearchDocuments.isEmpty
         guard shouldRebuildHub || shouldRebuildIndex else { return }
-        if !shouldRebuildHub {
+        guard shouldRebuildHub else {
             scheduleSearchIndexRebuild(offers: offers, languageCode: activeRegion.languageCode)
             return
         }
+        launchHubBuildTask(offers: offers, shouldRebuildIndex: shouldRebuildIndex)
+    }
 
+    private func launchHubBuildTask(offers: [HolidayOffer], shouldRebuildIndex: Bool) {
         hubGeneration += 1
         let generation = hubGeneration
-        let originLabel = selectedOriginCityLabel
-        let showOrigin = showsOriginTag
-        let cityMap = originCityByCode
-        let currentTodayIso = todayIso
-        let region = activeRegion
-        let precomputedFacets = filter.hasActiveFilters ? nil : feedPlan.countryFacets
-
+        let input = HubBuildInput(
+            offers: offers,
+            originLabel: selectedOriginCityLabel,
+            showsOriginTag: showsOriginTag,
+            originCityByCode: originCityByCode,
+            todayIso: todayIso,
+            region: activeRegion,
+            precomputedFacets: filter.isNarrowedBeyondTopBars ? nil : feedPlan.countryFacets
+        )
         hubTask?.cancel()
         searchIndexTask?.cancel()
         searchIndexTask = nil
         isBuildingSearchHub = true
         hubTask = Task.detached(priority: .userInitiated) {
             let hub = HolidayDiscoveryHubBuilder.build(
-                offers: offers,
-                originLabel: originLabel,
-                showsOriginTag: showOrigin,
-                originCityByCode: cityMap,
-                todayIso: currentTodayIso,
-                region: region,
-                countryFacets: precomputedFacets
+                offers: input.offers,
+                originLabel: input.originLabel,
+                showsOriginTag: input.showsOriginTag,
+                originCityByCode: input.originCityByCode,
+                todayIso: input.todayIso,
+                region: input.region,
+                countryFacets: input.precomputedFacets
             )
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
-                guard let self, self.isSearchPresented, self.hubGeneration == generation else { return }
-                self.searchDiscoveryHub = hub
-                self.isBuildingSearchHub = false
-                self.hubTask = nil
-                if shouldRebuildIndex {
-                    self.scheduleSearchIndexRebuild(offers: offers, languageCode: region.languageCode)
-                }
+                self?.applyBuiltHub(
+                    hub,
+                    generation: generation,
+                    offers: input.offers,
+                    languageCode: input.region.languageCode,
+                    shouldRebuildIndex: shouldRebuildIndex
+                )
             }
         }
+    }
+
+    private func applyBuiltHub(
+        _ hub: HolidaySearchDiscoveryHubData,
+        generation: Int,
+        offers: [HolidayOffer],
+        languageCode: String,
+        shouldRebuildIndex: Bool
+    ) {
+        guard isSearchPresented, hubGeneration == generation else { return }
+        searchDiscoveryHub = hub
+        isBuildingSearchHub = false
+        hubTask = nil
+        guard shouldRebuildIndex else { return }
+        scheduleSearchIndexRebuild(offers: offers, languageCode: languageCode)
     }
 
     private func scheduleSearchIndexRebuild(offers: [HolidayOffer], languageCode: String) {
@@ -192,74 +243,104 @@ extension HolidaysViewModel {
         searchTask = nil
 
         guard query.count >= HolidayFuzzyMatcher.minimumQueryLength else {
-            isSearchDebouncing = false
-            isSearchInFlight = false
-            pendingSearchLogOnComplete = false
-            searchResultRows = []
-            inFilterSearchCount = 0
-            outsideFilterSearchCount = 0
+            resetShortSearchState()
             return
         }
 
         isSearchDebouncing = debounce
         isSearchInFlight = true
-        let docs = preparedSearchDocuments
-        let fallbackOffers = currentOriginOffers
-        let currentFilter = filter
-        let ignoreFilters = ignoreFiltersInSearch
-        let currentTodayIso = todayIso
-        let currentRefYear = referenceYear
-        let showOrigin = showsOriginTag
-        let cityMap = originCityByCode
-        let region = activeRegion
-
+        let input = makeSearchBuildInput(query: query, debounce: debounce)
         searchTask = Task.detached(priority: .userInitiated) {
-            if debounce {
-                try? await Task.sleep(nanoseconds: HolidaysViewModel.searchDebounceNanoseconds)
-            }
-            guard !Task.isCancelled else { return }
-            let effectiveDocs = docs.isEmpty
-                ? HolidayFuzzyMatcher.prepareDocuments(from: fallbackOffers, languageCode: region.languageCode)
-                : docs
-            let result = HolidayFuzzyMatcher.search(
-                query: query,
-                in: effectiveDocs,
-                matchesFilter: { offer in
-                    HolidayFiltering.matchesWithoutSearch(offer, state: currentFilter, todayIso: currentTodayIso)
-                }
-            )
-            let inFilterGroups = HolidayHotelGroup.group(result.inFilter.map(\.offer))
-            let allGroups = HolidayHotelGroup.group((result.inFilter + result.outsideFilter).map(\.offer))
-            let groupedMatches = ignoreFilters ? allGroups : inFilterGroups
-            let inFilterHotelCount = inFilterGroups.count
-            let outsideFilterHotelCount = max(0, allGroups.count - inFilterGroups.count)
-            let rows = groupedMatches.map { group in
-                HolidaySearchResultRow(
-                    offer: group.primaryOffer,
-                    presentation: HolidayRowPresentation.make(
-                        for: group,
-                        todayIso: currentTodayIso,
-                        referenceYear: currentRefYear,
-                        showsOriginTag: showOrigin,
-                        originCityByCode: cityMap,
-                        region: region
-                    )
-                )
-            }
-            guard !Task.isCancelled else { return }
+            guard let output = await Self.executeSearch(input) else { return }
             await MainActor.run { [weak self] in
-                guard let self, self.isSearchPresented, self.searchGeneration == generation else { return }
-                if self.preparedSearchDocuments.isEmpty && !effectiveDocs.isEmpty {
-                    self.preparedSearchDocuments = effectiveDocs
-                }
-                self.searchResultRows = rows
-                self.inFilterSearchCount = inFilterHotelCount
-                self.outsideFilterSearchCount = outsideFilterHotelCount
-                self.isSearchDebouncing = false
-                self.isSearchInFlight = false
-                self.completePendingSearchLogIfNeeded()
+                self?.applySearchOutput(output, generation: generation)
             }
         }
+    }
+
+    private func resetShortSearchState() {
+        isSearchDebouncing = false
+        isSearchInFlight = false
+        pendingSearchLogOnComplete = false
+        searchResultRows = []
+        inFilterSearchCount = 0
+        outsideFilterSearchCount = 0
+    }
+
+    private func makeSearchBuildInput(query: String, debounce: Bool) -> SearchBuildInput {
+        SearchBuildInput(
+            query: query,
+            debounce: debounce,
+            docs: preparedSearchDocuments,
+            fallbackOffers: currentOriginOffers,
+            filter: filter,
+            ignoreFilters: ignoreFiltersInSearch,
+            todayIso: todayIso,
+            referenceYear: referenceYear,
+            showsOriginTag: showsOriginTag,
+            originCityByCode: originCityByCode,
+            region: activeRegion
+        )
+    }
+
+    nonisolated private static func executeSearch(_ input: SearchBuildInput) async -> SearchBuildOutput? {
+        if input.debounce {
+            try? await Task.sleep(nanoseconds: HolidaysViewModel.searchDebounceNanoseconds)
+        }
+        guard !Task.isCancelled else { return nil }
+        let effectiveDocs = input.docs.isEmpty
+            ? HolidayFuzzyMatcher.prepareDocuments(from: input.fallbackOffers, languageCode: input.region.languageCode)
+            : input.docs
+        let result = HolidayFuzzyMatcher.search(
+            query: input.query,
+            in: effectiveDocs,
+            matchesFilter: { offer in
+                HolidayFiltering.matchesWithoutSearch(offer, state: input.filter, todayIso: input.todayIso)
+            }
+        )
+        let inFilterGroups = HolidayHotelGroup.group(result.inFilter.map(\.offer))
+        let allGroups = HolidayHotelGroup.group((result.inFilter + result.outsideFilter).map(\.offer))
+        let groupedMatches = input.ignoreFilters ? allGroups : inFilterGroups
+        let rows = buildSearchResultRows(from: groupedMatches, input: input)
+        guard !Task.isCancelled else { return nil }
+        return SearchBuildOutput(
+            effectiveDocs: effectiveDocs,
+            rows: rows,
+            inFilterHotelCount: inFilterGroups.count,
+            outsideFilterHotelCount: max(0, allGroups.count - inFilterGroups.count)
+        )
+    }
+
+    nonisolated private static func buildSearchResultRows(
+        from groups: [HolidayHotelGroup],
+        input: SearchBuildInput
+    ) -> [HolidaySearchResultRow] {
+        groups.map { group in
+            HolidaySearchResultRow(
+                offer: group.primaryOffer,
+                presentation: HolidayRowPresentation.make(
+                    for: group,
+                    todayIso: input.todayIso,
+                    referenceYear: input.referenceYear,
+                    showsOriginTag: input.showsOriginTag,
+                    originCityByCode: input.originCityByCode,
+                    region: input.region
+                )
+            )
+        }
+    }
+
+    private func applySearchOutput(_ output: SearchBuildOutput, generation: Int) {
+        guard isSearchPresented, searchGeneration == generation else { return }
+        if preparedSearchDocuments.isEmpty && !output.effectiveDocs.isEmpty {
+            preparedSearchDocuments = output.effectiveDocs
+        }
+        searchResultRows = output.rows
+        inFilterSearchCount = output.inFilterHotelCount
+        outsideFilterSearchCount = output.outsideFilterHotelCount
+        isSearchDebouncing = false
+        isSearchInFlight = false
+        completePendingSearchLogIfNeeded()
     }
 
     func recordSearchResultInteractionIfNeeded() {

@@ -57,7 +57,6 @@ struct HolidayTravelersSheet: View {
     private var clearButton: some View {
         if !draft.isDefault {
             Button("Wyczyść") {
-                Haptics.selection()
                 draft = .default
             }
         }

@@ -77,7 +77,9 @@ final class HolidaysTests: XCTestCase {
         discountSource: String? = nil,
         cornerBadge: HolidayCornerBadge? = nil,
         operatorCount: Int? = nil,
-        maxOperatorPricePLN: Int? = nil
+        maxOperatorPricePLN: Int? = nil,
+        browseCapabilities: HolidayBrowseCapabilities? = nil,
+        catalogHotelId: String? = nil
     ) -> HolidayOffer {
         HolidayOffer(
             id: id,
@@ -105,7 +107,9 @@ final class HolidaysTests: XCTestCase {
             discountSource: discountSource,
             cornerBadge: cornerBadge,
             operatorCount: operatorCount,
-            maxOperatorPricePLN: maxOperatorPricePLN
+            maxOperatorPricePLN: maxOperatorPricePLN,
+            browseCapabilities: browseCapabilities,
+            catalogHotelId: catalogHotelId
         )
     }
 
@@ -2503,6 +2507,367 @@ final class HolidaysTests: XCTestCase {
         XCTAssertEqual(spy.searches.last?.2, 1)
         XCTAssertEqual(spy.filters.last?.1, "search_mode")
         XCTAssertEqual(spy.filters.last?.2, "close")
+    }
+
+    func testSearchDiscoveryHubQuickPresetsFilterZeroMatchesAndHonorDealsThreshold() {
+        XCTAssertTrue(HolidaySearchDiscoveryHubData.empty.quickPresets.isEmpty)
+
+        let aiCapability = HolidayBrowseCapabilities(
+            termCount: 2,
+            boardMask: 1 << 0,
+            flagsMask: 0,
+            nightsMask: 0,
+            hasLastMinute30d: false
+        )
+        let baseOffers = [
+            makeOffer(
+                id: "o1",
+                hotel: "Alpha Beach",
+                country: "Grecja",
+                stars: 5,
+                departureDate: "2027-07-10",
+                boardGroup: .bb,
+                boardDescription: "Bed & Breakfast",
+                price: 2800,
+                discountPercent: 18,
+                referencePricePLN: 3400,
+                discountSource: "hist",
+                browseCapabilities: aiCapability
+            ),
+            makeOffer(
+                id: "o2",
+                hotel: "Beta Palms",
+                country: "Zanzibar",
+                stars: 4,
+                departureDate: "2026-12-20",
+                boardGroup: .hb,
+                boardDescription: "Half Board",
+                price: 4900,
+                discountPercent: 15,
+                referencePricePLN: 5800,
+                discountSource: "op"
+            ),
+            makeOffer(
+                id: "o3",
+                hotel: "Gamma Bay",
+                country: "Turcja",
+                stars: 4,
+                departureDate: "2027-06-15",
+                boardGroup: .hb,
+                boardDescription: "Half Board",
+                price: 2100
+            ),
+        ]
+
+        let partialHub = HolidayDiscoveryHubBuilder.build(
+            offers: baseOffers,
+            originLabel: "Poznań",
+            showsOriginTag: false,
+            todayIso: "2026-12-09"
+        )
+        XCTAssertEqual(
+            partialHub.quickPresets.map(\.id),
+            ["all_inclusive", "last_minute", "exotic", "five_stars"]
+        )
+
+        let extraOffers = baseOffers + [
+            makeOffer(
+                id: "o4",
+                hotel: "City Loft",
+                country: "Włochy",
+                stars: 4,
+                departureDate: "2027-05-10",
+                boardGroup: .bb,
+                boardDescription: "Bed & Breakfast",
+                price: 1500,
+                tagFlags: [.cityBreak],
+                discountPercent: 20,
+                referencePricePLN: 1900,
+                discountSource: "hist"
+            ),
+        ]
+        let fullHub = HolidayDiscoveryHubBuilder.build(
+            offers: extraOffers,
+            originLabel: "Poznań",
+            showsOriginTag: false,
+            todayIso: "2026-12-09"
+        )
+        XCTAssertEqual(
+            fullHub.quickPresets.map(\.id),
+            ["all_inclusive", "last_minute", "deals", "exotic", "city_break", "five_stars"]
+        )
+
+        let plainOffers = [
+            makeOffer(
+                id: "p1",
+                hotel: "Plain Hotel",
+                country: "Grecja",
+                stars: 4,
+                departureDate: "2027-07-10",
+                boardGroup: .bb,
+                boardDescription: "Bed & Breakfast",
+                price: 2000
+            ),
+        ]
+        let emptyPresetsHub = HolidayDiscoveryHubBuilder.build(
+            offers: plainOffers,
+            originLabel: "Poznań",
+            showsOriginTag: false,
+            todayIso: "2026-12-09"
+        )
+        XCTAssertTrue(emptyPresetsHub.quickPresets.isEmpty)
+    }
+
+    func testHolidayFuzzyMatcherIndexesBrowseCapabilitiesAllInclusive() {
+        let aiCap = HolidayBrowseCapabilities(
+            termCount: 2,
+            boardMask: 1 << 0,
+            flagsMask: 0,
+            nightsMask: 0,
+            hasLastMinute30d: false
+        )
+        let uaiCap = HolidayBrowseCapabilities(
+            termCount: 2,
+            boardMask: 1 << 5,
+            flagsMask: 0,
+            nightsMask: 0,
+            hasLastMinute30d: false
+        )
+        let bbOnlyCap = HolidayBrowseCapabilities(
+            termCount: 1,
+            boardMask: 1 << 2,
+            flagsMask: 0,
+            nightsMask: 0,
+            hasLastMinute30d: false
+        )
+
+        let offers = [
+            makeOffer(
+                id: "ai-alt",
+                hotel: "Blue Cove",
+                boardGroup: .bb,
+                boardDescription: "Bed & Breakfast",
+                browseCapabilities: aiCap
+            ),
+            makeOffer(
+                id: "uai-alt",
+                hotel: "Royal Lagoon",
+                boardGroup: .hb,
+                boardDescription: "Half Board",
+                browseCapabilities: uaiCap
+            ),
+            makeOffer(
+                id: "bb-only",
+                hotel: "Simple Stay",
+                boardGroup: .bb,
+                boardDescription: "Bed & Breakfast",
+                browseCapabilities: bbOnlyCap
+            ),
+        ]
+
+        let docs = HolidayFuzzyMatcher.prepareDocuments(from: offers)
+        let aiIDs = Set(HolidayFuzzyMatcher.search(query: "All Inclusive", in: docs).map(\.offer.id))
+        XCTAssertEqual(aiIDs, ["ai-alt", "uai-alt"])
+
+        let uaiIDs = Set(HolidayFuzzyMatcher.search(query: "All Inclusive 24h", in: docs).map(\.offer.id))
+        XCTAssertEqual(uaiIDs, ["uai-alt"])
+
+        let bbIDs = Set(HolidayFuzzyMatcher.search(query: "Śniadania", in: docs).map(\.offer.id))
+        XCTAssertEqual(bbIDs, ["ai-alt", "bb-only"])
+    }
+
+    func testHolidayCoverRankerSharedURLTopKMatchesFullSortOracle() {
+        let sharedURLOffers = [
+            makeCoverOffer(id: "a", hotel: "H1", url: "https://i.wakacje.pl/no-index/hotel/u1.jpg", price: 5000),
+            makeCoverOffer(id: "b", hotel: "H2", url: "https://i.wakacje.pl/no-index/hotel/u2.jpg", price: 4000),
+            makeCoverOffer(id: "c", hotel: "H3", url: "https://i.wakacje.pl/no-index/hotel/u3.jpg", price: 3000),
+            makeCoverOffer(id: "d", hotel: "H4", url: "https://i.wakacje.pl/no-index/hotel/u4.jpg", price: 2000),
+            makeCoverOffer(id: "e", hotel: "H5", url: "https://i.wakacje.pl/no-index/hotel/u5.jpg", price: 1000),
+            makeCoverOffer(id: "f", hotel: "H6", url: "https://i.wakacje.pl/no-index/hotel/u6.jpg", price: 500),
+            makeCoverOffer(id: "g", hotel: "H1", url: "https://i.wakacje.pl/no-index/hotel/u2.jpg", price: 6000),
+        ]
+        let ranked = HolidayCoverRanker.rankCoverCandidates(from: sharedURLOffers, limit: 5)
+        let expected = fullSortCoverOracle(from: sharedURLOffers, limit: 5)
+        XCTAssertEqual(ranked.count, 5)
+        XCTAssertEqual(ranked, expected)
+        XCTAssertEqual(
+            ranked.map(\.lastPathComponent),
+            ["u2.jpg", "u3.jpg", "u4.jpg", "u5.jpg", "u6.jpg"]
+        )
+
+        let recoveryOffers = [
+            makeCoverOffer(id: "a", hotel: "H1", url: "https://i.wakacje.pl/no-index/hotel/u1.jpg", price: 5000),
+            makeCoverOffer(id: "b1", hotel: "H2", url: "https://i.wakacje.pl/no-index/hotel/u2.jpg", price: 4000),
+            makeCoverOffer(id: "b2", hotel: "H2", url: "https://i.wakacje.pl/no-index/hotel/u7.jpg", price: 3500),
+            makeCoverOffer(id: "c", hotel: "H3", url: "https://i.wakacje.pl/no-index/hotel/u3.jpg", price: 3000),
+            makeCoverOffer(id: "d", hotel: "H4", url: "https://i.wakacje.pl/no-index/hotel/u4.jpg", price: 2000),
+            makeCoverOffer(id: "e", hotel: "H5", url: "https://i.wakacje.pl/no-index/hotel/u5.jpg", price: 1000),
+            makeCoverOffer(id: "g", hotel: "H1", url: "https://i.wakacje.pl/no-index/hotel/u2.jpg", price: 6000),
+        ]
+        let recovered = HolidayCoverRanker.rankCoverCandidates(from: recoveryOffers, limit: 5)
+        XCTAssertEqual(recovered, fullSortCoverOracle(from: recoveryOffers, limit: 5))
+        XCTAssertEqual(
+            recovered.map(\.lastPathComponent),
+            ["u2.jpg", "u7.jpg", "u3.jpg", "u4.jpg", "u5.jpg"]
+        )
+
+        var seed: UInt64 = 0x5EED_CAFE_1234_5678
+        for trial in 0..<40 {
+            let synthetic = makeSyntheticSharedURLBatch(trial: trial, seed: &seed)
+            let actual = HolidayCoverRanker.rankCoverCandidates(from: synthetic, limit: 5)
+            let oracle = fullSortCoverOracle(from: synthetic, limit: 5)
+            XCTAssertEqual(actual, oracle, "Mismatch in synthetic shared-URL trial \(trial)")
+        }
+    }
+
+    private func makeCoverOffer(
+        id: String,
+        hotel: String,
+        url: String,
+        price: Int,
+        stars: Int = 5,
+        rating: Double? = 4.6,
+        reviewsCount: Int? = 120
+    ) -> HolidayOffer {
+        makeOffer(
+            id: id,
+            hotel: hotel,
+            country: "Grecja",
+            stars: stars,
+            price: price,
+            imageURL: url,
+            rating: rating,
+            reviewsCount: reviewsCount,
+            catalogHotelId: hotel
+        )
+    }
+
+    private func makeSyntheticSharedURLBatch(trial: Int, seed: inout UInt64) -> [HolidayOffer] {
+        let count = 8 + Int(nextRand(&seed) % 14)
+        let hotelPool = 3 + Int(nextRand(&seed) % 6)
+        let urlPool = 3 + Int(nextRand(&seed) % 6)
+        var offers: [HolidayOffer] = []
+        offers.reserveCapacity(count)
+        for idx in 0..<count {
+            let hotelIdx = Int(nextRand(&seed) % UInt64(hotelPool))
+            let urlIdx = Int(nextRand(&seed) % UInt64(urlPool))
+            let stars = 3 + Int(nextRand(&seed) % 3)
+            let price = 1000 + Int(nextRand(&seed) % 50) * 100
+            let host = (nextRand(&seed) & 1) == 0 ? "i.wakacje.pl" : "cdn-1.fly.pl"
+            let pathTag = (nextRand(&seed) % 5) == 0 ? "room-\(urlIdx)" : "exterior-\(urlIdx)"
+            offers.append(
+                makeCoverOffer(
+                    id: "t\(trial)-o\(idx)",
+                    hotel: "H\(hotelIdx)",
+                    url: "https://\(host)/no-index/hotel/\(pathTag).jpg",
+                    price: price,
+                    stars: stars,
+                    rating: 3.8 + Double(nextRand(&seed) % 12) * 0.1,
+                    reviewsCount: 5 + Int(nextRand(&seed) % 50)
+                )
+            )
+        }
+        return offers
+    }
+
+    private func nextRand(_ state: inout UInt64) -> UInt64 {
+        state = state &* 6364136223846793005 &+ 1442695040888963407
+        return state >> 16
+    }
+
+    private func fullSortCoverOracle(from offers: [HolidayOffer], limit: Int) -> [URL] {
+        let maxStars = offers.map(\.stars).max() ?? 0
+        let sorted = offers.sorted { lhs, rhs in
+            compareCoverOracle(lhs, rhs, maxStars: maxStars)
+        }
+        var urls: [URL] = []
+        var seenURLs: Set<String> = []
+        var seenHotels: Set<String> = []
+        collectOraclePass(
+            from: sorted,
+            requireUniqueHotel: true,
+            limit: limit,
+            seenURLs: &seenURLs,
+            seenHotels: &seenHotels,
+            into: &urls
+        )
+        collectOraclePass(
+            from: sorted,
+            requireUniqueHotel: false,
+            limit: limit,
+            seenURLs: &seenURLs,
+            seenHotels: &seenHotels,
+            into: &urls
+        )
+        return urls
+    }
+
+    private func collectOraclePass(
+        from sorted: [HolidayOffer],
+        requireUniqueHotel: Bool,
+        limit: Int,
+        seenURLs: inout Set<String>,
+        seenHotels: inout Set<String>,
+        into urls: inout [URL]
+    ) {
+        var index = 0
+        while index < sorted.count && urls.count < limit {
+            appendOracleOffer(
+                sorted[index],
+                requireUniqueHotel: requireUniqueHotel,
+                seenURLs: &seenURLs,
+                seenHotels: &seenHotels,
+                into: &urls
+            )
+            index += 1
+        }
+    }
+
+    private func appendOracleOffer(
+        _ offer: HolidayOffer,
+        requireUniqueHotel: Bool,
+        seenURLs: inout Set<String>,
+        seenHotels: inout Set<String>,
+        into urls: inout [URL]
+    ) {
+        let urlKey = offer.imageURL.absoluteString
+        let hotelKey = offer.catalogHotelId ?? HolidayHotelGroup.groupKey(for: offer)
+        guard !seenURLs.contains(urlKey) else { return }
+        guard !requireUniqueHotel || !seenHotels.contains(hotelKey) else { return }
+        seenURLs.insert(urlKey)
+        seenHotels.insert(hotelKey)
+        urls.append(offer.imageURL)
+    }
+
+    private func compareCoverOracle(_ lhs: HolidayOffer, _ rhs: HolidayOffer, maxStars: Int) -> Bool {
+        let lhsStar = (maxStars >= 5 ? lhs.stars == 5 : lhs.stars == maxStars) ? 1 : 0
+        let rhsStar = (maxStars >= 5 ? rhs.stars == 5 : rhs.stars == maxStars) ? 1 : 0
+        if lhsStar != rhsStar { return lhsStar > rhsStar }
+        let lhsRating = oracleRatingTier(lhs)
+        let rhsRating = oracleRatingTier(rhs)
+        if lhsRating != rhsRating { return lhsRating > rhsRating }
+        let lhsImage = oracleImageTier(lhs.imageURL)
+        let rhsImage = oracleImageTier(rhs.imageURL)
+        if lhsImage != rhsImage { return lhsImage > rhsImage }
+        if lhs.pricePerPerson != rhs.pricePerPerson { return lhs.pricePerPerson > rhs.pricePerPerson }
+        let lhsBayes = HolidayScoring.bayesianRating(for: lhs) ?? -1
+        let rhsBayes = HolidayScoring.bayesianRating(for: rhs) ?? -1
+        if lhsBayes != rhsBayes { return lhsBayes > rhsBayes }
+        return lhs.id < rhs.id
+    }
+
+    private func oracleRatingTier(_ offer: HolidayOffer) -> Int {
+        let rating = offer.rating ?? 0
+        let reviews = offer.reviewsCount ?? 0
+        if rating >= 4.3 && reviews >= 20 { return 3 }
+        if rating >= 4.3 { return 2 }
+        if rating >= 4.0 { return 1 }
+        return 0
+    }
+
+    private func oracleImageTier(_ url: URL) -> Int {
+        if HolidayCoverRanker.isInteriorImageURL(url) { return 0 }
+        return url.host?.lowercased() == "i.wakacje.pl" ? 2 : 1
     }
 }
 

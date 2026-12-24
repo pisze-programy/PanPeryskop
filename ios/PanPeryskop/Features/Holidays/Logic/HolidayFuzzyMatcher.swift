@@ -29,7 +29,6 @@ struct PreparedHolidaySearchDocument: Sendable, Identifiable {
     let regionTokens: [IndexedToken]
     let operatorTokens: [IndexedToken]
     let metaTokens: [IndexedToken]
-    let combinedCharMask: UInt64
 
     var id: String { offer.id }
 
@@ -48,7 +47,7 @@ struct PreparedHolidaySearchDocument: Sendable, Identifiable {
         let country = cache.extract(offer.country)
         let region = cache.extract(offer.region)
         let op = cache.extract(offer.operatorName)
-        let boardText = HolidayFormatters.boardLabel(for: offer, languageCode: languageCode)
+        let boardText = Self.boardText(for: offer, languageCode: languageCode)
         let isExotic = offer.tagFlags.contains(.exotic) || cache.isExoticCountry(offer.country)
         let themesText = Self.themePhrase(for: offer, isExotic: isExotic)
         let board = cache.extract(boardText)
@@ -66,12 +65,20 @@ struct PreparedHolidaySearchDocument: Sendable, Identifiable {
         self.regionTokens = region.combinedTokens
         self.operatorTokens = op.combinedTokens
         self.metaTokens = board.combinedTokens + themes.combinedTokens
-        self.combinedCharMask = hotel.charMask
-            | country.charMask
-            | region.charMask
-            | op.charMask
-            | board.charMask
-            | themes.charMask
+    }
+
+    private static func boardText(for offer: HolidayOffer, languageCode: String) -> String {
+        let primary = HolidayFormatters.boardLabel(for: offer, languageCode: languageCode)
+        guard let capabilities = offer.browseCapabilities else { return primary }
+        if capabilities.matches(board: .allInclusive24h) && !offer.isAllInclusive24h {
+            return offer.boardGroup == .allInclusive
+                ? "\(primary) 24h Ultra"
+                : "\(primary) All Inclusive 24h Ultra"
+        }
+        if capabilities.matches(board: .allInclusive) && offer.boardGroup != .allInclusive {
+            return "\(primary) All Inclusive"
+        }
+        return primary
     }
 
     private static func themePhrase(for offer: HolidayOffer, isExotic: Bool) -> String {
@@ -115,7 +122,6 @@ private struct HolidayFuzzyExtractedField {
     let tokens: [IndexedToken]
     let compounds: [IndexedToken]
     let combinedTokens: [IndexedToken]
-    let charMask: UInt64
 
     init(text: String) {
         let extracted = PolishFuzzyMatcher.extractTokensAndCompounds(from: text)
@@ -123,7 +129,6 @@ private struct HolidayFuzzyExtractedField {
         self.tokens = extracted.tokens
         self.compounds = extracted.compounds
         self.combinedTokens = extracted.tokens + extracted.compounds
-        self.charMask = extracted.tokens.reduce(UInt64(0)) { $0 | $1.charMask }
     }
 }
 
@@ -249,6 +254,21 @@ enum HolidayFuzzyMatcher: Sendable {
         scored.append(match)
     }
 
+    private struct TokenMatchAccumulator {
+        var matched = true
+        var totalScore = 0
+        var allExact = true
+
+        mutating func accumulate(_ hit: TokenHit?) {
+            guard let hit else {
+                matched = false
+                return
+            }
+            totalScore += hit.score
+            allExact = allExact && hit.isExact
+        }
+    }
+
     private static func evaluate(
         _ doc: PreparedHolidaySearchDocument,
         query: PreparedQuery
@@ -256,15 +276,15 @@ enum HolidayFuzzyMatcher: Sendable {
         if let phraseScore = exactPhraseScore(doc, phrase: query.normalizedPhrase) {
             return ScoredHoliday(offer: doc.offer, tier: .exactPhrase, score: phraseScore)
         }
-        var totalScore = 0
-        var allExact = true
-        for token in query.tokens {
-            guard let hit = bestTokenHit(token, in: doc) else { return nil }
-            totalScore += hit.score
-            if !hit.isExact { allExact = false }
+        var accumulator = TokenMatchAccumulator()
+        var index = 0
+        while index < query.tokens.count && accumulator.matched {
+            accumulator.accumulate(bestTokenHit(query.tokens[index], in: doc))
+            index += 1
         }
-        let tier: SearchMatchTier = allExact ? .allTokensExact : .fuzzy
-        return ScoredHoliday(offer: doc.offer, tier: tier, score: totalScore)
+        guard accumulator.matched else { return nil }
+        let tier: SearchMatchTier = accumulator.allExact ? .allTokensExact : .fuzzy
+        return ScoredHoliday(offer: doc.offer, tier: tier, score: accumulator.totalScore)
     }
 
     private static func exactPhraseScore(_ doc: PreparedHolidaySearchDocument, phrase: String) -> Int? {

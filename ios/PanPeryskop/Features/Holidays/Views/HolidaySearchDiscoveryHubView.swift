@@ -6,23 +6,8 @@ struct HolidaySearchDiscoveryHubView: View {
     let onSelectOffer: (HolidayOffer) -> Void
     let onSelectQuery: (String) -> Void
 
-    private struct QuickPreset: Identifiable {
-        let id: String
-        let title: String
-        let query: String
-        let systemImage: String
-    }
-
     private static let presetHeight: CGFloat = 34
     private static let presetBorderOpacity: Double = 0.08
-    private static let quickPresets: [QuickPreset] = [
-        QuickPreset(id: "all_inclusive", title: "All Inclusive", query: "All Inclusive", systemImage: "fork.knife"),
-        QuickPreset(id: "last_minute", title: "Last Minute", query: "Last Minute", systemImage: "bolt.fill"),
-        QuickPreset(id: "deals", title: "Okazje -%", query: "Okazje", systemImage: "tag.fill"),
-        QuickPreset(id: "exotic", title: "Egzotyka", query: "Egzotyka", systemImage: "sun.horizon.fill"),
-        QuickPreset(id: "city_break", title: "City Break", query: "City Break", systemImage: "building.2.fill"),
-        QuickPreset(id: "five_stars", title: "5★", query: "5 gwiazdek", systemImage: "star.fill"),
-    ]
 
     var body: some View {
         ScrollView {
@@ -40,20 +25,23 @@ struct HolidaySearchDiscoveryHubView: View {
         .scrollDismissesKeyboard(.interactively)
     }
 
+    @ViewBuilder
     private var quickPresetsSection: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: Theme.Spacing.s) {
-                ForEach(Self.quickPresets) { preset in
-                    presetChipButton(preset)
+        if !hub.quickPresets.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: Theme.Spacing.s) {
+                    ForEach(hub.quickPresets) { preset in
+                        presetChipButton(preset)
+                    }
                 }
+                .padding(.vertical, 1)
             }
-            .padding(.vertical, 1)
+            .contentMargins(.horizontal, Theme.Spacing.l, for: .scrollContent)
+            .padding(.bottom, Theme.Spacing.m)
         }
-        .contentMargins(.horizontal, Theme.Spacing.l, for: .scrollContent)
-        .padding(.bottom, Theme.Spacing.m)
     }
 
-    private func presetChipButton(_ preset: QuickPreset) -> some View {
+    private func presetChipButton(_ preset: HolidaySearchQuickPreset) -> some View {
         Button {
             Haptics.selection()
             onSelectQuery(preset.query)

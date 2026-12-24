@@ -15,7 +15,8 @@ struct HolidaySearchDiscoveryHubData: Equatable, Sendable {
     let countryShelves: [HolidayOfferShelf]
 
     var isEmpty: Bool {
-        popularCountries.count < HolidayDiscoveryPlanner.minimumShelfCards
+        quickPresets.isEmpty
+            && popularCountries.count < HolidayDiscoveryPlanner.minimumShelfCards
             && recommendedShelf == nil
             && valueShelf == nil
             && countryShelves.isEmpty
@@ -287,75 +288,7 @@ enum HolidayDiscoveryHubBuilder: Sendable {
         if let precomputed, !precomputed.isEmpty {
             return Array(precomputed.prefix(maximumCountryTiles))
         }
-        return buildTopCountryFacets(from: offers, limit: maximumCountryTiles)
-    }
-
-    private static func buildTopCountryFacets(
-        from offers: [HolidayOffer],
-        limit: Int
-    ) -> [HolidayCountryFacet] {
-        var grouped: [String: [HolidayOffer]] = [:]
-        for offer in offers {
-            grouped[offer.country, default: []].append(offer)
-        }
-        let sortedEntries = grouped.sorted { lhs, rhs in
-            if lhs.value.count != rhs.value.count { return lhs.value.count > rhs.value.count }
-            return lhs.key < rhs.key
-        }
-
-        var facets: [HolidayCountryFacet] = []
-        facets.reserveCapacity(min(limit, sortedEntries.count))
-        var popularAssigned = 0
-        var index = 0
-        while index < sortedEntries.count && facets.count < limit {
-            let entry = sortedEntries[index]
-            appendTopCountryFacet(
-                country: entry.key,
-                items: entry.value,
-                popularAssigned: &popularAssigned,
-                into: &facets
-            )
-            index += 1
-        }
-        return facets
-    }
-
-    private static func appendTopCountryFacet(
-        country: String,
-        items: [HolidayOffer],
-        popularAssigned: inout Int,
-        into facets: inout [HolidayCountryFacet]
-    ) {
-        let isExotic = HolidayCatalog.isExoticCountry(country)
-        let isTopPopular = !isExotic && popularAssigned < HolidayCatalog.popularCountryLimit
-        if isTopPopular {
-            popularAssigned += 1
-        }
-        guard let facet = makeCountryFacet(country: country, offers: items, isTopPopular: isTopPopular) else {
-            return
-        }
-        facets.append(facet)
-    }
-
-    private static func makeCountryFacet(
-        country: String,
-        offers: [HolidayOffer],
-        isTopPopular: Bool
-    ) -> HolidayCountryFacet? {
-        let candidates = HolidayCoverRanker.rankCoverCandidates(from: offers)
-        guard let cover = candidates.first,
-              let cheapest = offers.min(by: { $0.pricePerPerson < $1.pricePerPerson })
-        else {
-            return nil
-        }
-        return HolidayCountryFacet(
-            country: country,
-            offerCount: offers.count,
-            minPricePLN: cheapest.pricePerPerson,
-            coverImageURL: cover,
-            coverCandidates: candidates,
-            group: HolidayCatalog.destinationGroup(for: country, isTopPopular: isTopPopular)
-        )
+        return HolidayDiscoveryPlanner.buildCountryFacets(from: offers, limit: maximumCountryTiles)
     }
 
     private static func recommendedTitle(for originLabel: String) -> String {

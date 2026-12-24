@@ -284,19 +284,31 @@ enum HolidayDiscoveryPlanner: Sendable {
         Double(offer.pricePerPerson) / Double(max(1, offer.nights))
     }
 
-    static func buildCountryFacets(from offers: [HolidayOffer]) -> [HolidayCountryFacet] {
+    static func buildCountryFacets(
+        from offers: [HolidayOffer],
+        limit: Int? = nil
+    ) -> [HolidayCountryFacet] {
         var grouped: [String: [HolidayOffer]] = [:]
         for offer in offers {
             grouped[offer.country, default: []].append(offer)
         }
-        let sortedEntries = grouped.sorted { lhs, rhs in
-            if lhs.value.count != rhs.value.count { return lhs.value.count > rhs.value.count }
-            return lhs.key < rhs.key
-        }
+        let sortedEntries = grouped.sorted(by: compareCountryBuckets)
+        let maxFacets = max(0, limit ?? sortedEntries.count)
+        var facets: [HolidayCountryFacet] = []
+        facets.reserveCapacity(min(maxFacets, sortedEntries.count))
         var popularAssigned = 0
-        return sortedEntries.compactMap { country, items in
-            buildCountryFacetEntry(country: country, items: items, popularAssigned: &popularAssigned)
+        var index = 0
+        while index < sortedEntries.count && facets.count < maxFacets {
+            let entry = sortedEntries[index]
+            appendCountryFacetEntry(
+                country: entry.key,
+                items: entry.value,
+                popularAssigned: &popularAssigned,
+                into: &facets
+            )
+            index += 1
         }
+        return facets
     }
 
     static func materializePage(
@@ -362,17 +374,29 @@ enum HolidayDiscoveryPlanner: Sendable {
         }
     }
 
-    private static func buildCountryFacetEntry(
+    private static func compareCountryBuckets(
+        _ lhs: (key: String, value: [HolidayOffer]),
+        _ rhs: (key: String, value: [HolidayOffer])
+    ) -> Bool {
+        if lhs.value.count != rhs.value.count { return lhs.value.count > rhs.value.count }
+        return lhs.key < rhs.key
+    }
+
+    private static func appendCountryFacetEntry(
         country: String,
         items: [HolidayOffer],
-        popularAssigned: inout Int
-    ) -> HolidayCountryFacet? {
+        popularAssigned: inout Int,
+        into facets: inout [HolidayCountryFacet]
+    ) {
         let isExotic = HolidayCatalog.isExoticCountry(country)
         let isTopPopular = !isExotic && popularAssigned < HolidayCatalog.popularCountryLimit
         if isTopPopular {
             popularAssigned += 1
         }
-        return makeCountryFacet(country: country, offers: items, isTopPopular: isTopPopular)
+        guard let facet = makeCountryFacet(country: country, offers: items, isTopPopular: isTopPopular) else {
+            return
+        }
+        facets.append(facet)
     }
 
     private static func makeCountryFacet(

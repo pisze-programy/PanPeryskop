@@ -18,10 +18,27 @@ export const PRIMARY_V2_HOSTS: ReadonlySet<HolidaySourceHost> = new Set([
 ]);
 export const AUXILIARY_V2_HOSTS: ReadonlySet<HolidaySourceHost> = new Set(['wakacje.pl']);
 
+export const MIN_PRIMARY_FLY_COMPLETED_ORIGINS = 14;
+
 const MIN_TIER1_FOR_ALL_AND_META = 6;
 const MIN_PREVIOUS_ALL_FOR_GUARD = 20;
 const MIN_PREVIOUS_V2_OFFERS_FOR_GUARD = 100;
 const MIN_PREVIOUS_V2_ORIGIN_OFFERS_FOR_GUARD = 20;
+
+export interface PrimaryFlyGuardResult {
+  abortReason: string | null;
+  warning: string | null;
+  completedCount: number;
+  requiredCount: number;
+  missingOrigins: readonly string[];
+  missingTier1Origins: readonly string[];
+}
+
+export interface V2PublishGuardResult {
+  abortReason: string | null;
+  warning: string | null;
+  flyGuard: PrimaryFlyGuardResult;
+}
 
 export interface ProviderWafClassification {
   primaryWafBlocked: boolean;
@@ -71,20 +88,8 @@ function findPrimaryFlyResult(
   return results.find((res) => res.host === 'fly.pl');
 }
 
-function findMissingOrigins(
-  completedOrigins: readonly string[] | undefined,
-  requiredOrigins: readonly string[],
-): string[] {
-  const completed = new Set(completedOrigins ?? []);
-  return requiredOrigins.filter((code) => !completed.has(code));
-}
-
 function isPrimaryFlyDegraded(flyResult: HolidayProviderResult): boolean {
-  if (flyResult.wafBlocked) return true;
-  if (findMissingOrigins(flyResult.completedOrigins, ALL_HOLIDAY_AIRPORT_CODES).length > 0) {
-    return true;
-  }
-  return flyResult.offersEmitted === 0 && flyResult.errors.length > 0;
+  return checkPrimaryFlyGuard([flyResult], true, ALL_HOLIDAY_AIRPORT_CODES).abortReason !== null;
 }
 
 function collectUnionOrigins(results: readonly HolidayProviderResult[]): string[] {
@@ -190,25 +195,102 @@ export function shouldSkipAllCommit(input: AllCommitGuardInput): string | null {
   return null;
 }
 
-function checkPrimaryFlyGuard(
-  providerResults: readonly HolidayProviderResult[],
+function buildFlyGuardResult(
+  completedCount: number,
+  requiredCount: number,
+  missingOrigins: readonly string[],
+  missingTier1Origins: readonly string[],
+  abortReason: string | null,
+  warning: string | null,
+): PrimaryFlyGuardResult {
+  return {
+    abortReason,
+    warning,
+    completedCount,
+    requiredCount,
+    missingOrigins,
+    missingTier1Origins,
+  };
+}
+
+function findMissingTier1Origins(
+  completedSet: ReadonlySet<string>,
+  requiredSet: ReadonlySet<string>,
+): string[] {
+  return HOLIDAY_TIER1_ORIGIN_CODES.filter(
+    (code) => requiredSet.has(code) && !completedSet.has(code),
+  );
+}
+
+function formatPrimaryFlyAbortReason(
+  flyResult: HolidayProviderResult,
   hasPreviousGeneration: boolean,
-  requiredOrigins: readonly string[],
+  completedCount: number,
+  requiredCount: number,
+  minRequiredCount: number,
+  missingOrigins: readonly string[],
+  missingTier1Origins: readonly string[],
 ): string | null {
-  const flyResult = findPrimaryFlyResult(providerResults);
-  if (!flyResult) return null;
   if (flyResult.wafBlocked) {
     return 'primary fly.pl WAF-blocked';
   }
-  const missing = findMissingOrigins(flyResult.completedOrigins, requiredOrigins);
-  if (missing.length > 0) {
-    const completedCount = requiredOrigins.length - missing.length;
-    return `primary fly.pl incomplete (${completedCount}/${requiredOrigins.length} airports; missing ${missing.slice(0, 5).join(', ')})`;
+  if (missingTier1Origins.length > 0) {
+    return `primary fly.pl incomplete: missing Tier-1 origin(s): ${missingTier1Origins.join(', ')} (${completedCount}/${requiredCount} airports)`;
+  }
+  if (completedCount < minRequiredCount) {
+    return `primary fly.pl incomplete (${completedCount}/${requiredCount} airports; min ${minRequiredCount}; missing ${missingOrigins.slice(0, 5).join(', ')})`;
   }
   if (flyResult.offersEmitted === 0 && flyResult.errors.length > 0 && hasPreviousGeneration) {
     return 'primary fly.pl emitted 0 offers with errors while prior v2 generation exists';
   }
   return null;
+}
+
+function formatPrimaryFlyWarning(
+  completedCount: number,
+  requiredCount: number,
+  missingOrigins: readonly string[],
+): string | null {
+  if (missingOrigins.length === 0) return null;
+  return `primary fly.pl degraded (${completedCount}/${requiredCount} airports; missing ${missingOrigins.join(', ')})`;
+}
+
+export function checkPrimaryFlyGuard(
+  providerResults: readonly HolidayProviderResult[],
+  hasPreviousGeneration: boolean,
+  requiredOrigins: readonly string[] = ALL_HOLIDAY_AIRPORT_CODES,
+): PrimaryFlyGuardResult {
+  const uniqueRequired = [...new Set(requiredOrigins)];
+  const flyResult = findPrimaryFlyResult(providerResults);
+  if (!flyResult) {
+    return buildFlyGuardResult(uniqueRequired.length, uniqueRequired.length, [], [], null, null);
+  }
+  const completedSet = new Set(flyResult.completedOrigins ?? []);
+  const requiredSet = new Set(uniqueRequired);
+  const missingOrigins = uniqueRequired.filter((code) => !completedSet.has(code));
+  const missingTier1Origins = findMissingTier1Origins(completedSet, requiredSet);
+  const completedCount = uniqueRequired.length - missingOrigins.length;
+  const minRequiredCount = Math.min(MIN_PRIMARY_FLY_COMPLETED_ORIGINS, uniqueRequired.length);
+  const abortReason = formatPrimaryFlyAbortReason(
+    flyResult,
+    hasPreviousGeneration,
+    completedCount,
+    uniqueRequired.length,
+    minRequiredCount,
+    missingOrigins,
+    missingTier1Origins,
+  );
+  const warning = abortReason
+    ? null
+    : formatPrimaryFlyWarning(completedCount, uniqueRequired.length, missingOrigins);
+  return buildFlyGuardResult(
+    completedCount,
+    uniqueRequired.length,
+    missingOrigins,
+    missingTier1Origins,
+    abortReason,
+    warning,
+  );
 }
 
 function findDroppedAirportReason(
@@ -235,23 +317,40 @@ function checkPerAirportRetentionGuard(
   return droppedReason ?? null;
 }
 
-export function shouldSkipV2Publish(input: V2PublishGuardInput): string | null {
-  if (input.nextOfferCount <= 0) {
-    return 'zero eligible v2 offers';
-  }
+function checkAggregateRetentionGuard(input: V2PublishGuardInput): string | null {
+  if (input.previousOfferCount < MIN_PREVIOUS_V2_OFFERS_FOR_GUARD) return null;
+  if (input.nextOfferCount * 10 >= input.previousOfferCount * 5) return null;
+  const minAllowed = Math.ceil(input.previousOfferCount * 0.5);
+  return `v2 offer count dropped >50% (${input.nextOfferCount} < ${minAllowed}, prev=${input.previousOfferCount})`;
+}
+
+export function evaluateV2PublishGuard(input: V2PublishGuardInput): V2PublishGuardResult {
   const requiredOrigins = input.requiredPrimaryOrigins ?? ALL_HOLIDAY_AIRPORT_CODES;
-  const flyReason = checkPrimaryFlyGuard(
+  const flyGuard = checkPrimaryFlyGuard(
     input.providerResults,
     input.hasPreviousGeneration,
     requiredOrigins,
   );
-  if (flyReason) return flyReason;
-  if (
-    input.previousOfferCount >= MIN_PREVIOUS_V2_OFFERS_FOR_GUARD &&
-    input.nextOfferCount * 10 < input.previousOfferCount * 5
-  ) {
-    const minAllowed = Math.ceil(input.previousOfferCount * 0.5);
-    return `v2 offer count dropped >50% (${input.nextOfferCount} < ${minAllowed}, prev=${input.previousOfferCount})`;
+  if (input.nextOfferCount <= 0) {
+    return { abortReason: 'zero eligible v2 offers', warning: null, flyGuard };
   }
-  return checkPerAirportRetentionGuard(input.previousOriginCounts, input.nextOriginCounts);
+  if (flyGuard.abortReason) {
+    return { abortReason: flyGuard.abortReason, warning: null, flyGuard };
+  }
+  const aggregateReason = checkAggregateRetentionGuard(input);
+  if (aggregateReason) {
+    return { abortReason: aggregateReason, warning: null, flyGuard };
+  }
+  const perAirportReason = checkPerAirportRetentionGuard(
+    input.previousOriginCounts,
+    input.nextOriginCounts,
+  );
+  if (perAirportReason) {
+    return { abortReason: perAirportReason, warning: null, flyGuard };
+  }
+  return { abortReason: null, warning: flyGuard.warning, flyGuard };
+}
+
+export function shouldSkipV2Publish(input: V2PublishGuardInput): string | null {
+  return evaluateV2PublishGuard(input).abortReason;
 }

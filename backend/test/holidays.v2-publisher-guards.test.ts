@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -21,6 +21,7 @@ import {
   openHolidaysLocalDb,
   stageScoredOfferBatch,
 } from '../src/holidays/holidaysLocalDb';
+import { LocalStaticCdnPublisher } from '../src/holidays/infra/cdnPublisher';
 import type { HolidayProvider, HolidayProviderResult } from '../src/holidays/provider';
 import type { HolidayRawOffer, HolidayScoredOffer, HolidaySourceHost } from '../src/holidays/types';
 import { decodeV2OfferUrl } from '../src/holidays/v2';
@@ -455,6 +456,30 @@ test('runHolidaysJob E2E preserves prior BER shards when Fly degrades 16/17 even
       'ber_degraded_2',
     );
   } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('LocalStaticCdnPublisher enforces 0644 files and 0755 directories even under restrictive umask', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'holidays-cdn-modes-'));
+  const cdnDir = join(workDir, 'cdn');
+  const prevUmask = process.umask(0o077);
+  try {
+    const publisher = new LocalStaticCdnPublisher({ cdnDir });
+    await publisher.publishGeneration('perm_gen', [
+      ['v2/terms/WAW/2027-07.perm_gen.json', JSON.stringify({ v: 2, gen: 'perm_gen' })],
+      ['manifest.json', JSON.stringify({ v: 2, gen: 'perm_gen' })],
+    ]);
+
+    assert.equal(statSync(cdnDir).mode & 0o777, 0o755);
+    assert.equal(statSync(join(cdnDir, 'v2')).mode & 0o777, 0o755);
+    assert.equal(statSync(join(cdnDir, 'v2/terms')).mode & 0o777, 0o755);
+    assert.equal(statSync(join(cdnDir, 'v2/terms/WAW')).mode & 0o777, 0o755);
+    assert.equal(statSync(join(cdnDir, 'v2/terms/WAW/2027-07.perm_gen.json.gz')).mode & 0o777, 0o644);
+    assert.equal(statSync(join(cdnDir, 'manifest.json')).mode & 0o777, 0o644);
+    assert.equal(statSync(join(cdnDir, 'manifest.json.gz')).mode & 0o777, 0o644);
+  } finally {
+    process.umask(prevUmask);
     rmSync(workDir, { recursive: true, force: true });
   }
 });

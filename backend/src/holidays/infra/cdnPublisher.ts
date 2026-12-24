@@ -1,5 +1,6 @@
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -45,6 +46,8 @@ export const DEFAULT_R2_RETRY_BASE_DELAY_MS = 250;
 export const DEFAULT_ORPHAN_TMP_MAX_AGE_MS = 5 * 60 * 1000;
 
 const TMP_PID_RE = /\.tmp\.(\d+)\./;
+const PUBLIC_DIR_MODE = 0o755;
+const PUBLIC_FILE_MODE = 0o644;
 const EMPTY_PAYLOAD_SHA256 =
   'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 
@@ -195,10 +198,34 @@ function resolveContainedPath(rootDir: string, relativePath: string): string {
   return absTarget;
 }
 
-function writeFileAtomically(targetPath: string, data: Uint8Array): void {
-  mkdirSync(dirname(targetPath), { recursive: true });
+function collectDirectoryAncestors(dirPath: string, rootDir?: string): string[] {
+  const target = resolve(dirPath);
+  if (!rootDir) return [target];
+  const absRoot = resolve(rootDir);
+  const rel = relative(absRoot, target);
+  if (!rel || rel.startsWith('..')) return [absRoot];
+  const segments = rel.split(sep).filter((segment) => segment.length > 0);
+  const dirs = [absRoot];
+  let current = absRoot;
+  for (const segment of segments) {
+    current = join(current, segment);
+    dirs.push(current);
+  }
+  return dirs;
+}
+
+function ensurePublicDir(dirPath: string, rootDir?: string): void {
+  mkdirSync(dirPath, { recursive: true, mode: PUBLIC_DIR_MODE });
+  for (const dir of collectDirectoryAncestors(dirPath, rootDir)) {
+    chmodSync(dir, PUBLIC_DIR_MODE);
+  }
+}
+
+function writeFileAtomically(targetPath: string, data: Uint8Array, rootDir?: string): void {
+  ensurePublicDir(dirname(targetPath), rootDir);
   const tmpPath = `${targetPath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
-  writeFileSync(tmpPath, data);
+  writeFileSync(tmpPath, data, { mode: PUBLIC_FILE_MODE });
+  chmodSync(tmpPath, PUBLIC_FILE_MODE);
   renameSync(tmpPath, targetPath);
 }
 
@@ -316,15 +343,23 @@ export class LocalStaticCdnPublisher implements HolidayCdnPublisher {
     const rawBuf = Buffer.from(jsonString, 'utf8');
     const gzBuf = gzipSync(rawBuf, { level: this.gzipLevel });
     const targetGz = resolveContainedPath(this.cdnDir, `${objectPath}.gz`);
-    writeFileAtomically(targetGz, gzBuf);
+    writeFileAtomically(targetGz, gzBuf, this.cdnDir);
     return { rawBytes: rawBuf.byteLength, gzipBytes: gzBuf.byteLength };
   }
 
   private writeManifestArtifacts(jsonString: string): { rawBytes: number; gzipBytes: number } {
     const rawBuf = Buffer.from(jsonString, 'utf8');
     const gzBuf = gzipSync(rawBuf, { level: this.gzipLevel });
-    writeFileAtomically(resolveContainedPath(this.cdnDir, `${MANIFEST_OBJECT_PATH}.gz`), gzBuf);
-    writeFileAtomically(resolveContainedPath(this.cdnDir, MANIFEST_OBJECT_PATH), rawBuf);
+    writeFileAtomically(
+      resolveContainedPath(this.cdnDir, `${MANIFEST_OBJECT_PATH}.gz`),
+      gzBuf,
+      this.cdnDir,
+    );
+    writeFileAtomically(
+      resolveContainedPath(this.cdnDir, MANIFEST_OBJECT_PATH),
+      rawBuf,
+      this.cdnDir,
+    );
     return { rawBytes: rawBuf.byteLength, gzipBytes: gzBuf.byteLength };
   }
 
@@ -353,7 +388,7 @@ export class LocalStaticCdnPublisher implements HolidayCdnPublisher {
     gen: string,
     entries: Iterable<HolidayCdnArtifactEntry> | AsyncIterable<HolidayCdnArtifactEntry>,
   ): Promise<HolidayCdnPublishResult> {
-    mkdirSync(this.cdnDir, { recursive: true });
+    ensurePublicDir(this.cdnDir);
     const state: LocalPublishState = {
       filesPublished: 0,
       rawBytes: 0,

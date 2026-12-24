@@ -152,9 +152,10 @@ struct HolidayRowPresentation: Equatable, Hashable, Sendable {
             referenceYear: referenceYear,
             region: region
         )
-        let overflowTermsCount = group.hasMultipleTerms
-            ? max(0, group.terms.count - Self.maxInlineTermPills)
-            : 0
+        let shownTermsCount = group.hasMultipleTerms
+            ? min(group.terms.count, Self.maxInlineTermPills)
+            : group.terms.count
+        let overflowTermsCount = max(0, group.totalTermsCount - shownTermsCount)
         let summary = makeAccessibilitySummary(
             offer: offer,
             ratingWord: ratingWord,

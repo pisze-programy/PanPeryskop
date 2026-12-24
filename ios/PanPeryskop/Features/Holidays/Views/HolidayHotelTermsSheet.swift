@@ -18,6 +18,7 @@ struct HolidayHotelTermsSheet: View {
     let group: HolidayHotelGroup
     let originCityByCode: [String: String]
     let referenceYear: Int
+    let loadAdditionalTerms: (() async -> [HolidayOffer])?
     let onSelectOffer: (HolidayOffer) -> Void
     let onOpenInSafari: (HolidayOffer) -> Void
     let onShare: (HolidayOffer) -> Void
@@ -27,15 +28,40 @@ struct HolidayHotelTermsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var sortOrder: SortOrder = .cheapest
     @State private var detent: PresentationDetent = .large
+    @State private var loadedTerms: [HolidayOffer]
+    @State private var isLoadingTerms = false
 
     private static let cardBorderOpacity: Double = 0.06
+
+    init(
+        group: HolidayHotelGroup,
+        originCityByCode: [String: String],
+        referenceYear: Int,
+        loadAdditionalTerms: (() async -> [HolidayOffer])? = nil,
+        onSelectOffer: @escaping (HolidayOffer) -> Void,
+        onOpenInSafari: @escaping (HolidayOffer) -> Void,
+        onShare: @escaping (HolidayOffer) -> Void
+    ) {
+        self.group = group
+        self.originCityByCode = originCityByCode
+        self.referenceYear = referenceYear
+        self.loadAdditionalTerms = loadAdditionalTerms
+        self.onSelectOffer = onSelectOffer
+        self.onOpenInSafari = onOpenInSafari
+        self.onShare = onShare
+        _loadedTerms = State(initialValue: group.terms)
+    }
 
     private var primaryOffer: HolidayOffer {
         group.primaryOffer
     }
 
+    private var displayedTermsCount: Int {
+        isLoadingTerms ? max(loadedTerms.count, group.totalTermsCount) : loadedTerms.count
+    }
+
     private var sortedTerms: [HolidayOffer] {
-        Self.sortedTerms(group.terms, by: sortOrder)
+        Self.sortedTerms(loadedTerms, by: sortOrder)
     }
 
     static func sortedTerms(_ terms: [HolidayOffer], by order: SortOrder) -> [HolidayOffer] {
@@ -84,6 +110,7 @@ struct HolidayHotelTermsSheet: View {
                     LazyVStack(alignment: .leading, spacing: Theme.Spacing.m) {
                         hotelHeaderCard
                         sortPicker
+                        loadingIndicatorRow
                         termsList
                     }
                     .padding(.horizontal, Theme.Spacing.l)
@@ -97,8 +124,44 @@ struct HolidayHotelTermsSheet: View {
                         Button("Zamknij") { dismiss() }
                     }
                 }
+                .task(id: group.id) {
+                    await fetchAdditionalTermsIfNeeded()
+                }
             }
         }
+    }
+
+    @ViewBuilder
+    private var loadingIndicatorRow: some View {
+        if isLoadingTerms {
+            HStack(spacing: Theme.Spacing.s) {
+                ProgressView()
+                Text("Wczytywanie pozostałych terminów…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, Theme.Spacing.xs)
+        }
+    }
+
+    private func fetchAdditionalTermsIfNeeded() async {
+        guard let loadAdditionalTerms else { return }
+        isLoadingTerms = true
+        defer { isLoadingTerms = false }
+        let fetched = await loadAdditionalTerms()
+        guard !Task.isCancelled, !fetched.isEmpty else { return }
+        loadedTerms = Self.mergeUniqueTerms(primary: fetched, fallback: group.terms)
+    }
+
+    static func mergeUniqueTerms(primary: [HolidayOffer], fallback: [HolidayOffer]) -> [HolidayOffer] {
+        var seen: Set<String> = []
+        var merged: [HolidayOffer] = []
+        merged.reserveCapacity(primary.count + fallback.count)
+        for offer in primary where seen.insert(offer.id).inserted {
+            merged.append(offer)
+        }
+        guard merged.isEmpty else { return merged }
+        return fallback
     }
 
     private var hotelHeaderCard: some View {
@@ -143,7 +206,7 @@ struct HolidayHotelTermsSheet: View {
             metaSeparator(visible: starsText != nil && ratingText != nil)
             ratingTextView(ratingText)
             metaSeparator(visible: starsText != nil || ratingText != nil)
-            Text(HolidayFormatters.offersCountText(group.terms.count))
+            Text(HolidayFormatters.offersCountText(displayedTermsCount))
                 .font(.caption.weight(.semibold))
                 .monospacedDigit()
                 .foregroundStyle(Color.accentColor)

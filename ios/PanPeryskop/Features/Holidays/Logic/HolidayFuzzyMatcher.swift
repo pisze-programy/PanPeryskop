@@ -71,10 +71,16 @@ struct PreparedHolidaySearchDocument: Sendable, Identifiable {
         if offer.isAllInclusive24h {
             parts.append("All Inclusive 24h Ultra")
         }
-        if offer.tagFlags.contains(.lastMinute) || offer.signalFlags.contains(.lastMinute) {
+        if offer.tagFlags.contains(.lastMinute)
+            || offer.signalFlags.contains(.lastMinute)
+            || (offer.browseCapabilities?.hasLastMinute ?? false)
+        {
             parts.append("Last Minute")
         }
-        if offer.tagFlags.contains(.firstMinute) {
+        if offer.tagFlags.contains(.firstMinute)
+            || offer.signalFlags.contains(.firstMinute)
+            || (offer.browseCapabilities?.hasFirstMinute ?? false)
+        {
             parts.append("First Minute")
         }
         if offer.tagFlags.contains(.cityBreak) {
@@ -89,7 +95,7 @@ struct PreparedHolidaySearchDocument: Sendable, Identifiable {
         if offer.stars >= 5 {
             parts.append("5 gwiazdek")
         }
-        if offer.hasVerifiedDiscount {
+        if offer.hasVerifiedDiscount || (offer.browseCapabilities?.hasDealSignal ?? false) {
             parts.append("Okazje promocje obnizki")
         }
         return parts.joined(separator: " ")

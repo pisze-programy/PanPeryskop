@@ -37,6 +37,7 @@ struct HolidaySignalFlags: OptionSet, Sendable, Hashable {
     static let lastMinute = HolidaySignalFlags(rawValue: 1 << 3)
     static let multiSource = HolidaySignalFlags(rawValue: 1 << 4)
     static let newOffer = HolidaySignalFlags(rawValue: 1 << 5)
+    static let firstMinute = HolidaySignalFlags(rawValue: 1 << 6)
 }
 
 struct HolidayOfferTag: OptionSet, Sendable, Hashable {
@@ -53,6 +54,48 @@ struct HolidayOfferTag: OptionSet, Sendable, Hashable {
     static let family = HolidayOfferTag(rawValue: 1 << 8)
     static let beachfront = HolidayOfferTag(rawValue: 1 << 9)
     static let roundTrip = HolidayOfferTag(rawValue: 1 << 10)
+}
+
+struct HolidayBrowseCapabilities: Codable, Equatable, Hashable, Sendable {
+    let termCount: Int
+    let boardMask: Int
+    let flagsMask: Int
+    let nightsMask: Int
+    let hasLastMinute30d: Bool
+
+    var signalFlags: HolidaySignalFlags {
+        HolidaySignalFlags(rawValue: flagsMask)
+    }
+
+    var hasDealSignal: Bool {
+        signalFlags.contains(.opPromo) || signalFlags.contains(.histDrop)
+    }
+
+    var hasLastMinute: Bool {
+        hasLastMinute30d || signalFlags.contains(.lastMinute)
+    }
+
+    var hasFirstMinute: Bool {
+        signalFlags.contains(.firstMinute)
+    }
+
+    func matches(board: HolidayBoardFilter) -> Bool {
+        (boardMask & board.v2BitMask) != 0
+    }
+
+    func matches(nightsBucket: HolidayNightsBucket) -> Bool {
+        (nightsMask & nightsBucket.v2BitMask) != 0
+    }
+
+    func merged(with other: HolidayBrowseCapabilities) -> HolidayBrowseCapabilities {
+        HolidayBrowseCapabilities(
+            termCount: termCount + other.termCount,
+            boardMask: boardMask | other.boardMask,
+            flagsMask: flagsMask | other.flagsMask,
+            nightsMask: nightsMask | other.nightsMask,
+            hasLastMinute30d: hasLastMinute30d || other.hasLastMinute30d
+        )
+    }
 }
 
 struct HolidayOffer: Codable, Identifiable, Hashable, Sendable {
@@ -82,6 +125,8 @@ struct HolidayOffer: Codable, Identifiable, Hashable, Sendable {
     let cornerBadge: HolidayCornerBadge?
     let operatorCount: Int?
     let maxOperatorPricePLN: Int?
+    let browseCapabilities: HolidayBrowseCapabilities?
+    let catalogHotelId: String?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -110,6 +155,8 @@ struct HolidayOffer: Codable, Identifiable, Hashable, Sendable {
         case cornerBadge = "bg"
         case operatorCount = "oc"
         case maxOperatorPricePLN = "mp"
+        case browseCapabilities = "bc"
+        case catalogHotelId = "hid"
     }
 
     init(
@@ -138,7 +185,9 @@ struct HolidayOffer: Codable, Identifiable, Hashable, Sendable {
         discountSource: String? = nil,
         cornerBadge: HolidayCornerBadge? = nil,
         operatorCount: Int? = nil,
-        maxOperatorPricePLN: Int? = nil
+        maxOperatorPricePLN: Int? = nil,
+        browseCapabilities: HolidayBrowseCapabilities? = nil,
+        catalogHotelId: String? = nil
     ) {
         self.id = id
         self.hotelName = hotelName
@@ -166,6 +215,8 @@ struct HolidayOffer: Codable, Identifiable, Hashable, Sendable {
         self.cornerBadge = cornerBadge
         self.operatorCount = operatorCount
         self.maxOperatorPricePLN = maxOperatorPricePLN
+        self.browseCapabilities = browseCapabilities
+        self.catalogHotelId = catalogHotelId
     }
 
     init(from decoder: Decoder) throws {
@@ -215,6 +266,8 @@ struct HolidayOffer: Codable, Identifiable, Hashable, Sendable {
         cornerBadge = try container.decodeIfPresent(HolidayCornerBadge.self, forKey: .cornerBadge)
         operatorCount = try container.decodeIfPresent(Int.self, forKey: .operatorCount)
         maxOperatorPricePLN = try container.decodeIfPresent(Int.self, forKey: .maxOperatorPricePLN)
+        browseCapabilities = try container.decodeIfPresent(HolidayBrowseCapabilities.self, forKey: .browseCapabilities)
+        catalogHotelId = try container.decodeIfPresent(String.self, forKey: .catalogHotelId)
     }
 
     var signalFlags: HolidaySignalFlags {
@@ -260,6 +313,41 @@ struct HolidayOffer: Codable, Identifiable, Hashable, Sendable {
             return nil
         }
         return maxOperatorPricePLN - pricePerPerson
+    }
+
+    func withMergedBrowseCapabilities(_ other: HolidayBrowseCapabilities?) -> HolidayOffer {
+        guard let other else { return self }
+        let merged = browseCapabilities?.merged(with: other) ?? other
+        return HolidayOffer(
+            id: id,
+            hotelName: hotelName,
+            country: country,
+            region: region,
+            operatorName: operatorName,
+            stars: stars,
+            originCode: originCode,
+            departureDate: departureDate,
+            nights: nights,
+            boardGroup: boardGroup,
+            boardDescription: boardDescription,
+            pricePerPerson: pricePerPerson,
+            imageURL: imageURL,
+            offerURL: offerURL,
+            sourceHost: sourceHost,
+            score: score,
+            rating: rating,
+            reviewsCount: reviewsCount,
+            signalFlagsRaw: signalFlagsRaw,
+            tagFlagsRaw: tagFlagsRaw,
+            discountPercent: discountPercent,
+            referencePricePLN: referencePricePLN,
+            discountSource: discountSource,
+            cornerBadge: cornerBadge,
+            operatorCount: operatorCount,
+            maxOperatorPricePLN: maxOperatorPricePLN,
+            browseCapabilities: merged,
+            catalogHotelId: catalogHotelId
+        )
     }
 }
 

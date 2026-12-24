@@ -157,6 +157,8 @@ struct HolidayV2TermsShard: Codable, Equatable, Sendable {
     let u: [String]
     let fl: [Int]
     let oc: [Int]
+    let sc: [Int]?
+    let mp: [Int]?
 }
 
 struct HolidayV2BrowseShard: Codable, Equatable, Sendable {
@@ -177,8 +179,13 @@ struct HolidayV2BrowseShard: Codable, Equatable, Sendable {
     let u: [String]
     let fl: [Int]
     let oc: [Int]
-    let sc: [Double]
+    let sc: [Int]?
+    let mp: [Int]?
     let tc: [Int]?
+    let bm: [Int]?
+    let fm: [Int]?
+    let nm: [Int]?
+    let lm: [Int]?
 }
 
 struct HolidayV2CalendarDayEntry: Codable, Equatable, Hashable, Sendable {

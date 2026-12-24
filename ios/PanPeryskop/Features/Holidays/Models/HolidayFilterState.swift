@@ -45,7 +45,24 @@ enum HolidayBoardFilter: String, CaseIterable, Identifiable, Hashable, Sendable 
         }
     }
 
+    var v2BitMask: Int {
+        switch self {
+        case .allInclusive: return (1 << 0) | (1 << 5)
+        case .allInclusive24h: return 1 << 5
+        case .halfBoard: return 1 << 1
+        case .bedAndBreakfast: return 1 << 2
+        case .fullBoard: return 1 << 3
+        case .roomOnly: return 1 << 4
+        case .program: return 1 << 6
+        }
+    }
+
     func matches(_ offer: HolidayOffer) -> Bool {
+        if matchesSingleOffer(offer) { return true }
+        return offer.browseCapabilities?.matches(board: self) ?? false
+    }
+
+    private func matchesSingleOffer(_ offer: HolidayOffer) -> Bool {
         switch self {
         case .allInclusive:
             return offer.boardGroup == .allInclusive
@@ -129,6 +146,23 @@ enum HolidayNightsBucket: String, CaseIterable, Identifiable, Hashable, Sendable
         }
     }
 
+    var v2BitMask: Int {
+        switch self {
+        case .short: return 1 << 0
+        case .week: return 1 << 1
+        case .extended: return 1 << 2
+        case .longStay: return 1 << 3
+        }
+    }
+
+    static func bitMask(forNights nights: Int) -> Int {
+        guard nights >= 1 else { return 0 }
+        if nights <= 5 { return HolidayNightsBucket.short.v2BitMask }
+        if nights <= 8 { return HolidayNightsBucket.week.v2BitMask }
+        if nights <= 15 { return HolidayNightsBucket.extended.v2BitMask }
+        return HolidayNightsBucket.longStay.v2BitMask
+    }
+
     func matches(_ nights: Int) -> Bool {
         switch self {
         case .short: return (1...5).contains(nights)
@@ -136,6 +170,11 @@ enum HolidayNightsBucket: String, CaseIterable, Identifiable, Hashable, Sendable
         case .extended: return (9...15).contains(nights)
         case .longStay: return nights >= 16
         }
+    }
+
+    func matches(_ offer: HolidayOffer) -> Bool {
+        if matches(offer.nights) { return true }
+        return offer.browseCapabilities?.matches(nightsBucket: self) ?? false
     }
 }
 

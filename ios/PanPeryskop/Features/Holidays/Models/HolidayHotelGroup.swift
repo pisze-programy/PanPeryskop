@@ -9,6 +9,15 @@ struct HolidayHotelGroup: Identifiable, Equatable, Hashable, Sendable {
         terms.count > 1
     }
 
+    var totalTermsCount: Int {
+        let browseCount = terms.compactMap { $0.browseCapabilities?.termCount }.reduce(0, +)
+        return max(terms.count, browseCount)
+    }
+
+    var needsLazyTermsFetch: Bool {
+        totalTermsCount > terms.count
+    }
+
     var hasDistinctBoards: Bool {
         guard let first = terms.first?.boardGroup else { return false }
         return terms.dropFirst().contains { $0.boardGroup != first }

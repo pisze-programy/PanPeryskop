@@ -17,11 +17,17 @@ enum HolidayResolvedCornerBadge: Equatable, Hashable, Sendable {
 enum HolidayFiltering: Sendable {
     static let minimumDealsForChip = 3
     static let urgentDepartureDays = 14
+    static let lastMinuteHorizonDays = 30
+    private static let cancellationCheckStride = 256
 
     static func dealsCount(in offers: [HolidayOffer]) -> Int {
         offers.reduce(0) { count, offer in
-            offer.hasVerifiedDiscount ? count + 1 : count
+            isDealOffer(offer) ? count + 1 : count
         }
+    }
+
+    private static func isDealOffer(_ offer: HolidayOffer) -> Bool {
+        offer.hasVerifiedDiscount || (offer.browseCapabilities?.hasDealSignal ?? false)
     }
 
     static func showsDealsChip(in offers: [HolidayOffer]) -> Bool {
@@ -49,6 +55,24 @@ enum HolidayFiltering: Sendable {
         return offers.reduce(0) { total, offer in
             matchesOffer(offer, state: state, queryTokens: tokens, todayIso: todayIso) ? total + 1 : total
         }
+    }
+
+    static func countMatchingCancellable(
+        _ offers: [HolidayOffer],
+        state: HolidayFilterState,
+        todayIso: String
+    ) -> Int? {
+        let tokens = normalizedQueryTokens(state.trimmedQuery)
+        var total = 0
+        for (index, offer) in offers.enumerated() {
+            guard !shouldAbortForCancellation(at: index) else { return nil }
+            total += matchesOffer(offer, state: state, queryTokens: tokens, todayIso: todayIso) ? 1 : 0
+        }
+        return Task.isCancelled ? nil : total
+    }
+
+    private static func shouldAbortForCancellation(at index: Int) -> Bool {
+        index % cancellationCheckStride == 0 && Task.isCancelled
     }
 
     static func hasMatchingOffer(
@@ -82,7 +106,7 @@ enum HolidayFiltering: Sendable {
         if !state.countries.isEmpty && !state.countries.contains(offer.country) {
             return false
         }
-        if !matchesTripTypes(offer, tripTypes: state.tripTypes) {
+        if !matchesTripTypes(offer, tripTypes: state.tripTypes, todayIso: todayIso) {
             return false
         }
         if !matchesBoards(offer, boards: state.boards) {
@@ -172,6 +196,12 @@ enum HolidayFiltering: Sendable {
 
     private static func preferredDuplicate(existing: HolidayOffer?, candidate: HolidayOffer) -> HolidayOffer {
         guard let existing else { return candidate }
+        let winner = selectCheaperDuplicate(existing: existing, candidate: candidate)
+        let loser = winner.id == existing.id ? candidate : existing
+        return winner.withMergedBrowseCapabilities(loser.browseCapabilities)
+    }
+
+    private static func selectCheaperDuplicate(existing: HolidayOffer, candidate: HolidayOffer) -> HolidayOffer {
         if candidate.pricePerPerson != existing.pricePerPerson {
             return candidate.pricePerPerson < existing.pricePerPerson ? candidate : existing
         }
@@ -181,19 +211,29 @@ enum HolidayFiltering: Sendable {
         return candidate.id < existing.id ? candidate : existing
     }
 
-    private static func matchesTripTypes(_ offer: HolidayOffer, tripTypes: Set<HolidayTripTypeFilter>) -> Bool {
+    private static func matchesTripTypes(
+        _ offer: HolidayOffer,
+        tripTypes: Set<HolidayTripTypeFilter>,
+        todayIso: String
+    ) -> Bool {
         guard !tripTypes.isEmpty else { return true }
-        return tripTypes.allSatisfy { matchesTripType(offer, type: $0) }
+        return tripTypes.allSatisfy { matchesTripType(offer, type: $0, todayIso: todayIso) }
     }
 
-    static func matchesTripType(_ offer: HolidayOffer, type: HolidayTripTypeFilter) -> Bool {
+    static func matchesTripType(
+        _ offer: HolidayOffer,
+        type: HolidayTripTypeFilter,
+        todayIso: String? = nil
+    ) -> Bool {
         switch type {
         case .deals:
-            return offer.hasVerifiedDiscount
+            return isDealOffer(offer)
         case .lastMinute:
-            return offer.tagFlags.contains(.lastMinute) || offer.signalFlags.contains(.lastMinute)
+            return matchesLastMinute(offer, todayIso: todayIso)
         case .firstMinute:
             return offer.tagFlags.contains(.firstMinute)
+                || offer.signalFlags.contains(.firstMinute)
+                || (offer.browseCapabilities?.hasFirstMinute ?? false)
         case .cityBreak:
             return offer.tagFlags.contains(.cityBreak)
         case .exotic:
@@ -203,6 +243,21 @@ enum HolidayFiltering: Sendable {
         }
     }
 
+    private static func matchesLastMinute(_ offer: HolidayOffer, todayIso: String?) -> Bool {
+        if offer.tagFlags.contains(.lastMinute) || offer.signalFlags.contains(.lastMinute) {
+            return true
+        }
+        if offer.browseCapabilities?.hasLastMinute == true {
+            return true
+        }
+        guard let todayIso,
+              let days = HolidayFormatters.daysBetween(fromIso: todayIso, toIso: offer.departureDate)
+        else {
+            return false
+        }
+        return (0...lastMinuteHorizonDays).contains(days)
+    }
+
     private static func matchesBoards(_ offer: HolidayOffer, boards: Set<HolidayBoardFilter>) -> Bool {
         guard !boards.isEmpty else { return true }
         return boards.contains { $0.matches(offer) }
@@ -210,7 +265,7 @@ enum HolidayFiltering: Sendable {
 
     private static func matchesNights(_ offer: HolidayOffer, buckets: Set<HolidayNightsBucket>) -> Bool {
         guard !buckets.isEmpty else { return true }
-        return buckets.contains { $0.matches(offer.nights) }
+        return buckets.contains { $0.matches(offer) }
     }
 
     private static func normalizedQueryTokens(_ query: String) -> [String] {

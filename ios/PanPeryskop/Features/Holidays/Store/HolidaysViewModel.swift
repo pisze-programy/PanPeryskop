@@ -150,6 +150,7 @@ final class HolidaysViewModel {
     @ObservationIgnored var v2ManifestEtag: String? = nil
     @ObservationIgnored var v2CalendarSelectionKey: String? = nil
     @ObservationIgnored var loadedV2SelectionSignature: String? = nil
+    @ObservationIgnored var loadedV2FetchTarget: HolidayV2FetchTarget? = nil
     @ObservationIgnored var hasLoadedV2OffersOnce = false
     @ObservationIgnored var hasLoadedV2BrowseOnce = false
     @ObservationIgnored var lastManifestFetchAt: Date? = nil
@@ -175,6 +176,8 @@ final class HolidaysViewModel {
     @ObservationIgnored var nextModuleInsertionRow = HolidayDiscoveryPlanner.firstInlineModuleAfterRow
     @ObservationIgnored var originFetchTask: Task<Void, Never>? = nil
     @ObservationIgnored var originFetchTaskToken: UUID? = nil
+    @ObservationIgnored var manifestRefreshTask: Task<Void, Never>? = nil
+    @ObservationIgnored var manifestRefreshTaskToken: UUID? = nil
     @ObservationIgnored var activeOriginFetchCount = 0
     @ObservationIgnored var allFallbackFetchTask: Task<Void, Never>? = nil
     @ObservationIgnored var searchTask: Task<Void, Never>? = nil
@@ -400,13 +403,70 @@ final class HolidaysViewModel {
             seedInitialOriginIfNeeded(cityId: preferredCityId)
         }
         guard region.id == Region.europePoland.id else {
+            cancelManifestRefreshTask()
             applyEnabledState(false)
             return
         }
+        if !force,
+           let existingTask = manifestRefreshTask,
+           let existingToken = manifestRefreshTaskToken
+        {
+            await awaitManifestRefresh(task: existingTask, token: existingToken)
+            return
+        }
         guard force || shouldFetchManifest else { return }
+        cancelManifestRefreshTask()
         lastManifestFetchAt = nowProvider()
-        if await refreshV2ManifestIfConfigured(ignoreLocalCache: force) { return }
-        await refreshLegacyV1Manifest(ignoreLocalCache: force)
+        let (task, token) = startManifestRefreshTask(ignoreLocalCache: force)
+        await awaitManifestRefresh(task: task, token: token)
+    }
+
+    private func startManifestRefreshTask(ignoreLocalCache: Bool) -> (Task<Void, Never>, UUID) {
+        let token = UUID()
+        manifestRefreshTaskToken = token
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer { self.clearManifestRefreshTask(matching: token) }
+            await self.performManifestRefresh(ignoreLocalCache: ignoreLocalCache, token: token)
+        }
+        manifestRefreshTask = task
+        return (task, token)
+    }
+
+    private func clearManifestRefreshTask(matching token: UUID) {
+        guard manifestRefreshTaskToken == token else { return }
+        manifestRefreshTask = nil
+        manifestRefreshTaskToken = nil
+    }
+
+    private func performManifestRefresh(ignoreLocalCache: Bool, token: UUID) async {
+        if await refreshV2ManifestIfConfigured(ignoreLocalCache: ignoreLocalCache) { return }
+        guard !Task.isCancelled, manifestRefreshTaskToken == token else { return }
+        await refreshLegacyV1Manifest(ignoreLocalCache: ignoreLocalCache)
+    }
+
+    private func awaitManifestRefresh(task: Task<Void, Never>, token: UUID) async {
+        var pending: (task: Task<Void, Never>, token: UUID)? = (task, token)
+        while let current = pending {
+            await current.task.value
+            pending = nextPendingManifestRefresh(after: current.token)
+        }
+    }
+
+    private func nextPendingManifestRefresh(after token: UUID) -> (task: Task<Void, Never>, token: UUID)? {
+        guard let task = manifestRefreshTask,
+              let currentToken = manifestRefreshTaskToken,
+              currentToken != token
+        else {
+            return nil
+        }
+        return (task, currentToken)
+    }
+
+    func cancelManifestRefreshTask() {
+        manifestRefreshTaskToken = nil
+        manifestRefreshTask?.cancel()
+        manifestRefreshTask = nil
     }
 
     func loadCurrentOriginIfNeeded() async {
@@ -647,6 +707,7 @@ final class HolidaysViewModel {
     func setLoadedOffersForTesting(_ offers: [HolidayOffer], originCode: String) {
         let upper = originCode.uppercased()
         selectedOriginCodes = upper == HolidayCatalog.allOriginCode ? [] : [upper]
+        loadedV2FetchTarget = nil
         storeOriginOffers(offers, for: upper)
         mergedCurrentOffers = offers
         isInitialLoading = false
@@ -753,6 +814,7 @@ final class HolidaysViewModel {
         pendingSearchLogOnComplete = false
         v2CalendarSelectionKey = nil
         loadedV2SelectionSignature = nil
+        loadedV2FetchTarget = nil
         calendarDayCounts = nil
         calendarDayMinPrices = nil
         mergedCurrentOffers = []

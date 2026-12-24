@@ -1,5 +1,16 @@
 import Foundation
 
+private struct V2SelectionRequest {
+    let manifestGen: String
+    let selectedSnapshot: Set<String>
+    let origins: [String]
+    let fetchTarget: HolidayV2FetchTarget
+    let selectionKey: String
+    let signature: String
+    let generation: Int
+    let hasMatchingTargetOffers: Bool
+}
+
 extension HolidaysViewModel {
     static func resolveV2FetchTarget(
         dateWindow: HolidayDateWindow?,
@@ -50,6 +61,7 @@ extension HolidaysViewModel {
         v2ManifestEtag = nil
         v2CalendarSelectionKey = nil
         loadedV2SelectionSignature = nil
+        loadedV2FetchTarget = nil
         hasLoadedV2OffersOnce = false
         hasLoadedV2BrowseOnce = false
         v2OriginBrowseFallbackBySelection.removeAll()
@@ -113,6 +125,7 @@ extension HolidaysViewModel {
               let activeManifest = v2Manifest,
               let client = v2Client
         else {
+            isPlanning = false
             return false
         }
         originFetchGeneration += 1
@@ -120,65 +133,57 @@ extension HolidaysViewModel {
         activeOriginFetchCount += 1
         defer { activeOriginFetchCount = max(0, activeOriginFetchCount - 1) }
 
-        let selectedSnapshot = selectedOriginCodes
-        let origins = effectiveV2OriginCodes
-        let fetchTarget = effectiveV2FetchTarget
-        let selectionKey = originSelectionKey(for: origins)
-        let signature = makeV2SelectionSignature(
-            gen: activeManifest.gen,
-            origins: origins,
-            fetchTarget: fetchTarget
-        )
-        let hasExisting = !mergedCurrentOffers.isEmpty
-        if !hasExisting {
+        let request = makeV2SelectionRequest(manifest: activeManifest, generation: generation)
+        if !request.hasMatchingTargetOffers {
             isInitialLoading = true
         }
 
         let catalog = await fetchV2CatalogOrHandleFailure(
+            request: request,
             manifest: activeManifest,
             client: client,
-            fetchTarget: fetchTarget,
-            selectedSnapshot: selectedSnapshot,
-            generation: generation,
-            hasExisting: hasExisting,
             preservePagination: preservePagination
         )
-        guard let catalog else { return false }
-        guard isV2RequestStillCurrent(
-            manifestGen: activeManifest.gen,
-            selectedSnapshot: selectedSnapshot,
-            fetchTarget: fetchTarget,
-            generation: generation
-        ) else {
-            return false
-        }
+        guard let catalog, isV2RequestStillCurrent(request) else { return false }
 
         let (calendarMetrics, outcome) = await fetchV2CalendarAndOffers(
-            origins: origins,
-            selectionKey: selectionKey,
-            fetchTarget: fetchTarget,
+            request: request,
             manifest: activeManifest,
             catalog: catalog,
             client: client
         )
+        guard isV2RequestStillCurrent(request) else { return false }
 
-        guard isV2RequestStillCurrent(
-            manifestGen: activeManifest.gen,
-            selectedSnapshot: selectedSnapshot,
-            fetchTarget: fetchTarget,
-            generation: generation
-        ) else {
-            return false
-        }
-
-        applyV2CalendarMetricsIfPresent(calendarMetrics, selectionKey: selectionKey)
+        applyV2CalendarMetricsIfPresent(calendarMetrics, selectionKey: request.selectionKey)
         return await commitV2OffersOutcome(
             outcome,
+            request: request,
+            preservePagination: preservePagination
+        )
+    }
+
+    private func makeV2SelectionRequest(
+        manifest: HolidayV2Manifest,
+        generation: Int
+    ) -> V2SelectionRequest {
+        let origins = effectiveV2OriginCodes
+        let fetchTarget = effectiveV2FetchTarget
+        let selectionKey = originSelectionKey(for: origins)
+        let signature = makeV2SelectionSignature(
+            gen: manifest.gen,
+            origins: origins,
+            fetchTarget: fetchTarget
+        )
+        let hasMatchingTargetOffers = !mergedCurrentOffers.isEmpty && loadedV2FetchTarget == fetchTarget
+        return V2SelectionRequest(
+            manifestGen: manifest.gen,
+            selectedSnapshot: selectedOriginCodes,
+            origins: origins,
             fetchTarget: fetchTarget,
             selectionKey: selectionKey,
             signature: signature,
-            preservePagination: preservePagination,
-            hasExisting: hasExisting
+            generation: generation,
+            hasMatchingTargetOffers: hasMatchingTargetOffers
         )
     }
 
@@ -190,6 +195,7 @@ extension HolidaysViewModel {
                 ignoreLocalCache: ignoreLocalCache,
                 using: client
             )
+            guard !Task.isCancelled else { return true }
             await handleV2ManifestResponse(response.manifest, etag: response.etag)
             return v2Manifest != nil
         } catch {
@@ -203,16 +209,20 @@ extension HolidaysViewModel {
     private static func isTransientV2ManifestError(_ error: Error) -> Bool {
         if isCancellationErrorStatic(error) { return true }
         if let apiError = error as? APIError {
-            switch apiError {
-            case .server(let statusCode, _):
-                return statusCode == 408 || statusCode == 429 || statusCode >= 500
-            case .cooldown:
-                return true
-            case .invalidResponse:
-                return false
-            }
+            return isTransientAPIError(apiError)
         }
         return error is URLError || (error as NSError).domain == NSURLErrorDomain
+    }
+
+    private static func isTransientAPIError(_ apiError: APIError) -> Bool {
+        switch apiError {
+        case .server(let statusCode, _):
+            return statusCode == 408 || statusCode == 429 || statusCode >= 500
+        case .cooldown:
+            return true
+        case .invalidResponse:
+            return false
+        }
     }
 
     private func handleV2ManifestResponse(_ fetched: HolidayV2Manifest?, etag: String?) async {
@@ -235,7 +245,7 @@ extension HolidaysViewModel {
         if genChanged {
             await v2ShardCache.invalidateForNewGeneration(fetched.gen)
         }
-        guard v2Manifest?.gen == fetched.gen else { return }
+        guard !Task.isCancelled, v2Manifest?.gen == fetched.gen else { return }
         applyEnabledState(enabled)
         if genChanged {
             refreshActiveV2IfLoaded(enabled: enabled, hadInFlightFetch: hadInFlightFetch)
@@ -254,7 +264,12 @@ extension HolidaysViewModel {
     private func refreshActiveV2IfLoaded(enabled: Bool, hadInFlightFetch: Bool) {
         guard enabled, !isRefreshing else { return }
         let hasActiveFetch = hadInFlightFetch || originFetchTask != nil || activeOriginFetchCount > 0
-        guard !mergedCurrentOffers.isEmpty || hasActiveFetch else { return }
+        let shouldReload = !mergedCurrentOffers.isEmpty
+            || hasActiveFetch
+            || hasCompletedInitialPlan
+            || errorMessage != nil
+        guard shouldReload else { return }
+        errorMessage = nil
         startOriginFetchTask { viewModel in
             _ = await viewModel.loadV2ActiveSelection(preservePagination: false)
         }
@@ -285,12 +300,9 @@ extension HolidaysViewModel {
     }
 
     private func fetchV2CatalogOrHandleFailure(
+        request: V2SelectionRequest,
         manifest: HolidayV2Manifest,
         client: HTTPClient,
-        fetchTarget: HolidayV2FetchTarget,
-        selectedSnapshot: Set<String>,
-        generation: Int,
-        hasExisting: Bool,
         preservePagination: Bool
     ) async -> HolidayV2Catalog? {
         do {
@@ -301,18 +313,10 @@ extension HolidaysViewModel {
                 now: nowProvider()
             )
         } catch {
-            guard isV2RequestStillCurrent(
-                manifestGen: manifest.gen,
-                selectedSnapshot: selectedSnapshot,
-                fetchTarget: fetchTarget,
-                generation: generation
-            ) else {
-                return nil
-            }
+            guard isV2RequestStillCurrent(request) else { return nil }
             await handleV2CatalogError(
                 error,
-                fetchTarget: fetchTarget,
-                hasExisting: hasExisting,
+                request: request,
                 preservePagination: preservePagination
             )
             return nil
@@ -321,35 +325,36 @@ extension HolidaysViewModel {
 
     private func handleV2CatalogError(
         _ error: Error,
-        fetchTarget: HolidayV2FetchTarget,
-        hasExisting: Bool,
+        request: V2SelectionRequest,
         preservePagination: Bool
     ) async {
         guard !Self.isCancellationErrorStatic(error) else { return }
-        let hasLoadedTarget = fetchTarget == .browse ? hasLoadedV2BrowseOnce : hasLoadedV2OffersOnce
-        guard !hasLoadedTarget, !hasExisting else {
-            handleV2LoadFailure(hasExisting: hasExisting)
+        let hasLoadedTarget = hasLoadedV2Target(request.fetchTarget)
+        guard !request.hasMatchingTargetOffers, !hasLoadedTarget else {
+            handleV2LoadFailure(hasMatchingTargetOffers: request.hasMatchingTargetOffers)
             return
         }
         _ = await fallbackToLegacyV1AfterV2Failure(preservePagination: preservePagination)
     }
 
+    private func hasLoadedV2Target(_ fetchTarget: HolidayV2FetchTarget) -> Bool {
+        fetchTarget == .browse ? hasLoadedV2BrowseOnce : hasLoadedV2OffersOnce
+    }
+
     private func fetchV2CalendarAndOffers(
-        origins: [String],
-        selectionKey: String,
-        fetchTarget: HolidayV2FetchTarget,
+        request: V2SelectionRequest,
         manifest: HolidayV2Manifest,
         catalog: HolidayV2Catalog,
         client: HTTPClient
     ) async -> (HolidayV2CalendarMetrics?, HolidayV2LoadOutcome) {
-        let shouldFetchCalendar = v2CalendarSelectionKey != selectionKey || calendarDayCounts == nil
+        let shouldFetchCalendar = v2CalendarSelectionKey != request.selectionKey || calendarDayCounts == nil
         let cache = v2ShardCache
         let now = nowProvider()
         let allowedOrigins = selectedOriginCodes.isEmpty ? nil : selectedOriginCodes
 
         async let calendarResult: HolidayV2CalendarMetrics? = shouldFetchCalendar
             ? HolidayV2Loader.loadCalendarMetrics(
-                origins: origins,
+                origins: request.origins,
                 manifest: manifest,
                 client: client,
                 cache: cache,
@@ -358,9 +363,9 @@ extension HolidaysViewModel {
             : nil
 
         async let offersOutcome = HolidayV2Loader.loadOffers(
-            origins: origins,
-            dateWindow: fetchTarget.dateWindow,
-            matchReturnDate: fetchTarget.matchReturnDate,
+            origins: request.origins,
+            dateWindow: request.fetchTarget.dateWindow,
+            matchReturnDate: request.fetchTarget.matchReturnDate,
             allowedOrigins: allowedOrigins,
             manifest: manifest,
             catalog: catalog,
@@ -372,18 +377,13 @@ extension HolidaysViewModel {
         return await (calendarResult, offersOutcome)
     }
 
-    private func isV2RequestStillCurrent(
-        manifestGen: String,
-        selectedSnapshot: Set<String>,
-        fetchTarget: HolidayV2FetchTarget,
-        generation: Int
-    ) -> Bool {
+    private func isV2RequestStillCurrent(_ request: V2SelectionRequest) -> Bool {
         !Task.isCancelled
             && isHolidaysTabEnabled
-            && v2Manifest?.gen == manifestGen
-            && selectedSnapshot == selectedOriginCodes
-            && fetchTarget == effectiveV2FetchTarget
-            && generation == originFetchGeneration
+            && v2Manifest?.gen == request.manifestGen
+            && request.selectedSnapshot == selectedOriginCodes
+            && request.fetchTarget == effectiveV2FetchTarget
+            && request.generation == originFetchGeneration
     }
 
     private func applyV2CalendarMetricsIfPresent(
@@ -398,16 +398,13 @@ extension HolidaysViewModel {
 
     private func commitV2OffersOutcome(
         _ outcome: HolidayV2LoadOutcome,
-        fetchTarget: HolidayV2FetchTarget,
-        selectionKey: String,
-        signature: String,
-        preservePagination: Bool,
-        hasExisting: Bool
+        request: V2SelectionRequest,
+        preservePagination: Bool
     ) async -> Bool {
         if outcome.isPartialFailure && !outcome.offers.isEmpty {
             applyPartialV2Offers(
                 outcome.offers,
-                fetchTarget: fetchTarget,
+                fetchTarget: request.fetchTarget,
                 preservePagination: preservePagination
             )
             return false
@@ -415,20 +412,15 @@ extension HolidaysViewModel {
         guard outcome.succeeded else {
             return await handleFailedV2Outcome(
                 outcome,
-                fetchTarget: fetchTarget,
-                preservePagination: preservePagination,
-                hasExisting: hasExisting
+                request: request,
+                preservePagination: preservePagination
             )
         }
         let filtered = filterOffersForSelectedOrigins(outcome.offers)
-        hasLoadedV2OffersOnce = true
-        if fetchTarget == .browse {
-            hasLoadedV2BrowseOnce = true
-        }
-        loadedV2SelectionSignature = signature
+        recordLoadedV2Target(request.fetchTarget, signature: request.signature)
         errorMessage = nil
-        if fetchTarget == .browse {
-            v2OriginBrowseFallbackBySelection[selectionKey] = filtered
+        if request.fetchTarget == .browse {
+            v2OriginBrowseFallbackBySelection[request.selectionKey] = filtered
             await store.refreshCachedOriginsIndex()
         }
         mergedCurrentOffers = filtered
@@ -441,16 +433,21 @@ extension HolidaysViewModel {
         return true
     }
 
+    private func recordLoadedV2Target(_ fetchTarget: HolidayV2FetchTarget, signature: String?) {
+        hasLoadedV2OffersOnce = true
+        if fetchTarget == .browse {
+            hasLoadedV2BrowseOnce = true
+        }
+        loadedV2SelectionSignature = signature
+        loadedV2FetchTarget = fetchTarget
+    }
+
     private func applyPartialV2Offers(
         _ offers: [HolidayOffer],
         fetchTarget: HolidayV2FetchTarget,
         preservePagination: Bool
     ) {
-        hasLoadedV2OffersOnce = true
-        if fetchTarget == .browse {
-            hasLoadedV2BrowseOnce = true
-        }
-        loadedV2SelectionSignature = nil
+        recordLoadedV2Target(fetchTarget, signature: nil)
         errorMessage = nil
         mergedCurrentOffers = filterOffersForSelectedOrigins(offers)
         if !preservePagination {
@@ -463,20 +460,20 @@ extension HolidaysViewModel {
 
     private func handleFailedV2Outcome(
         _ outcome: HolidayV2LoadOutcome,
-        fetchTarget: HolidayV2FetchTarget,
-        preservePagination: Bool,
-        hasExisting: Bool
+        request: V2SelectionRequest,
+        preservePagination: Bool
     ) async -> Bool {
         guard !outcome.isCancelled else { return false }
-        let hasLoadedTarget = fetchTarget == .browse ? hasLoadedV2BrowseOnce : hasLoadedV2OffersOnce
-        guard !hasExisting, !hasLoadedTarget else {
-            handleV2LoadFailure(hasExisting: hasExisting)
+        let hasLoadedTarget = hasLoadedV2Target(request.fetchTarget)
+        guard !request.hasMatchingTargetOffers, !hasLoadedTarget else {
+            handleV2LoadFailure(hasMatchingTargetOffers: request.hasMatchingTargetOffers)
             return false
         }
         return await fallbackToLegacyV1AfterV2Failure(preservePagination: preservePagination)
     }
 
     private func fallbackToLegacyV1AfterV2Failure(preservePagination: Bool) async -> Bool {
+        clearStaleV2TargetOffers()
         await clearV2StateForLegacyFallback()
         await refreshLegacyV1Manifest()
         guard isHolidaysTabEnabled else {
@@ -490,6 +487,7 @@ extension HolidaysViewModel {
         await hydrateAllOriginFallbackFromDiskIfNeeded()
         guard codes == effectiveFetchOriginCodes else { return false }
         if hasAnyLoadedOffers(for: codes) {
+            errorMessage = nil
             await rebuildMergedOffersAndPlan(for: codes, preservePagination: preservePagination)
             isInitialLoading = false
         }
@@ -502,11 +500,28 @@ extension HolidaysViewModel {
         )
     }
 
-    private func handleV2LoadFailure(hasExisting: Bool) {
+    private func handleV2LoadFailure(hasMatchingTargetOffers: Bool) {
         isInitialLoading = false
         isPlanning = false
         hasCompletedInitialPlan = true
-        guard !hasExisting else { return }
+        guard !hasMatchingTargetOffers else { return }
+        clearStaleV2TargetOffers()
         errorMessage = "Nie udało się pobrać ofert wycieczek."
+    }
+
+    private func clearStaleV2TargetOffers() {
+        planGeneration += 1
+        planTask?.cancel()
+        planTask = nil
+        isPlanning = false
+        resetLoadMorePagination(clearEntries: true)
+        loadedV2SelectionSignature = nil
+        loadedV2FetchTarget = nil
+        mergedCurrentOffers = []
+        feedPlan = .empty
+        clearSearchIndexState()
+        searchResultRows = []
+        inFilterSearchCount = 0
+        outsideFilterSearchCount = 0
     }
 }

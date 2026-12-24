@@ -1,82 +1,45 @@
 import Foundation
 
 enum HolidayURLValidator: Sendable {
-    private static let allowedOfferHosts: Set<String> = [
-        "www.wakacje.pl",
-        "wakacje.pl",
-        "www.tui.pl",
-        "tui.pl",
-        "www.fly.pl",
-        "fly.pl",
-        "www.dreamtours.pl",
-        "dreamtours.pl",
-        "www.r.pl",
-        "r.pl",
-        "www.urlop.pl",
-        "urlop.pl",
-    ]
+    private enum QueryValueRule: Sendable {
+        case token(maxLength: Int)
+        case iataAirport
+        case isoDate
+        case durationNights
+        case boardCode
+        case tourOperator
 
-    private static let allowedRedirectHosts: Set<String> = [
-        "panperyskop.app",
-        "www.panperyskop.app",
-        "api.panperyskop.app",
-    ]
-
-    private static let blockedHosts: Set<String> = [
-        "fbsmaster.fly.pl",
-    ]
-
-    private static let allowedImageHosts: Set<String> = [
-        "i.wakacje.pl",
-        "wakacje.pl",
-        "www.wakacje.pl",
-        "r.cdn.redgalaxy.com",
-        "r.dcs.redcdn.pl",
-        "tui.pl",
-        "www.tui.pl",
-        "fly.pl",
-        "www.fly.pl",
-        "cdn.fly.pl",
-        "static.fly.pl",
-        "dreamtours.pl",
-        "www.dreamtours.pl",
-        "cdn.dreamtours.pl",
-        "media.dreamtours.pl",
-        "r.pl",
-        "www.r.pl",
-        "img.r.pl",
-        "media.r.pl",
-        "static.r.pl",
-        "grafiki.r.pl",
-        "dist-cdn.r.pl",
-        "ir.r.pl",
-        "urlop.pl",
-        "www.urlop.pl",
-        "cdn.urlop.pl",
-        "img.urlop.pl",
-        "static.urlop.pl",
-    ]
-
-    private static let allowedImageDomainSuffixes: [String] = [
-        "merlinx.pl",
-        "merlinx.eu",
-        "giata.com",
-        "giata.de",
-        "giata-xml.com",
-    ]
-
-    private static let redirectPath = "/r/s"
-
-    static func validatedImageURL(_ raw: String) -> URL? {
-        guard let components = parseSafeHTTPSComponents(raw),
-              let host = components.host?.lowercased(),
-              !hasBlockedPath(components.path),
-              isAllowedImageHost(host)
-        else {
-            return nil
+        func matches(_ value: String) -> Bool {
+            switch self {
+            case .token(let maxLength):
+                return HolidayURLValidator.matchesScalarRule(value, min: 1, max: maxLength, predicate: HolidayURLValidator.isTokenScalar)
+            case .iataAirport:
+                return HolidayURLValidator.matchesScalarRule(value, min: 3, max: 3, predicate: HolidayURLValidator.isASCIIUpper)
+            case .isoDate:
+                return HolidayURLValidator.isISODatePattern(value)
+            case .durationNights:
+                return HolidayURLValidator.isDurationPattern(value)
+            case .boardCode:
+                return HolidayURLValidator.matchesScalarRule(value, min: 1, max: 24, predicate: HolidayURLValidator.isBoardScalar)
+            case .tourOperator:
+                return HolidayURLValidator.matchesScalarRule(value, min: 2, max: 16, predicate: HolidayURLValidator.isUpperTokenScalar)
+            }
         }
-        return components.url
     }
+
+    private static let rainbowQueryRules: [String: QueryValueRule] = [
+        "unikalnyKluczOferty": .token(maxLength: 160),
+    ]
+
+    private static let dreamtoursQueryRules: [String: QueryValueRule] = [
+        "departureAirports": .iataAirport,
+        "dateF": .isoDate,
+        "dateT": .isoDate,
+        "duration": .durationNights,
+        "board": .boardCode,
+        "TO": .tourOperator,
+        "offerId": .token(maxLength: 80),
+    ]
 
     private static let wakacjeAirportTokens: [String: String] = [
         "WAW": "z-warszawy-chopin",
@@ -98,6 +61,27 @@ enum HolidayURLValidator: Sendable {
         "SZY": "z-olsztyna",
     ]
 
+    static func isBlockedHolidayURL(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased(), !host.isEmpty else { return false }
+        if HolidayProviderRegistry.isBlockedHost(host) { return true }
+        guard HolidayProviderRegistry.isHolidayDomain(host) else { return false }
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return true
+        }
+        return hasBlockedPath(components.percentEncodedPath)
+    }
+
+    static func validatedImageURL(_ raw: String) -> URL? {
+        guard let components = parseSafeHTTPSComponents(raw),
+              let host = components.host?.lowercased(),
+              !hasBlockedPath(components.percentEncodedPath),
+              isAllowedImageHost(host)
+        else {
+            return nil
+        }
+        return components.url
+    }
+
     static func launchURL(for offer: HolidayOffer) -> URL {
         guard offer.sourceHost.lowercased() == "wakacje.pl",
               offer.nights > 0,
@@ -112,32 +96,23 @@ enum HolidayURLValidator: Sendable {
         return components.url ?? offer.offerURL
     }
 
-    private static func wakacjeBoardToken(for board: HolidayBoardGroup) -> String {
-        switch board {
-        case .allInclusive: return "all-inclusive"
-        case .hb: return "HB"
-        case .bb: return "BB"
-        case .ro: return "wlasne"
-        case .prog: return "ZO"
-        case .fb: return "FB"
-        }
-    }
-
     static func validatedOfferURL(_ raw: String) -> URL? {
-        guard let components = parseSafeHTTPSComponents(raw),
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.contains("#"),
+              let components = parseSafeHTTPSComponents(trimmed),
               let host = components.host?.lowercased(),
               components.fragment == nil,
-              !isBlockedHost(host),
-              !hasBlockedPath(components.path)
+              !HolidayProviderRegistry.isBlockedHost(host),
+              !hasBlockedPath(components.percentEncodedPath)
         else {
             return nil
         }
-        if allowedRedirectHosts.contains(host) {
-            return components.path == Self.redirectPath ? components.url : nil
+        if HolidayProviderRegistry.allowedRedirectHosts.contains(host) {
+            return components.path == HolidayProviderRegistry.redirectPath ? components.url : nil
         }
-        guard allowedOfferHosts.contains(host),
-              components.query == nil,
-              hasNonRootPath(components.path)
+        guard let provider = HolidayProviderRegistry.provider(forOfferHost: host),
+              hasNonRootPath(components.path),
+              isAllowedQuery(in: trimmed, canonicalHost: provider.host)
         else {
             return nil
         }
@@ -158,15 +133,153 @@ enum HolidayURLValidator: Sendable {
         return components.url ?? url
     }
 
-    private static func isBlockedHost(_ host: String) -> Bool {
-        blockedHosts.contains { matchesDomain(host, suffix: $0) }
+    private static func wakacjeBoardToken(for board: HolidayBoardGroup) -> String {
+        switch board {
+        case .allInclusive: return "all-inclusive"
+        case .hb: return "HB"
+        case .bb: return "BB"
+        case .ro: return "wlasne"
+        case .prog: return "ZO"
+        case .fb: return "FB"
+        }
+    }
+
+    private static func queryRules(for canonicalHost: String) -> [String: QueryValueRule]? {
+        switch canonicalHost {
+        case "r.pl": return rainbowQueryRules
+        case "dreamtours.pl": return dreamtoursQueryRules
+        default: return nil
+        }
+    }
+
+    private static func isAllowedQuery(in rawURL: String, canonicalHost: String) -> Bool {
+        guard let queryStart = rawURL.firstIndex(of: "?") else { return true }
+        let rawQuery = String(rawURL[rawURL.index(after: queryStart)...])
+        guard let rules = queryRules(for: canonicalHost),
+              !rawQuery.isEmpty,
+              !rawQuery.contains("?")
+        else {
+            return false
+        }
+        var seenKeys: Set<String> = []
+        let segments = rawQuery.split(separator: "&", omittingEmptySubsequences: false)
+        return segments.allSatisfy { isAllowedQuerySegment($0, rules: rules, seenKeys: &seenKeys) }
+    }
+
+    private static func isAllowedQuerySegment(
+        _ segment: Substring,
+        rules: [String: QueryValueRule],
+        seenKeys: inout Set<String>
+    ) -> Bool {
+        guard let eqIdx = segment.firstIndex(of: "="), eqIdx > segment.startIndex else {
+            return false
+        }
+        let key = String(segment[..<eqIdx])
+        guard !seenKeys.contains(key), let rule = rules[key] else {
+            return false
+        }
+        let rawValue = String(segment[segment.index(after: eqIdx)...])
+        guard let decoded = decodeQueryValueSinglePass(rawValue), rule.matches(decoded) else {
+            return false
+        }
+        seenKeys.insert(key)
+        return true
+    }
+
+    private static func decodeQueryValueSinglePass(_ raw: String) -> String? {
+        guard !raw.isEmpty, !raw.contains("="), hasOnlyValidPercentEscapes(raw) else {
+            return nil
+        }
+        return raw.removingPercentEncoding
+    }
+
+    private static func hasOnlyValidPercentEscapes(_ value: String) -> Bool {
+        let bytes = Array(value.utf8)
+        var index = 0
+        while index < bytes.count {
+            guard stepPercentValidation(bytes: bytes, index: &index) else { return false }
+        }
+        return true
+    }
+
+    private static func stepPercentValidation(bytes: [UInt8], index: inout Int) -> Bool {
+        guard bytes[index] == 0x25 else {
+            index += 1
+            return true
+        }
+        guard index + 2 < bytes.count,
+              isHexByte(bytes[index + 1]),
+              isHexByte(bytes[index + 2])
+        else {
+            return false
+        }
+        index += 3
+        return true
+    }
+
+    private static func hasBlockedPath(_ rawPath: String) -> Bool {
+        if containsTesterSegment(rawPath) { return true }
+        let pass1 = decodePercentOnce(rawPath)
+        if containsTesterSegment(pass1) { return true }
+        if pass1 == rawPath { return false }
+        return containsTesterSegment(decodePercentOnce(pass1))
+    }
+
+    private static func containsTesterSegment(_ path: String) -> Bool {
+        path.split(separator: "/").contains { $0.lowercased() == "tester" }
+    }
+
+    private static func decodePercentOnce(_ value: String) -> String {
+        let bytes = Array(value.utf8)
+        var output: [UInt8] = []
+        output.reserveCapacity(bytes.count)
+        var index = 0
+        while index < bytes.count {
+            appendNextDecodedChunk(from: bytes, index: &index, into: &output)
+        }
+        return String(decoding: output, as: UTF8.self)
+    }
+
+    private static func appendNextDecodedChunk(
+        from bytes: [UInt8],
+        index: inout Int,
+        into output: inout [UInt8]
+    ) {
+        let runEnd = scanPercentRun(in: bytes, from: index)
+        guard runEnd > index else {
+            output.append(bytes[index])
+            index += 1
+            return
+        }
+        let encoded = String(decoding: bytes[index..<runEnd], as: UTF8.self)
+        let decoded = encoded.removingPercentEncoding ?? encoded
+        output.append(contentsOf: decoded.utf8)
+        index = runEnd
+    }
+
+    private static func scanPercentRun(in bytes: [UInt8], from start: Int) -> Int {
+        var cursor = start
+        while cursor + 2 < bytes.count,
+              bytes[cursor] == 0x25,
+              isHexByte(bytes[cursor + 1]),
+              isHexByte(bytes[cursor + 2])
+        {
+            cursor += 3
+        }
+        return cursor
+    }
+
+    private static func isHexByte(_ byte: UInt8) -> Bool {
+        (48...57).contains(byte) || (65...70).contains(byte) || (97...102).contains(byte)
     }
 
     private static func isAllowedImageHost(_ host: String) -> Bool {
-        guard !isBlockedHost(host) else { return false }
-        if allowedImageHosts.contains(host) { return true }
+        guard !HolidayProviderRegistry.isBlockedHost(host) else { return false }
+        if HolidayProviderRegistry.allowedImageHosts.contains(host) { return true }
         if isFlyCDNHost(host) || isRainbowCDNHost(host) { return true }
-        return allowedImageDomainSuffixes.contains { matchesDomain(host, suffix: $0) }
+        return HolidayProviderRegistry.allowedImageDomainSuffixes.contains {
+            HolidayProviderRegistry.matchesDomain(host, domain: $0)
+        }
     }
 
     private static func isFlyCDNHost(_ host: String) -> Bool {
@@ -188,15 +301,6 @@ enum HolidayURLValidator: Sendable {
         return digits.isEmpty || digits.allSatisfy(\.isNumber)
     }
 
-    private static func matchesDomain(_ host: String, suffix: String) -> Bool {
-        host == suffix || host.hasSuffix(".\(suffix)")
-    }
-
-    private static func hasBlockedPath(_ path: String) -> Bool {
-        let lower = path.lowercased()
-        return lower.contains("/tester/") || lower.hasSuffix("/tester")
-    }
-
     private static func hasNonRootPath(_ path: String) -> Bool {
         !path.isEmpty && path != "/"
     }
@@ -216,6 +320,58 @@ enum HolidayURLValidator: Sendable {
             return nil
         }
         return components
+    }
+
+    private static func matchesScalarRule(
+        _ value: String,
+        min: Int,
+        max: Int,
+        predicate: (UnicodeScalar) -> Bool
+    ) -> Bool {
+        guard (min...max).contains(value.unicodeScalars.count) else { return false }
+        return value.unicodeScalars.allSatisfy(predicate)
+    }
+
+    private static func isISODatePattern(_ value: String) -> Bool {
+        let bytes = Array(value.utf8)
+        guard bytes.count == 10, bytes[4] == 45, bytes[7] == 45 else { return false }
+        let digitPositions = [0, 1, 2, 3, 5, 6, 8, 9]
+        return digitPositions.allSatisfy { (48...57).contains(bytes[$0]) }
+    }
+
+    private static func isDurationPattern(_ value: String) -> Bool {
+        guard (1...2).contains(value.unicodeScalars.count),
+              !value.hasPrefix("0"),
+              value.unicodeScalars.allSatisfy(isASCIIDigit),
+              let number = Int(value)
+        else {
+            return false
+        }
+        return (1...60).contains(number)
+    }
+
+    private static func isASCIIUpper(_ scalar: UnicodeScalar) -> Bool {
+        (65...90).contains(scalar.value)
+    }
+
+    private static func isASCIIDigit(_ scalar: UnicodeScalar) -> Bool {
+        (48...57).contains(scalar.value)
+    }
+
+    private static func isASCIILetter(_ scalar: UnicodeScalar) -> Bool {
+        isASCIIUpper(scalar) || (97...122).contains(scalar.value)
+    }
+
+    private static func isBoardScalar(_ scalar: UnicodeScalar) -> Bool {
+        isASCIILetter(scalar) || isASCIIDigit(scalar) || scalar.value == 95 || scalar.value == 45
+    }
+
+    private static func isUpperTokenScalar(_ scalar: UnicodeScalar) -> Bool {
+        isASCIIUpper(scalar) || isASCIIDigit(scalar) || scalar.value == 95 || scalar.value == 45
+    }
+
+    private static func isTokenScalar(_ scalar: UnicodeScalar) -> Bool {
+        isBoardScalar(scalar) || scalar.value == 46 || scalar.value == 58
     }
 
     private static func replacingQueryItem(

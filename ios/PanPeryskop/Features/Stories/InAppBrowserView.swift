@@ -28,6 +28,13 @@ enum AllowedWebDomains {
     static func isBlocked(_ host: String) -> Bool {
         HolidayProviderRegistry.isBlockedHost(host)
     }
+
+    static func isHardBlockedURL(_ url: URL) -> Bool {
+        if let host = url.host, isBlocked(host) {
+            return true
+        }
+        return HolidayURLValidator.isBlockedHolidayURL(url)
+    }
 }
 
 enum ExternalSchemePolicy {
@@ -35,6 +42,7 @@ enum ExternalSchemePolicy {
     private static let userTapSchemes: Set<String> = ["mailto", "tel"]
 
     static func canOpen(_ url: URL, isUserLinkTap: Bool) -> Bool {
+        guard !AllowedWebDomains.isHardBlockedURL(url) else { return false }
         guard let scheme = url.scheme?.lowercased() else { return false }
         if webSchemes.contains(scheme) {
             return hasNonEmptyHost(url)
@@ -575,6 +583,11 @@ private struct BrowserWebView: UIViewRepresentable {
                 decisionHandler(.cancel)
                 return
             }
+            if AllowedWebDomains.isHardBlockedURL(url) {
+                decisionHandler(.cancel)
+                closeIfUncommitted()
+                return
+            }
             if navigationAction.targetFrame?.isMainFrame == true,
                !isAllowedWebNavigation(to: url) {
                 decisionHandler(.cancel)
@@ -607,6 +620,7 @@ private struct BrowserWebView: UIViewRepresentable {
         }
 
         private func isAllowedWebNavigation(to url: URL) -> Bool {
+            guard !AllowedWebDomains.isHardBlockedURL(url) else { return false }
             let scheme = url.scheme?.lowercased()
             guard scheme == "http" || scheme == "https" else { return false }
             if allowAnyHost { return true }
@@ -614,7 +628,11 @@ private struct BrowserWebView: UIViewRepresentable {
         }
 
         private func openExternally(_ url: URL, isUserLinkTap: Bool) {
-            guard ExternalSchemePolicy.canOpen(url, isUserLinkTap: isUserLinkTap) else { return }
+            guard !AllowedWebDomains.isHardBlockedURL(url),
+                  ExternalSchemePolicy.canOpen(url, isUserLinkTap: isUserLinkTap)
+            else {
+                return
+            }
             UIApplication.shared.open(url)
         }
 
@@ -712,7 +730,11 @@ private struct BrowserWebView: UIViewRepresentable {
             for navigationAction: WKNavigationAction,
             windowFeatures: WKWindowFeatures
         ) -> WKWebView? {
-            guard let url = navigationAction.request.url else { return nil }
+            guard let url = navigationAction.request.url,
+                  !AllowedWebDomains.isHardBlockedURL(url)
+            else {
+                return nil
+            }
             if isAllowedWebNavigation(to: url) {
                 webView.load(URLRequest(url: url))
             } else {

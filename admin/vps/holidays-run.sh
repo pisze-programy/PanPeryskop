@@ -8,7 +8,25 @@ LOCK_FILE="${LOCK_FILE:-/var/lock/panperyskop-holidays.lock}"
 STATE_DIR="${VPS_STATE_DIR:-/var/lib/panperyskop}"
 MAX_OLD_SPACE_MB="${MAX_OLD_SPACE_MB:-192}"
 MIN_MEM_MB="${MIN_MEM_MB:-320}"
-TIMEOUT_SEC="${TIMEOUT_SEC:-10800}"
+TIMEOUT_SEC="${TIMEOUT_SEC:-14400}"
+
+CLI_SKIP_IF_TODAY=0
+consume_wrapper_arg() {
+  if [ "$1" = "--if-stale-today" ]; then
+    CLI_SKIP_IF_TODAY=1
+    return 0
+  fi
+  return 1
+}
+
+arg_count=$#
+arg_idx=0
+while [ "$arg_idx" -lt "$arg_count" ]; do
+  arg="$1"
+  shift
+  arg_idx=$((arg_idx + 1))
+  consume_wrapper_arg "$arg" || set -- "$@" "$arg"
+done
 
 if [ ! -r "$ENV_FILE" ]; then
   echo "ERROR: $ENV_FILE is missing or not readable" >&2
@@ -23,6 +41,103 @@ esac
 set +a
 
 unset HTTPS_PROXY HTTP_PROXY ALL_PROXY https_proxy http_proxy all_proxy NODE_USE_ENV_PROXY
+
+HOLIDAYS_CDN_MODE="${HOLIDAYS_CDN_MODE:-local}"
+HOLIDAYS_CDN_DIR="${HOLIDAYS_CDN_DIR:-${HOLIDAYS_CDN_LOCAL_DIR:-/var/lib/panperyskop/holidays-cdn}}"
+HOLIDAYS_SKIP_IMAGE_HEAD="${HOLIDAYS_SKIP_IMAGE_HEAD:-0}"
+HOLIDAYS_IMAGE_HEAD_BUDGET="${HOLIDAYS_IMAGE_HEAD_BUDGET:-1000}"
+HOLIDAYS_SKIP_IF_TODAY="${HOLIDAYS_SKIP_IF_TODAY:-0}"
+if [ "$CLI_SKIP_IF_TODAY" = "1" ]; then
+  HOLIDAYS_SKIP_IF_TODAY=1
+fi
+export HOLIDAYS_CDN_MODE HOLIDAYS_CDN_DIR HOLIDAYS_IMAGE_HEAD_BUDGET
+
+read_local_manifest_json() {
+  if [ -r "$HOLIDAYS_CDN_DIR/manifest.json" ]; then
+    cat "$HOLIDAYS_CDN_DIR/manifest.json"
+    return 0
+  fi
+  if [ -r "$HOLIDAYS_CDN_DIR/manifest.json.gz" ]; then
+    gzip -dc "$HOLIDAYS_CDN_DIR/manifest.json.gz" 2>/dev/null || true
+    return 0
+  fi
+  return 1
+}
+
+parse_manifest_status() {
+  awk '
+    function epoch_to_utc_date(sec,    z, era, doe, yoe, y, doy, mp, d, m) {
+      z = int(sec / 86400) + 719468
+      era = int(z / 146097)
+      doe = z - era * 146097
+      yoe = int((doe - int(doe / 1460) + int(doe / 36524) - int(doe / 146096)) / 365)
+      y = yoe + era * 400
+      doy = doe - (365 * yoe + int(yoe / 4) - int(yoe / 100))
+      mp = int((5 * doy + 2) / 153)
+      d = doy - int((153 * mp + 2) / 5) + 1
+      m = mp + (mp < 10 ? 3 : -9)
+      if (m <= 2) y++
+      return sprintf("%04d-%02d-%02d", y, m, d)
+    }
+    function date_from_updated_at(val,    num) {
+      if (match(val, /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/)) {
+        return substr(val, 1, 10)
+      }
+      if (val !~ /^[0-9]+$/) return ""
+      num = val + 0
+      if (num >= 100000000000) return epoch_to_utc_date(int(num / 1000))
+      if (num >= 100000000) return epoch_to_utc_date(num)
+      return ""
+    }
+    function date_from_gen(val) {
+      if (match(val, /^[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T/)) {
+        return substr(val, 1, 4) "-" substr(val, 5, 2) "-" substr(val, 7, 2)
+      }
+      if (match(val, /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/)) {
+        return substr(val, 1, 10)
+      }
+      return ""
+    }
+    function extract_json_field(text, pattern, prefix_re,    val) {
+      if (!match(text, pattern)) return ""
+      val = substr(text, RSTART, RLENGTH)
+      sub(prefix_re, "", val)
+      return val
+    }
+    { buf = buf $0 " " }
+    END {
+      enabled = extract_json_field(buf, "\"enabled\"[ \t\r\n]*:[ \t\r\n]*(true|false)", "^\"enabled\"[ \t\r\n]*:[ \t\r\n]*")
+      if (enabled == "") enabled = "unknown"
+      gen = extract_json_field(buf, "\"gen\"[ \t\r\n]*:[ \t\r\n]*\"[^\"]*\"", "^\"gen\"[ \t\r\n]*:[ \t\r\n]*\"")
+      sub(/"$/, "", gen)
+      if (gen == "") gen = "-"
+      updated = extract_json_field(buf, "\"updatedAt\"[ \t\r\n]*:[ \t\r\n]*(\"[^\"]*\"|[0-9]+)", "^\"updatedAt\"[ \t\r\n]*:[ \t\r\n]*")
+      gsub(/"/, "", updated)
+      pub_date = date_from_updated_at(updated)
+      if (pub_date == "") pub_date = date_from_gen(gen)
+      if (pub_date == "") pub_date = "-"
+      printf "%s %s %s\n", enabled, pub_date, gen
+    }
+  '
+}
+
+skip_if_published_today() {
+  if [ "$HOLIDAYS_SKIP_IF_TODAY" != "1" ]; then return 0; fi
+  manifest_json=$(read_local_manifest_json) || return 0
+  if [ -z "$manifest_json" ]; then return 0; fi
+  manifest_meta=$(printf '%s\n' "$manifest_json" | parse_manifest_status)
+  manifest_enabled="unknown"
+  manifest_date="-"
+  manifest_gen="-"
+  IFS=' ' read -r manifest_enabled manifest_date manifest_gen <<EOF || true
+$manifest_meta
+EOF
+  if [ "$manifest_enabled" = "false" ]; then return 0; fi
+  today_utc=$(date -u +%Y-%m-%d)
+  if [ "$manifest_date" != "$today_utc" ]; then return 0; fi
+  echo "[holidays-run] $(date -u +%Y-%m-%dT%H:%M:%SZ) skip: manifest already published today UTC (date=$manifest_date gen=$manifest_gen)"
+  exit 0
+}
 
 send_failure_alert() {
   code="$1"
@@ -47,12 +162,8 @@ check_mem_headroom() {
   exit 75
 }
 
+skip_if_published_today
 check_mem_headroom
-HOLIDAYS_CDN_MODE="${HOLIDAYS_CDN_MODE:-local}"
-HOLIDAYS_CDN_DIR="${HOLIDAYS_CDN_DIR:-/var/lib/panperyskop/holidays-cdn}"
-HOLIDAYS_SKIP_IMAGE_HEAD="${HOLIDAYS_SKIP_IMAGE_HEAD:-0}"
-HOLIDAYS_IMAGE_HEAD_BUDGET="${HOLIDAYS_IMAGE_HEAD_BUDGET:-1000}"
-export HOLIDAYS_CDN_MODE HOLIDAYS_CDN_DIR HOLIDAYS_IMAGE_HEAD_BUDGET
 mkdir -p "$(dirname "$LOCK_FILE")" "$STATE_DIR"
 if [ "$HOLIDAYS_CDN_MODE" = "local" ]; then
   mkdir -p "$HOLIDAYS_CDN_DIR"

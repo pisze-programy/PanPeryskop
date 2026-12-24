@@ -62,8 +62,18 @@ LOGROTATE
 chmod 0644 /etc/logrotate.d/panperyskop-holidays
 
 TMP_CRON=$(mktemp)
-crontab -l 2>/dev/null | grep -v 'holidays-run\.sh' > "$TMP_CRON" || true
-printf '%s\n' "20 4 * * * $REPO_DIR/admin/vps/holidays-run.sh >> $LOGS_DIR/holidays.log 2>&1" >> "$TMP_CRON"
+crontab -l 2>/dev/null \
+  | awk '/^# BEGIN panperyskop-holidays$/{skip=1; next} /^# END panperyskop-holidays$/{skip=0; next} !skip' \
+  | grep -v 'holidays-run\.sh' \
+  | grep -vE '^[[:space:]]*#[[:space:]]*CRON_TZ=UTC[[:space:]]*$' \
+  > "$TMP_CRON" || true
+cat >> "$TMP_CRON" <<CRON
+# BEGIN panperyskop-holidays
+CRON_TZ=UTC
+0 1 * * * $REPO_DIR/admin/vps/holidays-run.sh >> $LOGS_DIR/holidays.log 2>&1
+0 7 * * * HOLIDAYS_SKIP_IF_TODAY=1 $REPO_DIR/admin/vps/holidays-run.sh >> $LOGS_DIR/holidays.log 2>&1
+# END panperyskop-holidays
+CRON
 crontab "$TMP_CRON"
 rm -f "$TMP_CRON"
 

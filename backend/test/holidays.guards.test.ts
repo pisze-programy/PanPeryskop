@@ -12,7 +12,9 @@ import {
   ALL_HOLIDAY_AIRPORT_CODES,
   checkPrimaryFlyGuard,
   evaluateV2PublishGuard,
+  isPrimaryFlyDegraded,
   MIN_PRIMARY_FLY_COMPLETED_ORIGINS,
+  resolveEligibleCompletedOrigins,
   selectAirportsForCommit,
   shouldSkipV2Publish,
 } from '../src/seed/executors/vps/holidays/guards';
@@ -98,7 +100,27 @@ test('checkPrimaryFlyGuard passes with degradation warning when 15/17 complete a
     }),
     null,
   );
-  assert.equal(selectAirportsForCommit(false, ALL_HOLIDAY_AIRPORT_CODES, [fly]).length, 17);
+  assert.equal(isPrimaryFlyDegraded(fly), true);
+  const selected = selectAirportsForCommit(false, ALL_HOLIDAY_AIRPORT_CODES, [fly]);
+  assert.equal(selected.length, 15);
+  assert.equal(
+    selected.some((airport) => airport.code === 'IEG' || airport.code === 'SZY'),
+    false,
+  );
+  assert.deepEqual(
+    resolveEligibleCompletedOrigins([
+      fly,
+      {
+        host: 'dreamtours.pl',
+        requestsSent: 100,
+        offersEmitted: 500,
+        wafBlocked: false,
+        errors: [],
+        completedOrigins: [...ALL_HOLIDAY_AIRPORT_CODES],
+      },
+    ]),
+    originsWithout(['IEG', 'SZY']),
+  );
 });
 
 test('checkPrimaryFlyGuard passes at exact 14/17 boundary when Tier-1 hubs are intact', () => {
@@ -202,6 +224,125 @@ test('checkPrimaryFlyGuard aborts on zero emitted offers with errors when previo
 
   assert.ok(guard.abortReason?.includes('emitted 0 offers'));
   assert.equal(guard.warning, null);
+});
+
+test('isPrimaryFlyDegraded returns false for 17/17 and true for 14-16 degraded origins', () => {
+  assert.equal(isPrimaryFlyDegraded(makeFlyResult()), false);
+  assert.equal(isPrimaryFlyDegraded(makeFlyResult({ completedOrigins: originsWithout(['SZY']) })), true);
+  assert.equal(
+    isPrimaryFlyDegraded(makeFlyResult({ completedOrigins: originsWithout(['IEG', 'SZY']) })),
+    true,
+  );
+  assert.equal(
+    isPrimaryFlyDegraded(makeFlyResult({ completedOrigins: originsWithout(['SZZ', 'IEG', 'SZY']) })),
+    true,
+  );
+});
+
+test('evaluateV2PublishGuard excludes degraded Fly missingOrigins from per-airport retention while still enforcing healthy origins', () => {
+  const degradedFly = makeFlyResult({
+    completedOrigins: originsWithout(['RDO', 'SZY']),
+    errors: ['RDO/2027-07: timeout', 'SZY/2027-08: HTTP 503'],
+  });
+  const previousOriginCounts = new Map([
+    ['WAW', 1000],
+    ['POZ', 400],
+    ['RDO', 120],
+    ['SZY', 80],
+  ]);
+
+  const allowed = evaluateV2PublishGuard({
+    previousOfferCount: 1600,
+    nextOfferCount: 1400,
+    hasPreviousGeneration: true,
+    providerResults: [degradedFly],
+    previousOriginCounts,
+    nextOriginCounts: new Map([
+      ['WAW', 1000],
+      ['POZ', 400],
+    ]),
+  });
+  assert.equal(allowed.abortReason, null);
+  assert.ok(allowed.warning?.includes('15/17'));
+
+  const healthyDrop = evaluateV2PublishGuard({
+    previousOfferCount: 1600,
+    nextOfferCount: 1150,
+    hasPreviousGeneration: true,
+    providerResults: [degradedFly],
+    previousOriginCounts,
+    nextOriginCounts: new Map([
+      ['WAW', 1000],
+      ['POZ', 150],
+    ]),
+  });
+  assert.ok(healthyDrop.abortReason?.includes('airport POZ dropped >50%'));
+  assert.equal(healthyDrop.warning, null);
+});
+
+test('evaluateV2PublishGuard blocks r.pl and dreamtours.pl WAF blocks when prior generation exists and flags bootstrap degradation', () => {
+  const healthyFly = makeFlyResult();
+  const blockedRainbow: HolidayProviderResult = {
+    host: 'r.pl',
+    requestsSent: 12,
+    offersEmitted: 0,
+    wafBlocked: true,
+    errors: ['r.pl WAF 403'],
+    completedOrigins: [],
+  };
+  const blockedDreamtours: HolidayProviderResult = {
+    host: 'dreamtours.pl',
+    requestsSent: 10,
+    offersEmitted: 0,
+    wafBlocked: true,
+    errors: ['dreamtours.pl WAF 403'],
+    completedOrigins: [],
+  };
+  const blockedWakacje: HolidayProviderResult = {
+    host: 'wakacje.pl',
+    requestsSent: 10,
+    offersEmitted: 0,
+    wafBlocked: true,
+    errors: ['wakacje.pl WAF 403'],
+    completedOrigins: [],
+  };
+
+  const withPriorRainbow = evaluateV2PublishGuard({
+    previousOfferCount: 500_000,
+    nextOfferCount: 470_000,
+    hasPreviousGeneration: true,
+    providerResults: [healthyFly, blockedRainbow],
+  });
+  assert.ok(withPriorRainbow.abortReason?.includes('WAF-blocked'));
+  assert.ok(withPriorRainbow.abortReason?.includes('r.pl'));
+  assert.equal(withPriorRainbow.warning, null);
+
+  const withPriorDreamtours = evaluateV2PublishGuard({
+    previousOfferCount: 500_000,
+    nextOfferCount: 460_000,
+    hasPreviousGeneration: true,
+    providerResults: [healthyFly, blockedDreamtours],
+  });
+  assert.ok(withPriorDreamtours.abortReason?.includes('WAF-blocked'));
+  assert.ok(withPriorDreamtours.abortReason?.includes('dreamtours.pl'));
+
+  const bootstrapBlocked = evaluateV2PublishGuard({
+    previousOfferCount: 0,
+    nextOfferCount: 470_000,
+    hasPreviousGeneration: false,
+    providerResults: [healthyFly, blockedRainbow],
+  });
+  assert.equal(bootstrapBlocked.abortReason, null);
+  assert.ok(bootstrapBlocked.warning?.includes('r.pl'));
+
+  const auxOnlyBlocked = evaluateV2PublishGuard({
+    previousOfferCount: 500_000,
+    nextOfferCount: 490_000,
+    hasPreviousGeneration: true,
+    providerResults: [healthyFly, blockedWakacje],
+  });
+  assert.equal(auxOnlyBlocked.abortReason, null);
+  assert.equal(auxOnlyBlocked.warning, null);
 });
 
 interface RecordedSnitchRequest {

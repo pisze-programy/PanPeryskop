@@ -88,8 +88,9 @@ function findPrimaryFlyResult(
   return results.find((res) => res.host === 'fly.pl');
 }
 
-function isPrimaryFlyDegraded(flyResult: HolidayProviderResult): boolean {
-  return checkPrimaryFlyGuard([flyResult], true, ALL_HOLIDAY_AIRPORT_CODES).abortReason !== null;
+export function isPrimaryFlyDegraded(flyResult: HolidayProviderResult): boolean {
+  const guard = checkPrimaryFlyGuard([flyResult], true, ALL_HOLIDAY_AIRPORT_CODES);
+  return guard.abortReason !== null || guard.warning !== null;
 }
 
 function collectUnionOrigins(results: readonly HolidayProviderResult[]): string[] {
@@ -309,11 +310,12 @@ function findDroppedAirportReason(
 function checkPerAirportRetentionGuard(
   previousCounts: ReadonlyMap<string, number> | undefined,
   nextCounts: ReadonlyMap<string, number> | undefined,
+  excludedOrigins: ReadonlySet<string> = new Set(),
 ): string | null {
   if (!previousCounts || !nextCounts) return null;
-  const droppedReason = ALL_HOLIDAY_AIRPORT_CODES.map((code) =>
-    findDroppedAirportReason(code, previousCounts, nextCounts),
-  ).find((reason): reason is string => reason !== null);
+  const droppedReason = ALL_HOLIDAY_AIRPORT_CODES.filter((code) => !excludedOrigins.has(code))
+    .map((code) => findDroppedAirportReason(code, previousCounts, nextCounts))
+    .find((reason): reason is string => reason !== null);
   return droppedReason ?? null;
 }
 
@@ -322,6 +324,33 @@ function checkAggregateRetentionGuard(input: V2PublishGuardInput): string | null
   if (input.nextOfferCount * 10 >= input.previousOfferCount * 5) return null;
   const minAllowed = Math.ceil(input.previousOfferCount * 0.5);
   return `v2 offer count dropped >50% (${input.nextOfferCount} < ${minAllowed}, prev=${input.previousOfferCount})`;
+}
+
+function checkPrimaryProviderWafGuard(
+  providerResults: readonly HolidayProviderResult[],
+  hasPreviousGeneration: boolean,
+): { abortReason: string | null; warning: string | null } {
+  const waf = classifyProviderWafState(providerResults);
+  if (!waf.primaryWafBlocked) return { abortReason: null, warning: null };
+  const hosts = waf.blockedPrimaryHosts.join(', ');
+  if (hasPreviousGeneration) {
+    return {
+      abortReason: `primary provider WAF-blocked (${hosts}) while prior v2 generation exists`,
+      warning: null,
+    };
+  }
+  return {
+    abortReason: null,
+    warning: `primary provider WAF-blocked (${hosts}) during initial v2 publish`,
+  };
+}
+
+function combineGuardWarnings(
+  flyWarning: string | null,
+  wafWarning: string | null,
+): string | null {
+  if (flyWarning && wafWarning) return `${flyWarning}; ${wafWarning}`;
+  return flyWarning ?? wafWarning;
 }
 
 export function evaluateV2PublishGuard(input: V2PublishGuardInput): V2PublishGuardResult {
@@ -337,6 +366,13 @@ export function evaluateV2PublishGuard(input: V2PublishGuardInput): V2PublishGua
   if (flyGuard.abortReason) {
     return { abortReason: flyGuard.abortReason, warning: null, flyGuard };
   }
+  const wafGuard = checkPrimaryProviderWafGuard(
+    input.providerResults,
+    input.hasPreviousGeneration,
+  );
+  if (wafGuard.abortReason) {
+    return { abortReason: wafGuard.abortReason, warning: null, flyGuard };
+  }
   const aggregateReason = checkAggregateRetentionGuard(input);
   if (aggregateReason) {
     return { abortReason: aggregateReason, warning: null, flyGuard };
@@ -344,11 +380,13 @@ export function evaluateV2PublishGuard(input: V2PublishGuardInput): V2PublishGua
   const perAirportReason = checkPerAirportRetentionGuard(
     input.previousOriginCounts,
     input.nextOriginCounts,
+    new Set(flyGuard.missingOrigins),
   );
   if (perAirportReason) {
     return { abortReason: perAirportReason, warning: null, flyGuard };
   }
-  return { abortReason: null, warning: flyGuard.warning, flyGuard };
+  const warning = combineGuardWarnings(flyGuard.warning, wafGuard.warning);
+  return { abortReason: null, warning, flyGuard };
 }
 
 export function shouldSkipV2Publish(input: V2PublishGuardInput): string | null {

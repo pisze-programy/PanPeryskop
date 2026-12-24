@@ -86,6 +86,21 @@ enum AffiliateRedirect {
         return strippedHost(of: active) ?? "Ładowanie…"
     }
 
+    static func hostLabel(current: URL?, fallback: URL?) -> String? {
+        if let current, let resolved = resolvedHost(of: current) {
+            return resolved
+        }
+        guard let fallback else { return nil }
+        return resolvedHost(of: fallback)
+    }
+
+    private static func resolvedHost(of url: URL) -> String? {
+        if isRedirectHost(url) {
+            return unwrappedHost(from: url)
+        }
+        return strippedHost(of: url)
+    }
+
     static func externalOpenURL(current: URL?, fallback: URL, hasPainted: Bool) -> URL {
         guard let current, ExternalSchemePolicy.canOpen(current, isUserLinkTap: false) else {
             return fallback
@@ -210,6 +225,106 @@ enum AffiliateRedirect {
     }
 }
 
+enum BrowserFailureReason: Equatable, Sendable {
+    case notFound(Int)
+    case rateLimitedOrBlocked(Int)
+    case serverError(Int)
+    case offline
+    case timeout
+    case generic(String?)
+
+    var iconName: String {
+        switch self {
+        case .notFound: return "doc.questionmark"
+        case .rateLimitedOrBlocked: return "exclamationmark.shield"
+        case .serverError: return "exclamationmark.icloud"
+        case .offline: return "wifi.exclamationmark"
+        case .timeout: return "clock.badge.exclamationmark"
+        case .generic: return "exclamationmark.triangle"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .notFound: return "Oferta może być już nieaktualna"
+        case .rateLimitedOrBlocked: return "Strona chwilowo ograniczyła dostęp"
+        case .serverError: return "Strona organizatora chwilowo nie odpowiada"
+        case .offline: return "Brak połączenia z internetem"
+        case .timeout: return "Strona ładuje się zbyt długo"
+        case .generic: return "Nie można załadować strony"
+        }
+    }
+
+    var subtitle: String? {
+        switch self {
+        case .notFound(let code):
+            return "Strona organizatora nie została znaleziona (błąd \(code))."
+        case .rateLimitedOrBlocked:
+            return "Spróbuj ponownie za chwilę lub otwórz stronę w Safari."
+        case .serverError(let code):
+            return "Błąd serwera (\(code)). Spróbuj ponownie za chwilę."
+        case .offline:
+            return "Sprawdź połączenie sieciowe i spróbuj ponownie."
+        case .timeout:
+            return "Spróbuj ponownie lub otwórz w Safari."
+        case .generic(let host):
+            return Self.cleanedHost(host)
+        }
+    }
+
+    var showsSafariCTA: Bool {
+        switch self {
+        case .offline: return false
+        case .notFound, .rateLimitedOrBlocked, .serverError, .timeout, .generic: return true
+        }
+    }
+
+    static func fromHTTPStatus(_ statusCode: Int, host: String? = nil) -> BrowserFailureReason {
+        switch statusCode {
+        case 404, 410:
+            return .notFound(statusCode)
+        case 403, 429:
+            return .rateLimitedOrBlocked(statusCode)
+        case 500...599:
+            return .serverError(statusCode)
+        default:
+            return .generic(cleanedHost(host))
+        }
+    }
+
+    static func fromError(_ error: Error, host: String? = nil) -> BrowserFailureReason {
+        let nsError = error as NSError
+        guard nsError.domain == NSURLErrorDomain else {
+            return .generic(cleanedHost(host))
+        }
+        return fromURLErrorCode(nsError.code, host: host)
+    }
+
+    private static func fromURLErrorCode(_ code: Int, host: String?) -> BrowserFailureReason {
+        switch code {
+        case NSURLErrorNotConnectedToInternet,
+             NSURLErrorNetworkConnectionLost,
+             NSURLErrorDataNotAllowed:
+            return .offline
+        case NSURLErrorTimedOut:
+            return .timeout
+        default:
+            return .generic(cleanedHost(host))
+        }
+    }
+
+    private static func cleanedHost(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("www.") {
+            let stripped = String(trimmed.dropFirst(4))
+            return stripped.isEmpty ? nil : stripped
+        }
+        return trimmed
+    }
+}
+
 struct InAppBrowserView: View {
     let url: URL
     var bottomInset: CGFloat = 0
@@ -278,7 +393,7 @@ struct InAppBrowserView: View {
 
     @ViewBuilder
     private var loadingOverlay: some View {
-        if !model.hasPaintedDestination && !model.loadFailed {
+        if !model.hasPaintedDestination && !model.hasFailed {
             VStack(spacing: Theme.Spacing.m) {
                 ProgressView()
                 Text(loadingHostLabel)
@@ -304,7 +419,7 @@ struct InAppBrowserView: View {
 
     @ViewBuilder
     private var floatingStallOverlay: some View {
-        if model.hasPaintedDestination && !model.loadFailed && model.isStalled {
+        if model.hasPaintedDestination && !model.hasFailed && model.isStalled {
             safariEscapeButton
                 .padding(.bottom, Theme.Spacing.m)
         }
@@ -312,8 +427,8 @@ struct InAppBrowserView: View {
 
     @ViewBuilder
     private var failureOverlay: some View {
-        if model.loadFailed {
-            loadFailedView
+        if let reason = model.failureReason {
+            loadFailedView(for: reason)
         }
     }
 
@@ -336,21 +451,54 @@ struct InAppBrowserView: View {
         AffiliateRedirect.displayLabel(current: model.currentURL, fallback: url)
     }
 
-    private var loadFailedView: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "wifi.exclamationmark")
+    private func loadFailedView(for reason: BrowserFailureReason) -> some View {
+        VStack(spacing: Theme.Spacing.m) {
+            Image(systemName: reason.iconName)
                 .font(.system(size: 40))
-                .foregroundColor(.secondary)
-            Text("Nie można załadować strony")
+                .foregroundStyle(.secondary)
+            VStack(spacing: Theme.Spacing.xs) {
+                Text(reason.title)
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.center)
+                failureSubtitle(reason.subtitle)
+            }
+            failureActions(for: reason)
+        }
+        .padding(.horizontal, Theme.Spacing.xl)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(.systemBackground))
+    }
+
+    @ViewBuilder
+    private func failureSubtitle(_ text: String?) -> some View {
+        if let text {
+            Text(text)
                 .font(.subheadline)
-                .foregroundColor(.secondary)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+    }
+
+    private func failureActions(for reason: BrowserFailureReason) -> some View {
+        VStack(spacing: Theme.Spacing.s) {
+            Button("Spróbuj ponownie") {
+                model.retry(fallback: url)
+            }
+            .buttonStyle(.borderedProminent)
+            safariFailureButton(visible: reason.showsSafariCTA)
+        }
+        .padding(.top, Theme.Spacing.xs)
+    }
+
+    @ViewBuilder
+    private func safariFailureButton(visible: Bool) -> some View {
+        if visible {
             Button("Otwórz w Safari") {
                 model.openInSystemBrowser(fallback: url)
             }
             .buttonStyle(.bordered)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(.systemBackground))
     }
 
     private var shareURL: URL {
@@ -612,7 +760,12 @@ private struct BrowserWebView: UIViewRepresentable {
                 response: navigationResponse.response,
                 hasPaintedDestination: model.hasPaintedDestination
             ) {
-                model.markFailed()
+                let statusCode = (navigationResponse.response as? HTTPURLResponse)?.statusCode ?? 0
+                let host = AffiliateRedirect.hostLabel(
+                    current: navigationResponse.response.url ?? webView.url,
+                    fallback: loadedURL
+                )
+                model.markFailed(reason: BrowserFailureReason.fromHTTPStatus(statusCode, host: host))
                 decisionHandler(.cancel)
                 return
             }
@@ -644,6 +797,9 @@ private struct BrowserWebView: UIViewRepresentable {
 
         func attach(_ webView: WKWebView) {
             model.webView = webView
+            model.onBeforeRetry = { [weak self] in
+                self?.processTerminationRetryCount = 0
+            }
             observations = [
                 webView.observe(\.canGoBack, options: [.new]) { [weak self, weak webView] _, _ in
                     Task { @MainActor [weak self, weak webView] in
@@ -686,6 +842,7 @@ private struct BrowserWebView: UIViewRepresentable {
             observations.removeAll()
             webView.navigationDelegate = nil
             webView.uiDelegate = nil
+            model.onBeforeRetry = nil
             model.cancelStallTimer()
         }
 
@@ -710,7 +867,7 @@ private struct BrowserWebView: UIViewRepresentable {
                 model.isLoading = webView.isLoading
             }
             if !webView.isLoading,
-               !model.loadFailed,
+               !model.hasFailed,
                model.hasCommittedPage,
                AffiliateRedirect.isDestination(webView.url) {
                 model.markDestinationPainted()
@@ -755,7 +912,7 @@ private struct BrowserWebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
             guard isCurrentLoadActive else { return }
-            model.loadFailed = false
+            model.clearFailure()
             model.syncStallTimer()
         }
 
@@ -788,7 +945,8 @@ private struct BrowserWebView: UIViewRepresentable {
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
             guard isCurrentLoadActive else { return }
             guard processTerminationRetryCount < Self.maxProcessTerminationRetries else {
-                model.markFailed()
+                let host = AffiliateRedirect.hostLabel(current: webView.url, fallback: loadedURL)
+                model.markFailed(reason: .generic(host))
                 return
             }
             processTerminationRetryCount += 1
@@ -815,7 +973,12 @@ private struct BrowserWebView: UIViewRepresentable {
             let nsError = error as NSError
             let interrupted = nsError.domain == "WebKitErrorDomain" && nsError.code == 102
             guard nsError.code != NSURLErrorCancelled, !interrupted else { return }
-            model.markFailed()
+            let failingURL = nsError.userInfo[NSURLErrorFailingURLErrorKey] as? URL
+            let host = AffiliateRedirect.hostLabel(
+                current: failingURL ?? model.currentURL,
+                fallback: loadedURL
+            )
+            model.markFailed(reason: BrowserFailureReason.fromError(error, host: host))
         }
     }
 }
@@ -824,7 +987,7 @@ private struct BrowserWebView: UIViewRepresentable {
 final class BrowserModel: ObservableObject {
     @Published var canGoBack = false
     @Published var canGoForward = false
-    @Published var loadFailed = false
+    @Published var failureReason: BrowserFailureReason?
     @Published var hasCommittedPage = false
     @Published var hasPaintedDestination = false
     @Published var isLoading = true
@@ -833,15 +996,20 @@ final class BrowserModel: ObservableObject {
     @Published var currentURL: URL?
 
     weak var webView: WKWebView?
+    var onBeforeRetry: (() -> Void)?
     private var stallTask: Task<Void, Never>?
     private static let stallTimeout: Duration = .seconds(9)
 
+    var hasFailed: Bool {
+        failureReason != nil
+    }
+
     var showsProgressBar: Bool {
-        isLoading && estimatedProgress < 1 && !loadFailed
+        isLoading && estimatedProgress < 1 && !hasFailed
     }
 
     private var isWaitingOnLoad: Bool {
-        (!hasPaintedDestination || isLoading) && !loadFailed
+        (!hasPaintedDestination || isLoading) && !hasFailed
     }
 
     func syncStallTimer() {
@@ -883,18 +1051,50 @@ final class BrowserModel: ObservableObject {
         syncStallTimer()
     }
 
-    func markFailed() {
-        loadFailed = true
+    func markFailed(reason: BrowserFailureReason) {
+        failureReason = reason
+        isLoading = false
         cancelStallTimer()
     }
 
+    func clearFailure() {
+        failureReason = nil
+    }
+
     func resetForReload() {
-        loadFailed = false
+        failureReason = nil
         hasPaintedDestination = false
         isLoading = true
         estimatedProgress = 0
         cancelStallTimer()
         syncStallTimer()
+    }
+
+    func retry(fallback: URL) {
+        let target = Self.retryTargetURL(
+            current: currentURL ?? webView?.url,
+            fallback: fallback,
+            hasCommittedPage: hasCommittedPage
+        )
+        resetForReload()
+        guard let webView else { return }
+        onBeforeRetry?()
+        webView.load(URLRequest(url: target))
+    }
+
+    nonisolated static func retryTargetURL(
+        current: URL?,
+        fallback: URL,
+        hasCommittedPage: Bool
+    ) -> URL {
+        guard hasCommittedPage,
+              let current,
+              AffiliateRedirect.isDestination(current),
+              ExternalSchemePolicy.canOpen(current, isUserLinkTap: false)
+        else {
+            return fallback
+        }
+        return current
     }
 
     func resetForNewURL() {

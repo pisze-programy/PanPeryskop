@@ -12,6 +12,7 @@ final class HolidayStore {
     static let dateRangePrefsKey = "holidays.dateRange"
     static let manifestEnabledPrefsKey = "holidays.manifestEnabled"
     static let cachedOriginsPrefsKey = "holidays.cachedOrigins"
+    static let pl15PresetMigratedPrefsKey = "holidays.pl15PresetMigrated"
 
     private static let fromKey = "from"
     private static let toKey = "to"
@@ -120,6 +121,9 @@ final class HolidayStore {
 
     func saveOriginCodes(_ codes: Set<String>) {
         let normalized = HolidayCatalog.normalizedOriginSelection(codes)
+        if normalized == Self.legacyPolandPresetCodes {
+            defaults.set(true, forKey: Self.pl15PresetMigratedPrefsKey)
+        }
         let ordered = Array(normalized).sorted()
         defaults.set(ordered, forKey: Self.originsPrefsKey)
         defaults.set(ordered.first ?? HolidayCatalog.allOriginCode, forKey: Self.originPrefsKey)
@@ -177,7 +181,8 @@ final class HolidayStore {
             return []
         }
         let normalized = HolidayCatalog.normalizedOriginSelection(Set(upper))
-        if normalized == Self.legacyPolandPresetCodes {
+        if shouldMigrateLegacyPolandPreset(normalized) {
+            defaults.set(true, forKey: Self.pl15PresetMigratedPrefsKey)
             saveOriginCodes([])
             return []
         }
@@ -185,6 +190,11 @@ final class HolidayStore {
             saveOriginCodes(normalized)
         }
         return normalized
+    }
+
+    private func shouldMigrateLegacyPolandPreset(_ normalized: Set<String>) -> Bool {
+        normalized == Self.legacyPolandPresetCodes
+            && !defaults.bool(forKey: Self.pl15PresetMigratedPrefsKey)
     }
 
     private func loadBoundedDateWindow(fromIso: String, toIso: String, todayIso: String) -> HolidayDateWindow? {

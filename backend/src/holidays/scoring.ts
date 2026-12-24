@@ -13,7 +13,12 @@ import {
   TG_ROUND_TRIP,
   TG_TOP_10,
 } from './signals';
-import type { HolidayDiscountSource, HolidayOfferWire, HolidayScoredOffer } from './types';
+import type {
+  HolidayDiscountSource,
+  HolidayOfferWire,
+  HolidayRawOffer,
+  HolidayScoredOffer,
+} from './types';
 
 export const BAYES_PRIOR_MEAN = 3.8;
 export const BAYES_PRIOR_WEIGHT = 50;
@@ -70,7 +75,30 @@ function starsBucket(stars: number): string {
   return '1-3';
 }
 
-function peerBucketKey(offer: HolidayScoredOffer): string {
+export type PeerMedianOfferInput = Pick<
+  HolidayRawOffer,
+  'country' | 'departureDate' | 'boardGroup' | 'stars' | 'pricePln' | 'nights'
+>;
+
+export interface PeerMedianIndex {
+  strict: Map<string, number>;
+  fallback: Map<string, number>;
+  board: Map<string, number>;
+}
+
+export interface PeerMedianAccumulator {
+  addOffer(offer: PeerMedianOfferInput): void;
+  addBatch(offers: readonly PeerMedianOfferInput[]): void;
+  finalize(): PeerMedianIndex;
+}
+
+interface StrictPeerBucket {
+  fallbackKey: string;
+  boardGroup: string;
+  values: number[];
+}
+
+function peerBucketKey(offer: PeerMedianOfferInput): string {
   return [
     stripDiacriticsLower(offer.country),
     offer.departureDate.slice(0, 7),
@@ -79,44 +107,112 @@ function peerBucketKey(offer: HolidayScoredOffer): string {
   ].join('|');
 }
 
-function peerFallbackKey(offer: HolidayScoredOffer): string {
+function peerFallbackKey(offer: PeerMedianOfferInput): string {
   return `${stripDiacriticsLower(offer.country)}|${offer.boardGroup}`;
 }
 
-export interface PeerMedianIndex {
-  strict: Map<string, number>;
-  fallback: Map<string, number>;
-  board: Map<string, number>;
-}
-
-function addPpn(map: Map<string, number[]>, key: string, ppn: number): void {
-  const list = map.get(key) ?? [];
-  list.push(ppn);
-  map.set(key, list);
-}
-
-function toMedians(map: Map<string, number[]>, minSize: number): Map<string, number> {
-  const entries = [...map.entries()]
-    .filter(([, values]) => values.length >= minSize)
-    .map(([key, values]): [string, number] => [key, medianOf(values)]);
-  return new Map(entries);
-}
-
-export function buildPeerMedianIndex(offers: readonly HolidayScoredOffer[]): PeerMedianIndex {
-  const strict = new Map<string, number[]>();
-  const fallback = new Map<string, number[]>();
-  const board = new Map<string, number[]>();
-  for (const offer of offers) {
-    const ppn = offer.pricePln / Math.max(1, offer.nights);
-    addPpn(strict, peerBucketKey(offer), ppn);
-    addPpn(fallback, peerFallbackKey(offer), ppn);
-    addPpn(board, offer.boardGroup, ppn);
+function addStrictBucketValue(
+  buckets: Map<string, StrictPeerBucket>,
+  offer: PeerMedianOfferInput,
+): void {
+  const strictKey = peerBucketKey(offer);
+  const ppn = offer.pricePln / Math.max(1, offer.nights);
+  const existing = buckets.get(strictKey);
+  if (existing) {
+    existing.values.push(ppn);
+    return;
   }
-  return {
-    strict: toMedians(strict, MIN_PEER_BUCKET_SIZE),
-    fallback: toMedians(fallback, MIN_PEER_BUCKET_SIZE),
-    board: toMedians(board, 1),
+  buckets.set(strictKey, {
+    fallbackKey: peerFallbackKey(offer),
+    boardGroup: offer.boardGroup,
+    values: [ppn],
+  });
+}
+
+function pushGroupedBucket(
+  grouped: Map<string, StrictPeerBucket[]>,
+  key: string,
+  bucket: StrictPeerBucket,
+): void {
+  const list = grouped.get(key);
+  if (list) {
+    list.push(bucket);
+    return;
+  }
+  grouped.set(key, [bucket]);
+}
+
+function groupBucketsByKey(
+  buckets: ReadonlyMap<string, StrictPeerBucket>,
+  selectKey: (bucket: StrictPeerBucket) => string,
+): Map<string, StrictPeerBucket[]> {
+  const grouped = new Map<string, StrictPeerBucket[]>();
+  buckets.forEach((bucket) => pushGroupedBucket(grouped, selectKey(bucket), bucket));
+  return grouped;
+}
+
+function appendBucketValues(target: number[], bucket: StrictPeerBucket): void {
+  for (const value of bucket.values) {
+    target.push(value);
+  }
+}
+
+function computeGroupMedian(
+  group: readonly StrictPeerBucket[],
+  minSize: number,
+): number | null {
+  const totalCount = group.reduce((sum, bucket) => sum + bucket.values.length, 0);
+  if (totalCount < minSize) return null;
+  const combined: number[] = [];
+  group.forEach((bucket) => appendBucketValues(combined, bucket));
+  return medianOf(combined);
+}
+
+function finalizeGroupedMedians(
+  buckets: ReadonlyMap<string, StrictPeerBucket>,
+  selectKey: (bucket: StrictPeerBucket) => string,
+  minSize: number,
+): Map<string, number> {
+  const result = new Map<string, number>();
+  const grouped = groupBucketsByKey(buckets, selectKey);
+  grouped.forEach((group, key) => {
+    const median = computeGroupMedian(group, minSize);
+    if (median !== null) result.set(key, median);
+  });
+  return result;
+}
+
+function finalizeStrictMedians(
+  buckets: ReadonlyMap<string, StrictPeerBucket>,
+): Map<string, number> {
+  const result = new Map<string, number>();
+  buckets.forEach((bucket, key) => {
+    if (bucket.values.length < MIN_PEER_BUCKET_SIZE) return;
+    result.set(key, medianOf(bucket.values));
+  });
+  return result;
+}
+
+export function createPeerMedianAccumulator(): PeerMedianAccumulator {
+  const strictBuckets = new Map<string, StrictPeerBucket>();
+  const addOffer = (offer: PeerMedianOfferInput): void => {
+    addStrictBucketValue(strictBuckets, offer);
   };
+  const addBatch = (offers: readonly PeerMedianOfferInput[]): void => {
+    offers.forEach(addOffer);
+  };
+  const finalize = (): PeerMedianIndex => ({
+    strict: finalizeStrictMedians(strictBuckets),
+    fallback: finalizeGroupedMedians(strictBuckets, (bucket) => bucket.fallbackKey, MIN_PEER_BUCKET_SIZE),
+    board: finalizeGroupedMedians(strictBuckets, (bucket) => bucket.boardGroup, 1),
+  });
+  return { addOffer, addBatch, finalize };
+}
+
+export function buildPeerMedianIndex(offers: readonly PeerMedianOfferInput[]): PeerMedianIndex {
+  const acc = createPeerMedianAccumulator();
+  acc.addBatch(offers);
+  return acc.finalize();
 }
 
 function lookupPeerPpn(offer: HolidayScoredOffer, index: PeerMedianIndex): number | null {
@@ -216,9 +312,10 @@ export function scoreTrustComponent(
 export function scoreHolidayOffers(
   offers: readonly HolidayScoredOffer[],
   todayIso: string,
+  peerIndex?: PeerMedianIndex,
 ): HolidayScoredOffer[] {
-  const peerIndex = buildPeerMedianIndex(offers);
-  return offers.map((offer) => scoreSingleOffer(offer, peerIndex, todayIso));
+  const resolvedPeerIndex = peerIndex ?? buildPeerMedianIndex(offers);
+  return offers.map((offer) => scoreSingleOffer(offer, resolvedPeerIndex, todayIso));
 }
 
 function scoreSingleOffer(

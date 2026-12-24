@@ -197,9 +197,51 @@ struct HolidayDateWindow: Equatable, Hashable, Sendable, Codable {
     }
 }
 
+struct HolidayTravelers: Equatable, Hashable, Sendable {
+    static let adultsRange = 1...6
+    static let childrenRange = 0...4
+    static let `default` = HolidayTravelers(adults: 2, children: 0)
+
+    var adults: Int {
+        didSet {
+            let clamped = Self.clampAdults(adults)
+            if adults != clamped { adults = clamped }
+        }
+    }
+
+    var children: Int {
+        didSet {
+            let clamped = Self.clampChildren(children)
+            if children != clamped { children = clamped }
+        }
+    }
+
+    init(adults: Int = 2, children: Int = 0) {
+        self.adults = Self.clampAdults(adults)
+        self.children = Self.clampChildren(children)
+    }
+
+    var isDefault: Bool {
+        self == Self.default
+    }
+
+    var totalCount: Int {
+        adults + children
+    }
+
+    private static func clampAdults(_ value: Int) -> Int {
+        min(max(value, adultsRange.lowerBound), adultsRange.upperBound)
+    }
+
+    private static func clampChildren(_ value: Int) -> Int {
+        min(max(value, childrenRange.lowerBound), childrenRange.upperBound)
+    }
+}
+
 struct HolidayFilterState: Equatable, Hashable, Sendable {
     var dateWindow: HolidayDateWindow? = nil
     var countries: Set<String> = []
+    var travelers: HolidayTravelers = .default
     var tripTypes: Set<HolidayTripTypeFilter> = []
     var boards: Set<HolidayBoardFilter> = []
     var minStars: HolidayStarsFilter? = nil
@@ -211,6 +253,7 @@ struct HolidayFilterState: Equatable, Hashable, Sendable {
 
     var hasActiveDateFilter: Bool { dateWindow != nil }
     var hasActiveCountryFilter: Bool { !countries.isEmpty }
+    var hasActiveTravelersFilter: Bool { !travelers.isDefault }
     var hasActiveSearch: Bool { !trimmedQuery.isEmpty }
 
     var trimmedQuery: String {
@@ -237,5 +280,9 @@ struct HolidayFilterState: Equatable, Hashable, Sendable {
             || minRating != nil
             || !nightsBuckets.isEmpty
             || maxPricePLN != nil
+    }
+
+    var hasActiveFilters: Bool {
+        isNarrowedBeyondTopBars || !travelers.isDefault
     }
 }

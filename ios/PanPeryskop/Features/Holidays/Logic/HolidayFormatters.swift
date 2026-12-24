@@ -216,6 +216,17 @@ enum HolidayFormatters: Sendable {
         return "Kierunki (\(countries.count))"
     }
 
+    static func travelersPillTitle(for travelers: HolidayTravelers) -> String {
+        guard !travelers.isDefault else { return "Liczba osób" }
+        if travelers.children > 0 {
+            return "\(travelers.adults)+\(travelers.children) os."
+        }
+        if travelers.adults == 1 {
+            return "1 dorosły"
+        }
+        return "\(travelers.adults) dorosłych"
+    }
+
     private static func shortMonthText(_ date: HolidayISODate, includeYear: Bool) -> String {
         let monthName = polishShortMonths[date.month]
         guard includeYear else {
@@ -254,6 +265,10 @@ enum HolidayAnalyticsFormatter: Sendable {
             return "multi_\(sorted.count)"
         }
         return sorted.joined(separator: ",")
+    }
+
+    static func travelersValue(for travelers: HolidayTravelers) -> String {
+        "\(travelers.adults)_\(travelers.children)"
     }
 
     static func filterSheetValue(for filter: HolidayFilterState) -> String {

@@ -286,6 +286,14 @@ final class HolidaysViewModel {
         HolidayCatalog.displayOriginsLabel(for: selectedOriginCodes, in: airportOptions)
     }
 
+    var travelersPillTitle: String {
+        HolidayFormatters.travelersPillTitle(for: filter.travelers)
+    }
+
+    var hasActiveTravelersFilter: Bool {
+        filter.hasActiveTravelersFilter
+    }
+
     var trimmedSearchQuery: String {
         searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -492,6 +500,16 @@ final class HolidaysViewModel {
             analytics.filterChanged("holidays", "destination", HolidayAnalyticsFormatter.countriesValue(for: countries))
         }
         resetPaginationAndRebuild()
+    }
+
+    func updateTravelers(_ travelers: HolidayTravelers) {
+        guard filter.travelers != travelers else { return }
+        filter.travelers = travelers
+        analytics.filterChanged(
+            "holidays",
+            "travelers",
+            HolidayAnalyticsFormatter.travelersValue(for: travelers)
+        )
     }
 
     func selectSingleCountry(_ country: String) {

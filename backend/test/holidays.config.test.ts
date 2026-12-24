@@ -191,17 +191,40 @@ test('holidayProviders builds and validates canonical URLs while rejecting fbsma
   );
   assert.equal(
     isAllowedHolidayOfferUrl(
+      'https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=1335%3A1%3A2',
+      'r.pl',
+    ),
+    true,
+  );
+  assert.equal(
+    isAllowedHolidayOfferUrl(
       'https://dreamtours.pl/wakacje/malta,st-julian-s,st-julians,the-district/648529?departureAirports=WAW&dateF=2027-07-08&dateT=2027-07-15&duration=7&board=AI&TO=TOPT&offerId=m-991',
+      'dreamtours.pl',
+    ),
+    true,
+  );
+  assert.equal(
+    isAllowedHolidayOfferUrl(
+      'https://dreamtours.pl/wakacje/malta,st-julian-s,st-julians,the-district/648529?departureAirports=WAW&dateF=2027-07-08&dateT=2027-07-15&duration=7&board=AI&TO=TOPT&offerId=merlinx%3A991',
       'dreamtours.pl',
     ),
     true,
   );
   const rejectedQueryCases: Array<[string, HolidaySourceHost]> = [
     ['https://r.pl/marsa-alam-wczasy/hilton-nubian?evil=1', 'r.pl'],
+    ['https://r.pl/marsa-alam-wczasy/hilton-nubian?toString=1', 'r.pl'],
+    ['https://r.pl/marsa-alam-wczasy/hilton-nubian?constructor=1', 'r.pl'],
+    ['https://r.pl/marsa-alam-wczasy/hilton-nubian?valueOf=1', 'r.pl'],
     ['https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=', 'r.pl'],
+    ['https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=1335%ZZ1', 'r.pl'],
+    ['https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=1335%253A1', 'r.pl'],
+    ['https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=1335%23frag', 'r.pl'],
     ['https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=A&unikalnyKluczOferty=B', 'r.pl'],
     ['https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=A#frag', 'r.pl'],
     ['https://r.pl/%74ester/hilton-nubian?unikalnyKluczOferty=TOKEN_1', 'r.pl'],
+    ['https://dreamtours.pl/wakacje/malta,st-julians/648529?toString=1', 'dreamtours.pl'],
+    ['https://dreamtours.pl/wakacje/malta,st-julians/648529?offerId=merlinx%253A991', 'dreamtours.pl'],
+    ['https://dreamtours.pl/wakacje/malta,st-julians/648529?offerId=merlinx%ZZ991', 'dreamtours.pl'],
     ['https://dreamtours.pl/wakacje/malta,st-julians/648529?departureAirports=waw', 'dreamtours.pl'],
     ['https://dreamtours.pl/wakacje/malta,st-julians/648529?duration=61', 'dreamtours.pl'],
     ['https://dreamtours.pl/wakacje/malta,st-julians/648529?unknown=1', 'dreamtours.pl'],

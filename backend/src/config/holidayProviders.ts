@@ -275,6 +275,15 @@ function decodePathSafe(rawPathname: string): string {
   return decodePercentOnce(pass1);
 }
 
+function decodeQueryValueSafe(rawValue: string): string | null {
+  if (rawValue.length === 0 || rawValue.includes('=')) return null;
+  try {
+    return decodeURIComponent(rawValue);
+  } catch {
+    return null;
+  }
+}
+
 function isAllowedQuerySegment(
   segment: string,
   whitelist: HolidayQueryWhitelist,
@@ -283,11 +292,12 @@ function isAllowedQuerySegment(
   const eqIdx = segment.indexOf('=');
   if (eqIdx <= 0) return false;
   const key = segment.slice(0, eqIdx);
-  const value = segment.slice(eqIdx + 1);
-  if (value.length === 0 || value.includes('=')) return false;
   if (seenKeys.has(key)) return false;
+  if (!Object.prototype.hasOwnProperty.call(whitelist, key)) return false;
+  const decodedValue = decodeQueryValueSafe(segment.slice(eqIdx + 1));
+  if (decodedValue === null) return false;
   const pattern = whitelist[key];
-  if (!pattern || !pattern.test(value)) return false;
+  if (!pattern.test(decodedValue)) return false;
   seenKeys.add(key);
   return true;
 }

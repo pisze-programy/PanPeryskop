@@ -339,17 +339,18 @@ test('catalogBuilder stores hotelSlug only (NO per-offer URLs) and round-trips a
   assert.equal(encodeV2OfferFlags(HOLIDAY_SIGNAL_HIST_DROP, TG_FIRST_MINUTE), HOLIDAY_SIGNAL_HIST_DROP | HOLIDAY_SIGNAL_FIRST_MINUTE);
   assert.equal(encodeV2OfferFlags(0, 0), 0);
 
-  const rplDeep = 'https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=TOKEN_HILTON_1335';
+  const rplDeep = 'https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=1335%3A1%3A2';
   const rplTok = encodeV2OfferToken({ sourceHost: 'r.pl', offerUrl: rplDeep }, '');
-  assert.equal(rplTok, '/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=TOKEN_HILTON_1335');
+  assert.equal(rplTok, '/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=1335%3A1%3A2');
   assert.equal(decodeV2OfferUrl('r.pl', '', rplTok!), rplDeep);
 
   const dtDeep =
-    'https://dreamtours.pl/wakacje/malta,st-julians,the-district/648529?departureAirports=WAW&dateF=2027-07-08&dateT=2027-07-15&duration=7&board=AI&TO=TOPT&offerId=m-991';
+    'https://dreamtours.pl/wakacje/malta,st-julians,the-district/648529?departureAirports=WAW&dateF=2027-07-08&dateT=2027-07-15&duration=7&board=AI&TO=TOPT&offerId=merlinx%3A991';
   const dtTok = encodeV2OfferToken({ sourceHost: 'dreamtours.pl', offerUrl: dtDeep }, '');
   assert.ok(dtTok?.startsWith('/wakacje/malta,st-julians,the-district/648529?'));
   assert.equal(decodeV2OfferUrl('dreamtours.pl', '', dtTok!), dtDeep);
   assert.equal(decodeV2OfferUrl('r.pl', '', '/marsa-alam-wczasy/hilton-nubian?evil=1'), null);
+  assert.equal(decodeV2OfferUrl('r.pl', '', '/marsa-alam-wczasy/hilton-nubian?toString=1'), null);
 });
 
 test('shardBuilder emits 10-day ALL/PL15 shards, monthly single-origin shards, calendar, seo summary, and manifest last', () => {

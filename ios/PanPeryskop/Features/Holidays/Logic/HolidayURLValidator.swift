@@ -3,16 +3,21 @@ import Foundation
 enum HolidayURLValidator: Sendable {
     private enum QueryValueRule: Sendable {
         case token(maxLength: Int)
+        case base64Token(maxLength: Int)
         case iataAirport
         case isoDate
         case durationNights
         case boardCode
         case tourOperator
+        case adultsCount
+        case booleanFlag
 
         func matches(_ value: String) -> Bool {
             switch self {
             case .token(let maxLength):
                 return HolidayURLValidator.matchesScalarRule(value, min: 1, max: maxLength, predicate: HolidayURLValidator.isTokenScalar)
+            case .base64Token(let maxLength):
+                return HolidayURLValidator.matchesScalarRule(value, min: 1, max: maxLength, predicate: HolidayURLValidator.isBase64TokenScalar)
             case .iataAirport:
                 return HolidayURLValidator.matchesScalarRule(value, min: 3, max: 3, predicate: HolidayURLValidator.isASCIIUpper)
             case .isoDate:
@@ -23,20 +28,29 @@ enum HolidayURLValidator: Sendable {
                 return HolidayURLValidator.matchesScalarRule(value, min: 1, max: 24, predicate: HolidayURLValidator.isBoardScalar)
             case .tourOperator:
                 return HolidayURLValidator.matchesScalarRule(value, min: 2, max: 16, predicate: HolidayURLValidator.isUpperTokenScalar)
+            case .adultsCount:
+                return HolidayURLValidator.isAdultsPattern(value)
+            case .booleanFlag:
+                return value == "true" || value == "false"
             }
         }
     }
 
     private static let rainbowQueryRules: [String: QueryValueRule] = [
-        "unikalnyKluczOferty": .token(maxLength: 160),
+        "unikalnyKluczOferty": .base64Token(maxLength: 200),
     ]
 
     private static let dreamtoursQueryRules: [String: QueryValueRule] = [
-        "departureAirports": .iataAirport,
         "dateF": .isoDate,
         "dateT": .isoDate,
-        "duration": .durationNights,
+        "durF": .durationNights,
+        "durT": .durationNights,
+        "dep": .iataAirport,
         "board": .boardCode,
+        "adl": .adultsCount,
+        "drawer": .booleanFlag,
+        "departureAirports": .iataAirport,
+        "duration": .durationNights,
         "TO": .tourOperator,
         "offerId": .token(maxLength: 80),
     ]
@@ -82,18 +96,15 @@ enum HolidayURLValidator: Sendable {
         return components.url
     }
 
-    static func launchURL(for offer: HolidayOffer) -> URL {
-        guard offer.sourceHost.lowercased() == "wakacje.pl",
-              offer.nights > 0,
-              HolidayISODate.parse(offer.departureDate) != nil,
-              let airportToken = wakacjeAirportTokens[offer.originCode.uppercased()],
-              var components = URLComponents(url: offer.offerURL, resolvingAgainstBaseURL: false)
-        else {
-            return offer.offerURL
+    static func launchURL(for offer: HolidayOffer, adults: Int = 2) -> URL {
+        let sourceHost = offer.sourceHost.lowercased()
+        if sourceHost == "wakacje.pl" {
+            return wakacjeLaunchURL(for: offer)
         }
-        let boardToken = wakacjeBoardToken(for: offer.boardGroup)
-        components.percentEncodedQuery = "od-\(offer.departureDate),\(offer.nights)-dni,\(boardToken),\(airportToken)"
-        return components.url ?? offer.offerURL
+        if sourceHost == "dreamtours.pl" || sourceHost == "www.dreamtours.pl" {
+            return dreamtoursLaunchURL(for: offer, adults: adults)
+        }
+        return offer.offerURL
     }
 
     static func validatedOfferURL(_ raw: String) -> URL? {
@@ -131,6 +142,91 @@ enum HolidayURLValidator: Sendable {
         items = replacingQueryItem(items, name: "dsth", value: "540")
         components.queryItems = items
         return components.url ?? url
+    }
+
+    private static func wakacjeLaunchURL(for offer: HolidayOffer) -> URL {
+        guard offer.nights > 0,
+              HolidayISODate.parse(offer.departureDate) != nil,
+              let airportToken = wakacjeAirportTokens[offer.originCode.uppercased()],
+              var components = URLComponents(url: offer.offerURL, resolvingAgainstBaseURL: false)
+        else {
+            return offer.offerURL
+        }
+        let boardToken = wakacjeBoardToken(for: offer.boardGroup)
+        components.percentEncodedQuery = "od-\(offer.departureDate),\(offer.nights)-dni,\(boardToken),\(airportToken)"
+        return components.url ?? offer.offerURL
+    }
+
+    private static func dreamtoursLaunchURL(for offer: HolidayOffer, adults: Int) -> URL {
+        guard var components = URLComponents(url: offer.offerURL, resolvingAgainstBaseURL: false) else {
+            return offer.offerURL
+        }
+        components.path = migratedDreamtoursPath(
+            components.path,
+            catalogHotelId: offer.catalogHotelId
+        )
+        if let queryItems = dreamtoursQueryItems(for: offer, adults: adults) {
+            components.queryItems = queryItems
+        }
+        return components.url ?? offer.offerURL
+    }
+
+    private static func migratedDreamtoursPath(_ path: String, catalogHotelId: String?) -> String {
+        let segments = path.split(separator: "/", omittingEmptySubsequences: true)
+        guard segments.count == 3, segments[0].lowercased() == "wakacje" else {
+            return path
+        }
+        let slug = String(segments[1])
+        let rawToken = String(segments[2])
+        guard !slug.isEmpty, isDigitsOnly(rawToken) else {
+            return path
+        }
+        let isMerlinX = catalogHotelId?.lowercased().contains("merlinx:") == true
+        let resolvedToken = isMerlinX ? "\(rawToken)-m" : rawToken
+        return "/\(slug),\(resolvedToken)"
+    }
+
+    private static func dreamtoursQueryItems(for offer: HolidayOffer, adults: Int) -> [URLQueryItem]? {
+        guard offer.nights > 0, let departure = HolidayISODate.parse(offer.departureDate) else {
+            return nil
+        }
+        let returnDate = HolidayISODate.fromDaysSinceEpoch(departure.daysSinceEpoch + offer.nights).isoString
+        let nightsText = String(offer.nights)
+        let clampedAdults = min(6, max(1, adults))
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "dateF", value: offer.departureDate),
+            URLQueryItem(name: "dateT", value: returnDate),
+            URLQueryItem(name: "durF", value: nightsText),
+            URLQueryItem(name: "durT", value: nightsText),
+        ]
+        let originUpper = offer.originCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if isConcreteIATAAirport(originUpper) {
+            items.append(URLQueryItem(name: "dep", value: originUpper))
+        }
+        items.append(URLQueryItem(name: "board", value: dreamtoursBoardToken(for: offer.boardGroup)))
+        items.append(URLQueryItem(name: "adl", value: String(clampedAdults)))
+        items.append(URLQueryItem(name: "drawer", value: "true"))
+        return items
+    }
+
+    private static func isConcreteIATAAirport(_ code: String) -> Bool {
+        guard code != HolidayCatalog.allOriginCode,
+              code != HolidayCatalog.polandOriginCode
+        else {
+            return false
+        }
+        return matchesScalarRule(code, min: 3, max: 3, predicate: isASCIIUpper)
+    }
+
+    private static func dreamtoursBoardToken(for board: HolidayBoardGroup) -> String {
+        switch board {
+        case .allInclusive: return "AI"
+        case .fb: return "FB"
+        case .hb: return "HB"
+        case .bb: return "BB"
+        case .ro: return "RO"
+        case .prog: return "PROG"
+        }
     }
 
     private static func wakacjeBoardToken(for board: HolidayBoardGroup) -> String {
@@ -369,6 +465,23 @@ enum HolidayURLValidator: Sendable {
 
     private static func isUpperTokenScalar(_ scalar: UnicodeScalar) -> Bool {
         isASCIIUpper(scalar) || isASCIIDigit(scalar) || scalar.value == 95 || scalar.value == 45
+    }
+
+    private static func isDigitsOnly(_ value: String) -> Bool {
+        !value.isEmpty && value.unicodeScalars.allSatisfy(isASCIIDigit)
+    }
+
+    private static func isAdultsPattern(_ value: String) -> Bool {
+        guard value.unicodeScalars.count == 1,
+              let scalar = value.unicodeScalars.first
+        else {
+            return false
+        }
+        return (49...54).contains(scalar.value)
+    }
+
+    private static func isBase64TokenScalar(_ scalar: UnicodeScalar) -> Bool {
+        isTokenScalar(scalar) || scalar.value == 43 || scalar.value == 47 || scalar.value == 61
     }
 
     private static func isTokenScalar(_ scalar: UnicodeScalar) -> Bool {

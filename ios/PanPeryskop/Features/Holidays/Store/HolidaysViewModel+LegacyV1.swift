@@ -29,7 +29,7 @@ extension HolidaysViewModel {
         _ = await fetchOriginSnapshots(codes: missingOrStale, allSelectedCodes: codes, force: false)
     }
 
-    func refreshLegacyV1Manifest() async {
+    func refreshLegacyV1Manifest(ignoreLocalCache: Bool = false) async {
         let offlineV2Manifest = v2Manifest
         let offlineV2Etag = v2ManifestEtag
         if v2Manifest != nil {
@@ -40,6 +40,7 @@ extension HolidaysViewModel {
         do {
             let response = try await APIClient.fetchHolidaysManifest(
                 ifNoneMatch: manifestEtag,
+                ignoreLocalCache: ignoreLocalCache,
                 using: httpClient
             )
             await clearV2OnlyState()
@@ -110,6 +111,9 @@ extension HolidaysViewModel {
         guard isHolidaysTabEnabled, allSelectedCodes == effectiveFetchOriginCodes else { return false }
         originFetchGeneration += 1
         let generation = originFetchGeneration
+        activeOriginFetchCount += 1
+        defer { activeOriginFetchCount = max(0, activeOriginFetchCount - 1) }
+
         let hasExisting = !mergedCurrentOffers.isEmpty
         if !hasExisting {
             isInitialLoading = true
@@ -222,9 +226,8 @@ extension HolidaysViewModel {
         let codes = effectiveFetchOriginCodes
         let staleCodes = codes.filter { offersByOrigin[$0] != nil && needsOriginNetworkFetch(for: $0) }
         guard enabled, !isRefreshing, !staleCodes.isEmpty else { return }
-        originFetchTask?.cancel()
-        originFetchTask = Task { [weak self] in
-            _ = await self?.fetchOriginSnapshots(codes: staleCodes, allSelectedCodes: codes, force: false)
+        startOriginFetchTask { viewModel in
+            _ = await viewModel.fetchOriginSnapshots(codes: staleCodes, allSelectedCodes: codes, force: false)
         }
     }
 

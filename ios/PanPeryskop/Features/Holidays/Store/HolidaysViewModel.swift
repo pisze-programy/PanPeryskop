@@ -151,6 +151,7 @@ final class HolidaysViewModel {
     @ObservationIgnored var v2CalendarSelectionKey: String? = nil
     @ObservationIgnored var loadedV2SelectionSignature: String? = nil
     @ObservationIgnored var hasLoadedV2OffersOnce = false
+    @ObservationIgnored var hasLoadedV2BrowseOnce = false
     @ObservationIgnored var lastManifestFetchAt: Date? = nil
     @ObservationIgnored var lastOriginRefreshAt: [String: Date] = [:]
     @ObservationIgnored var originRetentionOrder: [String] = []
@@ -173,6 +174,8 @@ final class HolidaysViewModel {
     @ObservationIgnored var placedModuleCount = 0
     @ObservationIgnored var nextModuleInsertionRow = HolidayDiscoveryPlanner.firstInlineModuleAfterRow
     @ObservationIgnored var originFetchTask: Task<Void, Never>? = nil
+    @ObservationIgnored var originFetchTaskToken: UUID? = nil
+    @ObservationIgnored var activeOriginFetchCount = 0
     @ObservationIgnored var allFallbackFetchTask: Task<Void, Never>? = nil
     @ObservationIgnored var searchTask: Task<Void, Never>? = nil
     @ObservationIgnored var hubTask: Task<Void, Never>? = nil
@@ -402,8 +405,8 @@ final class HolidaysViewModel {
         }
         guard force || shouldFetchManifest else { return }
         lastManifestFetchAt = nowProvider()
-        if await refreshV2ManifestIfConfigured() { return }
-        await refreshLegacyV1Manifest()
+        if await refreshV2ManifestIfConfigured(ignoreLocalCache: force) { return }
+        await refreshLegacyV1Manifest(ignoreLocalCache: force)
     }
 
     func loadCurrentOriginIfNeeded() async {
@@ -445,7 +448,7 @@ final class HolidaysViewModel {
         defer { isRefreshing = false }
         await refreshManifestIfNeeded(region: activeRegion, force: true)
         guard isHolidaysTabEnabled, selectedSnapshot == selectedOriginCodes else { return }
-        originFetchTask?.cancel()
+        cancelOriginFetchTask()
         let succeeded = await performPullRefreshReload()
         if succeeded {
             lastOriginRefreshAt[refreshKey] = nowProvider()
@@ -455,24 +458,22 @@ final class HolidaysViewModel {
     func retryLoad() {
         guard isHolidaysTabEnabled else { return }
         errorMessage = nil
-        originFetchTask?.cancel()
+        cancelOriginFetchTask()
         if isV2Active {
             retryV2Load()
             return
         }
         let codes = effectiveFetchOriginCodes
-        originFetchTask = Task { [weak self] in
-            guard let self else { return }
-            _ = await self.fetchOriginSnapshots(codes: codes, allSelectedCodes: codes, force: true)
+        startOriginFetchTask { viewModel in
+            _ = await viewModel.fetchOriginSnapshots(codes: codes, allSelectedCodes: codes, force: true)
         }
     }
 
     private func retryV2Load() {
         v2CalendarSelectionKey = nil
         loadedV2SelectionSignature = nil
-        originFetchTask = Task { [weak self] in
-            guard let self else { return }
-            _ = await self.loadV2ActiveSelection(preservePagination: false)
+        startOriginFetchTask { viewModel in
+            _ = await viewModel.loadV2ActiveSelection(preservePagination: false)
         }
     }
 
@@ -781,10 +782,31 @@ final class HolidaysViewModel {
         isPlanning = hasCached
         isInitialLoading = isHolidaysTabEnabled && !hasCached
         originFetchGeneration += 1
-        originFetchTask?.cancel()
-        originFetchTask = Task { [weak self] in
-            await self?.loadCurrentOriginIfNeeded()
+        startOriginFetchTask { viewModel in
+            await viewModel.loadCurrentOriginIfNeeded()
         }
+    }
+
+    func startOriginFetchTask(_ operation: @escaping @MainActor (HolidaysViewModel) async -> Void) {
+        originFetchTask?.cancel()
+        let token = UUID()
+        originFetchTaskToken = token
+        originFetchTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.originFetchTaskToken == token {
+                    self.originFetchTask = nil
+                    self.originFetchTaskToken = nil
+                }
+            }
+            await operation(self)
+        }
+    }
+
+    func cancelOriginFetchTask() {
+        originFetchTaskToken = nil
+        originFetchTask?.cancel()
+        originFetchTask = nil
     }
 
     func originSelectionKey(for codes: [String]) -> String {
@@ -803,8 +825,7 @@ final class HolidaysViewModel {
             return
         }
         originFetchGeneration += 1
-        originFetchTask?.cancel()
-        originFetchTask = nil
+        cancelOriginFetchTask()
         allFallbackFetchTask?.cancel()
         allFallbackFetchTask = nil
         didAttemptAllFallbackFetch = false

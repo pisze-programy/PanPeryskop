@@ -665,7 +665,7 @@ final class HolidaysV2Tests: XCTestCase {
         XCTAssertFalse(vm.currentOriginOffers.contains { $0.hotelName == "Creta Maris" })
         XCTAssertEqual(vm.calendarDayCounts?["2027-08-15"], 610)
 
-        vm.clearDateRange()
+        vm.updateDateRange(.defaultOpen)
         await vm.waitForOriginFetchForTesting()
         await vm.waitForPlanForTesting()
         XCTAssertEqual(vm.currentOriginOffers.count, 2)

@@ -625,17 +625,6 @@ final class HolidaysViewModel {
         handleV2FetchTargetMutation(previous: previousTarget)
     }
 
-    func clearDateRange() {
-        let previousTarget = effectiveV2FetchTarget
-        let hadWindow = filter.dateWindow != nil
-        filter.dateWindow = nil
-        store.saveDateWindow(nil)
-        if hadWindow {
-            analytics.filterChanged("holidays", "date_range", "clear")
-        }
-        handleV2FetchTargetMutation(previous: previousTarget)
-    }
-
     func updateCountries(_ countries: Set<String>) {
         let changed = filter.countries != countries
         filter.countries = countries
@@ -679,19 +668,6 @@ final class HolidaysViewModel {
         handleV2FetchTargetMutation(previous: previousTarget)
     }
 
-    func toggleTripType(_ type: HolidayTripTypeFilter) {
-        let previousTarget = effectiveV2FetchTarget
-        let isNowActive = !filter.tripTypes.contains(type)
-        if isNowActive {
-            filter.tripTypes.insert(type)
-        } else {
-            filter.tripTypes.remove(type)
-        }
-        let value = HolidayAnalyticsFormatter.toggleValue(name: type.rawValue, isNowActive: isNowActive)
-        analytics.filterChanged("holidays", "trip_type", value)
-        handleV2FetchTargetMutation(previous: previousTarget)
-    }
-
     func updateSort(_ option: HolidaySortOption) {
         guard filter.sort != option else { return }
         filter.sort = option
@@ -720,58 +696,6 @@ final class HolidaysViewModel {
 
     func recordOfferShared(_ offer: HolidayOffer, surface: String) {
         analytics.shareTapped(.holiday, offer.id, offer.hotelName, surface)
-    }
-
-    func removeBoard(_ board: HolidayBoardFilter) {
-        let removed = filter.boards.remove(board) != nil
-        if removed {
-            analytics.filterChanged("holidays", "board", "clear_\(board.rawValue)")
-        }
-        resetPaginationAndRebuild()
-    }
-
-    func removeNightsBucket(_ bucket: HolidayNightsBucket) {
-        let removed = filter.nightsBuckets.remove(bucket) != nil
-        if removed {
-            analytics.filterChanged("holidays", "nights", "clear_\(bucket.rawValue)")
-        }
-        resetPaginationAndRebuild()
-    }
-
-    func clearMinStars() {
-        let hadStars = filter.minStars != nil
-        filter.minStars = nil
-        if hadStars {
-            analytics.filterChanged("holidays", "stars", "clear")
-        }
-        resetPaginationAndRebuild()
-    }
-
-    func clearMinRating() {
-        let hadRating = filter.minRating != nil
-        filter.minRating = nil
-        if hadRating {
-            analytics.filterChanged("holidays", "rating", "clear")
-        }
-        resetPaginationAndRebuild()
-    }
-
-    func clearMaxPrice() {
-        let hadMaxPrice = filter.maxPricePLN != nil
-        filter.maxPricePLN = nil
-        if hadMaxPrice {
-            analytics.filterChanged("holidays", "max_price", "clear")
-        }
-        resetPaginationAndRebuild()
-    }
-
-    func clearCountries() {
-        let hadCountries = !filter.countries.isEmpty
-        filter.countries.removeAll()
-        if hadCountries {
-            analytics.filterChanged("holidays", "destination", "clear")
-        }
-        resetPaginationAndRebuild()
     }
 
     func clearAllFilters() {

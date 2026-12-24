@@ -2364,12 +2364,12 @@ final class HolidaysTests: XCTestCase {
         vm.updateDateRange(DayRange(startOffset: 2, endOffset: 8))
         XCTAssertEqual(spy.filters.count, countBeforeSameDate)
 
-        vm.clearDateRange()
+        vm.updateDateRange(.defaultOpen)
         XCTAssertEqual(spy.filters.last?.1, "date_range")
         XCTAssertEqual(spy.filters.last?.2, "clear")
 
         let countBeforeSameClear = spy.filters.count
-        vm.clearDateRange()
+        vm.updateDateRange(.defaultOpen)
         XCTAssertEqual(spy.filters.count, countBeforeSameClear)
 
         vm.updateCountries(["Grecja"])
@@ -2380,7 +2380,7 @@ final class HolidaysTests: XCTestCase {
         XCTAssertEqual(spy.filters.last?.1, "country_tile")
         XCTAssertEqual(spy.filters.last?.2, "Turcja")
 
-        vm.clearCountries()
+        vm.updateCountries([])
         XCTAssertEqual(spy.filters.last?.1, "destination")
         XCTAssertEqual(spy.filters.last?.2, "clear")
 
@@ -2391,11 +2391,6 @@ final class HolidaysTests: XCTestCase {
         let countBeforeSameSort = spy.filters.count
         vm.updateSort(.highestRated)
         XCTAssertEqual(spy.filters.count, countBeforeSameSort)
-
-        vm.filter.boards.insert(.allInclusive)
-        vm.removeBoard(.allInclusive)
-        XCTAssertEqual(spy.filters.last?.1, "board")
-        XCTAssertEqual(spy.filters.last?.2, "clear_all_inclusive")
 
         var sheetState = vm.filter
         sheetState.minStars = .fiveOnly
@@ -2410,18 +2405,16 @@ final class HolidaysTests: XCTestCase {
         vm.applyFilterSheet(sheetState)
         XCTAssertEqual(spy.filters.count, countBeforeSameSheet)
 
-        vm.clearMinStars()
-        XCTAssertEqual(spy.filters.last?.1, "stars")
-        vm.clearMinRating()
-        XCTAssertEqual(spy.filters.last?.1, "rating")
-        vm.removeNightsBucket(.week)
-        XCTAssertEqual(spy.filters.last?.1, "nights")
-        vm.clearMaxPrice()
-        XCTAssertEqual(spy.filters.last?.1, "max_price")
-
-        vm.toggleTripType(.lastMinute)
-        XCTAssertEqual(spy.filters.last?.1, "trip_type")
-        XCTAssertEqual(spy.filters.last?.2, "last_minute_on")
+        var lastMinuteSheet = vm.filter
+        lastMinuteSheet.tripTypes = [.lastMinute]
+        lastMinuteSheet.boards = [.allInclusive]
+        lastMinuteSheet.minStars = nil
+        lastMinuteSheet.minRating = nil
+        lastMinuteSheet.nightsBuckets = []
+        lastMinuteSheet.maxPricePLN = nil
+        vm.applyFilterSheet(lastMinuteSheet)
+        XCTAssertEqual(spy.filters.last?.1, "filter_sheet")
+        XCTAssertEqual(spy.filters.last?.2, "trip:last_minute|board:all_inclusive")
 
         vm.clearAllFilters()
         XCTAssertEqual(spy.filters.last?.1, "clear_all")

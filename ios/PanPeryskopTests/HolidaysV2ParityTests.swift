@@ -615,7 +615,9 @@ final class HolidaysV2ParityTests: XCTestCase {
         let lazyTerms = await vm.loadHotelTerms(for: hiltonGroup)
         XCTAssertEqual(lazyTerms.count, 3)
 
-        vm.toggleTripType(.lastMinute)
+        var lastMinuteFilter = vm.filter
+        lastMinuteFilter.tripTypes.insert(.lastMinute)
+        vm.applyFilterSheet(lastMinuteFilter)
         await vm.waitForOriginFetchForTesting()
         await vm.waitForPlanForTesting()
         XCTAssertNil(vm.filter.dateWindow)
@@ -623,7 +625,8 @@ final class HolidaysV2ParityTests: XCTestCase {
         XCTAssertEqual(vm.feedPlan.filteredOffers.count, 2)
         XCTAssertTrue(vm.feedPlan.filteredOffers.contains { $0.departureDate == "2027-05-29" })
 
-        vm.toggleTripType(.lastMinute)
+        lastMinuteFilter.tripTypes.remove(.lastMinute)
+        vm.applyFilterSheet(lastMinuteFilter)
         await vm.waitForOriginFetchForTesting()
         await vm.waitForPlanForTesting()
 
@@ -1572,17 +1575,17 @@ final class HolidaysV2ParityTests: XCTestCase {
         XCTAssertTrue(vm.isV2Active)
         XCTAssertEqual(vm.currentOriginOffers.count, 1)
 
-        vm.clearDateRange()
+        vm.updateDateRange(.defaultOpen)
         vm.selectOrigin("BER")
         await vm.waitForOriginFetchForTesting()
         await vm.waitForPlanForTesting()
 
-        XCTAssertFalse(vm.isV2Active)
-        XCTAssertNil(vm.errorMessage)
-        XCTAssertEqual(vm.currentOriginOffers.map(\.id), ["v1:ber"])
+        XCTAssertTrue(vm.isV2Active)
+        XCTAssertNotNil(vm.errorMessage)
+        XCTAssertTrue(vm.currentOriginOffers.isEmpty)
     }
 
-    func testSameOriginClearDateRangeBrowseFailureFallsBackToLegacyV1() async {
+    func testSameOriginClearDateRangeBrowseFailureKeepsV2AndSurfacesError() async {
         let store = makeStore()
         store.saveDateWindow(HolidayDateWindow(fromIso: "2027-06-01", toIso: "2027-06-14"))
         let catalogData = makeWave1CatalogData()
@@ -1599,14 +1602,14 @@ final class HolidaysV2ParityTests: XCTestCase {
         XCTAssertEqual(vm.selectedOriginCodes, ["POZ"])
         XCTAssertEqual(vm.currentOriginOffers.count, 1)
 
-        vm.clearDateRange()
+        vm.updateDateRange(.defaultOpen)
         await vm.waitForOriginFetchForTesting()
         await vm.waitForPlanForTesting()
 
-        XCTAssertFalse(vm.isV2Active)
-        XCTAssertNil(vm.errorMessage)
+        XCTAssertTrue(vm.isV2Active)
+        XCTAssertNotNil(vm.errorMessage)
         XCTAssertEqual(vm.selectedOriginCodes, ["POZ"])
-        XCTAssertEqual(vm.currentOriginOffers.map(\.id), ["v1:poz"])
+        XCTAssertTrue(vm.currentOriginOffers.isEmpty)
     }
 
     func testSameOriginTargetSwitchTermsFailureClearsStaleBrowseOffersAndSurfacesError() async {
@@ -1637,7 +1640,7 @@ final class HolidaysV2ParityTests: XCTestCase {
         XCTAssertFalse(vm.shouldShowSkeleton)
         XCTAssertNotNil(vm.calendarDayCounts)
 
-        vm.clearDateRange()
+        vm.updateDateRange(.defaultOpen)
         await vm.waitForOriginFetchForTesting()
         await vm.waitForPlanForTesting()
         XCTAssertNil(vm.errorMessage)

@@ -240,6 +240,7 @@ enum HolidayV2Loader: Sendable {
         allowedOrigins: Set<String>? = nil,
         todayIso: String,
         dateWindow: HolidayDateWindow? = nil,
+        matchReturnDate: Bool = true,
         manifest: HolidayV2Manifest,
         catalog: HolidayV2Catalog,
         client: HTTPClient,
@@ -253,12 +254,13 @@ enum HolidayV2Loader: Sendable {
             origins: origins,
             todayIso: todayIso,
             dateWindow: dateWindow,
+            matchReturnDate: matchReturnDate,
             manifest: manifest
         )
         guard !requests.isEmpty else { return group.terms }
         let context = TermBatchContext(
             dateWindow: dateWindow,
-            matchReturnDate: true,
+            matchReturnDate: matchReturnDate,
             allowedOrigins: allowedOrigins,
             allowedHotelIndices: hotelIndices,
             gen: manifest.gen,
@@ -400,6 +402,7 @@ enum HolidayV2Loader: Sendable {
         origins: [String],
         todayIso: String,
         dateWindow: HolidayDateWindow?,
+        matchReturnDate: Bool,
         manifest: HolidayV2Manifest
     ) -> [TermShardRequest] {
         let effectiveWindow = dateWindow ?? HolidayDateWindow(fromIso: todayIso, toIso: nil)
@@ -408,6 +411,7 @@ enum HolidayV2Loader: Sendable {
                 origin: origin,
                 departureIso: offer.departureDate,
                 dateWindow: effectiveWindow,
+                matchReturnDate: matchReturnDate,
                 manifest: manifest
             )
         }
@@ -418,12 +422,13 @@ enum HolidayV2Loader: Sendable {
         origin: String,
         departureIso: String,
         dateWindow: HolidayDateWindow,
+        matchReturnDate: Bool,
         manifest: HolidayV2Manifest
     ) -> [TermShardRequest] {
         let all = termShardRequests(
             forOrigin: origin,
             dateWindow: dateWindow,
-            matchReturnDate: true,
+            matchReturnDate: matchReturnDate,
             manifest: manifest
         )
         guard let primaryKey = HolidayV2ShardDecoder.shardKey(

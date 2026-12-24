@@ -42,12 +42,13 @@ export function nightsBucketMaskForNights(nights: number): number {
 }
 
 const ULTRA_OR_24H_RE =
-  /24\s*h|ultra|\buai\b|\b(?:all[\s_-]*inclusive|u?ai)\s*\+|luxury|maxx|plus|dine\s+around/i;
+  /\b(?:24\s*h|ultra|uai|luxury|maxx|dine\s+around)\b|\b(?:all\s+inclusive|u?ai)(?:\+(?=$|[\s),;/])|\s+\+(?=$|[),;/])|\s+(?:plus|24)\b)/i;
 const MS_PER_DAY = 86_400_000;
 
 export function isUltraOr24hAllInclusive(boardGroup: BoardGroup, boardDesc: string): boolean {
   if (boardGroup !== 'all_inclusive') return false;
-  return ULTRA_OR_24H_RE.test(boardDesc);
+  const normalized = boardDesc.replace(/[_-]+/g, ' ');
+  return ULTRA_OR_24H_RE.test(normalized);
 }
 
 export interface CornerBadgeInput {

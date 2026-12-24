@@ -27,6 +27,7 @@ import {
   fetchJsonWithWafGuard,
   isValidFutureIsoDate,
   normalizeBoardGroup,
+  normalizeHolidayCountryName,
   paceRequest,
   stripUrlQueryAndHash,
   type DateRangeWindow,
@@ -320,7 +321,7 @@ export function extractRainbowHotelMeta(bloczek: RainbowBloczek): RainbowHotelMe
     extractRainbowHotelKey(bloczek.Klucz) ||
     (info?.HotelId !== undefined ? String(info.HotelId).trim() : '');
   const hotelName = info?.NazwaHoteluWWW?.trim() || info?.OfertaNazwa?.trim() || '';
-  const country = info?.Panstwa?.[0]?.trim() ?? '';
+  const country = normalizeHolidayCountryName(info?.Panstwa?.[0]);
   const region = info?.Regiony?.[0]?.trim() || country;
   if (!hotelKey || !hotelName || !country || !region) return null;
   const offerUrl = canonicalizeRainbowOfferUrl(info?.OfertaUrlNoParams, info?.OfertaUrl);

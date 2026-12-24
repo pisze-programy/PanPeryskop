@@ -27,6 +27,7 @@ import {
   fetchJsonWithWafGuard,
   isValidFutureIsoDate,
   normalizeBoardGroup,
+  normalizeHolidayCountryName,
   paceRequest,
   PLAN_B_HUB_IATAS,
   resolveOfferOriginIata,
@@ -330,7 +331,9 @@ function resolveDreamtoursGeo(hotel: NonNullable<DreamtoursRawOffer['hotel']>): 
     .split(',')
     .map((part) => part.trim())
     .filter(Boolean);
-  const country = hotel.country?.trim() || hotel.providerOriginalCountry?.trim() || destParts[0] || '';
+  const rawCountry =
+    hotel.country?.trim() || hotel.providerOriginalCountry?.trim() || destParts[0] || '';
+  const country = normalizeHolidayCountryName(rawCountry);
   const region = hotel.region?.trim() || destParts[1] || country;
   const city = hotel.city?.trim() || destParts[2] || null;
   return { country, region, city };

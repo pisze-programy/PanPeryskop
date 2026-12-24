@@ -1476,3 +1476,116 @@ test('P2-6: FlyProvider and DreamtoursProvider drop unrecognized non-empty depar
     'https://dreamtours.pl/malta,st-julian-s,st-julians,the-district,189516-m',
   );
 });
+
+interface CountryNormalizationCase {
+  rawCountry: string;
+  expectedCountry: string;
+  expectedExotic: boolean;
+}
+
+function assertDreamtoursCountryNormalization(spec: CountryNormalizationCase): void {
+  const baseHotel = makeDreamtoursRaw().hotel;
+  const mapped = mapDreamtoursOffer(
+    makeDreamtoursRaw({
+      hotel: {
+        ...baseHotel,
+        country: spec.rawCountry,
+        region: 'Region Testowy',
+      },
+    }),
+    'WAW',
+    '2026-12-31',
+  );
+  assert.ok(mapped, `Expected Dreamtours offer for ${spec.rawCountry}`);
+  assert.equal(mapped.country, spec.expectedCountry);
+  assert.equal((mapped.tagsMask & TG_EXOTIC) !== 0, spec.expectedExotic);
+}
+
+function assertRainbowCountryNormalization(spec: CountryNormalizationCase): void {
+  const baseBloczek = makeRainbowBloczek();
+  const meta = extractRainbowHotelMeta(
+    makeRainbowBloczek({
+      BazoweInformacje: {
+        ...baseBloczek.BazoweInformacje,
+        Panstwa: [spec.rawCountry],
+        Regiony: ['Region Testowy'],
+      },
+    }),
+  );
+  assert.ok(meta, `Expected Rainbow hotel meta for ${spec.rawCountry}`);
+  assert.equal(meta.country, spec.expectedCountry);
+  assert.equal((meta.metaTagsMask & TG_EXOTIC) !== 0, spec.expectedExotic);
+  const offer = buildRainbowOffer(
+    {
+      originIata: 'WAW',
+      hotelKey: meta.hotelKey,
+      token: 'TOKEN_COUNTRY_NORM',
+      rawItem: makeRainbowSearchItem({ UnikalnyKluczOferty: 'TOKEN_COUNTRY_NORM' }),
+      departureDate: '2027-07-10',
+      nights: 7,
+      pricePln: 3200,
+      operatorRefPln: null,
+      boardServiceId: 51,
+      category: 'wypoczynek',
+      promos: [],
+    },
+    meta,
+  );
+  assert.equal(offer.country, spec.expectedCountry);
+  assert.equal((offer.tagsMask & TG_EXOTIC) !== 0, spec.expectedExotic);
+}
+
+test('DreamtoursProvider and RainbowProvider normalize country aliases and tag exotic destinations', () => {
+  const cases: readonly CountryNormalizationCase[] = [
+    { rawCountry: 'Tanzania I Zanzibar', expectedCountry: 'Tanzania', expectedExotic: true },
+    { rawCountry: 'Karaiby', expectedCountry: 'Karaiby', expectedExotic: true },
+    { rawCountry: 'Emiraty-Arabskie', expectedCountry: 'Emiraty Arabskie', expectedExotic: true },
+    {
+      rawCountry: 'Zjednoczone Emiraty Arabskie',
+      expectedCountry: 'Emiraty Arabskie',
+      expectedExotic: true,
+    },
+    { rawCountry: 'Katar Bahrain', expectedCountry: 'Katar', expectedExotic: true },
+    { rawCountry: 'OM', expectedCountry: 'Oman', expectedExotic: true },
+    { rawCountry: 'Wegry', expectedCountry: 'Węgry', expectedExotic: false },
+    { rawCountry: 'HU', expectedCountry: 'Węgry', expectedExotic: false },
+    { rawCountry: 'Tuerkei', expectedCountry: 'Turcja', expectedExotic: false },
+    { rawCountry: 'Kroatien', expectedCountry: 'Chorwacja', expectedExotic: false },
+    { rawCountry: 'IE', expectedCountry: 'Irlandia', expectedExotic: false },
+  ];
+
+  cases.forEach(assertDreamtoursCountryNormalization);
+  cases.forEach(assertRainbowCountryNormalization);
+
+  const dtFallback = mapDreamtoursOffer(
+    makeDreamtoursRaw({
+      hotel: {
+        ...makeDreamtoursRaw().hotel,
+        country: undefined,
+        providerOriginalCountry: 'Tanzania I Zanzibar',
+        region: undefined,
+        destination: undefined,
+      },
+    }),
+    'WAW',
+    '2026-12-31',
+  );
+  assert.ok(dtFallback);
+  assert.equal(dtFallback.country, 'Tanzania');
+  assert.equal(dtFallback.region, 'Tanzania');
+  assert.equal((dtFallback.tagsMask & TG_EXOTIC) !== 0, true);
+
+  const rplFallback = extractRainbowHotelMeta(
+    makeRainbowBloczek({
+      BazoweInformacje: {
+        ...makeRainbowBloczek().BazoweInformacje,
+        Panstwa: ['Karaiby'],
+        Regiony: [],
+      },
+    }),
+  );
+  assert.ok(rplFallback);
+  assert.equal(rplFallback.country, 'Karaiby');
+  assert.equal(rplFallback.region, 'Karaiby');
+  assert.equal((rplFallback.metaTagsMask & TG_EXOTIC) !== 0, true);
+});

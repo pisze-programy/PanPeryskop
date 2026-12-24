@@ -130,6 +130,7 @@ export const EXOTIC_COUNTRY_NORMS: ReadonlySet<string> = new Set([
   'brazylia',
   'katar',
   'bahrajn',
+  'karaiby',
 ]);
 
 export function normalizeOriginCode(raw: string | null | undefined): string | null {

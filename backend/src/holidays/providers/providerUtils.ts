@@ -68,6 +68,23 @@ const BOARD_ENUM_MAP: Readonly<Record<string, BoardGroup>> = {
   according_to_program: 'prog',
 };
 
+const HOLIDAY_COUNTRY_ALIAS_MAP: Readonly<Record<string, string>> = {
+  'tanzania i zanzibar': 'Tanzania',
+  'emiraty arabskie': 'Emiraty Arabskie',
+  'zjednoczone emiraty arabskie': 'Emiraty Arabskie',
+  'katar bahrain': 'Katar',
+  'katar bahrajn': 'Katar',
+  wegry: 'Węgry',
+  hu: 'Węgry',
+  tuerkei: 'Turcja',
+  turkei: 'Turcja',
+  kroatien: 'Chorwacja',
+  om: 'Oman',
+  ie: 'Irlandia',
+};
+
+const ULTRA_AI_BOARD_RE = /\b(?:ultra\s+ai|ai\s*24\s*h|uai)\b|\bai\s*\+/;
+
 const DEFAULT_BOARD_LABELS: Readonly<Record<BoardGroup, string>> = {
   all_inclusive: 'All Inclusive',
   fb: 'Trzy posiłki',
@@ -296,7 +313,12 @@ function classifyNormalizedBoardText(norm: string): BoardGroup | null {
   if (!norm) return null;
   const exact = BOARD_ENUM_MAP[norm];
   if (exact) return exact;
-  if (norm.startsWith('all_inclusive') || norm.includes('all inclusive') || norm.includes('all-inclusive')) {
+  if (
+    norm.startsWith('all_inclusive') ||
+    norm.includes('all inclusive') ||
+    norm.includes('all-inclusive') ||
+    ULTRA_AI_BOARD_RE.test(norm)
+  ) {
     return 'all_inclusive';
   }
   if (norm.includes('full_board') || norm.includes('full board') || norm.includes('trzy posilki') || norm.includes('3 posilki') || norm.includes('pelne wyzywienie')) {
@@ -313,6 +335,13 @@ function classifyNormalizedBoardText(norm: string): BoardGroup | null {
   }
   if (norm.includes('program')) return 'prog';
   return null;
+}
+
+export function normalizeHolidayCountryName(raw: string | null | undefined): string {
+  const collapsed = (raw ?? '').trim().replace(/\s+/g, ' ');
+  if (!collapsed) return '';
+  const key = stripDiacriticsLower(collapsed).replace(/[-_]+/g, ' ').replace(/\s+/g, ' ');
+  return HOLIDAY_COUNTRY_ALIAS_MAP[key] ?? collapsed;
 }
 
 export function normalizeBoardGroup(

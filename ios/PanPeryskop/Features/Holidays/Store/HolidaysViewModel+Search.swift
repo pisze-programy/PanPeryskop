@@ -160,8 +160,8 @@ extension HolidaysViewModel {
         searchTask = Task.detached(priority: .userInitiated) {
             if debounce {
                 try? await Task.sleep(nanoseconds: HolidaysViewModel.searchDebounceNanoseconds)
-                guard !Task.isCancelled else { return }
             }
+            guard !Task.isCancelled else { return }
             let effectiveDocs = docs.isEmpty
                 ? HolidayFuzzyMatcher.prepareDocuments(from: fallbackOffers, languageCode: region.languageCode)
                 : docs

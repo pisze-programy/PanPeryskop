@@ -165,12 +165,15 @@ extension HolidayV2ShardDecoder {
         catalog: HolidayV2Catalog
     ) -> String? {
         if let originIndices = source.or {
-            let originIdx = originIndices[index]
-            guard catalog.origins.indices.contains(originIdx) else { return nil }
-            let code = catalog.origins[originIdx].uppercased()
-            return code.isEmpty ? nil : code
+            return lookupCatalogOriginCode(originIdx: originIndices[index], origins: catalog.origins)
         }
         let code = source.origin.uppercased()
+        return code.isEmpty ? nil : code
+    }
+
+    private static func lookupCatalogOriginCode(originIdx: Int, origins: [String]) -> String? {
+        guard origins.indices.contains(originIdx) else { return nil }
+        let code = origins[originIdx].uppercased()
         return code.isEmpty ? nil : code
     }
 

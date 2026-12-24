@@ -45,16 +45,20 @@ extension HolidaysViewModel {
         applyEnabledState(enabled)
     }
 
-    func clearV2StateForLegacyFallback() async {
+    func clearV2OnlyState() async {
         v2Manifest = nil
         v2ManifestEtag = nil
         v2CalendarSelectionKey = nil
         loadedV2SelectionSignature = nil
         v2OriginBrowseFallbackBySelection.removeAll()
-        manifest = nil
-        manifestEtag = nil
         await v2ShardCache.clearMemory()
         await v2ShardCache.clearCachedManifest()
+    }
+
+    func clearV2StateForLegacyFallback() async {
+        await clearV2OnlyState()
+        manifest = nil
+        manifestEtag = nil
     }
 
     func handleV2FetchTargetMutation(previous: HolidayV2FetchTarget) {

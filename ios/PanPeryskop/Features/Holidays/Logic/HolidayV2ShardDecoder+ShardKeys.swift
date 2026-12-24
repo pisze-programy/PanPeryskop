@@ -73,16 +73,25 @@ extension HolidayV2ShardDecoder {
         availableKeys: [String]?
     ) -> [String] {
         if let availableKeys {
-            let matching = availableKeys.filter { key in
-                guard let endIso = bucketEndIso(forShardKey: key) else { return false }
-                return endIso >= fromIso
-            }
-            return Array(Set(matching)).sorted()
+            return filterOpenEndedAvailableKeys(availableKeys, fromIso: fromIso)
         }
         if aggregate {
             return [formatAggregateKey(year: fromDate.year, month: fromDate.month, decade: decadeBucket(forDay: fromDate.day))]
         }
         return [formatMonthlyKey(year: fromDate.year, month: fromDate.month)]
+    }
+
+    private static func filterOpenEndedAvailableKeys(
+        _ availableKeys: [String],
+        fromIso: String
+    ) -> [String] {
+        let matching = availableKeys.filter { isShardKeyAtOrAfter($0, fromIso: fromIso) }
+        return Array(Set(matching)).sorted()
+    }
+
+    private static func isShardKeyAtOrAfter(_ key: String, fromIso: String) -> Bool {
+        guard let endIso = bucketEndIso(forShardKey: key) else { return false }
+        return endIso >= fromIso
     }
 
     private static func generateAggregateShardKeys(

@@ -443,18 +443,22 @@ final class HolidaysViewModel {
         errorMessage = nil
         originFetchTask?.cancel()
         if isV2Active {
-            v2CalendarSelectionKey = nil
-            loadedV2SelectionSignature = nil
-            originFetchTask = Task { [weak self] in
-                guard let self else { return }
-                _ = await self.loadV2ActiveSelection(preservePagination: false)
-            }
+            retryV2Load()
             return
         }
         let codes = effectiveFetchOriginCodes
         originFetchTask = Task { [weak self] in
             guard let self else { return }
             _ = await self.fetchOriginSnapshots(codes: codes, allSelectedCodes: codes, force: true)
+        }
+    }
+
+    private func retryV2Load() {
+        v2CalendarSelectionKey = nil
+        loadedV2SelectionSignature = nil
+        originFetchTask = Task { [weak self] in
+            guard let self else { return }
+            _ = await self.loadV2ActiveSelection(preservePagination: false)
         }
     }
 
@@ -669,10 +673,12 @@ final class HolidaysViewModel {
     static func sliceVerticalEntries(_ entries: [HolidayFeedEntry], maxOfferRows: Int) -> [HolidayFeedEntry] {
         var result: [HolidayFeedEntry] = []
         var offersSeen = 0
-        for entry in entries {
-            guard offersSeen < maxOfferRows else { break }
+        var index = 0
+        while index < entries.count && offersSeen < maxOfferRows {
+            let entry = entries[index]
             offersSeen += isOfferEntry(entry) ? 1 : 0
             result.append(entry)
+            index += 1
         }
         return result
     }

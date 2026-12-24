@@ -64,9 +64,10 @@ enum HolidayFiltering: Sendable {
     ) -> Int? {
         let tokens = normalizedQueryTokens(state.trimmedQuery)
         var total = 0
-        for (index, offer) in offers.enumerated() {
-            guard !shouldAbortForCancellation(at: index) else { return nil }
-            total += matchesOffer(offer, state: state, queryTokens: tokens, todayIso: todayIso) ? 1 : 0
+        var index = 0
+        while index < offers.count && !shouldAbortForCancellation(at: index) {
+            total += matchesOffer(offers[index], state: state, queryTokens: tokens, todayIso: todayIso) ? 1 : 0
+            index += 1
         }
         return Task.isCancelled ? nil : total
     }

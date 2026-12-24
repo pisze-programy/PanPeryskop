@@ -42,7 +42,7 @@ extension HolidaysViewModel {
                 ifNoneMatch: manifestEtag,
                 using: httpClient
             )
-            await clearV2StateForLegacyFallback()
+            await clearV2OnlyState()
             await handleManifestResponse(response.manifest, etag: response.etag)
         } catch {
             applyOfflineManifestFallback(previousV2: offlineV2Manifest, previousV2Etag: offlineV2Etag)

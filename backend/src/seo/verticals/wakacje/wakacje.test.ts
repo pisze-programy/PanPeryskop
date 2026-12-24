@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import type { HolidaySourceHost } from '../../../config/holidayProviders';
 import { FLIGHT_AIRPORT_LINKS } from '../../../config/seo';
 import {
   HOLIDAY_AIRPORTS,
@@ -22,7 +23,14 @@ import { canonicalPath, resolveOutputFilePath } from '../../domain/paths';
 import type { GeneratedPage, LiveSiteData } from '../../domain/types';
 import { createDefaultBuildDeps } from '../../infra/defaultDeps';
 import { buildSite } from '../../usecases/buildSite';
-import { MAX_AIRPORT_COUNTRY_PAGES, MAX_REGION_PAGES, safeOfferLaunchUrl } from './data';
+import { formatArbitrageBadgeHtml, renderOffersSectionHtml } from './components';
+import {
+  buildWakacjeDataset,
+  isUsableOffer,
+  MAX_AIRPORT_COUNTRY_PAGES,
+  MAX_REGION_PAGES,
+  safeOfferLaunchUrl,
+} from './data';
 import {
   countryInPhrase,
   countryToPhrase,
@@ -335,7 +343,6 @@ function buildRealisticLiveSiteData(): LiveSiteData {
       or: 'SZZ',
       d: '2026-06-25',
       z: 2199,
-      u: 'javascript:alert(1)',
       sc: 88,
     }),
     makeOffer({
@@ -346,8 +353,29 @@ function buildRealisticLiveSiteData(): LiveSiteData {
       or: 'SZZ',
       d: '2026-07-01',
       z: 2890,
-      u: 'https://evil.example/oferty/turcja/bad-123.html',
       sc: 86,
+    }),
+    makeOffer({
+      id: 'tur-szz-bad-js',
+      h: 'Blocked Javascript URL Hotel',
+      c: 'Turcja',
+      r: 'Riwiera Turecka',
+      or: 'SZZ',
+      d: '2026-06-28',
+      z: 1499,
+      u: 'javascript:alert(1)',
+      sc: 99,
+    }),
+    makeOffer({
+      id: 'tur-szz-bad-host',
+      h: 'Blocked Foreign Host Hotel',
+      c: 'Turcja',
+      r: 'Riwiera Turecka',
+      or: 'SZZ',
+      d: '2026-07-02',
+      z: 1599,
+      u: 'https://evil.example/oferty/turcja/bad-123.html',
+      sc: 98,
     }),
     makeOffer({
       id: 'tur-szz-4',
@@ -992,6 +1020,7 @@ function walkTsFiles(dir: string): string[] {
 const HOLIDAYS_IMPORT_RE = /from\s+['"][^'"]*holidays\//;
 const NODE_IMPORT_RE = /from\s+['"]node:/;
 const LEGACY_SOURCE_PAIR_RE = /Wakacje\.pl\s*(?:i|oraz|,)\s*TUI/i;
+const STALE_180D_COPY_RE = /180[\s-]dni/i;
 const SIBLING_VERTICAL_IMPORT_RE = /from\s+['"]\.\.\/(wakacje|citybreak|loty|sport|michelin|wydarzenia)\b/;
 
 function assertSeoFileGuardrails(filePath: string): void {
@@ -1006,6 +1035,7 @@ function assertSeoFileGuardrails(filePath: string): void {
   assert.ok(!isPureLayer || !NODE_IMPORT_RE.test(content), `Forbidden node:* import in pure SEO file ${filePath}`);
   const isCopyLayer = filePath.includes('/verticals/') || filePath.includes('/render/');
   assert.ok(!isCopyLayer || !LEGACY_SOURCE_PAIR_RE.test(content), `Hardcoded legacy provider label in ${filePath}`);
+  assert.ok(!isCopyLayer || !STALE_180D_COPY_RE.test(content), `Stale 180-day price history copy in ${filePath}`);
   assert.ok(
     !filePath.includes('/verticals/') || !SIBLING_VERTICAL_IMPORT_RE.test(content),
     `Forbidden cross-vertical import in ${filePath}`,
@@ -1018,4 +1048,417 @@ test('SEO architecture guardrails: zero seo->holidays imports, zero node:* in pu
   const allTsFiles = walkTsFiles(seoRoot);
   assert.ok(allTsFiles.length > 30);
   allTsFiles.forEach(assertSeoFileGuardrails);
+});
+
+function buildCappedOffersForCountry(
+  item: { c: string; r: string; or: string },
+  countryIdx: number,
+  perCountry: number,
+): HolidayOfferWire[] {
+  return Array.from({ length: perCountry }, (_, i) => {
+    const seq = countryIdx * 10 + i + 1;
+    return makeOffer({
+      id: `fly:cap-${seq}`,
+      h: `${item.c} Resort ${i + 1}`,
+      c: item.c,
+      r: item.r,
+      or: item.or,
+      d: '2026-07-10',
+      z: 1800 + seq * 35,
+      sh: 'fly.pl',
+      u: `https://fly.pl/wycieczka/kraj-region/hotel-${seq}/TOKEN1234567890${String(seq).padStart(4, '0')}/`,
+      sc: 95 - i,
+    });
+  });
+}
+
+function buildCapped20TopOffers(): HolidayOfferWire[] {
+  const countries = [
+    { c: 'Egipt', r: 'Hurghada', or: 'WAW' },
+    { c: 'Turcja', r: 'Riwiera Turecka', or: 'KTW' },
+    { c: 'Grecja', r: 'Kreta', or: 'GDN' },
+    { c: 'Hiszpania', r: 'Majorka', or: 'KRK' },
+    { c: 'Tunezja', r: 'Djerba', or: 'WRO' },
+    { c: 'Cypr', r: 'Pafos', or: 'POZ' },
+    { c: 'Bułgaria', r: 'Słoneczny Brzeg', or: 'BER' },
+  ];
+  return countries.flatMap((item, countryIdx) =>
+    buildCappedOffersForCountry(item, countryIdx, countryIdx < 6 ? 3 : 2),
+  );
+}
+
+test('full-catalog v2 slices keep route, region, and theme pages published under 20-offer topOffers cap', () => {
+  const cappedTop20 = buildCapped20TopOffers();
+  assert.equal(cappedTop20.length, 20);
+  const egyptSample = cappedTop20.filter((o) => o.c === 'Egipt');
+  const turkeySample = cappedTop20.filter((o) => o.c === 'Turcja');
+  assert.equal(egyptSample.length, 3);
+  assert.equal(turkeySample.length, 3);
+
+  const summary: HolidayV2SeoSummary = {
+    v: 2,
+    gen: 'gen-full-slices',
+    updatedAt: FIXED_UPDATED_MS,
+    totalOffers: 340_000,
+    totalHotels: 18_500,
+    activeOrigins: 17,
+    activeSources: ['fly.pl', 'r.pl', 'dreamtours.pl', 'wakacje.pl'],
+    verifiedDropCount: 18_450,
+    overall: {
+      offerCount: 340_000,
+      hotelCount: 18_500,
+      minPricePln: 1299,
+      maxPricePln: 19_900,
+      allInclusiveMinPricePln: 1499,
+      topRating: 4.9,
+      verifiedDropCount: 18_450,
+      months: [{ yearMonth: '2026-11', offerCount: 28_000, minPricePln: 1299, minAiPricePln: 1499 }],
+      boards: [
+        { board: 'all_inclusive', offerCount: 210_000, minPricePln: 1499 },
+        { board: 'hb', offerCount: 75_000, minPricePln: 1299 },
+      ],
+      topOffers: cappedTop20,
+    },
+    byOrigin: {
+      WAW: {
+        offerCount: 112_000,
+        hotelCount: 9_400,
+        minPricePln: 1299,
+        maxPricePln: 17_000,
+        allInclusiveMinPricePln: 1499,
+        topRating: 4.9,
+        months: [{ yearMonth: '2026-11', offerCount: 14_000, minPricePln: 1299, minAiPricePln: 1499 }],
+        boards: [
+          { board: 'all_inclusive', offerCount: 74_000, minPricePln: 1499 },
+          { board: 'hb', offerCount: 24_000, minPricePln: 1299 },
+        ],
+        topOffers: egyptSample,
+      },
+      KTW: {
+        offerCount: 84_500,
+        hotelCount: 7_200,
+        minPricePln: 1399,
+        maxPricePln: 15_500,
+        allInclusiveMinPricePln: 1599,
+        topRating: 4.8,
+        months: [{ yearMonth: '2026-10', offerCount: 11_000, minPricePln: 1399, minAiPricePln: 1599 }],
+        boards: [
+          { board: 'all_inclusive', offerCount: 56_000, minPricePln: 1599 },
+          { board: 'hb', offerCount: 19_000, minPricePln: 1399 },
+        ],
+        topOffers: turkeySample,
+      },
+    },
+    byCountry: {
+      egipt: {
+        offerCount: 96_000,
+        hotelCount: 1_900,
+        minPricePln: 1399,
+        maxPricePln: 12_000,
+        allInclusiveMinPricePln: 1499,
+        topRating: 4.9,
+        months: [{ yearMonth: '2026-11', offerCount: 12_500, minPricePln: 1399, minAiPricePln: 1499 }],
+        boards: [
+          { board: 'all_inclusive', offerCount: 85_000, minPricePln: 1499 },
+          { board: 'hb', offerCount: 11_000, minPricePln: 1399 },
+        ],
+        topOffers: egyptSample,
+      },
+      turcja: {
+        offerCount: 108_000,
+        hotelCount: 2_300,
+        minPricePln: 1450,
+        maxPricePln: 14_500,
+        allInclusiveMinPricePln: 1590,
+        topRating: 4.9,
+        months: [{ yearMonth: '2026-10', offerCount: 15_000, minPricePln: 1450, minAiPricePln: 1590 }],
+        boards: [
+          { board: 'all_inclusive', offerCount: 94_000, minPricePln: 1590 },
+          { board: 'hb', offerCount: 14_000, minPricePln: 1450 },
+        ],
+        topOffers: turkeySample,
+      },
+    },
+    byTheme: {
+      'all-inclusive': {
+        offerCount: 210_000,
+        hotelCount: 11_400,
+        minPricePln: 1499,
+        maxPricePln: 18_500,
+        allInclusiveMinPricePln: 1499,
+        topRating: 4.9,
+        verifiedDropCount: 9_200,
+        months: [{ yearMonth: '2026-11', offerCount: 25_000, minPricePln: 1499, minAiPricePln: 1499 }],
+        boards: [{ board: 'all_inclusive', offerCount: 210_000, minPricePln: 1499 }],
+        byCountry: {
+          egipt: {
+            countryName: 'Egipt',
+            offerCount: 85_000,
+            hotelCount: 1_750,
+            minPricePln: 1499,
+            maxPricePln: 11_800,
+            allInclusiveMinPricePln: 1499,
+          },
+          turcja: {
+            countryName: 'Turcja',
+            offerCount: 94_000,
+            hotelCount: 2_100,
+            minPricePln: 1590,
+            maxPricePln: 13_900,
+            allInclusiveMinPricePln: 1590,
+          },
+        },
+        topOffers: cappedTop20,
+      },
+    },
+    byRegion: {
+      'egipt/hurghada': {
+        countrySlug: 'egipt',
+        countryName: 'Egipt',
+        regionSlug: 'hurghada',
+        regionName: 'Hurghada',
+        airports: ['WAW', 'KTW', 'GDN'],
+        offerCount: 42_500,
+        hotelCount: 680,
+        minPricePln: 1399,
+        maxPricePln: 10_200,
+        allInclusiveMinPricePln: 1499,
+        topRating: 4.9,
+        months: [{ yearMonth: '2026-11', offerCount: 8_400, minPricePln: 1399, minAiPricePln: 1499 }],
+        boards: [
+          { board: 'all_inclusive', offerCount: 38_000, minPricePln: 1499 },
+          { board: 'hb', offerCount: 4_500, minPricePln: 1399 },
+        ],
+        topOffers: egyptSample,
+      },
+      'turcja/riwiera-turecka': {
+        countrySlug: 'turcja',
+        countryName: 'Turcja',
+        regionSlug: 'riwiera-turecka',
+        regionName: 'Riwiera Turecka',
+        airports: ['KTW', 'WAW'],
+        offerCount: 51_200,
+        hotelCount: 890,
+        minPricePln: 1450,
+        maxPricePln: 12_900,
+        allInclusiveMinPricePln: 1590,
+        topRating: 4.9,
+        months: [{ yearMonth: '2026-10', offerCount: 9_800, minPricePln: 1450, minAiPricePln: 1590 }],
+        boards: [
+          { board: 'all_inclusive', offerCount: 47_000, minPricePln: 1590 },
+          { board: 'hb', offerCount: 4_200, minPricePln: 1450 },
+        ],
+        topOffers: turkeySample,
+      },
+    },
+    byAirportCountry: {
+      'WAW/egipt': {
+        origin: 'WAW',
+        countrySlug: 'egipt',
+        countryName: 'Egipt',
+        offerCount: 48_000,
+        hotelCount: 1_200,
+        minPricePln: 1399,
+        maxPricePln: 11_500,
+        allInclusiveMinPricePln: 1499,
+        topRating: 4.9,
+        months: [{ yearMonth: '2026-11', offerCount: 7_900, minPricePln: 1399, minAiPricePln: 1499 }],
+        boards: [
+          { board: 'all_inclusive', offerCount: 43_000, minPricePln: 1499 },
+          { board: 'hb', offerCount: 5_000, minPricePln: 1399 },
+        ],
+        topOffers: egyptSample,
+      },
+      'KTW/turcja': {
+        origin: 'KTW',
+        countrySlug: 'turcja',
+        countryName: 'Turcja',
+        offerCount: 39_100,
+        hotelCount: 1_050,
+        minPricePln: 1450,
+        maxPricePln: 13_400,
+        allInclusiveMinPricePln: 1590,
+        topRating: 4.9,
+        months: [{ yearMonth: '2026-10', offerCount: 6_400, minPricePln: 1450, minAiPricePln: 1590 }],
+        boards: [
+          { board: 'all_inclusive', offerCount: 35_000, minPricePln: 1590 },
+          { board: 'hb', offerCount: 4_100, minPricePln: 1450 },
+        ],
+        topOffers: turkeySample,
+      },
+    },
+  };
+
+  const pages = generateWakacjePages({
+    ...makeBaseSiteData('live'),
+    holidaySummary: summary,
+  });
+  assertUniqueFlatOutputPaths(pages);
+  assertAllInternalWakacjeLinksValid(pages);
+  pages.forEach(assertHtmlPageSchemaAndCta);
+
+  const byPath = new Map(pages.map((p) => [p.path, p]));
+  const regionPages = pages.filter((p) => p.section === 'wakacje-region');
+  const routePages = pages.filter((p) => p.section === 'wakacje-route');
+  assert.ok(regionPages.length >= 2, 'Region pages must stay published under 20-offer topOffers cap');
+  assert.ok(routePages.length >= 2, 'Route pages must stay published under 20-offer topOffers cap');
+
+  const routeHtml = byPath.get('/wakacje/z-warszawy/egipt')?.html ?? '';
+  assert.ok(routeHtml.includes('48\u00a0000'), 'Route page must show full-catalog 48 000 offers');
+  assert.ok(routeHtml.includes('43\u00a0000'), 'Route board table must show full-catalog board count');
+  assert.ok(routeHtml.includes('listopad 2026'), 'Route FAQ must use full-catalog months');
+  assert.equal(routeHtml.includes('<td class="is-right">3</td>'), false, 'Route page must never render capped count 3');
+
+  const regionHtml = byPath.get('/wakacje/egipt/hurghada')?.html ?? '';
+  assert.ok(regionHtml.includes('42\u00a0500'), 'Region page must show full-catalog 42 500 offers');
+  assert.ok(regionHtml.includes('38\u00a0000'), 'Region board table must show full-catalog board count');
+  assert.ok(regionHtml.includes('listopad 2026'), 'Region FAQ must use full-catalog months');
+
+  const themeHtml = byPath.get('/wakacje/all-inclusive')?.html ?? '';
+  assert.ok(themeHtml.includes('210\u00a0000'), 'Theme hero must show full-catalog count');
+  assert.ok(themeHtml.includes('85\u00a0000'), 'Theme country table must show full-catalog Egipt count');
+  assert.ok(themeHtml.includes('94\u00a0000'), 'Theme country table must show full-catalog Turcja count');
+  assert.ok(themeHtml.includes('9\u00a0200'), 'Theme stats must show full-catalog verified drops');
+  assert.ok(themeHtml.includes('30-dniową historię zmian cen'));
+  assert.equal(themeHtml.includes('<td class="is-right">3</td>'), false, 'Theme table must never render capped count 3');
+
+  const wawHtml = byPath.get('/wakacje/z-warszawy')?.html ?? '';
+  assert.ok(wawHtml.includes('48\u00a0000'), 'Airport country table must show full-catalog 48 000 route count');
+  assert.ok(wawHtml.includes('74\u00a0000'), 'Airport board table must show full-catalog board count');
+
+  const hubHtml = byPath.get('/wakacje')?.html ?? '';
+  assert.ok(hubHtml.includes('18\u00a0450'), 'Hub must report full-catalog verifiedDropCount');
+  assert.ok(hubHtml.includes('30-dniową historię cen'));
+});
+
+test('country page uses dynamic activeOriginCount fallback instead of hardcoded 17', () => {
+  const summary: HolidayV2SeoSummary = {
+    v: 2,
+    gen: 'gen-active-origins',
+    updatedAt: FIXED_UPDATED_MS,
+    totalOffers: 120,
+    totalHotels: 30,
+    activeOrigins: 6,
+    activeSources: ['fly.pl'],
+    overall: {
+      offerCount: 120,
+      hotelCount: 30,
+      minPricePln: 1999,
+      maxPricePln: 4999,
+      allInclusiveMinPricePln: 2299,
+      topRating: 4.6,
+      months: [],
+      topOffers: [],
+    },
+    byOrigin: {},
+    byCountry: {
+      malta: {
+        offerCount: 120,
+        hotelCount: 30,
+        minPricePln: 1999,
+        maxPricePln: 4999,
+        allInclusiveMinPricePln: 2299,
+        topRating: 4.6,
+        months: [],
+        topOffers: [],
+      },
+    },
+    byTheme: {},
+  };
+  const pages = generateWakacjePages({ ...makeBaseSiteData('live'), holidaySummary: summary });
+  const maltaHtml = pages.find((p) => p.path === '/wakacje/malta')?.html ?? '';
+  assert.ok(
+    maltaHtml.includes('<span class="seo-stat-value">6</span><span class="seo-stat-label">Lotniska wylotu</span>'),
+    'Country stats must fall back to dynamic activeOrigins count',
+  );
+});
+
+test('unknown sh host and corrupt CDN offer fields drop cleanly without throwing, and oc XSS is escaped', () => {
+  const unknownSourceOffer = makeOffer({
+    id: 'bad-sh',
+    sh: 'rogue-broker.example' as HolidaySourceHost,
+    u: 'https://rogue-broker.example/offer/1',
+  });
+  const maliciousOcOffer = makeOffer({
+    id: 'bad-oc',
+    oc: '<script>alert(1)</script>' as unknown as number,
+    mp: 3200,
+    z: 2400,
+  });
+  const badRatingOffer = makeOffer({ id: 'bad-rt', rt: Number.NaN });
+  const badNightsOffer = makeOffer({ id: 'bad-n', n: 0 });
+  const badDateOffer = makeOffer({ id: 'bad-d', d: 'not-a-date' });
+  const impossibleDateOffer = makeOffer({ id: 'bad-d2', d: '2026-02-30' });
+  const validOffer = makeOffer({ id: 'good-1', h: 'Verified Safe Hotel', oc: 3, mp: 2999, z: 2499 });
+
+  assert.equal(isUsableOffer(unknownSourceOffer), false);
+  assert.equal(isUsableOffer(maliciousOcOffer), false);
+  assert.equal(isUsableOffer(badRatingOffer), false);
+  assert.equal(isUsableOffer(badNightsOffer), false);
+  assert.equal(isUsableOffer(badDateOffer), false);
+  assert.equal(isUsableOffer(impossibleDateOffer), false);
+  assert.equal(isUsableOffer(validOffer), true);
+  assert.equal(safeOfferLaunchUrl(unknownSourceOffer), null);
+
+  const summary = buildSampleV2Summary();
+  summary.overall = {
+    ...summary.overall,
+    topOffers: [
+      unknownSourceOffer,
+      maliciousOcOffer,
+      badRatingOffer,
+      badNightsOffer,
+      badDateOffer,
+      validOffer,
+    ],
+  };
+
+  const data: LiveSiteData = { ...makeBaseSiteData('live'), holidaySummary: summary };
+  const pages = generateWakacjePages(data);
+  const hubHtml = pages.find((p) => p.path === '/wakacje')?.html ?? '';
+  assert.ok(hubHtml.includes('Verified Safe Hotel'));
+  assert.equal(hubHtml.includes('rogue-broker.example'), false);
+  assert.equal(hubHtml.includes('<script>alert(1)</script>'), false);
+
+  const escapedBadge = formatArbitrageBadgeHtml(
+    500,
+    '<script>alert(1)</script>' as unknown as number,
+  );
+  assert.equal(escapedBadge.includes('<script>'), false);
+  assert.ok(escapedBadge.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+
+  const dataset = buildWakacjeDataset(data);
+  const directHtml = renderOffersSectionHtml(
+    [
+      makeOffer({
+        id: 'direct-xss',
+        dp: '25<script>alert(2)</script>' as unknown as number,
+        oc: '<script>alert(1)</script>' as unknown as number,
+        mp: 3000,
+      }),
+    ],
+    dataset,
+    'Oferty',
+    'Tabela',
+  );
+  assert.equal(directHtml.includes('<script>'), false);
+});
+
+test('holidaysDisabled suppresses stale or legacy offers from wakacje generator', () => {
+  const staleData: LiveSiteData = {
+    ...buildRealisticLiveSiteData(),
+    holidaysDisabled: true,
+    holidaysDisabledMessage: 'Moduł <script>alert(1)</script> wyłączony.',
+  };
+  const pages = generateWakacjePages(staleData);
+  assertUniqueFlatOutputPaths(pages);
+  assertAllInternalWakacjeLinksValid(pages);
+  assert.equal(pages.some((p) => p.section === 'wakacje-region' || p.section === 'wakacje-route'), false);
+  assert.equal(pages.some((p) => p.feedItem !== undefined), false);
+
+  const hubHtml = pages.find((p) => p.path === '/wakacje')?.html ?? '';
+  assert.equal(hubHtml.includes('Sunrise Royal Makadi'), false);
+  assert.equal(hubHtml.includes('<script>alert(1)</script>'), false);
+  assert.ok(hubHtml.includes('Moduł &lt;script&gt;alert(1)&lt;/script&gt; wyłączony.'));
+  assert.equal(extractOutboundAnchors(hubHtml).length, 0);
 });

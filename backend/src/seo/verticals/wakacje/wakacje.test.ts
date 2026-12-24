@@ -605,12 +605,61 @@ test('live mode deduplicates offers, applies all 6 themes, validates URLs, escap
   pages.forEach(assertHtmlPageSchemaAndCta);
 });
 
-test('safeOfferLaunchUrl rejects disallowed hosts and query injection while decorating valid wakacje.pl URLs', () => {
+test('safeOfferLaunchUrl rejects disallowed hosts and query injection while decorating wakacje.pl and dreamtours.pl URLs', () => {
   const validWakacje = makeOffer({ id: 'ok-1', or: 'SZZ', d: '2026-07-05', n: 7, b: 'all_inclusive' });
   assert.equal(
     safeOfferLaunchUrl(validWakacje),
     'https://www.wakacje.pl/oferty/egipt/hurghada/sunrise-royal-makadi-123456.html?od-2026-07-05,7-dni,all-inclusive,ze-szczecina',
   );
+
+  const validDreamtours = makeOffer({
+    id: 'dt-ok-1',
+    sh: 'dreamtours.pl',
+    or: 'RZE',
+    d: '2027-01-24',
+    n: 7,
+    b: 'all_inclusive',
+    u: 'https://dreamtours.pl/egipt,sharm-el-sheikh,sharm-el-sheikh,rixos-sharm-el-sheikh,185342',
+  });
+  assert.equal(
+    safeOfferLaunchUrl(validDreamtours),
+    'https://dreamtours.pl/egipt,sharm-el-sheikh,sharm-el-sheikh,rixos-sharm-el-sheikh,185342?dateF=2027-01-24&dateT=2027-01-31&durF=7&durT=7&dep=RZE&board=AI&adl=2&drawer=true',
+  );
+
+  const validDreamtoursMerlinx = makeOffer({
+    id: 'dt-ok-2',
+    sh: 'dreamtours.pl',
+    or: 'WAW',
+    d: '2026-12-29',
+    n: 7,
+    b: 'hb',
+    u: 'https://dreamtours.pl/egipt,hurghada,sunrise-holidays-resort,33-m',
+  });
+  assert.equal(
+    safeOfferLaunchUrl(validDreamtoursMerlinx),
+    'https://dreamtours.pl/egipt,hurghada,sunrise-holidays-resort,33-m?dateF=2026-12-29&dateT=2027-01-05&durF=7&durT=7&dep=WAW&board=HB&adl=2&drawer=true',
+  );
+
+  const dreamtoursWithExistingQuery = makeOffer({
+    id: 'dt-ok-3',
+    sh: 'dreamtours.pl',
+    or: 'POZ',
+    d: '2027-07-08',
+    n: 10,
+    b: 'bb',
+    u: 'https://dreamtours.pl/malta,st-julians,the-district,648529?departureAirports=POZ&dateF=2027-07-08',
+  });
+  assert.equal(
+    safeOfferLaunchUrl(dreamtoursWithExistingQuery),
+    'https://dreamtours.pl/malta,st-julians,the-district,648529?dateF=2027-07-08&dateT=2027-07-18&durF=10&durT=10&dep=POZ&board=BB&adl=2&drawer=true',
+  );
+
+  const brokenDreamtours = makeOffer({
+    id: 'dt-bad-1',
+    sh: 'dreamtours.pl',
+    u: 'https://dreamtours.pl/wakacje/turcja/dream-lara-beach/offer-99',
+  });
+  assert.equal(safeOfferLaunchUrl(brokenDreamtours), null);
 
   const injectedWakacje = makeOffer({
     id: 'bad-1',
@@ -807,7 +856,7 @@ function buildSampleV2Summary(
     or: 'BER',
     d: '2026-07-04',
     z: 2099,
-    u: 'https://dreamtours.pl/wakacje/turcja/dream-lara-beach/offer-99',
+    u: 'https://dreamtours.pl/turcja,riwiera-turecka,dream-lara-beach,648529',
     im: 'https://cdn.dreamtours.pl/hotels/lara.jpg',
     sh: 'dreamtours.pl',
     sc: 90,
@@ -964,7 +1013,13 @@ test('v2 holidaySummary drives full-catalog counts, prices, months, multi-provid
   const outbound = extractOutboundAnchors(hubHtml);
   assert.ok(outbound.some((a) => a.href.startsWith('https://fly.pl/wycieczka/')));
   assert.ok(outbound.some((a) => a.href.startsWith('https://r.pl/grecja-kreta/')));
-  assert.ok(outbound.some((a) => a.href.startsWith('https://dreamtours.pl/wakacje/')));
+  assert.ok(
+    outbound.some(
+      (a) =>
+        a.href ===
+        'https://dreamtours.pl/turcja,riwiera-turecka,dream-lara-beach,648529?dateF=2026-07-04&amp;dateT=2026-07-11&amp;durF=7&amp;durT=7&amp;dep=BER&amp;board=AI&amp;adl=2&amp;drawer=true',
+    ),
+  );
   assert.ok(outbound.some((a) => a.href.startsWith('https://www.wakacje.pl/oferty/')));
 
   const hubSchemas = extractJsonLdBlocks(hubHtml);

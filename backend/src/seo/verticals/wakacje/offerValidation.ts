@@ -1,4 +1,8 @@
-import { isAllowedHolidayOfferUrl, isHolidaySourceHost } from '../../../config/holidayProviders';
+import {
+  buildDreamtoursDeepLinkUrl,
+  isAllowedHolidayOfferUrl,
+  isHolidaySourceHost,
+} from '../../../config/holidayProviders';
 import {
   computeDaysUntilDeparture,
   HOLIDAY_SIGNAL_HIST_DROP,
@@ -97,17 +101,34 @@ export function isUsableOffer(offer: HolidayOfferWire): boolean {
   return hasValidOfferSourceAndOptionalFields(offer);
 }
 
-export function safeOfferLaunchUrl(offer: HolidayOfferWire): string | null {
-  if (!isHolidaySourceHost(offer.sh) || typeof offer.u !== 'string') return null;
-  if (!isAllowedHolidayOfferUrl(offer.u, offer.sh)) return null;
-  if (offer.sh !== 'wakacje.pl') return offer.u;
-  if (typeof offer.d !== 'string' || !ISO_DATE_RE.test(offer.d) || !Number.isInteger(offer.n) || offer.n <= 0) {
-    return offer.u;
-  }
+function decorateWakacjeLaunchUrl(offer: HolidayOfferWire): string {
+  if (!isValidIsoDate(offer.d) || !Number.isInteger(offer.n) || offer.n <= 0) return offer.u;
   const airport = WAKACJE_AIRPORT_BY_CODE.get(offer.or);
   if (!airport) return offer.u;
   const boardToken = WAKACJE_BOARD_QUERY_TOKEN[offer.b];
   return `${offer.u}?od-${offer.d},${offer.n}-dni,${boardToken},${airport.wakacjeQueryToken}`;
+}
+
+function decorateDreamtoursLaunchUrl(offer: HolidayOfferWire): string {
+  if (typeof offer.d !== 'string' || !Number.isInteger(offer.n)) return offer.u;
+  const origin = typeof offer.or === 'string' ? offer.or.trim().toUpperCase() : '';
+  if (!KNOWN_ORIGIN_IATAS.has(origin)) return offer.u;
+  return (
+    buildDreamtoursDeepLinkUrl(offer.u, {
+      originIata: origin,
+      departureDate: offer.d,
+      nights: offer.n,
+      boardGroup: offer.b,
+    }) ?? offer.u
+  );
+}
+
+export function safeOfferLaunchUrl(offer: HolidayOfferWire): string | null {
+  if (!isHolidaySourceHost(offer.sh) || typeof offer.u !== 'string') return null;
+  if (!isAllowedHolidayOfferUrl(offer.u, offer.sh)) return null;
+  if (offer.sh === 'wakacje.pl') return decorateWakacjeLaunchUrl(offer);
+  if (offer.sh === 'dreamtours.pl') return decorateDreamtoursLaunchUrl(offer);
+  return offer.u;
 }
 
 export function offerArbitrageSaving(offer: HolidayOfferWire): number {

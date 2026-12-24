@@ -1277,7 +1277,7 @@ final class HolidaysV2ParityTests: XCTestCase {
         XCTAssertEqual(vm.preparedSearchDocumentCountForTesting, 12)
 
         vm.dismissSearch()
-        XCTAssertEqual(vm.preparedSearchDocumentCountForTesting, 0)
+        XCTAssertEqual(vm.preparedSearchDocumentCountForTesting, 12)
         XCTAssertFalse(vm.searchDiscoveryHub.isEmpty)
 
         vm.openSearch()
@@ -1507,7 +1507,7 @@ final class HolidaysV2ParityTests: XCTestCase {
         XCTAssertEqual(vm.currentOriginOffers.map(\.hotelName), ["Creta Blue"])
     }
 
-    func testBrowseFailureAfterTermsOnlyLoadFallsBackToLegacyV1() async {
+    func testBrowseFailureAfterTermsOnlyLoadKeepsV2AndSurfacesError() async {
         let store = makeStore()
         store.saveDateWindow(HolidayDateWindow(fromIso: "2027-06-01", toIso: "2027-06-14"))
         let catalogData = makeWave1CatalogData()

@@ -36,18 +36,22 @@ final class HolidaysTests: XCTestCase {
         HolidayStore(directoryURL: tempDir, defaultsSuiteName: defaultsSuiteName)
     }
 
+    private static let defaultTestNow = Date(timeIntervalSince1970: 1_796_800_000)
+
     private func makeViewModel(
         store: HolidayStore? = nil,
-        nowProvider: @escaping () -> Date = Date.init,
+        nowProvider: @escaping () -> Date = { HolidaysTests.defaultTestNow },
         defaultCityId: String? = nil,
-        analytics: HolidayAnalyticsSink = .live
+        analytics: HolidayAnalyticsSink = .live,
+        imagePrefetcher: @escaping HolidayImagePrefetcher = { _, _ in }
     ) -> HolidaysViewModel {
         HolidaysViewModel(
             httpClient: makeClient(),
             store: store ?? makeStore(),
             nowProvider: nowProvider,
             defaultCityIdProvider: { defaultCityId },
-            analytics: analytics
+            analytics: analytics,
+            imagePrefetcher: imagePrefetcher
         )
     }
 
@@ -566,7 +570,21 @@ final class HolidaysTests: XCTestCase {
             showsOriginTag: false,
             todayIso: "2026-12-09"
         )
-        XCTAssertTrue(tinyHub.isEmpty)
+        XCTAssertFalse(tinyHub.isEmpty)
+        XCTAssertTrue(tinyHub.quickPresets.contains { $0.id == "all_inclusive" })
+        XCTAssertTrue(tinyHub.quickPresets.contains { $0.id == "five_stars" })
+
+        let plainOffers = [
+            makeOffer(id: "plain-1", hotel: "Plain One", country: "Grecja", stars: 4, departureDate: "2027-07-10", boardGroup: .bb, boardDescription: "Śniadania"),
+            makeOffer(id: "plain-2", hotel: "Plain Two", country: "Turcja", stars: 4, departureDate: "2027-08-10", boardGroup: .bb, boardDescription: "Śniadania"),
+        ]
+        let plainTinyHub = HolidayDiscoveryHubBuilder.build(
+            offers: plainOffers,
+            originLabel: "Poznań",
+            showsOriginTag: false,
+            todayIso: "2026-12-09"
+        )
+        XCTAssertTrue(plainTinyHub.isEmpty)
     }
 
     func testInAppBrowserAwsWafAndAllowedDomainsAndRemoteImageFailure() {
@@ -2861,6 +2879,258 @@ final class HolidaysTests: XCTestCase {
     private func oracleImageTier(_ url: URL) -> Int {
         if HolidayCoverRanker.isInteriorImageURL(url) { return 0 }
         return url.host?.lowercased() == "i.wakacje.pl" ? 2 : 1
+    }
+
+    func testSearchIsSearchingLifecycleLastMinuteWindowIndexReuseAndPagination() async {
+        let vm = makeViewModel(defaultCityId: "poznan")
+        var offers: [HolidayOffer] = (0..<65).map { index in
+            makeOffer(
+                id: "lm:\(index)",
+                hotel: "Resort Horizon \(index)",
+                country: "Turcja",
+                origin: "POZ",
+                departureDate: "2026-12-29",
+                price: 2200 + index * 10,
+                signalFlags: [],
+                tagFlags: []
+            )
+        }
+        offers.append(
+            makeOffer(
+                id: "future:1",
+                hotel: "Summer Bay",
+                country: "Grecja",
+                origin: "POZ",
+                departureDate: "2027-07-20",
+                price: 3100,
+                signalFlags: [],
+                tagFlags: []
+            )
+        )
+        vm.setLoadedOffersForTesting(offers, originCode: "POZ")
+
+        XCTAssertFalse(vm.isSearching)
+        vm.openSearch()
+        vm.selectHubQuery("Last Minute")
+        XCTAssertTrue(vm.isSearching)
+
+        await vm.waitForSearchForTesting()
+        XCTAssertFalse(vm.isSearching)
+        XCTAssertEqual(vm.totalSearchResultCount, 65)
+        XCTAssertEqual(vm.searchResultRows.count, HolidaysViewModel.searchPageSize)
+        XCTAssertTrue(vm.hasMoreSearchResults)
+
+        vm.loadMoreSearchResults()
+        XCTAssertEqual(vm.searchResultRows.count, HolidaysViewModel.searchPageSize * 2)
+        XCTAssertTrue(vm.hasMoreSearchResults)
+
+        vm.loadMoreSearchResults()
+        XCTAssertEqual(vm.searchResultRows.count, 65)
+        XCTAssertFalse(vm.hasMoreSearchResults)
+
+        XCTAssertEqual(vm.preparedSearchDocumentCountForTesting, 66)
+        vm.dismissSearch()
+        XCTAssertFalse(vm.isSearching)
+        XCTAssertEqual(vm.preparedSearchDocumentCountForTesting, 66)
+
+        vm.openSearch()
+        XCTAssertEqual(vm.preparedSearchDocumentCountForTesting, 66)
+
+        vm.updateSearchQuery("Grecja")
+        XCTAssertTrue(vm.isSearching)
+        vm.updateSearchQuery("G")
+        XCTAssertFalse(vm.isSearching)
+
+        vm.setLoadedOffersForTesting([offers[0]], originCode: "WAW")
+        XCTAssertEqual(vm.preparedSearchDocumentCountForTesting, 0)
+    }
+
+    func testFeedScrollResetTokenAndInjectedImagePrefetcher() async {
+        var prefetchedBatches: [([URL], Int)] = []
+        let vm = makeViewModel(
+            defaultCityId: "poznan",
+            imagePrefetcher: { urls, maxPixelSize in
+                prefetchedBatches.append((urls, maxPixelSize))
+            }
+        )
+        let offers = (0..<40).map { index in
+            makeOffer(
+                id: "scroll:\(index)",
+                hotel: "Hotel Scroll \(index)",
+                country: index.isMultiple(of: 2) ? "Egipt" : "Grecja",
+                origin: "POZ",
+                departureDate: "2026-12-15",
+                price: 2000 + index * 25,
+                imageURL: "https://i.wakacje.pl/no-index/hotel/scroll-\(index)-570-428.jpg"
+            )
+        }
+        vm.setLoadedOffersForTesting(offers, originCode: "POZ")
+        XCTAssertEqual(vm.feedScrollResetToken, 0)
+
+        vm.updateSort(.highestRated)
+        await vm.waitForPlanForTesting()
+        XCTAssertEqual(vm.feedScrollResetToken, 1)
+        XCTAssertFalse(prefetchedBatches.isEmpty)
+        XCTAssertEqual(prefetchedBatches.last?.1, HolidaysViewModel.thumbnailPrefetchPixelSize)
+
+        vm.updateSort(.highestRated)
+        await vm.waitForPlanForTesting()
+        XCTAssertEqual(vm.feedScrollResetToken, 1)
+
+        vm.updateCountries(["Grecja"])
+        await vm.waitForPlanForTesting()
+        XCTAssertEqual(vm.feedScrollResetToken, 2)
+
+        vm.updateDateRange(DayRange(startOffset: 2, endOffset: 15))
+        await vm.waitForPlanForTesting()
+        XCTAssertEqual(vm.feedScrollResetToken, 3)
+
+        var sheetFilter = vm.filter
+        sheetFilter.minStars = .fiveOnly
+        vm.applyFilterSheet(sheetFilter)
+        await vm.waitForPlanForTesting()
+        XCTAssertEqual(vm.feedScrollResetToken, 4)
+
+        vm.clearAllFilters()
+        await vm.waitForPlanForTesting()
+        XCTAssertEqual(vm.feedScrollResetToken, 5)
+
+        let countBeforePage = prefetchedBatches.count
+        vm.loadNextPage()
+        await vm.waitForLoadMoreForTesting()
+        XCTAssertEqual(vm.feedScrollResetToken, 5)
+        XCTAssertGreaterThan(prefetchedBatches.count, countBeforePage)
+    }
+
+    func testTravelersPersistenceAndMidnightRolloverAndFilteredCalendarMetrics() async {
+        let store = makeStore()
+        var now = Date(timeIntervalSince1970: 1_796_800_000)
+        let vm = makeViewModel(store: store, nowProvider: { now }, defaultCityId: "poznan")
+
+        let family = HolidayTravelers(adults: 3, children: 2)
+        vm.updateTravelers(family)
+        XCTAssertEqual(store.loadTravelers(), family)
+
+        let reloadedVM = makeViewModel(store: store, nowProvider: { now }, defaultCityId: "poznan")
+        XCTAssertEqual(reloadedVM.filter.travelers, family)
+
+        let offers = [
+            makeOffer(id: "today", hotel: "Today Hotel", country: "Egipt", departureDate: "2026-12-09", boardGroup: .allInclusive, price: 2100),
+            makeOffer(id: "future-ai", hotel: "Future Egypt", country: "Egipt", departureDate: "2026-12-15", boardGroup: .allInclusive, price: 2400),
+            makeOffer(id: "future-bb", hotel: "Future Greece", country: "Grecja", departureDate: "2026-12-18", boardGroup: .bb, boardDescription: "Śniadania", price: 1900),
+        ]
+        vm.setLoadedOffersForTesting(offers, originCode: "POZ")
+        XCTAssertEqual(vm.calendarDayCounts?["2026-12-15"], 1)
+        XCTAssertEqual(vm.calendarDayCounts?["2026-12-18"], 1)
+
+        vm.updateCountries(["Grecja"])
+        await vm.waitForPlanForTesting()
+        XCTAssertNil(vm.calendarDayCounts?["2026-12-15"])
+        XCTAssertEqual(vm.calendarDayCounts?["2026-12-18"], 1)
+        XCTAssertEqual(vm.calendarDayMinPrices?["2026-12-18"], 1900)
+
+        vm.updateCountries([])
+        var aiFilter = vm.filter
+        aiFilter.boards = [.allInclusive]
+        vm.applyFilterSheet(aiFilter)
+        await vm.waitForPlanForTesting()
+        XCTAssertEqual(vm.calendarDayCounts?["2026-12-15"], 1)
+        XCTAssertNil(vm.calendarDayCounts?["2026-12-18"])
+
+        vm.clearAllFilters()
+        await vm.waitForPlanForTesting()
+        XCTAssertEqual(store.loadTravelers(), .default)
+
+        vm.updateDateRange(DayRange(startOffset: 0, endOffset: 0))
+        await vm.waitForPlanForTesting()
+        XCTAssertEqual(vm.filter.dateWindow, HolidayDateWindow(fromIso: "2026-12-09", toIso: "2026-12-09"))
+
+        now = Date(timeIntervalSince1970: 1_796_886_400)
+        vm.refreshTodayCache()
+        await vm.waitForPlanForTesting()
+        XCTAssertEqual(vm.todayIso, "2026-12-10")
+        XCTAssertNil(vm.filter.dateWindow)
+        XCTAssertNil(store.loadDateWindow(todayIso: "2026-12-10"))
+        XCTAssertFalse(vm.feedPlan.filteredOffers.contains { $0.id == "today" })
+        XCTAssertEqual(Set(vm.feedPlan.filteredOffers.map(\.id)), ["future-ai", "future-bb"])
+
+        XCTAssertEqual(
+            HolidaysViewModel.prunedDateWindow(
+                HolidayDateWindow(fromIso: "2026-12-09", toIso: "2026-12-15"),
+                todayIso: "2026-12-10"
+            ),
+            HolidayDateWindow(fromIso: "2026-12-10", toIso: "2026-12-15")
+        )
+        XCTAssertNil(
+            HolidaysViewModel.prunedDateWindow(
+                HolidayDateWindow(fromIso: "2026-12-09", toIso: "2026-12-10"),
+                todayIso: "2026-12-10"
+            )
+        )
+    }
+
+    func testV2ShardDecoderMapsPerOfferCityBreakAndRoundTripFlBits() throws {
+        let catalogJSON = """
+        {
+          "v": 2,
+          "gen": "20270501",
+          "updatedAt": 1809129600000,
+          "countries": ["Włochy"],
+          "regions": ["Rzym"],
+          "operators": ["Rainbow"],
+          "boards": ["AI", "HB", "BB", "FB", "RO", "UAI", "PROG"],
+          "origins": ["POZ"],
+          "sources": ["r.pl"],
+          "hotels": [
+            ["h0", "Roma Central", 0, 0, 4, 460, 120, "https://grafiki.r.pl/img/roma.jpg", "", 0]
+          ]
+        }
+        """.data(using: .utf8)!
+        let catalog = try JSONDecoder().decode(HolidayV2Catalog.self, from: catalogJSON)
+
+        let shardJSON = """
+        {
+          "v": 2,
+          "gen": "20270501",
+          "origin": "POZ",
+          "shardKey": "2027-06",
+          "baseDay": "2027-06-01",
+          "count": 4,
+          "h": [0, 0, 0, 0],
+          "src": [0, 0, 0, 0],
+          "d": [1, 2, 3, 4],
+          "ni": [7, 3, 8, 5],
+          "b": [2, 2, 2, 2],
+          "op": [0, 0, 0, 0],
+          "z": [2100, 1500, 3200, 2900],
+          "r": [0, 0, 0, 0],
+          "u": [
+            "/wlochy/roma-central",
+            "/wlochy/roma-central",
+            "/wlochy/roma-central",
+            "/wlochy/roma-central"
+          ],
+          "fl": [0, 256, 512, 832],
+          "oc": [1, 1, 1, 1],
+          "sc": [800, 810, 820, 830]
+        }
+        """.data(using: .utf8)!
+        let shard = try JSONDecoder().decode(HolidayV2TermsShard.self, from: shardJSON)
+        let decoded = HolidayV2ShardDecoder.decode(termsShard: shard, catalog: catalog)
+        XCTAssertEqual(decoded.count, 4)
+
+        XCTAssertFalse(HolidayFiltering.matchesTripType(decoded[0], type: .cityBreak))
+        XCTAssertFalse(HolidayFiltering.matchesTripType(decoded[0], type: .roundTrip))
+
+        XCTAssertTrue(HolidayFiltering.matchesTripType(decoded[1], type: .cityBreak))
+        XCTAssertFalse(HolidayFiltering.matchesTripType(decoded[1], type: .roundTrip))
+
+        XCTAssertFalse(HolidayFiltering.matchesTripType(decoded[2], type: .cityBreak))
+        XCTAssertTrue(HolidayFiltering.matchesTripType(decoded[2], type: .roundTrip))
+
+        XCTAssertTrue(HolidayFiltering.matchesTripType(decoded[3], type: .cityBreak))
+        XCTAssertTrue(HolidayFiltering.matchesTripType(decoded[3], type: .roundTrip))
+        XCTAssertTrue(HolidayFiltering.matchesTripType(decoded[3], type: .firstMinute))
     }
 }
 

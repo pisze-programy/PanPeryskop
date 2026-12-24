@@ -63,7 +63,8 @@ final class HolidaysV2Tests: XCTestCase {
             store: store ?? makeStore(),
             nowProvider: nowProvider,
             defaultCityIdProvider: { defaultCityId },
-            analytics: .live
+            analytics: .live,
+            imagePrefetcher: { _, _ in }
         )
     }
 
@@ -539,7 +540,7 @@ final class HolidaysV2Tests: XCTestCase {
         XCTAssertFalse(vm.isSearchHubLoading)
 
         vm.dismissSearch()
-        XCTAssertEqual(vm.preparedSearchDocumentCountForTesting, 0)
+        XCTAssertEqual(vm.preparedSearchDocumentCountForTesting, 60)
         XCTAssertFalse(vm.searchDiscoveryHub.isEmpty)
 
         vm.openSearch()
@@ -551,6 +552,7 @@ final class HolidaysV2Tests: XCTestCase {
         for code in ["WAW", "KTW", "GDN", "KRK", "WRO"] {
             vm.setLoadedOffersForTesting([makeOffer(id: "\(code):1", origin: code)], originCode: code)
         }
+        XCTAssertEqual(vm.preparedSearchDocumentCountForTesting, 0)
         XCTAssertTrue(vm.searchDiscoveryHub.isEmpty)
         XCTAssertLessThanOrEqual(vm.retainedOriginCountForTesting, HolidaysViewModel.maxRetainedOriginsInMemory)
     }
@@ -1207,5 +1209,196 @@ final class HolidaysV2Tests: XCTestCase {
         } catch {
             XCTFail("Unexpected error: \(error)")
         }
+    }
+
+    func testBerAndPrgFallbackToAllBrowseShardAndKeepV2ManifestWithTypedErrors() async {
+        let catalogData = makeSampleCatalogJSON()
+        let failAll = LockedList<Bool>()
+        failAll.append(false)
+
+        StubURLProtocol.handler = { request in
+            let host = request.url?.host ?? ""
+            let path = request.url?.path ?? ""
+            guard host == "cdn.test.local" else {
+                return (HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            if path == "/manifest.json" {
+                let body = """
+                {
+                  "v": 2, "enabled": true, "disabledMessage": null, "gen": "20270501",
+                  "updatedAt": 1809129600000,
+                  "catalogPath": "v2/hotels/catalog.20270501.json",
+                  "catalogEtag": "\\"cat1\\"",
+                  "seoSummaryPath": "v2/seo/summary.20270501.json",
+                  "totalOffers": 900, "totalHotels": 90, "activeSources": ["fly.pl"],
+                  "origins": [
+                    {"code":"ALL","city":"Wszystkie","name":"Wszystkie","country":"ALL","tier":0,"offerCount":900,"hotelCount":90,"minPricePln":1400,"browsePath":"v2/browse/ALL.20270501.json","calendarPath":"v2/calendar/ALL.20270501.json","termShards":["2027-06-d1"]},
+                    {"code":"POZ","city":"Poznań","name":"Poznań","country":"PL","tier":1,"offerCount":500,"hotelCount":50,"minPricePln":1500,"browsePath":"v2/browse/POZ.20270501.json","calendarPath":"v2/calendar/POZ.20270501.json","termShards":["2027-06"]},
+                    {"code":"BER","city":"Berlin","name":"Berlin","country":"DE","tier":2,"offerCount":250,"hotelCount":25,"minPricePln":1400,"browsePath":"v2/browse/BER.20270501.json","calendarPath":"v2/calendar/BER.20270501.json","termShards":["2027-06"]},
+                    {"code":"PRG","city":"Praga","name":"Praga","country":"CZ","tier":2,"offerCount":150,"hotelCount":15,"minPricePln":1450,"browsePath":"v2/browse/PRG.20270501.json","calendarPath":"v2/calendar/PRG.20270501.json","termShards":["2027-06"]}
+                  ]
+                }
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if path == "/v2/hotels/catalog.20270501.json" {
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, catalogData)
+            }
+            if path.hasPrefix("/v2/calendar/") {
+                let body = """
+                {"v":2,"gen":"20270501","origin":"ALL","updatedAt":1809129600000,"days":{"2027-06-05":{"count":10,"minPrice":1900,"minAiPrice":2000}}}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if path == "/v2/browse/POZ.20270501.json" {
+                let body = """
+                {"v":2,"gen":"20270501","origin":"POZ","baseDay":"2027-05-01","count":1,
+                  "h":[0],"src":[0],"d":[35],"ni":[7],"b":[0],"op":[0],
+                  "z":[2100],"r":[0],"u":["pozBrowseToken1234567890"],"fl":[0],"oc":[1],"sc":[850],"tc":[4],"bm":[1],"fm":[0],"nm":[2],"lm":[0]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if path == "/v2/browse/ALL.20270501.json" {
+                if failAll.values.last == true {
+                    return (HTTPURLResponse(url: request.url!, statusCode: 408, httpVersion: nil, headerFields: nil)!, Data())
+                }
+                let body = """
+                {"v":2,"gen":"20270501","origin":"ALL","baseDay":"2027-05-01","count":2,
+                  "h":[0,1],"or":[1,2],"src":[0,0],"d":[35,36],"ni":[7,7],"b":[0,0],"op":[0,0],
+                  "z":[2100,1890],"r":[0,0],
+                  "u":["allPozToken1234567890123","allBerToken1234567890123"],
+                  "fl":[0,0],"oc":[1,1],"sc":[850,860],"tc":[4,3],"bm":[1,1],"fm":[0,0],"nm":[2,2],"lm":[0,0]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if path == "/v2/browse/BER.20270501.json" {
+                return (HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            if path == "/v2/browse/PRG.20270501.json" {
+                return (HTTPURLResponse(url: request.url!, statusCode: 408, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            return (HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+
+        let vm = makeViewModel(defaultCityId: "poznan")
+        await vm.refreshManifestIfNeeded(region: .europePoland, preferredCityId: "poznan", force: true)
+        await vm.loadCurrentOriginIfNeeded()
+        await vm.waitForPlanForTesting()
+        XCTAssertTrue(vm.isV2Active)
+        XCTAssertEqual(vm.currentOriginOffers.map(\.originCode), ["POZ"])
+
+        vm.selectOrigin("BER")
+        await vm.waitForOriginFetchForTesting()
+        await vm.waitForPlanForTesting()
+        XCTAssertTrue(vm.isV2Active)
+        XCTAssertNil(vm.errorMessage)
+        XCTAssertEqual(vm.currentOriginOffers.map(\.originCode), ["BER"])
+
+        failAll.append(true)
+        vm.selectOrigin("PRG")
+        await vm.waitForOriginFetchForTesting()
+        await vm.waitForPlanForTesting()
+        XCTAssertTrue(vm.isV2Active)
+        XCTAssertTrue(vm.currentOriginOffers.isEmpty)
+        XCTAssertEqual(vm.errorMessage, HolidayLoadFailureKind.timeout.polishMessage)
+        XCTAssertEqual(HolidayLoadFailureKind.classify(URLError(.timedOut)), .timeout)
+        XCTAssertEqual(HolidayLoadFailureKind.classify(URLError(.notConnectedToInternet)), .offline)
+        XCTAssertEqual(HolidayLoadFailureKind.classify(APIError.server(statusCode: 500, message: nil)), .server)
+    }
+
+    func testV2OriginBrowseFallbackEvictsLRUAndLastMinuteTargetOnlyForSoleLastMinute() async throws {
+        XCTAssertEqual(
+            HolidaysViewModel.resolveV2FetchTarget(
+                dateWindow: nil,
+                tripTypes: [.lastMinute],
+                todayIso: "2027-05-01"
+            ),
+            .lastMinute(HolidayDateWindow(fromIso: "2027-05-01", toIso: "2027-05-31"))
+        )
+        XCTAssertEqual(
+            HolidaysViewModel.resolveV2FetchTarget(
+                dateWindow: nil,
+                tripTypes: [.lastMinute, .firstMinute],
+                todayIso: "2027-05-01"
+            ),
+            .browse
+        )
+
+        let catalogData = makeSampleCatalogJSON()
+        StubURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path == "/manifest.json" {
+                let body = """
+                {
+                  "v": 2, "enabled": true, "disabledMessage": null, "gen": "20270501",
+                  "updatedAt": 1809129600000,
+                  "catalogPath": "v2/hotels/catalog.20270501.json",
+                  "catalogEtag": "\\"cat1\\"",
+                  "seoSummaryPath": "v2/seo/summary.20270501.json",
+                  "totalOffers": 1000, "totalHotels": 100, "activeSources": ["fly.pl"],
+                  "origins": [
+                    {"code":"WAW","city":"Warszawa","name":"Warszawa","country":"PL","tier":1,"offerCount":250,"hotelCount":25,"minPricePln":1500,"browsePath":"v2/browse/WAW.20270501.json","calendarPath":"v2/calendar/WAW.20270501.json","termShards":["2027-05","2027-06"]},
+                    {"code":"POZ","city":"Poznań","name":"Poznań","country":"PL","tier":1,"offerCount":250,"hotelCount":25,"minPricePln":1500,"browsePath":"v2/browse/POZ.20270501.json","calendarPath":"v2/calendar/POZ.20270501.json","termShards":["2027-05","2027-06"]},
+                    {"code":"BER","city":"Berlin","name":"Berlin","country":"DE","tier":2,"offerCount":250,"hotelCount":25,"minPricePln":1400,"browsePath":"v2/browse/BER.20270501.json","calendarPath":"v2/calendar/BER.20270501.json","termShards":["2027-05","2027-06"]},
+                    {"code":"PRG","city":"Praga","name":"Praga","country":"CZ","tier":2,"offerCount":250,"hotelCount":25,"minPricePln":1450,"browsePath":"v2/browse/PRG.20270501.json","calendarPath":"v2/calendar/PRG.20270501.json","termShards":["2027-05","2027-06"]}
+                  ]
+                }
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if path == "/v2/hotels/catalog.20270501.json" {
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, catalogData)
+            }
+            if path.hasPrefix("/v2/calendar/") {
+                let body = """
+                {"v":2,"gen":"20270501","origin":"POZ","updatedAt":1809129600000,"days":{"2027-05-29":{"count":5,"minPrice":1800,"minAiPrice":1900}}}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if path.hasPrefix("/v2/browse/") {
+                let origin = String(path.dropFirst("/v2/browse/".count).prefix(3))
+                let body = """
+                {"v":2,"gen":"20270501","origin":"\(origin)","baseDay":"2027-05-01","count":1,
+                  "h":[0],"src":[0],"d":[28],"ni":[7],"b":[0],"op":[0],
+                  "z":[1899],"r":[0],"u":["token\(origin)1234567890123"],"fl":[0],"oc":[1],"sc":[840],"tc":[3],"bm":[1],"fm":[0],"nm":[2],"lm":[1]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if path == "/v2/terms/PRG/2027-05.20270501.json" {
+                let body = """
+                {"v":2,"gen":"20270501","origin":"PRG","shardKey":"2027-05","baseDay":"2027-05-01","count":1,
+                  "h":[0],"src":[0],"d":[28],"ni":[7],"b":[0],"op":[0],
+                  "z":[1899],"r":[0],"u":["prgLastMinToken123456789"],"fl":[0],"oc":[1],"sc":[840]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            return (HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+
+        let vm = makeViewModel(defaultCityId: "poznan")
+        await vm.refreshManifestIfNeeded(region: .europePoland, preferredCityId: "poznan", force: true)
+        await vm.loadCurrentOriginIfNeeded()
+        await vm.waitForPlanForTesting()
+
+        for code in ["WAW", "BER", "PRG"] {
+            vm.selectOrigin(code)
+            await vm.waitForOriginFetchForTesting()
+            await vm.waitForPlanForTesting()
+        }
+        XCTAssertLessThanOrEqual(
+            vm.retainedV2BrowseFallbackCountForTesting,
+            HolidaysViewModel.maxRetainedOriginsInMemory
+        )
+        XCTAssertFalse(vm.currentV2OriginFallbackOffers().isEmpty)
+
+        var lmFilter = vm.filter
+        lmFilter.tripTypes = [.lastMinute]
+        vm.applyFilterSheet(lmFilter)
+        await vm.waitForOriginFetchForTesting()
+        await vm.waitForPlanForTesting()
+
+        let group = try XCTUnwrap(vm.feedPlan.groupedHotels.first)
+        let terms = await vm.loadHotelTerms(for: group)
+        XCTAssertEqual(terms.map(\.departureDate), ["2027-05-29"])
     }
 }

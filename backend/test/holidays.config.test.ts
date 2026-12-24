@@ -18,6 +18,7 @@ import {
 } from '../src/config/holidayProviders';
 import {
   decadeBucketForDay,
+  DEFAULT_MIN_KEPT_GENERATIONS,
   formatAggregateTermShardKey,
   HOLIDAY_AIRPORTS,
   HOLIDAY_ALL_ORIGIN,
@@ -26,6 +27,7 @@ import {
   HOLIDAY_PL15_ORIGIN_CODES,
   HOLIDAY_TIER1_ORIGIN_CODES,
   HOLIDAY_V2_AGGREGATE_SHARD_KEY_RE,
+  HOLIDAY_V2_BOARDS,
   HOLIDAY_V2_SINGLE_SHARD_KEY_RE,
   v2AggregateTermsPath,
   v2BrowsePath,
@@ -35,6 +37,15 @@ import {
   v2SingleOriginTermsPath,
   type HolidayOfferWire,
 } from '../src/config/holidays';
+import {
+  FL_MAX_MASK,
+  HOLIDAY_NIGHTS_BUCKET_1_5,
+  HOLIDAY_NIGHTS_BUCKET_6_8,
+  HOLIDAY_NIGHTS_BUCKET_9_15,
+  HOLIDAY_NIGHTS_BUCKET_16_PLUS,
+  HOLIDAY_SIGNAL_FIRST_MINUTE,
+  nightsBucketMaskForNights,
+} from '../src/config/holidaySignals';
 import { validateOfferWire } from '../src/holidays/urlSanitizer';
 
 function collectEntryTsFiles(dir: string, entry: string): string[] {
@@ -157,7 +168,12 @@ test('holidayProviders builds and validates canonical URLs while rejecting fbsma
     'https://fbsmaster.fly.pl/wycieczka/malta/the-district/pcIXoyTq4bfBwUAX_BLGwcAA/',
     'https://sub.fbsmaster.fly.pl/wycieczka/malta,wyspa-malta/the-district/pcIXoyTq4bfBwUAX_BLGwcAA/',
     'https://fly.pl/tester/4/offer/VITX/2/0/pQUVzL0bho4VE63RnNG6KKAA',
+    'https://fly.pl/wycieczka/%74ester/the-district/pcIXoyTq4bfBwUAX_BLGwcAA/',
+    'https://fly.pl/wycieczka/%2574ester/the-district/pcIXoyTq4bfBwUAX_BLGwcAA/',
+    'https://fly.pl/wycieczka/%54ESTER/%ZZ/pcIXoyTq4bfBwUAX_BLGwcAA/',
+    'https://fly.pl/wycieczka/malta%2ftester%2fhotel/pcIXoyTq4bfBwUAX_BLGwcAA/',
     'https://r.pl/tester/grecja/hotel-1',
+    'https://r.pl/%74ester/grecja/hotel-1',
   ];
   for (const bad of blockedCases) {
     assert.equal(isBlockedHolidayUrl(bad), true);
@@ -165,6 +181,37 @@ test('holidayProviders builds and validates canonical URLs while rejecting fbsma
     assert.equal(isAllowedHolidayOfferUrl(bad, 'r.pl'), false);
   }
   assert.equal(buildHolidayOfferUrl('r.pl', 'tester/grecja', 'hotel-1'), null);
+
+  assert.equal(
+    isAllowedHolidayOfferUrl(
+      'https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=TOKEN_HILTON_1335',
+      'r.pl',
+    ),
+    true,
+  );
+  assert.equal(
+    isAllowedHolidayOfferUrl(
+      'https://dreamtours.pl/wakacje/malta,st-julian-s,st-julians,the-district/648529?departureAirports=WAW&dateF=2027-07-08&dateT=2027-07-15&duration=7&board=AI&TO=TOPT&offerId=m-991',
+      'dreamtours.pl',
+    ),
+    true,
+  );
+  const rejectedQueryCases: Array<[string, HolidaySourceHost]> = [
+    ['https://r.pl/marsa-alam-wczasy/hilton-nubian?evil=1', 'r.pl'],
+    ['https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=', 'r.pl'],
+    ['https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=A&unikalnyKluczOferty=B', 'r.pl'],
+    ['https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=A#frag', 'r.pl'],
+    ['https://r.pl/%74ester/hilton-nubian?unikalnyKluczOferty=TOKEN_1', 'r.pl'],
+    ['https://dreamtours.pl/wakacje/malta,st-julians/648529?departureAirports=waw', 'dreamtours.pl'],
+    ['https://dreamtours.pl/wakacje/malta,st-julians/648529?duration=61', 'dreamtours.pl'],
+    ['https://dreamtours.pl/wakacje/malta,st-julians/648529?unknown=1', 'dreamtours.pl'],
+    [`https://fly.pl/wycieczka/malta,wyspa-malta/the-district/${flyToken}/?ref=1`, 'fly.pl'],
+    ['https://www.wakacje.pl/oferty/egipt/hurghada/hotel-123.html?ref=1', 'wakacje.pl'],
+    ['https://www.tui.pl/wypoczynek/egipt/hurghada/hotel-x/OfferCodeWS/WAWHRG202701121200L07?a=1', 'tui.pl'],
+  ];
+  for (const [badUrl, host] of rejectedQueryCases) {
+    assert.equal(isAllowedHolidayOfferUrl(badUrl, host), false, `Expected reject for ${badUrl}`);
+  }
 
   assert.equal(
     isAllowedHolidayImageUrl(
@@ -245,6 +292,18 @@ test('config/holidays defines ALL with country ALL, PL15/border presets, and v2 
     'v2/terms/PL15/2027-07-d3.abc12345.json',
   );
   assert.equal(v2SeoSummaryPath('abc12345'), 'v2/seo/summary.abc12345.json');
+  assert.deepEqual(HOLIDAY_V2_BOARDS, ['AI', 'HB', 'BB', 'FB', 'RO', 'UAI', 'PROG']);
+  assert.equal(DEFAULT_MIN_KEPT_GENERATIONS, 4);
+  assert.equal(HOLIDAY_SIGNAL_FIRST_MINUTE, 64);
+  assert.equal(FL_MAX_MASK, 127);
+  assert.equal(nightsBucketMaskForNights(1), HOLIDAY_NIGHTS_BUCKET_1_5);
+  assert.equal(nightsBucketMaskForNights(5), HOLIDAY_NIGHTS_BUCKET_1_5);
+  assert.equal(nightsBucketMaskForNights(6), HOLIDAY_NIGHTS_BUCKET_6_8);
+  assert.equal(nightsBucketMaskForNights(8), HOLIDAY_NIGHTS_BUCKET_6_8);
+  assert.equal(nightsBucketMaskForNights(9), HOLIDAY_NIGHTS_BUCKET_9_15);
+  assert.equal(nightsBucketMaskForNights(15), HOLIDAY_NIGHTS_BUCKET_9_15);
+  assert.equal(nightsBucketMaskForNights(16), HOLIDAY_NIGHTS_BUCKET_16_PLUS);
+  assert.equal(nightsBucketMaskForNights(0), 0);
 });
 
 test('Clean Architecture: seo/ has zero imports from holidays/ and holiday config modules have zero node:* imports', () => {

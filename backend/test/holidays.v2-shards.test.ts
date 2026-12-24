@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { request as httpRequest, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -14,6 +14,7 @@ import {
 } from '../src/config/holidayProviders';
 import {
   HOLIDAY_AIRPORTS,
+  HOLIDAY_DISABLED_MESSAGE_DEFAULT,
   HOLIDAY_V2_AGGREGATE_SHARD_KEY_RE,
   HOLIDAY_V2_SINGLE_SHARD_KEY_RE,
   v2AggregateTermsPath,
@@ -30,10 +31,18 @@ import {
   type HolidayV2TermsShard,
 } from '../src/config/holidays';
 import {
+  HOLIDAY_NIGHTS_BUCKET_1_5,
+  HOLIDAY_NIGHTS_BUCKET_6_8,
+  HOLIDAY_NIGHTS_BUCKET_9_15,
+  HOLIDAY_NIGHTS_BUCKET_16_PLUS,
+  HOLIDAY_SIGNAL_FIRST_MINUTE,
   HOLIDAY_SIGNAL_HIST_DROP,
+  HOLIDAY_SIGNAL_LAST_MINUTE,
   HOLIDAY_SIGNAL_LOWEST_30D,
+  HOLIDAY_SIGNAL_MULTI_SOURCE,
   TG_EXOTIC,
   TG_FAMILY,
+  TG_FIRST_MINUTE,
   TG_LAST_MINUTE,
   TG_ROUND_TRIP,
   TG_TOP_10,
@@ -45,22 +54,28 @@ import {
   openHolidaysLocalDb,
   stageRawOfferBatch,
 } from '../src/holidays/holidaysLocalDb';
-import type { HolidayScoredOffer } from '../src/holidays/types';
 import {
-  buildHolidayV2Catalog,
-  buildLegacyV1Snapshot,
-  collectHolidayV2Artifacts,
   createHolidayCdnPublisher,
-  decodeV2OfferUrl,
-  encodeV2OfferToken,
   IMMUTABLE_CACHE_CONTROL,
-  iterateHolidayV2Artifacts,
   LocalStaticCdnPublisher,
   MANIFEST_CACHE_CONTROL,
   R2SigV4CdnPublisher,
   signR2Request,
+} from '../src/holidays/infra/cdnPublisher';
+import type { HolidayScoredOffer } from '../src/holidays/types';
+import {
+  buildDecadeTermsShardStreaming,
+  buildHolidayV2Catalog,
+  buildLegacyV1Snapshot,
+  collectHolidayV2Artifacts,
+  decodeV2OfferUrl,
+  encodeV2OfferFlags,
+  encodeV2OfferToken,
+  iterateHolidayV2Artifacts,
+  rebuildManifestJsonWithEnabledState,
   snapshotCapForOrigin,
   toV2BoardIndex,
+  withManifestEnabledState,
 } from '../src/holidays/v2';
 
 const TODAY = '2027-06-01';
@@ -141,15 +156,20 @@ function rawHttpGet(
   });
 }
 
-test('Clean Architecture: pure v2 builders have zero node:* imports', () => {
-  const pureFiles = [
-    join(import.meta.dirname, '..', 'src', 'holidays', 'v2', 'catalogBuilder.ts'),
-    join(import.meta.dirname, '..', 'src', 'holidays', 'v2', 'shardBuilder.ts'),
-    join(import.meta.dirname, '..', 'src', 'holidays', 'v2', 'legacyV1Stratifier.ts'),
-  ];
-  const nodeImportRe = /from\s+['"]node:/;
-  for (const file of pureFiles) {
-    assert.equal(nodeImportRe.test(readFileSync(file, 'utf8')), false, `Unexpected node:* in ${file}`);
+test('Clean Architecture: every file in holidays/v2/ has zero node:* and zero infra/ imports', () => {
+  const v2Dir = join(import.meta.dirname, '..', 'src', 'holidays', 'v2');
+  const v2Files = readdirSync(v2Dir)
+    .filter((entry) => entry.endsWith('.ts'))
+    .map((entry) => join(v2Dir, entry));
+  assert.ok(v2Files.length >= 6);
+  assert.equal(existsSync(join(v2Dir, 'cdnPublisher.ts')), false);
+  const forbiddenImportRe = /from\s+['"](?:node:|.*\/infra\/)/;
+  for (const file of v2Files) {
+    assert.equal(
+      forbiddenImportRe.test(readFileSync(file, 'utf8')),
+      false,
+      `Unexpected node:* or infra/ import in ${file}`,
+    );
   }
 });
 
@@ -305,15 +325,31 @@ test('catalogBuilder stores hotelSlug only (NO per-offer URLs) and round-trips a
   assert.equal(decodeV2OfferUrl('fly.pl', 'a/b', '/tester/4/offer/abc'), null);
   assert.equal(decodeV2OfferUrl('r.pl', '', '//evil.example/phish'), null);
 
-  // Board mapping covers all 6 V2 board indices including UAI detection.
+  // Board mapping covers all 7 V2 board indices including UAI (5) and PROG (6).
+  assert.deepEqual(built.catalog.boards, ['AI', 'HB', 'BB', 'FB', 'RO', 'UAI', 'PROG']);
   assert.equal(toV2BoardIndex('all_inclusive', 'All Inclusive', 0), 0);
   assert.equal(toV2BoardIndex('hb', 'Śniadania i obiadokolacje', 0), 1);
   assert.equal(toV2BoardIndex('bb', 'Śniadania', 0), 2);
   assert.equal(toV2BoardIndex('fb', 'Pełne wyżywienie', 0), 3);
   assert.equal(toV2BoardIndex('ro', 'Bez wyżywienia', 0), 4);
-  assert.equal(toV2BoardIndex('prog', 'Zgodnie z programem', TG_ROUND_TRIP), 4);
   assert.equal(toV2BoardIndex('all_inclusive', 'All Inclusive', TG_ULTRA_OR_24H_ALL_INCLUSIVE), 5);
   assert.equal(toV2BoardIndex('all_inclusive', 'Ultra All Inclusive 24h', 0), 5);
+  assert.equal(toV2BoardIndex('prog', 'Zgodnie z programem', TG_ROUND_TRIP), 6);
+
+  assert.equal(encodeV2OfferFlags(HOLIDAY_SIGNAL_HIST_DROP, TG_FIRST_MINUTE), HOLIDAY_SIGNAL_HIST_DROP | HOLIDAY_SIGNAL_FIRST_MINUTE);
+  assert.equal(encodeV2OfferFlags(0, 0), 0);
+
+  const rplDeep = 'https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=TOKEN_HILTON_1335';
+  const rplTok = encodeV2OfferToken({ sourceHost: 'r.pl', offerUrl: rplDeep }, '');
+  assert.equal(rplTok, '/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=TOKEN_HILTON_1335');
+  assert.equal(decodeV2OfferUrl('r.pl', '', rplTok!), rplDeep);
+
+  const dtDeep =
+    'https://dreamtours.pl/wakacje/malta,st-julians,the-district/648529?departureAirports=WAW&dateF=2027-07-08&dateT=2027-07-15&duration=7&board=AI&TO=TOPT&offerId=m-991';
+  const dtTok = encodeV2OfferToken({ sourceHost: 'dreamtours.pl', offerUrl: dtDeep }, '');
+  assert.ok(dtTok?.startsWith('/wakacje/malta,st-julians,the-district/648529?'));
+  assert.equal(decodeV2OfferUrl('dreamtours.pl', '', dtTok!), dtDeep);
+  assert.equal(decodeV2OfferUrl('r.pl', '', '/marsa-alam-wczasy/hilton-nubian?evil=1'), null);
 });
 
 test('shardBuilder emits 10-day ALL/PL15 shards, monthly single-origin shards, calendar, seo summary, and manifest last', () => {
@@ -457,25 +493,32 @@ test('shardBuilder emits 10-day ALL/PL15 shards, monthly single-origin shards, c
   assert.deepEqual(pozTerms.d, [2, 2]);
   assert.deepEqual(pozTerms.b, [2, 5]);
   assert.deepEqual(pozTerms.r, [0, 3300]);
+  assert.deepEqual(pozTerms.sc, [720, 880]);
+  assert.equal(pozTerms.mp, undefined);
   assert.deepEqual(pozTerms.u, [FLY_TOKEN_B, FLY_TOKEN_A]);
 
-  // ALL 10-day shard includes `or` and uses baseDay YYYY-MM-01.
+  // ALL 10-day shard includes `or`, `sc`, and uses baseDay YYYY-MM-01.
   const allJulD3 = JSON.parse(
     artifacts.get(v2AggregateTermsPath('ALL', '2027-07', 3, gen))!,
   ) as HolidayV2TermsShard;
   assert.equal(allJulD3.baseDay, '2027-07-01');
   assert.deepEqual(allJulD3.d, [24]);
+  assert.deepEqual(allJulD3.sc, [810]);
   assert.ok(Array.isArray(allJulD3.or));
   assert.equal(allJulD3.or!.length, 1);
 
-  // Browse shard picks 1 best offer per hotel sorted by score DESC with tc = 2 for POZ hotel.
+  // Browse shard picks cheapest offer per hotel with tc = 2, scoreX10, and capability masks.
   const pozBrowse = JSON.parse(artifacts.get(v2BrowsePath('POZ', gen))!) as HolidayV2BrowseShard;
   assert.equal(pozBrowse.baseDay, TODAY);
   assert.equal(pozBrowse.count, 1);
   assert.equal(pozBrowse.or, undefined);
-  assert.deepEqual(pozBrowse.z, [2800]);
-  assert.deepEqual(pozBrowse.sc, [88]);
+  assert.deepEqual(pozBrowse.z, [2100]);
+  assert.deepEqual(pozBrowse.sc, [720]);
   assert.deepEqual(pozBrowse.tc, [2]);
+  assert.deepEqual(pozBrowse.bm, [(1 << 2) | (1 << 5)]);
+  assert.deepEqual(pozBrowse.fm, [HOLIDAY_SIGNAL_HIST_DROP | HOLIDAY_SIGNAL_LOWEST_30D]);
+  assert.deepEqual(pozBrowse.nm, [HOLIDAY_NIGHTS_BUCKET_6_8]);
+  assert.deepEqual(pozBrowse.lm, [0]);
   assert.deepEqual(pozBrowse.d, [32]);
 
   // Calendar computes count, minPrice, minAiPrice accurately.
@@ -484,21 +527,38 @@ test('shardBuilder emits 10-day ALL/PL15 shards, monthly single-origin shards, c
   const wawCal = JSON.parse(artifacts.get(v2CalendarPath('WAW', gen))!) as HolidayV2CalendarShard;
   assert.deepEqual(wawCal.days['2027-06-08'], { count: 1, minPrice: 1999, minAiPrice: null });
 
-  // SEO summary has exact totals, IATA byOrigin, slugified byCountry, and 6 themes.
+  // SEO summary has exact totals, verifiedDropCount, boards, byRegion, byAirportCountry, and theme byCountry.
   const seo = JSON.parse(artifacts.get(v2SeoSummaryPath(gen))!) as HolidayV2SeoSummary;
+  assert.equal(seo.gen, gen);
   assert.equal(seo.totalOffers, 5);
   assert.equal(seo.totalHotels, 4);
   assert.equal(seo.activeOrigins, 3);
+  assert.equal(seo.verifiedDropCount, 1);
+  assert.equal(seo.overall.verifiedDropCount, 1);
   assert.deepEqual(seo.activeSources, ['fly.pl', 'dreamtours.pl', 'r.pl', 'wakacje.pl']);
   assert.equal(seo.overall.minPricePln, 1999);
   assert.equal(seo.overall.allInclusiveMinPricePln, 2800);
+  assert.deepEqual(seo.overall.boards, [
+    { board: 'all_inclusive', offerCount: 3, minPricePln: 2800 },
+    { board: 'hb', offerCount: 1, minPricePln: 1999 },
+    { board: 'bb', offerCount: 1, minPricePln: 2100 },
+  ]);
   assert.equal(seo.byOrigin.POZ.offerCount, 2);
   assert.equal(seo.byOrigin.WAW.offerCount, 2);
   assert.equal(seo.byOrigin.BER.offerCount, 1);
   assert.equal(seo.byCountry.wlochy.offerCount, 1);
   assert.equal(seo.byCountry.turcja.offerCount, 1);
   assert.equal(seo.byCountry.malta.offerCount, 2);
+  assert.equal(seo.byRegion?.['malta/wyspa-malta']?.offerCount, 2);
+  assert.equal(seo.byRegion?.['malta/wyspa-malta']?.minPricePln, 2100);
+  assert.deepEqual(seo.byRegion?.['malta/wyspa-malta']?.airports, ['POZ']);
+  assert.equal(seo.byAirportCountry?.['POZ/malta']?.offerCount, 2);
+  assert.equal(seo.byAirportCountry?.['POZ/malta']?.minPricePln, 2100);
+  assert.equal(seo.byAirportCountry?.['WAW/turcja']?.offerCount, 1);
   assert.equal(seo.byTheme['all-inclusive'].offerCount, 3);
+  assert.equal(seo.byTheme['all-inclusive'].byCountry?.malta?.offerCount, 1);
+  assert.equal(seo.byTheme['all-inclusive'].byCountry?.malta?.minPricePln, 2800);
+  assert.equal(seo.byTheme['all-inclusive'].byCountry?.turcja?.minPricePln, 3100);
   assert.equal(seo.byTheme['last-minute'].offerCount, 1);
   assert.equal(seo.byTheme.egzotyka.offerCount, 1);
   assert.equal(seo.byTheme.objazdowe.offerCount, 1);
@@ -508,6 +568,203 @@ test('shardBuilder emits 10-day ALL/PL15 shards, monthly single-origin shards, c
   // Verify catalog has zero per-offer URLs.
   const catalog = JSON.parse(artifacts.get(v2CatalogPath(gen))!) as HolidayV2Catalog;
   assert.equal(catalog.hotels.length, 4);
+});
+
+test('V2 wire contract: sc, mp, PROG board 6, FIRST_MINUTE fl bit, Browse cheapest tie-breaks & capability masks', async () => {
+  const gen = 'wire0001';
+  const offers: HolidayScoredOffer[] = [
+    makeOffer({
+      originIata: 'WAW',
+      departureDate: '2027-07-10',
+      nights: 4,
+      pricePln: 1900,
+      boardGroup: 'prog',
+      boardDesc: 'Zgodnie z programem',
+      tagsMask: TG_ROUND_TRIP | TG_FIRST_MINUTE,
+      flagsMask: HOLIDAY_SIGNAL_MULTI_SOURCE,
+      operatorCount: 3,
+      maxOperatorPricePln: 2350,
+      score: 74.36,
+      sourceOfferId: 'WIRE_A_1234567890123456',
+      offerUrl: 'https://fly.pl/wycieczka/malta,wyspa-malta/the-district/WIRE_A_1234567890123456/',
+    }),
+    makeOffer({
+      originIata: 'WAW',
+      departureDate: '2027-06-15',
+      nights: 10,
+      pricePln: 1900,
+      boardGroup: 'all_inclusive',
+      boardDesc: 'All Inclusive',
+      tagsMask: TG_LAST_MINUTE,
+      flagsMask: HOLIDAY_SIGNAL_LAST_MINUTE,
+      operatorCount: 1,
+      maxOperatorPricePln: null,
+      score: 82.44,
+      sourceOfferId: 'WIRE_B_1234567890123456',
+      offerUrl: 'https://fly.pl/wycieczka/malta,wyspa-malta/the-district/WIRE_B_1234567890123456/',
+    }),
+    makeOffer({
+      originIata: 'WAW',
+      departureDate: '2027-06-12',
+      nights: 18,
+      pricePln: 1900,
+      boardGroup: 'hb',
+      boardDesc: 'Dwa posiłki',
+      tagsMask: 0,
+      flagsMask: 0,
+      operatorCount: 2,
+      maxOperatorPricePln: 2150,
+      score: 82.44,
+      sourceOfferId: 'WIRE_C_1234567890123456',
+      offerUrl: 'https://fly.pl/wycieczka/malta,wyspa-malta/the-district/WIRE_C_1234567890123456/',
+    }),
+  ];
+
+  const artifacts = collectHolidayV2Artifacts(offers, { gen, todayIso: TODAY, updatedAt: NOW_MS });
+  const browse = JSON.parse(artifacts.get(v2BrowsePath('WAW', gen))!) as HolidayV2BrowseShard;
+  assert.equal(browse.count, 1);
+  assert.deepEqual(browse.z, [1900]);
+  assert.deepEqual(browse.d, [11]);
+  assert.deepEqual(browse.sc, [824]);
+  assert.deepEqual(browse.mp, [2150]);
+  assert.deepEqual(browse.tc, [3]);
+  assert.deepEqual(browse.bm, [(1 << 0) | (1 << 1) | (1 << 6)]);
+  assert.deepEqual(
+    browse.fm,
+    [HOLIDAY_SIGNAL_MULTI_SOURCE | HOLIDAY_SIGNAL_FIRST_MINUTE | HOLIDAY_SIGNAL_LAST_MINUTE],
+  );
+  assert.deepEqual(
+    browse.nm,
+    [HOLIDAY_NIGHTS_BUCKET_1_5 | HOLIDAY_NIGHTS_BUCKET_9_15 | HOLIDAY_NIGHTS_BUCKET_16_PLUS],
+  );
+  assert.deepEqual(browse.lm, [1]);
+
+  const julTerms = JSON.parse(
+    artifacts.get(v2SingleOriginTermsPath('WAW', '2027-07', gen))!,
+  ) as HolidayV2TermsShard;
+  assert.deepEqual(julTerms.b, [6]);
+  assert.deepEqual(julTerms.sc, [744]);
+  assert.deepEqual(julTerms.mp, [2350]);
+  assert.equal((julTerms.fl[0] & HOLIDAY_SIGNAL_FIRST_MINUTE) !== 0, true);
+
+  const builtCatalog = buildHolidayV2Catalog(offers, gen, NOW_MS);
+  async function* asyncStream(): AsyncGenerator<HolidayScoredOffer> {
+    for (const offer of offers) {
+      yield offer;
+    }
+  }
+  const streamedDecade = await buildDecadeTermsShardStreaming(asyncStream(), {
+    origin: 'ALL',
+    yearMonth: '2027-07',
+    decade: 1,
+    gen,
+    todayIso: TODAY,
+    lookup: {
+      hotelIndexByKey: builtCatalog.hotelIndexByKey,
+      hotelSlugByIndex: builtCatalog.hotelSlugByIndex,
+      operatorIndexByName: builtCatalog.operatorIndexByName,
+      originIndexByCode: builtCatalog.originIndexByCode,
+      totalHotels: builtCatalog.catalog.hotels.length,
+    },
+  });
+  assert.ok(streamedDecade);
+  assert.equal(streamedDecade.count, 1);
+  assert.deepEqual(streamedDecade.b, [6]);
+  assert.deepEqual(streamedDecade.sc, [744]);
+  assert.deepEqual(streamedDecade.mp, [2350]);
+});
+
+test('Manifest kill-switch propagation and pure toggle helpers preserve catalog metadata cleanly', () => {
+  const gen = 'ks000001';
+  const offers = [makeOffer()];
+  const disabledArtifacts = collectHolidayV2Artifacts(offers, {
+    gen,
+    todayIso: TODAY,
+    updatedAt: NOW_MS,
+    enabled: false,
+    disabledMessage: 'Przerwa techniczna',
+  });
+  const disabledManifest = JSON.parse(disabledArtifacts.get('manifest.json')!) as HolidayV2Manifest;
+  assert.equal(disabledManifest.enabled, false);
+  assert.equal(disabledManifest.disabledMessage, 'Przerwa techniczna');
+
+  const defaultMsgArtifacts = collectHolidayV2Artifacts(offers, {
+    gen,
+    todayIso: TODAY,
+    updatedAt: NOW_MS,
+    enabled: false,
+  });
+  const defaultMsgManifest = JSON.parse(defaultMsgArtifacts.get('manifest.json')!) as HolidayV2Manifest;
+  assert.equal(defaultMsgManifest.enabled, false);
+  assert.equal(defaultMsgManifest.disabledMessage, HOLIDAY_DISABLED_MESSAGE_DEFAULT);
+
+  const reenabled = withManifestEnabledState(disabledManifest, {
+    enabled: true,
+    disabledMessage: 'ignored when enabled',
+    updatedAt: NOW_MS + 60_000,
+  });
+  assert.equal(reenabled.enabled, true);
+  assert.equal(reenabled.disabledMessage, null);
+  assert.equal(reenabled.updatedAt, NOW_MS + 60_000);
+  assert.equal(reenabled.gen, gen);
+  assert.equal(reenabled.totalOffers, 1);
+
+  const toggledJson = rebuildManifestJsonWithEnabledState(JSON.stringify(reenabled), {
+    enabled: false,
+    updatedAt: NOW_MS + 120_000,
+  });
+  const parsedToggled = JSON.parse(toggledJson) as HolidayV2Manifest;
+  assert.equal(parsedToggled.enabled, false);
+  assert.equal(parsedToggled.disabledMessage, HOLIDAY_DISABLED_MESSAGE_DEFAULT);
+  assert.equal(parsedToggled.updatedAt, NOW_MS + 120_000);
+  assert.throws(() => rebuildManifestJsonWithEnabledState('{"v":1}', { enabled: false }));
+});
+
+test('SEO summary full-catalog aggregates stay accurate beyond the 20-offer topOffers cap', () => {
+  const gen = 'seo50gen';
+  const offers: HolidayScoredOffer[] = Array.from({ length: 40 }, (_, idx) => {
+    const isDrop = idx < 28;
+    const isGrecja = idx < 25;
+    const originIata = idx % 2 === 0 ? 'WAW' : 'KRK';
+    const token = `SEO_OFFER_TOKEN_${String(idx).padStart(6, '0')}_ABCDEF`;
+    return makeOffer({
+      sourceOfferId: token,
+      hotelKey: `seo-hotel-${idx}`,
+      hotelName: `SEO Hotel ${idx}`,
+      giataCode: String(70000 + idx),
+      country: isGrecja ? 'Grecja' : 'Egipt',
+      region: isGrecja ? (idx < 15 ? 'Kreta' : 'Rodos') : 'Hurghada',
+      originIata,
+      departureDate: idx % 3 === 0 ? '2027-06-10' : '2027-07-14',
+      boardGroup: idx % 4 === 0 ? 'hb' : 'all_inclusive',
+      boardDesc: idx % 4 === 0 ? 'Dwa posiłki' : 'All Inclusive',
+      pricePln: 1500 + idx * 50,
+      discountPercent: isDrop ? 20 : null,
+      previousPricePln: isDrop ? 2000 + idx * 50 : null,
+      discountSource: isDrop ? 'hist' : null,
+      flagsMask: isDrop ? HOLIDAY_SIGNAL_HIST_DROP : 0,
+      score: 90 - idx * 0.5,
+      offerUrl: `https://fly.pl/wycieczka/grecja,kreta/seo-hotel-${idx}/${token}/`,
+    });
+  });
+
+  const artifacts = collectHolidayV2Artifacts(offers, { gen, todayIso: TODAY, updatedAt: NOW_MS });
+  const seo = JSON.parse(artifacts.get(v2SeoSummaryPath(gen))!) as HolidayV2SeoSummary;
+  assert.equal(seo.gen, gen);
+  assert.equal(seo.totalOffers, 40);
+  assert.equal(seo.overall.topOffers.length, 20);
+  assert.equal(seo.verifiedDropCount, 28);
+  assert.equal(seo.overall.verifiedDropCount, 28);
+  assert.equal(seo.byRegion?.['grecja/kreta']?.offerCount, 15);
+  assert.equal(seo.byRegion?.['grecja/kreta']?.minPricePln, 1500);
+  assert.deepEqual(seo.byRegion?.['grecja/kreta']?.airports, ['KRK', 'WAW']);
+  assert.equal(seo.byRegion?.['egipt/hurghada']?.offerCount, 15);
+  assert.equal(seo.byAirportCountry?.['WAW/grecja']?.offerCount, 13);
+  assert.equal(seo.byAirportCountry?.['KRK/grecja']?.offerCount, 12);
+  assert.equal(seo.byAirportCountry?.['WAW/egipt']?.offerCount, 7);
+  assert.equal(seo.byTheme['all-inclusive'].byCountry?.grecja?.offerCount, 18);
+  assert.equal(seo.byTheme['all-inclusive'].byCountry?.egipt?.offerCount, 12);
+  assert.equal(seo.byTheme.okazje.verifiedDropCount, 28);
 });
 
 test('LocalStaticCdnPublisher writes v2 before manifest atomically and prunes generations older than {gen, prevGen}', async () => {
@@ -665,7 +922,9 @@ test('R2SigV4CdnPublisher aborts without publishing manifest when immutable PUT 
     bucket: 'panperyskop-holidays',
     accessKeyId: 'KEYID',
     secretAccessKey: 'SECRETKEY',
-    concurrency: 4,
+    concurrency: 2,
+    retryBaseDelayMs: 1,
+    sleepMs: async () => undefined,
     fetchImpl: async (input, init) => {
       const url = String(input);
       if ((init?.method ?? 'GET') === 'PUT') putUrls.push(url);

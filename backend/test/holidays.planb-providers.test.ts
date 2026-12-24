@@ -53,6 +53,7 @@ import {
   type RainbowSearchItem,
 } from '../src/holidays/providers/rainbowProvider';
 import { decodeV2OfferUrl, encodeV2OfferToken } from '../src/holidays/v2';
+import { mapWakacjeOffer } from '../src/holidays/providers/wakacjeProvider';
 import {
   buildWakacjeTuiRequestBody,
   buildWakacjeTuiSliceMatrix,
@@ -63,6 +64,7 @@ import {
 import { toWireOffer } from '../src/holidays/scoring';
 import {
   TG_BEACHFRONT,
+  TG_CITY_BREAK,
   TG_EXOTIC,
   TG_FAMILY,
   TG_FIRST_MINUTE,
@@ -1667,4 +1669,145 @@ test('DreamtoursProvider and RainbowProvider normalize country aliases and tag e
   assert.equal(rplFallback.country, 'Karaiby');
   assert.equal(rplFallback.region, 'Karaiby');
   assert.equal((rplFallback.metaTagsMask & TG_EXOTIC) !== 0, true);
+});
+
+test('P2-2/P2-6/P2-8: Dreamtours strips trailing slug IDs and maps trip tags, and Wakacje normalizes countries and compound round-trip regions', () => {
+  const doubleIdGiata = mapDreamtoursOffer(
+    makeDreamtoursRaw({
+      hotel: {
+        ...makeDreamtoursRaw().hotel,
+        mappedGiataId: '648529',
+        seoSlug: 'malta,st-julians,the-district,648529',
+      },
+    }),
+    'WAW',
+    '2026-12-31',
+  );
+  assert.equal(
+    doubleIdGiata?.offerUrl,
+    'https://dreamtours.pl/malta,st-julians,the-district,648529',
+  );
+
+  const doubleIdMerlinx = mapDreamtoursOffer(
+    makeDreamtoursRaw({
+      hotel: {
+        ...makeDreamtoursRaw().hotel,
+        id: 'merlinx:33',
+        mappedGiataId: null,
+        mappedMerlinxId: '33',
+        seoSlug: 'egipt,hurghada,hotel-2025,33-m',
+      },
+    }),
+    'WAW',
+    '2026-12-31',
+  );
+  assert.equal(
+    doubleIdMerlinx?.offerUrl,
+    'https://dreamtours.pl/egipt,hurghada,hotel-2025,33-m',
+  );
+
+  const dtCityBreak = mapDreamtoursOffer(
+    makeDreamtoursRaw({
+      hotel: {
+        ...makeDreamtoursRaw().hotel,
+        tags: ['Vibe_City_Break', 'Vibe_Family'],
+      },
+    }),
+    'WAW',
+    '2026-12-31',
+  );
+  assert.ok(dtCityBreak);
+  assert.equal((dtCityBreak.tagsMask & TG_CITY_BREAK) !== 0, true);
+  assert.equal((dtCityBreak.tagsMask & TG_FAMILY) !== 0, true);
+  assert.equal((dtCityBreak.tagsMask & TG_ROUND_TRIP) !== 0, false);
+
+  const dtCityCenterNotBreak = mapDreamtoursOffer(
+    makeDreamtoursRaw({
+      hotel: {
+        ...makeDreamtoursRaw().hotel,
+        tags: ['City_Center'],
+      },
+    }),
+    'WAW',
+    '2026-12-31',
+  );
+  assert.ok(dtCityCenterNotBreak);
+  assert.equal((dtCityCenterNotBreak.tagsMask & TG_CITY_BREAK) !== 0, false);
+
+  const dtRoundTrip = mapDreamtoursOffer(
+    makeDreamtoursRaw({
+      hotel: {
+        ...makeDreamtoursRaw().hotel,
+        region: 'Wyc. objazdowe - Grecja',
+        tags: [],
+        categories: ['objazdowe'],
+        attributes: ['przy_plazy', 'rodzinny'],
+      },
+    }),
+    'WAW',
+    '2026-12-31',
+  );
+  assert.ok(dtRoundTrip);
+  assert.equal((dtRoundTrip.tagsMask & TG_ROUND_TRIP) !== 0, true);
+  assert.equal((dtRoundTrip.tagsMask & TG_BEACHFRONT) !== 0, true);
+  assert.equal((dtRoundTrip.tagsMask & TG_FAMILY) !== 0, true);
+
+  const wakacjeBase = {
+    id: 9001,
+    hotelId: 9001,
+    name: 'Ohrid Classic Tour',
+    urlName: 'ohrid-classic-tour',
+    tourOperatorName: 'Rainbow',
+    tourOpCode: 'RNBW',
+    price: 2599,
+    durationNights: 7,
+    departureDate: '2027-07-10',
+    departureType: 1,
+    departurePlaceCode: 'WAW',
+    service: 2,
+    serviceDesc: 'Dwa posiłki',
+    category: 4,
+    place: {
+      country: { name: 'Macedonia', urlName: 'macedonia' },
+      region: { name: 'Wyc. objazdowe - Macedonia', urlName: '' },
+    },
+    photos: { '570,428': ['/no-index/hotel/ohrid-9001-570-428.jpg'] },
+  };
+  const wakacjeMacedonia = mapWakacjeOffer(wakacjeBase, 'WAW', '2026-12-31');
+  assert.ok(wakacjeMacedonia);
+  assert.equal(wakacjeMacedonia.country, 'Macedonia Północna');
+  assert.equal(wakacjeMacedonia.region, 'Wyc. objazdowe - Macedonia');
+  assert.equal((wakacjeMacedonia.tagsMask & TG_ROUND_TRIP) !== 0, true);
+
+  const wakacjeExoticAlias = mapWakacjeOffer(
+    {
+      ...wakacjeBase,
+      id: 9002,
+      place: {
+        country: { name: 'Tanzania I Zanzibar', urlName: 'tanzania' },
+        region: { name: 'Zanzibar', urlName: 'zanzibar' },
+      },
+    },
+    'WAW',
+    '2026-12-31',
+  );
+  assert.ok(wakacjeExoticAlias);
+  assert.equal(wakacjeExoticAlias.country, 'Tanzania');
+  assert.equal((wakacjeExoticAlias.tagsMask & TG_EXOTIC) !== 0, true);
+
+  assert.equal(
+    mapWakacjeOffer(
+      {
+        ...wakacjeBase,
+        id: 9003,
+        place: {
+          country: { name: '&nbsp;', urlName: 'empty' },
+          region: { name: 'Region', urlName: 'region' },
+        },
+      },
+      'WAW',
+      '2026-12-31',
+    ),
+    null,
+  );
 });

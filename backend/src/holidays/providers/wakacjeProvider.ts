@@ -19,7 +19,11 @@ import {
 } from '../signals';
 import type { BoardGroup, HolidayRawOffer } from '../types';
 import { buildWakacjeOfferUrl, canonicalizeWakacjeImageUrl } from '../urlSanitizer';
-import { resolveOfferOriginIata } from './providerUtils';
+import {
+  normalizeHolidayCountryName,
+  resolveOfferOriginIata,
+  ROUND_TRIP_REGION_RE,
+} from './providerUtils';
 
 export const WAKACJE_OFFERS_ENDPOINT = 'https://www.wakacje.pl/v2/api/offers';
 export const WAKACJE_PAGE_LIMIT = 100;
@@ -363,19 +367,19 @@ function firstWakacjePhoto(photos: Record<string, string[]> | undefined): string
 }
 
 const ROUND_TRIP_REGION_LABEL = 'Wycieczka objazdowa';
-const ROUND_TRIP_RAW_REGION_RE = /^(?:wyc\.?|wycieczk[ai])\s*objazdow[ae]$/i;
+const ROUND_TRIP_BARE_REGION_RE = /^(?:wyc\.?|wycieczk[ai])\s*objazdow[ae]$/i;
 
 function isWakacjeRoundTrip(raw: WakacjeRawApiOffer, isRoundTripSlice: boolean): boolean {
   if (isRoundTripSlice) return true;
   if (raw.offerType?.trim().toLowerCase() === 'objazdowe') return true;
   if (raw.objType?.trim().toUpperCase() === 'R') return true;
-  return ROUND_TRIP_RAW_REGION_RE.test(raw.place?.region?.name?.trim() ?? '');
+  return ROUND_TRIP_REGION_RE.test(raw.place?.region?.name?.trim() ?? '');
 }
 
 function resolveWakacjeRegion(rawRegionName: string | undefined, isRoundTrip: boolean): string {
   const trimmed = rawRegionName?.trim() ?? '';
   if (!isRoundTrip) return trimmed;
-  if (!trimmed || ROUND_TRIP_RAW_REGION_RE.test(trimmed)) return ROUND_TRIP_REGION_LABEL;
+  if (!trimmed || ROUND_TRIP_BARE_REGION_RE.test(trimmed)) return ROUND_TRIP_REGION_LABEL;
   return trimmed;
 }
 
@@ -453,7 +457,7 @@ function buildMappedWakacjeOffer(
 ): HolidayRawOffer | null {
   const originIata = resolveOfferOriginIata(raw.departurePlaceCode, fallbackOrigin);
   const isRoundTrip = isWakacjeRoundTrip(raw, isRoundTripSlice);
-  const country = raw.place?.country?.name?.trim() ?? '';
+  const country = normalizeHolidayCountryName(raw.place?.country?.name);
   const region = resolveWakacjeRegion(raw.place?.region?.name, isRoundTrip);
   const hotelName = raw.name?.trim() ?? '';
   if (!originIata || !country || !region || !hotelName) return null;

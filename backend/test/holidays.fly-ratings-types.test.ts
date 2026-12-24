@@ -160,6 +160,28 @@ test('parseFlyCmsRating falls back to Google 0-5 rating and then legacy rating w
     reviewsCount: 142,
   });
   assert.deepEqual(zeroReviewCountPreservesValidRating, { rating5: 4.1, reviewsCount: null });
+
+  const zeroReviewTaPrefersReliableGoogle = parseFlyCmsRating({
+    cmsData: {
+      tripadvisorRating: 4.5,
+      tripadvisorNumReviews: 0,
+      googleRating: 4.4,
+      googleUserRatingsTotal: 1200,
+    },
+  });
+  assert.deepEqual(zeroReviewTaPrefersReliableGoogle, { rating5: 4.4, reviewsCount: 1200 });
+
+  const zeroReviewCmsPrefersReliableLegacy = parseFlyCmsRating({
+    cmsData: {
+      tripadvisorRating: 4.6,
+      tripadvisorNumReviews: 0,
+      googleRating: 4.2,
+      googleUserRatingsTotal: 0,
+    },
+    rating: 8.6,
+    reviewsCount: 88,
+  });
+  assert.deepEqual(zeroReviewCmsPrefersReliableLegacy, { rating5: 4.3, reviewsCount: 88 });
 });
 
 test('mapFlyOffer resolves serviceDesc for boardGroup, boardDesc, and UAI detection', () => {
@@ -270,6 +292,9 @@ test('mapFlyOffer sets TG_ROUND_TRIP, TG_CITY_BREAK, TG_FAMILY, and TG_BEACHFRON
     'Wyc objazdowa',
     'Wycieczka objazdowa',
     'Wycieczki objazdowe',
+    'Wyc. objazdowe - Grecja',
+    'Wycieczka objazdowa: Włochy',
+    'Grecja - wycieczki objazdowe',
   ];
   for (const region of roundTripRegions) {
     const mapped = mapFlyOffer(makeFlyRaw({ objectType: 'hotel', region }), 'WAW', TODAY_ISO);
@@ -347,6 +372,10 @@ test('normalizeHolidayCountryName collapses aliases and EXOTIC_COUNTRY_NORMS cov
     ['SE', 'Szwecja'],
     ['madera', 'Portugalia'],
     ['Madera', 'Portugalia'],
+    ['Macedonia', 'Macedonia Północna'],
+    ['macedonia', 'Macedonia Północna'],
+    ['Macedonia Polnocna', 'Macedonia Północna'],
+    ['Macedonia Północna', 'Macedonia Północna'],
     ['&nbsp;', ''],
     ['&nbsp;Spain&nbsp;', 'Hiszpania'],
     ['Stany&nbsp;Zjednoczone', 'USA'],

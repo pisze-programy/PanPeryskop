@@ -92,7 +92,11 @@ const HOLIDAY_COUNTRY_ALIAS_MAP: Readonly<Record<string, string>> = {
   usa: 'USA',
   se: 'Szwecja',
   madera: 'Portugalia',
+  macedonia: 'Macedonia Północna',
+  'macedonia polnocna': 'Macedonia Północna',
 };
+
+export const ROUND_TRIP_REGION_RE = /\b(?:wyc\.?|wycieczk[ai])\s*objazdow[ae]\b/i;
 
 const HTML_SPACE_ENTITY_RE = /&(?:nbsp|#160|#x0*a0);?/gi;
 const AI_ABBREV_RE = /(?:^|[^a-z0-9])u?ai(?:$|[^a-z])/;

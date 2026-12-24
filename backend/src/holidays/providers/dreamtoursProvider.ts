@@ -11,8 +11,10 @@ import type { HolidayProvider, HolidayProviderContext, HolidayProviderResult } f
 import {
   isUltraOr24hAllInclusive,
   TG_BEACHFRONT,
+  TG_CITY_BREAK,
   TG_EXOTIC,
   TG_FAMILY,
+  TG_ROUND_TRIP,
   TG_ULTRA_OR_24H_ALL_INCLUSIVE,
 } from '../signals';
 import type { BoardGroup, HolidayRawOffer } from '../types';
@@ -31,6 +33,7 @@ import {
   paceRequest,
   PLAN_B_HUB_IATAS,
   resolveOfferOriginIata,
+  ROUND_TRIP_REGION_RE,
   stripUrlQueryAndHash,
 } from './providerUtils';
 
@@ -95,6 +98,9 @@ export interface DreamtoursRawOffer {
   durationDays?: number;
   tourOperator?: string;
   tourOperatorCode?: string;
+  offerType?: string;
+  tripType?: string;
+  category?: string;
   isGerman?: boolean;
   isSuspicious?: boolean;
   hotel?: {
@@ -117,6 +123,8 @@ export interface DreamtoursRawOffer {
     tripadvisorScore?: number;
     tripadvisorReviews?: number;
     tags?: string[];
+    categories?: string[];
+    attributes?: string[];
   };
   transport?: {
     type?: string;
@@ -221,6 +229,7 @@ function slugifySegment(value: string): string {
 
 const DREAMTOURS_CANONICAL_PATH_RE = /^[a-z0-9][a-z0-9,-]*,\d+(?:-m)?\/?$/;
 const DREAMTOURS_POSITIVE_DIGITS_RE = /^[1-9]\d*$/;
+const DREAMTOURS_TRAILING_ID_RE = /,\d+(?:-m)?$/;
 
 function sanitizeSeoSlug(rawSlug: string | undefined): string {
   if (!rawSlug) return '';
@@ -228,6 +237,8 @@ function sanitizeSeoSlug(rawSlug: string | undefined): string {
     .replace(/[^a-z0-9,-]+/g, '-')
     .replace(/,-+|-,/g, ',')
     .replace(/,+/g, ',')
+    .replace(/^[-,]+|[-,]+$/g, '')
+    .replace(DREAMTOURS_TRAILING_ID_RE, '')
     .replace(/^[-,]+|[-,]+$/g, '');
 }
 
@@ -307,18 +318,34 @@ function parseDreamtoursRating(hotel: NonNullable<DreamtoursRawOffer['hotel']>):
   return { rating5, reviewsCount: reviews > 0 ? reviews : null };
 }
 
+const DREAMTOURS_BEACHFRONT_TAG_RE = /beach_direct|beachfront|przy[_\s-]*pla[żz]/i;
+const DREAMTOURS_FAMILY_TAG_RE = /family|kids|rodzin/i;
+const DREAMTOURS_CITY_BREAK_TAG_RE = /city[_\s-]*break/i;
+const DREAMTOURS_ROUND_TRIP_TAG_RE = /round[_\s-]*trip|objazdow/i;
+
 function buildDreamtoursTags(
+  raw: DreamtoursRawOffer,
   hotel: NonNullable<DreamtoursRawOffer['hotel']>,
   boardGroup: BoardGroup,
   boardCheckText: string,
   country: string,
+  region: string,
 ): number {
   let mask = 0;
-  const tagText = (hotel.tags ?? []).join(' ');
+  const tagText = [
+    ...(hotel.tags ?? []),
+    ...(hotel.categories ?? []),
+    ...(hotel.attributes ?? []),
+  ].join(' ');
+  const tripText = [raw.offerType ?? '', raw.tripType ?? '', raw.category ?? '', tagText].join(' ');
   if (isUltraOr24hAllInclusive(boardGroup, boardCheckText)) mask |= TG_ULTRA_OR_24H_ALL_INCLUSIVE;
   if (isExoticCountry(country)) mask |= TG_EXOTIC;
-  if (/beach_direct|beachfront/i.test(tagText)) mask |= TG_BEACHFRONT;
-  if (/family|kids/i.test(tagText)) mask |= TG_FAMILY;
+  if (DREAMTOURS_BEACHFRONT_TAG_RE.test(tagText)) mask |= TG_BEACHFRONT;
+  if (DREAMTOURS_FAMILY_TAG_RE.test(tagText)) mask |= TG_FAMILY;
+  if (DREAMTOURS_CITY_BREAK_TAG_RE.test(tripText)) mask |= TG_CITY_BREAK;
+  if (DREAMTOURS_ROUND_TRIP_TAG_RE.test(tripText) || ROUND_TRIP_REGION_RE.test(region)) {
+    mask |= TG_ROUND_TRIP;
+  }
   return mask;
 }
 
@@ -423,7 +450,14 @@ function buildMappedDreamtoursOffer(
     operatorRefPln: null,
     imageUrl,
     offerUrl,
-    tagsMask: buildDreamtoursTags(hotel, boardGroup, `${raw.accommodation?.boardType ?? ''} ${boardDesc}`, geo.country),
+    tagsMask: buildDreamtoursTags(
+      raw,
+      hotel,
+      boardGroup,
+      `${raw.accommodation?.boardType ?? ''} ${boardDesc}`,
+      geo.country,
+      geo.region,
+    ),
     flagsMask: 0,
     giataCode,
     ...(merlinxId ? { merlinxId } : {}),

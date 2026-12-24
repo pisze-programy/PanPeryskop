@@ -29,6 +29,7 @@ import {
   normalizeHolidayCountryName,
   paceRequest,
   resolveOfferOriginIata,
+  ROUND_TRIP_REGION_RE,
   stripUrlQueryAndHash,
   type HolidayPlanMode,
   type JsonFetchResult,
@@ -45,7 +46,6 @@ export const FLY_DEFAULT_MAX_RETRIES = 2;
 export const FLY_MAX_RETRIES = 4;
 export const FLY_DEFAULT_RETRY_BASE_DELAY_MS = 1_000;
 
-const FLY_ROUND_TRIP_REGION_RE = /^(?:wyc\.?|wycieczk[ai])\s*objazdow[ae]$/i;
 const FLY_FAMILY_ATTR_RE = /rodzin/i;
 
 export const FLY_DEPARTURE_LOCATION_BY_IATA: Readonly<Record<string, string>> = {
@@ -260,31 +260,36 @@ function parsePositiveReviewCount(rawCount: number | undefined): number | null {
   return Number.isFinite(numeric) && numeric > 0 ? numeric : null;
 }
 
+function buildFlyRatingCandidates(
+  raw: Pick<FlyRawApiOffer, 'cmsData' | 'rating' | 'ratingScale' | 'maxRating' | 'reviewsCount'>,
+): readonly FlyParsedRating[] {
+  const legacyRating = parseFlyRating5(raw.rating, resolveFlyRatingScale(raw));
+  return [
+    {
+      rating5: parseDirectFiveScaleRating(raw.cmsData?.tripadvisorRating),
+      reviewsCount: parsePositiveReviewCount(raw.cmsData?.tripadvisorNumReviews),
+    },
+    {
+      rating5: parseDirectFiveScaleRating(raw.cmsData?.googleRating),
+      reviewsCount: parsePositiveReviewCount(raw.cmsData?.googleUserRatingsTotal),
+    },
+    {
+      rating5: legacyRating !== null && legacyRating > 0 && legacyRating <= 5 ? legacyRating : null,
+      reviewsCount: parsePositiveReviewCount(raw.reviewsCount),
+    },
+  ];
+}
+
 export function parseFlyCmsRating(
   raw: Pick<FlyRawApiOffer, 'cmsData' | 'rating' | 'ratingScale' | 'maxRating' | 'reviewsCount'>,
 ): FlyParsedRating {
-  const taRating = parseDirectFiveScaleRating(raw.cmsData?.tripadvisorRating);
-  if (taRating !== null) {
-    return {
-      rating5: taRating,
-      reviewsCount: parsePositiveReviewCount(raw.cmsData?.tripadvisorNumReviews),
-    };
-  }
-  const googleRating = parseDirectFiveScaleRating(raw.cmsData?.googleRating);
-  if (googleRating !== null) {
-    return {
-      rating5: googleRating,
-      reviewsCount: parsePositiveReviewCount(raw.cmsData?.googleUserRatingsTotal),
-    };
-  }
-  const legacyRating = parseFlyRating5(raw.rating, resolveFlyRatingScale(raw));
-  if (legacyRating !== null && legacyRating > 0 && legacyRating <= 5) {
-    return {
-      rating5: legacyRating,
-      reviewsCount: parsePositiveReviewCount(raw.reviewsCount),
-    };
-  }
-  return { rating5: null, reviewsCount: null };
+  const candidates = buildFlyRatingCandidates(raw);
+  const reliable = candidates.find((item) => item.rating5 !== null && item.reviewsCount !== null);
+  if (reliable) return reliable;
+  const fallback = candidates.find((item) => item.rating5 !== null);
+  return fallback
+    ? { rating5: fallback.rating5, reviewsCount: null }
+    : { rating5: null, reviewsCount: null };
 }
 
 function resolveFlyBoardName(
@@ -349,7 +354,7 @@ function buildFlyTags(
   if (raw.isFirstMinute === true) mask |= TG_FIRST_MINUTE;
   if (isUltraOr24hAllInclusive(boardGroup, boardCheckText)) mask |= TG_ULTRA_OR_24H_ALL_INCLUSIVE;
   if (isExoticCountry(country)) mask |= TG_EXOTIC;
-  if (objectType === 'round_trip' || FLY_ROUND_TRIP_REGION_RE.test(region.trim())) {
+  if (objectType === 'round_trip' || ROUND_TRIP_REGION_RE.test(region.trim())) {
     mask |= TG_ROUND_TRIP;
   }
   if (objectType === 'city_break' || hasFlyAttribute(raw, 'city_break')) {

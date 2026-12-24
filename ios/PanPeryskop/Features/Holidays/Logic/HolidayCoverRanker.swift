@@ -31,29 +31,37 @@ enum HolidayCoverRanker: Sendable {
         let path: Range<Int>
     }
 
+    private struct StreamingState {
+        let limit: Int
+        var topUniqueHotels: [RankedCandidate] = []
+        var topDistinctURLs: [RankedCandidate] = []
+        var hadCrossHotelURLCollision = false
+
+        init(limit: Int) {
+            self.limit = limit
+            self.topUniqueHotels.reserveCapacity(limit)
+            self.topDistinctURLs.reserveCapacity(limit)
+        }
+    }
+
     static func rankCoverCandidates(
         from offers: [HolidayOffer],
         limit: Int = defaultCandidateLimit
     ) -> [URL] {
         guard !offers.isEmpty, limit > 0 else { return [] }
         let maxStars = findMaxStars(in: offers)
-        var topUniqueHotels: [RankedCandidate] = []
-        topUniqueHotels.reserveCapacity(limit)
-        var topDistinctURLs: [RankedCandidate] = []
-        topDistinctURLs.reserveCapacity(limit)
-
-        for offer in offers {
-            considerOffer(
-                offer,
-                maxStars: maxStars,
-                limit: limit,
-                topUniqueHotels: &topUniqueHotels,
-                topDistinctURLs: &topDistinctURLs
-            )
+        var state = StreamingState(limit: limit)
+        var index = 0
+        while index < offers.count && !state.hadCrossHotelURLCollision {
+            considerOffer(offers[index], maxStars: maxStars, state: &state)
+            index += 1
+        }
+        if state.hadCrossHotelURLCollision {
+            return rankCoverCandidatesExact(from: offers, maxStars: maxStars, limit: limit)
         }
         return finalizeURLs(
-            topUniqueHotels: topUniqueHotels,
-            topDistinctURLs: topDistinctURLs,
+            topUniqueHotels: state.topUniqueHotels,
+            topDistinctURLs: state.topDistinctURLs,
             limit: limit
         )
     }
@@ -67,8 +75,8 @@ enum HolidayCoverRanker: Sendable {
 
     private static func findMaxStars(in offers: [HolidayOffer]) -> Int {
         var maxStars = 0
-        for offer in offers where offer.stars > maxStars {
-            maxStars = offer.stars
+        for offer in offers {
+            maxStars = max(maxStars, offer.stars)
         }
         return maxStars
     }
@@ -76,24 +84,22 @@ enum HolidayCoverRanker: Sendable {
     private static func considerOffer(
         _ offer: HolidayOffer,
         maxStars: Int,
-        limit: Int,
-        topUniqueHotels: inout [RankedCandidate],
-        topDistinctURLs: inout [RankedCandidate]
+        state: inout StreamingState
     ) {
         let stars = starTier(for: offer, maxStars: maxStars)
         let rating = ratingTier(for: offer)
-        let isFull = topUniqueHotels.count == limit
-        if isFull && !canBeatCutoffByCheapFields(offer: offer, starTier: stars, ratingTier: rating, cutoff: topUniqueHotels[limit - 1]) {
+        let isFull = state.topUniqueHotels.count == state.limit
+        if isFull && !canBeatCutoffByCheapFields(offer: offer, starTier: stars, ratingTier: rating, cutoff: state.topUniqueHotels[state.limit - 1]) {
             return
         }
 
         let image = imageTier(for: offer.imageURL)
-        if isFull && !canBeatCutoffAfterImage(offer: offer, starTier: stars, ratingTier: rating, imageTier: image, cutoff: topUniqueHotels[limit - 1]) {
+        if isFull && !canBeatCutoffAfterImage(offer: offer, starTier: stars, ratingTier: rating, imageTier: image, cutoff: state.topUniqueHotels[state.limit - 1]) {
             return
         }
 
         let bayesian = HolidayScoring.bayesianRating(for: offer) ?? -1
-        if isFull && !canBeatCutoffFull(offer: offer, starTier: stars, ratingTier: rating, imageTier: image, bayesian: bayesian, cutoff: topUniqueHotels[limit - 1]) {
+        if isFull && !canBeatCutoffFull(offer: offer, starTier: stars, ratingTier: rating, imageTier: image, bayesian: bayesian, cutoff: state.topUniqueHotels[state.limit - 1]) {
             return
         }
 
@@ -106,12 +112,100 @@ enum HolidayCoverRanker: Sendable {
             imageTier: image,
             bayesian: bayesian
         )
-        insertUniqueHotelCandidate(candidate, limit: limit, into: &topUniqueHotels)
-        if topUniqueHotels.count == limit {
-            topDistinctURLs.removeAll(keepingCapacity: false)
+        insertUniqueHotelCandidate(candidate, state: &state)
+        guard !state.hadCrossHotelURLCollision else { return }
+        if state.topUniqueHotels.count == state.limit {
+            state.topDistinctURLs.removeAll(keepingCapacity: false)
             return
         }
-        insertDistinctURLCandidate(candidate, limit: limit, into: &topDistinctURLs)
+        insertDistinctURLCandidate(candidate, limit: state.limit, into: &state.topDistinctURLs)
+    }
+
+    private static func rankCoverCandidatesExact(
+        from offers: [HolidayOffer],
+        maxStars: Int,
+        limit: Int
+    ) -> [URL] {
+        var candidates = offers.map { makeCandidate(from: $0, maxStars: maxStars) }
+        candidates.sort(by: isBetter)
+        return pickDistinctURLsExact(from: candidates, limit: limit)
+    }
+
+    private static func makeCandidate(from offer: HolidayOffer, maxStars: Int) -> RankedCandidate {
+        RankedCandidate(
+            offer: offer,
+            urlString: offer.imageURL.absoluteString,
+            hotelKey: hotelKey(for: offer),
+            starTier: starTier(for: offer, maxStars: maxStars),
+            ratingTier: ratingTier(for: offer),
+            imageTier: imageTier(for: offer.imageURL),
+            bayesian: HolidayScoring.bayesianRating(for: offer) ?? -1
+        )
+    }
+
+    private static func pickDistinctURLsExact(
+        from sorted: [RankedCandidate],
+        limit: Int
+    ) -> [URL] {
+        var urls: [URL] = []
+        urls.reserveCapacity(min(limit, sorted.count))
+        var seenURLs: Set<String> = []
+        seenURLs.reserveCapacity(limit)
+        var seenHotels: Set<String> = []
+        seenHotels.reserveCapacity(limit)
+
+        collectExactPass(
+            from: sorted,
+            requireUniqueHotel: true,
+            limit: limit,
+            seenURLs: &seenURLs,
+            seenHotels: &seenHotels,
+            into: &urls
+        )
+        collectExactPass(
+            from: sorted,
+            requireUniqueHotel: false,
+            limit: limit,
+            seenURLs: &seenURLs,
+            seenHotels: &seenHotels,
+            into: &urls
+        )
+        return urls
+    }
+
+    private static func collectExactPass(
+        from sorted: [RankedCandidate],
+        requireUniqueHotel: Bool,
+        limit: Int,
+        seenURLs: inout Set<String>,
+        seenHotels: inout Set<String>,
+        into urls: inout [URL]
+    ) {
+        var index = 0
+        while index < sorted.count && urls.count < limit {
+            appendExactCandidate(
+                sorted[index],
+                requireUniqueHotel: requireUniqueHotel,
+                seenURLs: &seenURLs,
+                seenHotels: &seenHotels,
+                into: &urls
+            )
+            index += 1
+        }
+    }
+
+    private static func appendExactCandidate(
+        _ candidate: RankedCandidate,
+        requireUniqueHotel: Bool,
+        seenURLs: inout Set<String>,
+        seenHotels: inout Set<String>,
+        into urls: inout [URL]
+    ) {
+        guard !seenURLs.contains(candidate.urlString) else { return }
+        guard !requireUniqueHotel || !seenHotels.contains(candidate.hotelKey) else { return }
+        seenURLs.insert(candidate.urlString)
+        seenHotels.insert(candidate.hotelKey)
+        urls.append(candidate.offer.imageURL)
     }
 
     @inline(__always)
@@ -171,15 +265,19 @@ enum HolidayCoverRanker: Sendable {
 
     private static func insertUniqueHotelCandidate(
         _ candidate: RankedCandidate,
-        limit: Int,
-        into list: inout [RankedCandidate]
+        state: inout StreamingState
     ) {
-        let hotelIdx = list.firstIndex { $0.hotelKey == candidate.hotelKey }
-        let urlIdx = list.firstIndex { $0.urlString == candidate.urlString }
-        if let hotelIdx, !isBetter(candidate, than: list[hotelIdx]) { return }
-        if let urlIdx, !isBetter(candidate, than: list[urlIdx]) { return }
-        removeMatchingIndices(first: hotelIdx, second: urlIdx, from: &list)
-        insertSorted(candidate, limit: limit, into: &list)
+        let hotelIdx = state.topUniqueHotels.firstIndex { $0.hotelKey == candidate.hotelKey }
+        let urlIdx = state.topUniqueHotels.firstIndex { $0.urlString == candidate.urlString }
+        if let urlIdx, state.topUniqueHotels[urlIdx].hotelKey != candidate.hotelKey {
+            state.hadCrossHotelURLCollision = true
+            return
+        }
+        if let hotelIdx, !isBetter(candidate, than: state.topUniqueHotels[hotelIdx]) { return }
+        if let hotelIdx {
+            state.topUniqueHotels.remove(at: hotelIdx)
+        }
+        insertSorted(candidate, limit: state.limit, into: &state.topUniqueHotels)
     }
 
     private static func insertDistinctURLCandidate(
@@ -201,24 +299,6 @@ enum HolidayCoverRanker: Sendable {
         guard isBetter(candidate, than: list[urlIdx]) else { return false }
         list.remove(at: urlIdx)
         return true
-    }
-
-    private static func removeMatchingIndices(
-        first: Int?,
-        second: Int?,
-        from list: inout [RankedCandidate]
-    ) {
-        switch (first, second) {
-        case (let a?, let b?) where a != b:
-            list.remove(at: max(a, b))
-            list.remove(at: min(a, b))
-        case (let a?, _):
-            list.remove(at: a)
-        case (nil, let b?):
-            list.remove(at: b)
-        case (nil, nil):
-            return
-        }
     }
 
     private static func insertSorted(
@@ -250,9 +330,10 @@ enum HolidayCoverRanker: Sendable {
         }
         guard urls.count < limit else { return urls }
 
-        for candidate in topDistinctURLs {
-            appendIfUnseen(candidate, seenURLs: &seenURLs, into: &urls)
-            if urls.count == limit { break }
+        var index = 0
+        while index < topDistinctURLs.count && urls.count < limit {
+            appendIfUnseen(topDistinctURLs[index], seenURLs: &seenURLs, into: &urls)
+            index += 1
         }
         return urls
     }
@@ -337,43 +418,42 @@ enum HolidayCoverRanker: Sendable {
         guard bytes.count >= 3 else { return nil }
         let limit = bytes.count - 2
         var index = 0
-        while index < limit {
-            let byte = bytes[index]
-            if byte == 0x3A && bytes[index + 1] == 0x2F && bytes[index + 2] == 0x2F {
-                return index
-            }
-            if byte == 0x2F || byte == 0x3F || byte == 0x23 {
-                return nil
-            }
+        while index < limit && !isSchemeTerminator(bytes[index]) {
             index += 1
         }
-        return nil
+        guard index < limit,
+              bytes[index] == 0x3A,
+              bytes[index + 1] == 0x2F,
+              bytes[index + 2] == 0x2F
+        else {
+            return nil
+        }
+        return index
+    }
+
+    @inline(__always)
+    private static func isSchemeTerminator(_ byte: UInt8) -> Bool {
+        byte == 0x3A || byte == 0x2F || byte == 0x3F || byte == 0x23
     }
 
     private static func findAuthorityEnd(in bytes: UnsafeBufferPointer<UInt8>, from start: Int) -> Int {
         var index = start
-        while index < bytes.count {
-            let byte = bytes[index]
-            if byte == 0x2F || byte == 0x3F || byte == 0x23 {
-                return index
-            }
+        while index < bytes.count && !isAuthorityTerminator(bytes[index]) {
             index += 1
         }
-        return bytes.count
+        return index
+    }
+
+    @inline(__always)
+    private static func isAuthorityTerminator(_ byte: UInt8) -> Bool {
+        byte == 0x2F || byte == 0x3F || byte == 0x23
     }
 
     private static func extractHostRange(
         in bytes: UnsafeBufferPointer<UInt8>,
         authority: Range<Int>
     ) -> Range<Int> {
-        var start = authority.lowerBound
-        var index = start
-        while index < authority.upperBound {
-            if bytes[index] == 0x40 {
-                start = index + 1
-            }
-            index += 1
-        }
+        let start = findHostStart(in: bytes, authority: authority)
         var end = start
         while end < authority.upperBound && bytes[end] != 0x3A {
             end += 1
@@ -381,16 +461,28 @@ enum HolidayCoverRanker: Sendable {
         return start..<end
     }
 
+    private static func findHostStart(
+        in bytes: UnsafeBufferPointer<UInt8>,
+        authority: Range<Int>
+    ) -> Int {
+        var index = authority.upperBound
+        while index > authority.lowerBound && bytes[index - 1] != 0x40 {
+            index -= 1
+        }
+        return index
+    }
+
     private static func findPathEnd(in bytes: UnsafeBufferPointer<UInt8>, from start: Int) -> Int {
         var index = start
-        while index < bytes.count {
-            let byte = bytes[index]
-            if byte == 0x3F || byte == 0x23 {
-                return index
-            }
+        while index < bytes.count && !isPathTerminator(bytes[index]) {
             index += 1
         }
-        return bytes.count
+        return index
+    }
+
+    @inline(__always)
+    private static func isPathTerminator(_ byte: UInt8) -> Bool {
+        byte == 0x3F || byte == 0x23
     }
 
     private static func isPreferredHost(
@@ -407,13 +499,10 @@ enum HolidayCoverRanker: Sendable {
     ) -> Bool {
         var index = range.lowerBound
         let end = range.upperBound
-        while index < end {
-            if matchesInteriorKeyword(bytes, at: index, end: end, firstByte: lowerASCII(bytes[index])) {
-                return true
-            }
+        while index < end && !matchesInteriorKeyword(bytes, at: index, end: end, firstByte: lowerASCII(bytes[index])) {
             index += 1
         }
-        return false
+        return index < end
     }
 
     @inline(__always)
@@ -452,13 +541,10 @@ enum HolidayCoverRanker: Sendable {
         let length = target.count
         guard start + length <= end else { return false }
         var offset = 0
-        while offset < length {
-            if lowerASCII(bytes[start + offset]) != target[offset] {
-                return false
-            }
+        while offset < length && lowerASCII(bytes[start + offset]) == target[offset] {
             offset += 1
         }
-        return true
+        return offset == length
     }
 
     @inline(__always)

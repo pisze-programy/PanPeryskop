@@ -1863,7 +1863,6 @@ final class HolidaysTests: XCTestCase {
             boardDescription: "All Inclusive",
             price: 3999
         )
-        let offers = [cityBreakOffer, programOffer, beachOffer]
 
         XCTAssertEqual(HolidayBoardFilter.program.label, "Wg programu")
         XCTAssertTrue(HolidayBoardFilter.program.matches(programOffer))

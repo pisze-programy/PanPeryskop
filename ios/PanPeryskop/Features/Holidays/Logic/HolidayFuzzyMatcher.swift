@@ -32,14 +32,19 @@ struct PreparedHolidaySearchDocument: Sendable, Identifiable {
 
     var id: String { offer.id }
 
-    init(offer: HolidayOffer, languageCode: String = Region.fallback.languageCode) {
+    init(
+        offer: HolidayOffer,
+        languageCode: String = Region.fallback.languageCode,
+        todayIso: String = HolidayFormatters.todayIso()
+    ) {
         var cache = HolidayFuzzyTokenCache()
-        self.init(offer: offer, languageCode: languageCode, cache: &cache)
+        self.init(offer: offer, languageCode: languageCode, todayIso: todayIso, cache: &cache)
     }
 
     fileprivate init(
         offer: HolidayOffer,
         languageCode: String,
+        todayIso: String,
         cache: inout HolidayFuzzyTokenCache
     ) {
         self.offer = offer
@@ -49,7 +54,7 @@ struct PreparedHolidaySearchDocument: Sendable, Identifiable {
         let op = cache.extract(offer.operatorName)
         let boardText = Self.boardText(for: offer, languageCode: languageCode)
         let isExotic = offer.tagFlags.contains(.exotic) || cache.isExoticCountry(offer.country)
-        let themesText = Self.themePhrase(for: offer, isExotic: isExotic)
+        let themesText = Self.themePhrase(for: offer, isExotic: isExotic, todayIso: todayIso)
         let board = cache.extract(boardText)
         let themes = cache.extract(themesText)
 
@@ -81,24 +86,22 @@ struct PreparedHolidaySearchDocument: Sendable, Identifiable {
         return primary
     }
 
-    private static func themePhrase(for offer: HolidayOffer, isExotic: Bool) -> String {
+    private static func themePhrase(
+        for offer: HolidayOffer,
+        isExotic: Bool,
+        todayIso: String
+    ) -> String {
         var parts: [String] = []
         if offer.isAllInclusive24h {
             parts.append("All Inclusive 24h Ultra")
         }
-        if offer.tagFlags.contains(.lastMinute)
-            || offer.signalFlags.contains(.lastMinute)
-            || (offer.browseCapabilities?.hasLastMinute ?? false)
-        {
+        if HolidayFiltering.matchesTripType(offer, type: .lastMinute, todayIso: todayIso) {
             parts.append("Last Minute")
         }
-        if offer.tagFlags.contains(.firstMinute)
-            || offer.signalFlags.contains(.firstMinute)
-            || (offer.browseCapabilities?.hasFirstMinute ?? false)
-        {
+        if HolidayFiltering.matchesTripType(offer, type: .firstMinute) {
             parts.append("First Minute")
         }
-        if offer.tagFlags.contains(.cityBreak) {
+        if HolidayFiltering.matchesTripType(offer, type: .cityBreak) {
             parts.append("City Break")
         }
         if isExotic {
@@ -110,7 +113,7 @@ struct PreparedHolidaySearchDocument: Sendable, Identifiable {
         if offer.stars >= 5 {
             parts.append("5 gwiazdek")
         }
-        if offer.hasVerifiedDiscount || (offer.browseCapabilities?.hasDealSignal ?? false) {
+        if HolidayFiltering.matchesTripType(offer, type: .deals) {
             parts.append("Okazje promocje obnizki")
         }
         return parts.joined(separator: " ")
@@ -179,14 +182,20 @@ enum HolidayFuzzyMatcher: Sendable {
 
     static func prepareDocuments(
         from offers: [HolidayOffer],
-        languageCode: String = Region.fallback.languageCode
+        languageCode: String = Region.fallback.languageCode,
+        todayIso: String = HolidayFormatters.todayIso()
     ) -> [PreparedHolidaySearchDocument] {
         var cache = HolidayFuzzyTokenCache()
         var documents: [PreparedHolidaySearchDocument] = []
         documents.reserveCapacity(offers.count)
         for offer in offers {
             documents.append(
-                PreparedHolidaySearchDocument(offer: offer, languageCode: languageCode, cache: &cache)
+                PreparedHolidaySearchDocument(
+                    offer: offer,
+                    languageCode: languageCode,
+                    todayIso: todayIso,
+                    cache: &cache
+                )
             )
         }
         return documents

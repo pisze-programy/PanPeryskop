@@ -8,11 +8,36 @@ import type { HolidayRawOffer, HolidayScoredOffer } from './types';
 export const DEFAULT_HOLIDAYS_DB_PATH = '/var/lib/panperyskop/holidays.sqlite';
 export const DEFAULT_HISTORY_RETENTION_DAYS = 35;
 export const DEFAULT_BASELINE_RETENTION_DAYS = 180;
+export const DEFAULT_PRUNE_BATCH_SIZE = 5000;
 export const IMAGE_CACHE_TTL_MS = 30 * 86_400_000;
 export const IMAGE_CACHE_PERMANENT_FAIL_TTL_MS = 14 * 86_400_000;
 export const IMAGE_CACHE_TRANSIENT_FAIL_TTL_MS = 6 * 3_600_000;
 
+const WAL_CHECKPOINT_BATCH_INTERVAL = 20;
 const PL15_ORIGIN_SET: ReadonlySet<string> = new Set(HOLIDAY_PL15_ORIGIN_CODES);
+
+export const HOLIDAYS_LOCAL_PRUNE_SQL = {
+  priceHistory: `DELETE FROM local_price_history
+    WHERE (offer_seq, run_day) IN (
+      SELECT offer_seq, run_day FROM local_price_history WHERE run_day < ? LIMIT ?
+    )`,
+  offerKeys: `DELETE FROM local_offer_keys
+    WHERE offer_seq IN (
+      SELECT offer_seq FROM local_offer_keys WHERE last_seen_day < ? LIMIT ?
+    )`,
+  routeBaselines: `DELETE FROM hotel_route_baseline
+    WHERE rowid IN (
+      SELECT rowid FROM hotel_route_baseline WHERE updated_day < ? LIMIT ?
+    )`,
+  expiredImages: `DELETE FROM local_holiday_images
+    WHERE rowid IN (
+      SELECT rowid FROM local_holiday_images WHERE expires_at > 0 AND expires_at <= ? LIMIT ?
+    )`,
+  legacyImages: `DELETE FROM local_holiday_images
+    WHERE rowid IN (
+      SELECT rowid FROM local_holiday_images WHERE expires_at = 0 AND checked_at < ? LIMIT ?
+    )`,
+} as const;
 
 const HOLIDAYS_LOCAL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS local_offer_keys (
@@ -33,6 +58,7 @@ CREATE TABLE IF NOT EXISTS local_price_history (
   op_ref_pln INTEGER,
   PRIMARY KEY (offer_seq, run_day)
 ) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_price_history_run_day ON local_price_history(run_day);
 
 CREATE TABLE IF NOT EXISTS hotel_route_baseline (
   route_month_key TEXT PRIMARY KEY,
@@ -42,6 +68,7 @@ CREATE TABLE IF NOT EXISTS hotel_route_baseline (
   max_30d_pln INTEGER NOT NULL,
   updated_day INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_route_baseline_updated_day ON hotel_route_baseline(updated_day);
 
 CREATE TABLE IF NOT EXISTS local_holiday_images (
   url TEXT PRIMARY KEY,
@@ -106,6 +133,9 @@ function ensureHolidaysSchemaUpgrades(sqlite: DatabaseSync): void {
     'local_holiday_images',
     'expires_at',
     'ALTER TABLE local_holiday_images ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0;',
+  );
+  sqlite.exec(
+    'CREATE INDEX IF NOT EXISTS idx_holiday_images_expires_checked ON local_holiday_images(expires_at, checked_at);',
   );
   ensureColumnExists(
     sqlite,
@@ -508,37 +538,80 @@ export interface HolidaysPruneSummary {
   imagesDeleted: number;
 }
 
+function maybeCheckpointWal(sqlite: DatabaseSync, batches: number, hasMore: boolean): void {
+  if (!hasMore || batches % WAL_CHECKPOINT_BATCH_INTERVAL !== 0) return;
+  sqlite.exec('PRAGMA wal_checkpoint(PASSIVE);');
+}
+
+function deleteInSmallBatches(
+  sqlite: DatabaseSync,
+  sql: string,
+  params: readonly SQLInputValue[],
+  batchSize: number,
+): number {
+  const limit = Math.max(1, Math.floor(batchSize));
+  const stmt = sqlite.prepare(sql);
+  let totalDeleted = 0;
+  let batches = 0;
+  let deleted = limit;
+  while (deleted === limit) {
+    deleted = Number(stmt.run(...params, limit).changes ?? 0);
+    totalDeleted += deleted;
+    batches += 1;
+    maybeCheckpointWal(sqlite, batches, deleted === limit);
+  }
+  return totalDeleted;
+}
+
 export function pruneAndCheckpointHolidaysDb(
   sqlite: DatabaseSync,
   todayEpochDay: number,
   nowMs: number,
   retentionDays = DEFAULT_HISTORY_RETENTION_DAYS,
   baselineRetentionDays = DEFAULT_BASELINE_RETENTION_DAYS,
+  batchSize = DEFAULT_PRUNE_BATCH_SIZE,
 ): HolidaysPruneSummary {
   const historyCutoff = todayEpochDay - retentionDays;
   const baselineCutoff = todayEpochDay - baselineRetentionDays;
   const legacyImgCutoff = nowMs - IMAGE_CACHE_TTL_MS;
-  const historyDeleted = Number(
-    sqlite.prepare('DELETE FROM local_price_history WHERE run_day < ?').run(historyCutoff).changes ?? 0,
+  const historyDeleted = deleteInSmallBatches(
+    sqlite,
+    HOLIDAYS_LOCAL_PRUNE_SQL.priceHistory,
+    [historyCutoff],
+    batchSize,
   );
-  const keysDeleted = Number(
-    sqlite.prepare('DELETE FROM local_offer_keys WHERE last_seen_day < ?').run(historyCutoff).changes ?? 0,
+  const keysDeleted = deleteInSmallBatches(
+    sqlite,
+    HOLIDAYS_LOCAL_PRUNE_SQL.offerKeys,
+    [historyCutoff],
+    batchSize,
   );
-  const baselinesDeleted = Number(
-    sqlite.prepare('DELETE FROM hotel_route_baseline WHERE updated_day < ?').run(baselineCutoff).changes ?? 0,
+  const baselinesDeleted = deleteInSmallBatches(
+    sqlite,
+    HOLIDAYS_LOCAL_PRUNE_SQL.routeBaselines,
+    [baselineCutoff],
+    batchSize,
   );
-  const imagesDeleted = Number(
-    sqlite
-      .prepare(
-        `DELETE FROM local_holiday_images
-         WHERE (expires_at > 0 AND expires_at <= ?)
-            OR (expires_at = 0 AND checked_at < ?)`,
-      )
-      .run(nowMs, legacyImgCutoff).changes ?? 0,
+  const expiredImagesDeleted = deleteInSmallBatches(
+    sqlite,
+    HOLIDAYS_LOCAL_PRUNE_SQL.expiredImages,
+    [nowMs],
+    batchSize,
+  );
+  const legacyImagesDeleted = deleteInSmallBatches(
+    sqlite,
+    HOLIDAYS_LOCAL_PRUNE_SQL.legacyImages,
+    [legacyImgCutoff],
+    batchSize,
   );
   clearStagedRawOffers(sqlite);
   clearStagedScoredOffers(sqlite);
   sqlite.exec('PRAGMA wal_checkpoint(TRUNCATE);');
   sqlite.exec('PRAGMA optimize;');
-  return { historyDeleted, keysDeleted, baselinesDeleted, imagesDeleted };
+  return {
+    historyDeleted,
+    keysDeleted,
+    baselinesDeleted,
+    imagesDeleted: expiredImagesDeleted + legacyImagesDeleted,
+  };
 }

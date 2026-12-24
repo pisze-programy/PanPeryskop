@@ -427,6 +427,65 @@ final class DateTests: XCTestCase {
         XCTAssertEqual(clampedMonths[0].days[10].priceTier, .high)
     }
 
+    func testCalendarMonthGridUsesPerMonthPriceBoundsWithSparseFallback() {
+        let now = cal.date(from: DateComponents(year: 2027, month: 1, day: 1, hour: 12))!
+        let offsets = Array(0..<220)
+        var prices: [String: Int] = [:]
+        for day in 1...10 {
+            prices[String(format: "2027-01-%02d", day)] = 1100 + day * 100
+        }
+        for day in 1...4 {
+            prices[String(format: "2027-02-%02d", day)] = 3900 + day * 150
+        }
+        for day in 1...5 {
+            prices[String(format: "2027-03-%02d", day)] = 3900 + day * 150
+        }
+        for day in 1...10 {
+            prices[String(format: "2027-07-%02d", day)] = 3700 + day * 100
+        }
+
+        let months = CalendarMonthGrid.buildMonths(
+            offsets: offsets,
+            availableDayCounts: nil,
+            dayMinPrices: prices,
+            now: now
+        )
+        let jan = months.first { $0.id == "2027-01" }!
+        let feb = months.first { $0.id == "2027-02" }!
+        let mar = months.first { $0.id == "2027-03" }!
+        let jul = months.first { $0.id == "2027-07" }!
+
+        XCTAssertEqual(jan.days[0].priceTier, .low)
+        XCTAssertEqual(jan.days[4].priceTier, .mid)
+        XCTAssertEqual(jan.days[9].priceTier, .high)
+
+        XCTAssertEqual(jul.days[0].priceTier, .low)
+        XCTAssertEqual(jul.days[4].priceTier, .mid)
+        XCTAssertEqual(jul.days[9].priceTier, .high)
+
+        XCTAssertEqual(feb.days[0].priceTier, .high)
+        XCTAssertEqual(feb.days[1].priceTier, .high)
+        XCTAssertEqual(feb.days[2].priceTier, .high)
+        XCTAssertEqual(feb.days[3].priceTier, .high)
+
+        XCTAssertEqual(mar.days[0].priceTier, .low)
+        XCTAssertEqual(mar.days[2].priceTier, .mid)
+        XCTAssertEqual(mar.days[4].priceTier, .high)
+
+        let truncated = CalendarMonthGrid.buildMonths(
+            offsets: offsets,
+            availableDayCounts: nil,
+            dayMinPrices: prices,
+            maxCountedIsoDay: "2027-03-03",
+            now: now
+        )
+        let truncatedMar = truncated.first { $0.id == "2027-03" }!
+        XCTAssertEqual(truncatedMar.days[0].priceTier, .high)
+        XCTAssertEqual(truncatedMar.days[1].priceTier, .high)
+        XCTAssertEqual(truncatedMar.days[2].priceTier, .high)
+        XCTAssertNil(truncatedMar.days[3].priceTier)
+    }
+
     func testPostValidForTodayMapAllowsSameWarsawDayBeforeSixAM() throws {
         let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 4, minute: 30))!
         let todaySixAM = cal.date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 6, minute: 0))!

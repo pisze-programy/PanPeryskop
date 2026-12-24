@@ -192,6 +192,7 @@ struct CalendarMonthGrid: View {
     private static let rangeTrackOpacity: Double = 0.16
     private static let priceTierFillLightOpacity: Double = 0.12
     private static let priceTierFillDarkOpacity: Double = 0.16
+    private static let minimumMonthPriceSamples = 5
     private static let outlierClampMinimumSamples = 10
     private static let lowPercentileFraction = 0.05
     private static let highPercentileFraction = 0.95
@@ -201,6 +202,12 @@ struct CalendarMonthGrid: View {
     private struct PriceBounds {
         let low: Double
         let high: Double
+    }
+
+    private struct MonthDayEntry {
+        let day: Int
+        let iso: String
+        let offset: Int?
     }
 
     private enum CalendarGridSlot: Identifiable {
@@ -481,7 +488,7 @@ struct CalendarMonthGrid: View {
         let today = calendar.startOfDay(for: now)
         let todayIso = AppConstants.isoDayFormatter.string(from: today)
         let index = buildHorizonIndex(offsets: offsets, today: today, calendar: calendar)
-        let priceBounds = computePriceBounds(
+        let globalPriceBounds = computePriceBounds(
             offsetByIso: index.offsetByIso,
             prices: dayMinPrices,
             maxCountedIsoDay: maxCountedIsoDay
@@ -493,7 +500,7 @@ struct CalendarMonthGrid: View {
                 todayIso: todayIso,
                 counts: availableDayCounts,
                 minPrices: dayMinPrices,
-                priceBounds: priceBounds,
+                globalPriceBounds: globalPriceBounds,
                 maxCountedIsoDay: maxCountedIsoDay,
                 calendar: calendar
             )
@@ -532,23 +539,32 @@ struct CalendarMonthGrid: View {
         todayIso: String,
         counts: [String: Int]?,
         minPrices: [String: Int]?,
-        priceBounds: PriceBounds?,
+        globalPriceBounds: PriceBounds?,
         maxCountedIsoDay: String?,
         calendar: Calendar
     ) -> CalendarMonthModel {
         let dayRange = calendar.range(of: .day, in: .month, for: monthStart) ?? 1..<1
         let leadingBlanks = (calendar.component(.weekday, from: monthStart) - calendar.firstWeekday + 7) % 7
-        let days = dayRange.map { day in
+        let entries = buildMonthDayEntries(
+            dayRange: dayRange,
+            monthStart: monthStart,
+            offsetByIso: offsetByIso,
+            calendar: calendar
+        )
+        let priceBounds = resolveMonthPriceBounds(
+            entries: entries,
+            prices: minPrices,
+            maxCountedIsoDay: maxCountedIsoDay,
+            fallback: globalPriceBounds
+        )
+        let days = entries.map { entry in
             makeCell(
-                day: day,
-                monthStart: monthStart,
-                offsetByIso: offsetByIso,
+                entry: entry,
                 todayIso: todayIso,
                 counts: counts,
                 minPrices: minPrices,
                 priceBounds: priceBounds,
-                maxCountedIsoDay: maxCountedIsoDay,
-                calendar: calendar
+                maxCountedIsoDay: maxCountedIsoDay
             )
         }
         let totalEvents = resolveMonthTotal(days: days, hasCounts: counts != nil)
@@ -561,41 +577,67 @@ struct CalendarMonthGrid: View {
         )
     }
 
-    private static func makeCell(
-        day: Int,
+    private static func buildMonthDayEntries(
+        dayRange: Range<Int>,
         monthStart: Date,
         offsetByIso: [String: Int],
+        calendar: Calendar
+    ) -> [MonthDayEntry] {
+        dayRange.map { day in
+            let date = calendar.date(byAdding: .day, value: day - 1, to: monthStart) ?? monthStart
+            let iso = AppConstants.isoDayFormatter.string(from: date)
+            return MonthDayEntry(day: day, iso: iso, offset: offsetByIso[iso])
+        }
+    }
+
+    private static func resolveMonthPriceBounds(
+        entries: [MonthDayEntry],
+        prices: [String: Int]?,
+        maxCountedIsoDay: String?,
+        fallback: PriceBounds?
+    ) -> PriceBounds? {
+        guard let prices, !prices.isEmpty else { return nil }
+        let monthPrices = entries.compactMap { entry in
+            resolveValidPrice(
+                iso: entry.iso,
+                offset: entry.offset,
+                prices: prices,
+                maxCountedIsoDay: maxCountedIsoDay
+            )
+        }
+        guard monthPrices.count >= minimumMonthPriceSamples else { return fallback }
+        return clampedPriceBounds(fromSorted: monthPrices.sorted())
+    }
+
+    private static func makeCell(
+        entry: MonthDayEntry,
         todayIso: String,
         counts: [String: Int]?,
         minPrices: [String: Int]?,
         priceBounds: PriceBounds?,
-        maxCountedIsoDay: String?,
-        calendar: Calendar
+        maxCountedIsoDay: String?
     ) -> CalendarDayCell {
-        let date = calendar.date(byAdding: .day, value: day - 1, to: monthStart) ?? monthStart
-        let iso = AppConstants.isoDayFormatter.string(from: date)
-        let offset = offsetByIso[iso]
         let eventCount = resolveEventCount(
-            iso: iso,
-            offset: offset,
+            iso: entry.iso,
+            offset: entry.offset,
             counts: counts,
             maxCountedIsoDay: maxCountedIsoDay
         )
         let priceTier = resolvePriceTier(
-            iso: iso,
-            offset: offset,
+            iso: entry.iso,
+            offset: entry.offset,
             prices: minPrices,
             bounds: priceBounds,
             maxCountedIsoDay: maxCountedIsoDay
         )
         return CalendarDayCell(
-            id: iso,
-            dayNumber: day,
-            isoDay: iso,
-            offset: offset,
+            id: entry.iso,
+            dayNumber: entry.day,
+            isoDay: entry.iso,
+            offset: entry.offset,
             eventCount: eventCount,
             priceTier: priceTier,
-            isToday: iso == todayIso
+            isToday: entry.iso == todayIso
         )
     }
 

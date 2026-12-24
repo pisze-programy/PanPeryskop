@@ -20,7 +20,7 @@ extension HolidaysViewModel {
         if let dateWindow {
             return .dateWindow(dateWindow)
         }
-        guard tripTypes.contains(.lastMinute),
+        guard tripTypes == [.lastMinute],
               let endIso = HolidayFormatters.isoByAddingDays(HolidayFiltering.lastMinuteHorizonDays, to: todayIso)
         else {
             return .browse
@@ -63,9 +63,10 @@ extension HolidaysViewModel {
         v2RawCalendarMetrics = nil
         loadedV2SelectionSignature = nil
         loadedV2FetchTarget = nil
-        hasLoadedV2OffersOnce = false
-        hasLoadedV2BrowseOnce = false
+        loadedV2BrowseSelections.removeAll()
+        loadedV2TermsSelections.removeAll()
         v2OriginBrowseFallbackBySelection.removeAll()
+        v2BrowseFallbackRetentionOrder.removeAll()
         await v2ShardCache.clearMemory()
         await v2ShardCache.clearCachedManifest()
     }
@@ -106,6 +107,7 @@ extension HolidaysViewModel {
             allowedOrigins: selectedOriginCodes.isEmpty ? nil : selectedOriginCodes,
             todayIso: todayIso,
             dateWindow: effectiveV2FetchTarget.dateWindow,
+            matchReturnDate: effectiveV2FetchTarget.matchReturnDate,
             manifest: activeManifest,
             catalog: catalog,
             client: client,
@@ -159,8 +161,27 @@ extension HolidaysViewModel {
         return await commitV2OffersOutcome(
             outcome,
             request: request,
+            manifest: activeManifest,
+            catalog: catalog,
+            client: client,
             preservePagination: preservePagination
         )
+    }
+
+    func resolveErrorMessage(for failureKind: HolidayLoadFailureKind?) -> String {
+        if let failureKind, failureKind != .generic {
+            return failureKind.polishMessage
+        }
+        if !NetworkMonitor.shared.isReachable {
+            return HolidayLoadFailureKind.offline.polishMessage
+        }
+        return (failureKind ?? .generic).polishMessage
+    }
+
+    func hasLoadedV2Target(_ fetchTarget: HolidayV2FetchTarget, selectionKey: String) -> Bool {
+        fetchTarget == .browse
+            ? loadedV2BrowseSelections.contains(selectionKey)
+            : loadedV2TermsSelections.contains(selectionKey)
     }
 
     private func makeV2SelectionRequest(
@@ -256,11 +277,13 @@ extension HolidaysViewModel {
     private func invalidateV2RuntimeStateOnGenChange() {
         originFetchGeneration += 1
         cancelOriginFetchTask()
-        hasLoadedV2BrowseOnce = false
+        loadedV2BrowseSelections.removeAll()
+        loadedV2TermsSelections.removeAll()
         v2CalendarSelectionKey = nil
         v2RawCalendarMetrics = nil
         loadedV2SelectionSignature = nil
         v2OriginBrowseFallbackBySelection.removeAll()
+        v2BrowseFallbackRetentionOrder.removeAll()
     }
 
     private func refreshActiveV2IfLoaded(enabled: Bool, hadInFlightFetch: Bool) {
@@ -331,16 +354,14 @@ extension HolidaysViewModel {
         preservePagination: Bool
     ) async {
         guard !Self.isCancellationErrorStatic(error) else { return }
-        let hasLoadedTarget = hasLoadedV2Target(request.fetchTarget)
-        guard !request.hasMatchingTargetOffers, !hasLoadedTarget else {
-            handleV2LoadFailure(hasMatchingTargetOffers: request.hasMatchingTargetOffers)
+        guard !request.hasMatchingTargetOffers, !hasLoadedAnyV2Selection else {
+            handleV2LoadFailure(
+                hasMatchingTargetOffers: request.hasMatchingTargetOffers,
+                failureKind: HolidayLoadFailureKind.classify(error)
+            )
             return
         }
         _ = await fallbackToLegacyV1AfterV2Failure(preservePagination: preservePagination)
-    }
-
-    private func hasLoadedV2Target(_ fetchTarget: HolidayV2FetchTarget) -> Bool {
-        fetchTarget == .browse ? hasLoadedV2BrowseOnce : hasLoadedV2OffersOnce
     }
 
     private func fetchV2CalendarAndOffers(
@@ -401,11 +422,15 @@ extension HolidaysViewModel {
     private func commitV2OffersOutcome(
         _ outcome: HolidayV2LoadOutcome,
         request: V2SelectionRequest,
+        manifest: HolidayV2Manifest,
+        catalog: HolidayV2Catalog,
+        client: HTTPClient,
         preservePagination: Bool
     ) async -> Bool {
         if outcome.isPartialFailure && !outcome.offers.isEmpty {
             applyPartialV2Offers(
                 outcome.offers,
+                selectionKey: request.selectionKey,
                 fetchTarget: request.fetchTarget,
                 preservePagination: preservePagination
             )
@@ -415,14 +440,21 @@ extension HolidaysViewModel {
             return await handleFailedV2Outcome(
                 outcome,
                 request: request,
+                manifest: manifest,
+                catalog: catalog,
+                client: client,
                 preservePagination: preservePagination
             )
         }
         let filtered = filterOffersForSelectedOrigins(outcome.offers)
-        recordLoadedV2Target(request.fetchTarget, signature: request.signature)
+        recordLoadedV2Target(
+            request.fetchTarget,
+            selectionKey: request.selectionKey,
+            signature: request.signature
+        )
         errorMessage = nil
         if request.fetchTarget == .browse {
-            v2OriginBrowseFallbackBySelection[request.selectionKey] = filtered
+            storeV2OriginBrowseFallback(filtered, for: request.selectionKey)
             await store.refreshCachedOriginsIndex()
         }
         mergedCurrentOffers = filtered
@@ -435,10 +467,15 @@ extension HolidaysViewModel {
         return true
     }
 
-    private func recordLoadedV2Target(_ fetchTarget: HolidayV2FetchTarget, signature: String?) {
-        hasLoadedV2OffersOnce = true
+    private func recordLoadedV2Target(
+        _ fetchTarget: HolidayV2FetchTarget,
+        selectionKey: String,
+        signature: String?
+    ) {
         if fetchTarget == .browse {
-            hasLoadedV2BrowseOnce = true
+            loadedV2BrowseSelections.insert(selectionKey)
+        } else {
+            loadedV2TermsSelections.insert(selectionKey)
         }
         loadedV2SelectionSignature = signature
         loadedV2FetchTarget = fetchTarget
@@ -446,10 +483,11 @@ extension HolidaysViewModel {
 
     private func applyPartialV2Offers(
         _ offers: [HolidayOffer],
+        selectionKey: String,
         fetchTarget: HolidayV2FetchTarget,
         preservePagination: Bool
     ) {
-        recordLoadedV2Target(fetchTarget, signature: nil)
+        recordLoadedV2Target(fetchTarget, selectionKey: selectionKey, signature: nil)
         errorMessage = nil
         mergedCurrentOffers = filterOffersForSelectedOrigins(offers)
         if !preservePagination {
@@ -463,15 +501,122 @@ extension HolidaysViewModel {
     private func handleFailedV2Outcome(
         _ outcome: HolidayV2LoadOutcome,
         request: V2SelectionRequest,
+        manifest: HolidayV2Manifest,
+        catalog: HolidayV2Catalog,
+        client: HTTPClient,
         preservePagination: Bool
     ) async -> Bool {
         guard !outcome.isCancelled else { return false }
-        let hasLoadedTarget = hasLoadedV2Target(request.fetchTarget)
-        guard !request.hasMatchingTargetOffers, !hasLoadedTarget else {
-            handleV2LoadFailure(hasMatchingTargetOffers: request.hasMatchingTargetOffers)
+        if await tryAllBrowseFallback(
+            request: request,
+            manifest: manifest,
+            catalog: catalog,
+            client: client,
+            failureKind: outcome.failureKind,
+            preservePagination: preservePagination
+        ) {
+            return true
+        }
+        if shouldFallbackToLegacyV1(for: request) {
+            return await fallbackToLegacyV1AfterV2Failure(preservePagination: preservePagination)
+        }
+        handleV2LoadFailure(
+            hasMatchingTargetOffers: request.hasMatchingTargetOffers,
+            failureKind: outcome.failureKind
+        )
+        return false
+    }
+
+    private func tryAllBrowseFallback(
+        request: V2SelectionRequest,
+        manifest: HolidayV2Manifest,
+        catalog: HolidayV2Catalog,
+        client: HTTPClient,
+        failureKind: HolidayLoadFailureKind?,
+        preservePagination: Bool
+    ) async -> Bool {
+        guard request.fetchTarget == .browse,
+              !request.origins.contains(HolidayCatalog.allOriginCode)
+        else {
             return false
         }
-        return await fallbackToLegacyV1AfterV2Failure(preservePagination: preservePagination)
+        let recovered = await loadFilteredAllBrowseFallback(
+            manifest: manifest,
+            catalog: catalog,
+            client: client,
+            failureKind: failureKind
+        )
+        guard isV2RequestStillCurrent(request), !recovered.isEmpty else {
+            return false
+        }
+        recordLoadedV2Target(.browse, selectionKey: request.selectionKey, signature: nil)
+        errorMessage = nil
+        storeV2OriginBrowseFallback(recovered, for: request.selectionKey)
+        mergedCurrentOffers = recovered
+        if !preservePagination {
+            resetLoadMorePagination()
+        }
+        isInitialLoading = false
+        schedulePlanRebuild()
+        refreshSearchIndexIfPresented()
+        return true
+    }
+
+    private func loadFilteredAllBrowseFallback(
+        manifest: HolidayV2Manifest,
+        catalog: HolidayV2Catalog,
+        client: HTTPClient,
+        failureKind: HolidayLoadFailureKind?
+    ) async -> [HolidayOffer] {
+        let allCode = HolidayCatalog.allOriginCode
+        if let memoryAll = v2OriginBrowseFallbackBySelection[allCode] {
+            touchV2BrowseFallbackOrder(allCode)
+            let filtered = filterOffersForSelectedOrigins(memoryAll)
+            if !filtered.isEmpty { return filtered }
+        }
+        let allowedOrigins = selectedOriginCodes.isEmpty ? nil : selectedOriginCodes
+        let decodeFilter = HolidayV2DecodeFilter(
+            dateWindow: nil,
+            matchReturnDate: true,
+            allowedOrigins: allowedOrigins,
+            allowedHotelIndices: nil,
+            maxRows: nil
+        )
+        if let cached = await v2ShardCache.loadBrowseOffers(
+            origin: allCode,
+            gen: manifest.gen,
+            catalog: catalog,
+            filter: decodeFilter,
+            now: nowProvider()
+        ) {
+            let filtered = filterOffersForSelectedOrigins(cached)
+            if !filtered.isEmpty { return filtered }
+        }
+        guard failureKind != .offline,
+              manifest.originEntry(for: allCode) != nil
+        else {
+            return []
+        }
+        let outcome = await HolidayV2Loader.loadBrowseOffers(
+            origins: [allCode],
+            allowedOrigins: allowedOrigins,
+            manifest: manifest,
+            catalog: catalog,
+            client: client,
+            cache: v2ShardCache,
+            now: nowProvider()
+        )
+        guard outcome.succeeded else { return [] }
+        return filterOffersForSelectedOrigins(outcome.offers)
+    }
+
+    private func shouldFallbackToLegacyV1(for request: V2SelectionRequest) -> Bool {
+        guard !request.hasMatchingTargetOffers, !hasLoadedAnyV2Selection else {
+            return false
+        }
+        let isSingleOriginBrowse = request.fetchTarget == .browse
+            && !request.origins.contains(HolidayCatalog.allOriginCode)
+        return !isSingleOriginBrowse
     }
 
     private func fallbackToLegacyV1AfterV2Failure(preservePagination: Bool) async -> Bool {
@@ -502,13 +647,16 @@ extension HolidaysViewModel {
         )
     }
 
-    private func handleV2LoadFailure(hasMatchingTargetOffers: Bool) {
+    private func handleV2LoadFailure(
+        hasMatchingTargetOffers: Bool,
+        failureKind: HolidayLoadFailureKind?
+    ) {
         isInitialLoading = false
         isPlanning = false
         hasCompletedInitialPlan = true
         guard !hasMatchingTargetOffers else { return }
         clearStaleV2TargetOffers()
-        errorMessage = "Nie udało się pobrać ofert wycieczek."
+        errorMessage = resolveErrorMessage(for: failureKind)
     }
 
     private func clearStaleV2TargetOffers() {

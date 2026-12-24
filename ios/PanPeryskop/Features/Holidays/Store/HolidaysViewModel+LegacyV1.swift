@@ -7,6 +7,7 @@ private struct OriginFetchOutcome: Sendable {
     let existingEtag: String?
     let succeeded: Bool
     let isCancelled: Bool
+    let failureKind: HolidayLoadFailureKind?
 }
 
 extension HolidaysViewModel {
@@ -173,13 +174,49 @@ extension HolidaysViewModel {
         evictExcessRetainedOrigins()
     }
 
+    func storeV2OriginBrowseFallback(_ offers: [HolidayOffer], for selectionKey: String) {
+        v2OriginBrowseFallbackBySelection[selectionKey] = offers
+        touchV2BrowseFallbackOrder(selectionKey)
+        evictExcessRetainedOrigins()
+    }
+
+    func touchV2BrowseFallbackOrder(_ selectionKey: String) {
+        if let existingIndex = v2BrowseFallbackRetentionOrder.firstIndex(of: selectionKey) {
+            v2BrowseFallbackRetentionOrder.remove(at: existingIndex)
+        }
+        v2BrowseFallbackRetentionOrder.append(selectionKey)
+    }
+
     func evictExcessRetainedOrigins() {
         let activeCodes = Set(isV2Active ? effectiveV2OriginCodes : effectiveFetchOriginCodes)
         let limit = max(Self.maxRetainedOriginsInMemory, activeCodes.count)
-        guard offersByOrigin.count > limit else { return }
-        originRetentionOrder = originRetentionOrder.filter { code in
-            keepOrEvictRetainedOrigin(code, activeCodes: activeCodes, limit: limit)
+        if offersByOrigin.count > limit {
+            originRetentionOrder = originRetentionOrder.filter { code in
+                keepOrEvictRetainedOrigin(code, activeCodes: activeCodes, limit: limit)
+            }
         }
+        evictExcessV2BrowseFallbacks()
+    }
+
+    private func evictExcessV2BrowseFallbacks() {
+        let limit = Self.maxRetainedOriginsInMemory
+        guard v2OriginBrowseFallbackBySelection.count > limit else { return }
+        let activeSelectionKey = originSelectionKey(for: effectiveV2OriginCodes)
+        v2BrowseFallbackRetentionOrder = v2BrowseFallbackRetentionOrder.filter { key in
+            keepOrEvictV2BrowseFallback(key, activeSelectionKey: activeSelectionKey, limit: limit)
+        }
+    }
+
+    private func keepOrEvictV2BrowseFallback(
+        _ key: String,
+        activeSelectionKey: String,
+        limit: Int
+    ) -> Bool {
+        guard v2OriginBrowseFallbackBySelection.count > limit, key != activeSelectionKey else {
+            return true
+        }
+        v2OriginBrowseFallbackBySelection.removeValue(forKey: key)
+        return false
     }
 
     private func mergeOriginOfferLists(_ perOriginLists: [[HolidayOffer]]) async -> [HolidayOffer] {
@@ -250,16 +287,19 @@ extension HolidaysViewModel {
                 etag: result.etag,
                 existingEtag: etag,
                 succeeded: true,
-                isCancelled: false
+                isCancelled: false,
+                failureKind: nil
             )
         } catch {
+            let cancelled = isCancellationErrorStatic(error)
             return OriginFetchOutcome(
                 code: code,
                 snapshot: nil,
                 etag: nil,
                 existingEtag: etag,
                 succeeded: false,
-                isCancelled: isCancellationErrorStatic(error)
+                isCancelled: cancelled,
+                failureKind: cancelled ? nil : HolidayLoadFailureKind.classify(error)
             )
         }
     }
@@ -318,7 +358,8 @@ extension HolidaysViewModel {
         isInitialLoading = false
         hasCompletedInitialPlan = true
         guard !hasExisting else { return }
-        errorMessage = "Nie udało się pobrać ofert wycieczek."
+        let dominant = HolidayLoadFailureKind.dominantFailure(in: outcomes.compactMap(\.failureKind))
+        errorMessage = resolveErrorMessage(for: dominant)
     }
 
     private func touchOriginRetentionOrder(_ code: String) {

@@ -175,12 +175,13 @@ final class HolidaysViewModel {
     @ObservationIgnored var v2RawCalendarMetrics: HolidayV2CalendarMetrics? = nil
     @ObservationIgnored var loadedV2SelectionSignature: String? = nil
     @ObservationIgnored var loadedV2FetchTarget: HolidayV2FetchTarget? = nil
-    @ObservationIgnored var hasLoadedV2OffersOnce = false
-    @ObservationIgnored var hasLoadedV2BrowseOnce = false
+    @ObservationIgnored var loadedV2BrowseSelections: Set<String> = []
+    @ObservationIgnored var loadedV2TermsSelections: Set<String> = []
     @ObservationIgnored var lastManifestFetchAt: Date? = nil
     @ObservationIgnored var lastOriginRefreshAt: [String: Date] = [:]
     @ObservationIgnored var originRetentionOrder: [String] = []
     @ObservationIgnored var v2OriginBrowseFallbackBySelection: [String: [HolidayOffer]] = [:]
+    @ObservationIgnored var v2BrowseFallbackRetentionOrder: [String] = []
     @ObservationIgnored var preparedSearchDocuments: [PreparedHolidaySearchDocument] = []
     @ObservationIgnored var preparedSearchDocumentsFingerprint: HolidaySearchIndexFingerprint? = nil
     @ObservationIgnored var searchIndexTaskFingerprint: HolidaySearchIndexFingerprint? = nil
@@ -302,6 +303,14 @@ final class HolidaysViewModel {
 
     var retainedOriginCountForTesting: Int {
         offersByOrigin.count
+    }
+
+    var retainedV2BrowseFallbackCountForTesting: Int {
+        v2OriginBrowseFallbackBySelection.count
+    }
+
+    var hasLoadedAnyV2Selection: Bool {
+        !loadedV2BrowseSelections.isEmpty || !loadedV2TermsSelections.isEmpty
     }
 
     var shardCacheForTesting: HolidayV2ShardCache {

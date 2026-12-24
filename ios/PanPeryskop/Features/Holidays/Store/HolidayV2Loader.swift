@@ -1,24 +1,88 @@
 import Foundation
 
+enum HolidayLoadFailureKind: Equatable, Sendable {
+    case offline
+    case timeout
+    case server
+    case generic
+
+    var polishMessage: String {
+        switch self {
+        case .offline:
+            return "Brak połączenia z internetem. Sprawdź sieć i spróbuj ponownie."
+        case .timeout:
+            return "Przekroczono czas połączenia. Spróbuj ponownie za chwilę."
+        case .server:
+            return "Serwer ofert chwilowo nie odpowiada. Spróbuj ponownie za chwilę."
+        case .generic:
+            return "Nie udało się pobrać ofert wycieczek."
+        }
+    }
+
+    static func classify(_ error: Error) -> HolidayLoadFailureKind {
+        if let apiError = error as? APIError {
+            return classifyAPIError(apiError)
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain {
+            return classifyURLErrorCode(nsError.code)
+        }
+        return .generic
+    }
+
+    static func dominantFailure(in kinds: [HolidayLoadFailureKind]) -> HolidayLoadFailureKind? {
+        if kinds.contains(.offline) { return .offline }
+        if kinds.contains(.timeout) { return .timeout }
+        if kinds.contains(.server) { return .server }
+        return kinds.first
+    }
+
+    private static func classifyAPIError(_ error: APIError) -> HolidayLoadFailureKind {
+        switch error {
+        case .server(let statusCode, _):
+            return statusCode == 408 ? .timeout : .server
+        case .cooldown, .invalidResponse:
+            return .server
+        }
+    }
+
+    private static func classifyURLErrorCode(_ code: Int) -> HolidayLoadFailureKind {
+        switch code {
+        case NSURLErrorNotConnectedToInternet,
+             NSURLErrorNetworkConnectionLost,
+             NSURLErrorDataNotAllowed,
+             NSURLErrorInternationalRoamingOff:
+            return .offline
+        case NSURLErrorTimedOut:
+            return .timeout
+        default:
+            return .generic
+        }
+    }
+}
+
 struct HolidayV2LoadOutcome: Sendable {
     let offers: [HolidayOffer]
     let succeeded: Bool
     let isPartialFailure: Bool
     let isCancelled: Bool
     let isTruncated: Bool
+    let failureKind: HolidayLoadFailureKind?
 
     init(
         offers: [HolidayOffer],
         succeeded: Bool,
         isPartialFailure: Bool = false,
         isCancelled: Bool = false,
-        isTruncated: Bool = false
+        isTruncated: Bool = false,
+        failureKind: HolidayLoadFailureKind? = nil
     ) {
         self.offers = offers
         self.succeeded = succeeded
         self.isPartialFailure = isPartialFailure
         self.isCancelled = isCancelled
         self.isTruncated = isTruncated
+        self.failureKind = failureKind
     }
 
     static let cancelled = HolidayV2LoadOutcome(
@@ -26,7 +90,8 @@ struct HolidayV2LoadOutcome: Sendable {
         succeeded: false,
         isPartialFailure: false,
         isCancelled: true,
-        isTruncated: false
+        isTruncated: false,
+        failureKind: nil
     )
 }
 
@@ -44,6 +109,7 @@ enum HolidayV2Loader: Sendable {
         let offers: [HolidayOffer]
         let succeeded: Bool
         let isCancelled: Bool
+        let failureKind: HolidayLoadFailureKind?
     }
 
     private struct TermBatchContext: Sendable {
@@ -521,7 +587,7 @@ enum HolidayV2Loader: Sendable {
             filter: filter,
             now: now
         ) {
-            return SingleLoadResult(offers: cached, succeeded: true, isCancelled: false)
+            return SingleLoadResult(offers: cached, succeeded: true, isCancelled: false, failureKind: nil)
         }
         do {
             let response = try await APIClient.fetchHolidaysV2BrowseShard(
@@ -531,13 +597,19 @@ enum HolidayV2Loader: Sendable {
                 using: client
             )
             guard let shard = response.shard else {
-                return SingleLoadResult(offers: [], succeeded: false, isCancelled: false)
+                return SingleLoadResult(offers: [], succeeded: false, isCancelled: false, failureKind: .server)
             }
             let decoded = HolidayV2ShardDecoder.decode(browseShard: shard, catalog: catalog, filter: filter)
             await cache.storeBrowsePayload(response.rawData, origin: origin, gen: gen, now: now)
-            return SingleLoadResult(offers: decoded, succeeded: true, isCancelled: false)
+            return SingleLoadResult(offers: decoded, succeeded: true, isCancelled: false, failureKind: nil)
         } catch {
-            return SingleLoadResult(offers: [], succeeded: false, isCancelled: isCancellationError(error))
+            let cancelled = isCancellationError(error)
+            return SingleLoadResult(
+                offers: [],
+                succeeded: false,
+                isCancelled: cancelled,
+                failureKind: cancelled ? nil : HolidayLoadFailureKind.classify(error)
+            )
         }
     }
 
@@ -555,7 +627,7 @@ enum HolidayV2Loader: Sendable {
             filter: filter,
             now: context.now
         ) {
-            return SingleLoadResult(offers: cached, succeeded: true, isCancelled: false)
+            return SingleLoadResult(offers: cached, succeeded: true, isCancelled: false, failureKind: nil)
         }
         do {
             let response = try await APIClient.fetchHolidaysV2TermsShard(
@@ -565,7 +637,7 @@ enum HolidayV2Loader: Sendable {
                 using: context.client
             )
             guard let shard = response.shard else {
-                return SingleLoadResult(offers: [], succeeded: false, isCancelled: false)
+                return SingleLoadResult(offers: [], succeeded: false, isCancelled: false, failureKind: .server)
             }
             let decoded = HolidayV2ShardDecoder.decode(
                 termsShard: shard,
@@ -579,9 +651,15 @@ enum HolidayV2Loader: Sendable {
                 gen: context.gen,
                 now: context.now
             )
-            return SingleLoadResult(offers: decoded, succeeded: true, isCancelled: false)
+            return SingleLoadResult(offers: decoded, succeeded: true, isCancelled: false, failureKind: nil)
         } catch {
-            return SingleLoadResult(offers: [], succeeded: false, isCancelled: isCancellationError(error))
+            let cancelled = isCancellationError(error)
+            return SingleLoadResult(
+                offers: [],
+                succeeded: false,
+                isCancelled: cancelled,
+                failureKind: cancelled ? nil : HolidayLoadFailureKind.classify(error)
+            )
         }
     }
 
@@ -596,7 +674,8 @@ enum HolidayV2Loader: Sendable {
         if allCancelled { return .cancelled }
         let succeededResults = results.filter(\.succeeded)
         guard !succeededResults.isEmpty else {
-            return HolidayV2LoadOutcome(offers: [], succeeded: false)
+            let dominant = HolidayLoadFailureKind.dominantFailure(in: results.compactMap(\.failureKind)) ?? .generic
+            return HolidayV2LoadOutcome(offers: [], succeeded: false, failureKind: dominant)
         }
         let hasFailure = succeededResults.count < results.count
         let combined = succeededResults.flatMap(\.offers)

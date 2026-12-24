@@ -430,7 +430,7 @@ extension HolidaysViewModel {
             now: nowProvider()
         )
         guard !Task.isCancelled, outcome.succeeded, !outcome.offers.isEmpty else { return false }
-        v2OriginBrowseFallbackBySelection[selectionKey] = filterOffersForSelectedOrigins(outcome.offers)
+        storeV2OriginBrowseFallback(filterOffersForSelectedOrigins(outcome.offers), for: selectionKey)
         return true
     }
 

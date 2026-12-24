@@ -1,4 +1,8 @@
-import { isAllowedHolidayImageUrl, isAllowedHolidayOfferUrl } from '../../config/holidayProviders';
+import {
+  isAllowedHolidayImageUrl,
+  isAllowedHolidayOfferUrl,
+  isBlockedHolidayUrl,
+} from '../../config/holidayProviders';
 import { isExoticCountry, normalizeOriginCode } from '../airports';
 import { normalizeRegionCluster } from '../dedup';
 import type { HolidayProvider, HolidayProviderContext, HolidayProviderResult } from '../provider';
@@ -27,12 +31,15 @@ import {
   paceRequest,
   stripUrlQueryAndHash,
   type DateRangeWindow,
+  type JsonFetchResult,
 } from './providerUtils';
 
 export const RAINBOW_SEARCH_ENDPOINT = 'https://r.pl/api/wyszukiwarka/v5.0/wyszukaj';
 export const RAINBOW_BLOCKS_ENDPOINT = 'https://r.pl/api/bloczki/v5.0/pobierz-bloczki';
 export const RAINBOW_SEARCH_LIMIT = 3_000;
+export const RAINBOW_MAX_PAGES_PER_SLICE = 10;
 export const RAINBOW_BLOCKS_BATCH_SIZE = 250;
+export const RAINBOW_BLOCKS_MAX_RETRIES = 2;
 export const RAINBOW_ADULT_BIRTH_DATES: readonly [string, string] = ['1990-01-01', '1990-01-01'];
 
 export const RAINBOW_AIRPORTS: readonly string[] = [
@@ -55,7 +62,9 @@ export interface RainbowProviderOptions {
   paceMs?: number;
   timeoutMs?: number;
   searchLimit?: number;
+  maxPagesPerSlice?: number;
   blockBatchSize?: number;
+  blockRetries?: number;
   origins?: readonly string[];
 }
 
@@ -171,11 +180,12 @@ export function buildRainbowSliceMatrix(
 export function buildRainbowSearchPayload(
   slice: RainbowSliceSpec,
   limit = RAINBOW_SEARCH_LIMIT,
+  page = 1,
 ): Record<string, unknown> {
   return {
     CzyWeekendowka: false,
     PowrotNaInneLotnisko: false,
-    Strona: 1,
+    Strona: Math.max(1, page),
     Limit: limit,
     Atrybuty: {
       TypTransportu: ['AIR', 'dreamliner'],
@@ -207,6 +217,8 @@ export function extractRainbowHotelKey(rawId: string | undefined): string | null
   return key.length > 0 ? key : null;
 }
 
+const RAINBOW_OFFER_TOKEN_RE = /^[A-Za-z0-9_.:-]{1,160}$/;
+
 export function canonicalizeRainbowOfferUrl(
   urlNoParams: string | undefined,
   urlWithParams: string | undefined,
@@ -218,6 +230,20 @@ export function canonicalizeRainbowOfferUrl(
     ? cleaned
     : `https://r.pl${cleaned.startsWith('/') ? '' : '/'}${cleaned}`;
   return isAllowedHolidayOfferUrl(absolute, 'r.pl') ? absolute : null;
+}
+
+export function buildRainbowDeepLinkUrl(
+  baseOfferUrl: string,
+  offerToken: string | undefined,
+): string | null {
+  const cleanBase = stripUrlQueryAndHash(baseOfferUrl);
+  if (!isAllowedHolidayOfferUrl(cleanBase, 'r.pl')) return null;
+  const token = (offerToken ?? '').trim();
+  if (!token || !RAINBOW_OFFER_TOKEN_RE.test(token)) return cleanBase;
+  const query = new URLSearchParams();
+  query.set('unikalnyKluczOferty', token);
+  const built = `${cleanBase}?${query.toString()}`;
+  return isBlockedHolidayUrl(built) ? null : built;
 }
 
 function firstValidRainbowImage(bloczek: RainbowBloczek): string | null {
@@ -388,7 +414,9 @@ export function buildRainbowOffer(
 ): HolidayRawOffer {
   const board = resolveEntryBoard(entry, meta);
   const yyyymmdd = entry.departureDate.replace(/-/g, '');
-  const sourceOfferId = `${meta.hotelKey}-${entry.originIata}-${yyyymmdd}-${entry.nights}-${board.group}`.slice(0, 88);
+  const boardKey =
+    entry.boardServiceId !== null ? `${board.group}-${entry.boardServiceId}` : board.group;
+  const sourceOfferId = `${meta.hotelKey}-${entry.originIata}-${yyyymmdd}-${entry.nights}-${boardKey}`.slice(0, 88);
   return {
     sourceHost: 'r.pl',
     sourceOfferId,
@@ -529,19 +557,54 @@ function collectPendingOriginSet(state: RainbowRunState): Set<string> {
   return new Set(state.pendingEntries.map((entry) => entry.originIata));
 }
 
+function markFailedOriginsForHotelKeys(
+  hotelKeys: readonly string[],
+  state: RainbowRunState,
+): void {
+  const keySet = new Set(hotelKeys);
+  state.pendingEntries
+    .filter((entry) => keySet.has(entry.hotelKey))
+    .forEach((entry) => state.failedOrigins.add(entry.originIata));
+}
+
+function isTransientBlocksFailure(res: JsonFetchResult<RainbowBloczek[]>): boolean {
+  if (res.wafBlocked || res.ok) return false;
+  return res.status === 0 || res.status >= 500;
+}
+
+function hasMoreRainbowPages(
+  pageItemsCount: number,
+  nextFetchedRaw: number,
+  totalCount: number | null,
+  searchLimit: number,
+  page: number,
+  maxPages: number,
+): boolean {
+  if (pageItemsCount === 0 || page >= maxPages) return false;
+  if (totalCount !== null) return nextFetchedRaw < totalCount;
+  return pageItemsCount >= searchLimit;
+}
+
 export class RainbowProvider implements HolidayProvider {
   readonly host = 'r.pl' as const;
   private readonly paceMs: number;
   private readonly timeoutMs: number;
   private readonly searchLimit: number;
+  private readonly maxPagesPerSlice: number;
   private readonly blockBatchSize: number;
+  private readonly blockRetries: number;
   private readonly origins: readonly string[];
 
   constructor(options: RainbowProviderOptions = {}) {
     this.paceMs = options.paceMs ?? DEFAULT_PROVIDER_PACE_MS;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.searchLimit = Math.max(1, options.searchLimit ?? RAINBOW_SEARCH_LIMIT);
-    this.blockBatchSize = Math.max(1, Math.min(RAINBOW_BLOCKS_BATCH_SIZE, options.blockBatchSize ?? RAINBOW_BLOCKS_BATCH_SIZE));
+    this.maxPagesPerSlice = Math.max(1, options.maxPagesPerSlice ?? RAINBOW_MAX_PAGES_PER_SLICE);
+    this.blockBatchSize = Math.max(
+      1,
+      Math.min(RAINBOW_BLOCKS_BATCH_SIZE, options.blockBatchSize ?? RAINBOW_BLOCKS_BATCH_SIZE),
+    );
+    this.blockRetries = Math.max(0, options.blockRetries ?? RAINBOW_BLOCKS_MAX_RETRIES);
     this.origins = options.origins ?? RAINBOW_AIRPORTS;
   }
 
@@ -582,16 +645,26 @@ export class RainbowProvider implements HolidayProvider {
     state: RainbowRunState,
   ): Promise<void> {
     if (index >= slices.length || state.wafBlocked) return;
-    await this.fetchSearchSlice(slices[index], ctx, state);
+    const slice = slices[index];
+    const ok = await this.fetchSearchSlicePages(slice, 1, 0, ctx, state);
+    if (ok && !state.wafBlocked) {
+      state.completedByOrigin.set(
+        slice.originIata,
+        (state.completedByOrigin.get(slice.originIata) ?? 0) + 1,
+      );
+    }
     await this.flushFullHydrationBatches(ctx, state);
     await this.processSlices(slices, index + 1, ctx, state);
   }
 
-  private async fetchSearchSlice(
+  private async fetchSearchSlicePages(
     slice: RainbowSliceSpec,
+    page: number,
+    fetchedRaw: number,
     ctx: HolidayProviderContext,
     state: RainbowRunState,
-  ): Promise<void> {
+  ): Promise<boolean> {
+    if (page > this.maxPagesPerSlice || state.wafBlocked) return true;
     if (state.requestsSent > 0) await paceRequest(ctx, this.paceMs);
     state.requestsSent++;
     const res = await fetchJsonWithWafGuard<RainbowSearchResponse>(
@@ -601,30 +674,39 @@ export class RainbowProvider implements HolidayProvider {
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(buildRainbowSearchPayload(slice, this.searchLimit)),
+        body: JSON.stringify(buildRainbowSearchPayload(slice, this.searchLimit, page)),
         timeoutMs: this.timeoutMs,
       },
     );
     if (res.wafBlocked) {
       state.wafBlocked = true;
       state.failedOrigins.add(slice.originIata);
-      state.errors.push(`${slice.originIata}/${slice.yearMonth}: ${res.error}`);
-      return;
+      state.errors.push(`${slice.originIata}/${slice.yearMonth}/p${page}: ${res.error}`);
+      return false;
     }
     if (!res.ok || !res.data) {
       state.failedOrigins.add(slice.originIata);
-      state.errors.push(`${slice.originIata}/${slice.yearMonth}: ${res.error ?? 'empty response'}`);
-      return;
+      state.errors.push(
+        `${slice.originIata}/${slice.yearMonth}/p${page}: ${res.error ?? 'empty response'}`,
+      );
+      return false;
     }
-    this.ingestSearchResponse(res.data, slice, ctx, state);
+    const itemsCount = this.ingestSearchPage(res.data, slice, ctx, state);
+    const nextFetchedRaw = fetchedRaw + itemsCount;
+    const totalCount = typeof res.data.Count === 'number' ? res.data.Count : null;
+    if (!hasMoreRainbowPages(itemsCount, nextFetchedRaw, totalCount, this.searchLimit, page, this.maxPagesPerSlice)) {
+      return true;
+    }
+    await this.flushFullHydrationBatches(ctx, state);
+    return this.fetchSearchSlicePages(slice, page + 1, nextFetchedRaw, ctx, state);
   }
 
-  private ingestSearchResponse(
+  private ingestSearchPage(
     body: RainbowSearchResponse,
     slice: RainbowSliceSpec,
     ctx: HolidayProviderContext,
     state: RainbowRunState,
-  ): void {
+  ): number {
     const items = Array.isArray(body.Wynik) ? body.Wynik : [];
     const priceDivisor = body.CzyCenaZaOsobe === true ? 1 : 2;
     const parsed = items
@@ -635,7 +717,7 @@ export class RainbowProvider implements HolidayProvider {
       ctx.onOfferBatch(immediateOffers);
       state.offersEmitted += immediateOffers.length;
     }
-    state.completedByOrigin.set(slice.originIata, (state.completedByOrigin.get(slice.originIata) ?? 0) + 1);
+    return items.length;
   }
 
   private async flushFullHydrationBatches(
@@ -656,19 +738,14 @@ export class RainbowProvider implements HolidayProvider {
     await this.flushAllPendingHydrations(ctx, state);
   }
 
-  private async hydrateOneBatch(
+  private async fetchBlocksWithRetries(
+    items: readonly RainbowSearchItem[],
+    attempt: number,
     ctx: HolidayProviderContext,
     state: RainbowRunState,
-  ): Promise<void> {
-    const batchEntries = [...state.pendingItemsByHotelKey.entries()].slice(0, this.blockBatchSize);
-    if (batchEntries.length === 0) return;
-    batchEntries.forEach(([hotelKey]) => state.pendingItemsByHotelKey.delete(hotelKey));
-    const items = batchEntries.map(([, pending]) => pending.rawItem);
-    const hotelKeys = batchEntries.map(([hotelKey]) => hotelKey);
-    const tokenToHotelKey = new Map(
-      batchEntries.map(([hotelKey, pending]) => [pending.token, hotelKey]),
-    );
-    if (state.requestsSent > 0) await paceRequest(ctx, this.paceMs);
+  ): Promise<JsonFetchResult<RainbowBloczek[]>> {
+    const delayMs = attempt > 0 ? this.paceMs * attempt : this.paceMs;
+    if (state.requestsSent > 0) await paceRequest(ctx, delayMs);
     state.requestsSent++;
     const res = await fetchJsonWithWafGuard<RainbowBloczek[]>(
       this.host,
@@ -681,13 +758,33 @@ export class RainbowProvider implements HolidayProvider {
         timeoutMs: this.timeoutMs,
       },
     );
+    if (isTransientBlocksFailure(res) && attempt < this.blockRetries) {
+      return this.fetchBlocksWithRetries(items, attempt + 1, ctx, state);
+    }
+    return res;
+  }
+
+  private async hydrateOneBatch(
+    ctx: HolidayProviderContext,
+    state: RainbowRunState,
+  ): Promise<void> {
+    const batchEntries = [...state.pendingItemsByHotelKey.entries()].slice(0, this.blockBatchSize);
+    if (batchEntries.length === 0) return;
+    batchEntries.forEach(([hotelKey]) => state.pendingItemsByHotelKey.delete(hotelKey));
+    const items = batchEntries.map(([, pending]) => pending.rawItem);
+    const hotelKeys = batchEntries.map(([hotelKey]) => hotelKey);
+    const tokenToHotelKey = new Map(
+      batchEntries.map(([hotelKey, pending]) => [pending.token, hotelKey]),
+    );
+    const res = await this.fetchBlocksWithRetries(items, 0, ctx, state);
     if (res.wafBlocked) {
       state.wafBlocked = true;
+      markFailedOriginsForHotelKeys(hotelKeys, state);
       state.errors.push(`bloczki(${items.length}): ${res.error}`);
       return;
     }
     if (!res.ok || !Array.isArray(res.data)) {
-      hotelKeys.forEach((key) => state.hydratedByHotelKey.set(key, null));
+      markFailedOriginsForHotelKeys(hotelKeys, state);
       state.errors.push(`bloczki(${items.length}): ${res.error ?? 'invalid blocks response'}`);
       return;
     }

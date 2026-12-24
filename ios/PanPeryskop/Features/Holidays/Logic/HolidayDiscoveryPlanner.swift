@@ -99,7 +99,6 @@ struct HolidayFeedPlan: Equatable, Sendable {
     let verticalEntries: [HolidayFeedEntry]
     let emptyFallbackShelves: [HolidayOfferShelf]
     let countryFacets: [HolidayCountryFacet]
-    let availableQuickChips: [HolidayQuickChip]
     let dealsOfferCount: Int
     let totalMatchingCount: Int
     let highlightedOfferIDs: Set<String>
@@ -115,7 +114,6 @@ struct HolidayFeedPlan: Equatable, Sendable {
         verticalEntries: [],
         emptyFallbackShelves: [],
         countryFacets: [],
-        availableQuickChips: [],
         dealsOfferCount: 0,
         totalMatchingCount: 0,
         highlightedOfferIDs: [],
@@ -148,7 +146,6 @@ struct HolidayFeedPlan: Equatable, Sendable {
             verticalEntries: entries,
             emptyFallbackShelves: emptyFallbackShelves,
             countryFacets: countryFacets,
-            availableQuickChips: availableQuickChips,
             dealsOfferCount: dealsOfferCount,
             totalMatchingCount: totalMatchingCount,
             highlightedOfferIDs: highlightedOfferIDs,
@@ -191,13 +188,6 @@ enum HolidayDiscoveryPlanner: Sendable {
         let filtered = HolidayFiltering.filterAndSort(originOffers, state: filter, todayIso: todayIso)
         let groupedHotels = HolidayHotelGroup.group(filtered)
         let dealsCount = HolidayFiltering.dealsCount(in: originOffers)
-        let availableQuickChips = HolidayQuickChip.visibleInactiveChips(
-            candidates: HolidayQuickChip.mainFeedOrder,
-            offers: originOffers,
-            filter: filter,
-            todayIso: todayIso,
-            showsDealsChip: dealsCount >= HolidayFiltering.minimumDealsForChip
-        )
         let countryScopeOffers = offersForCountryFacets(
             originOffers: originOffers,
             filter: filter,
@@ -231,7 +221,6 @@ enum HolidayDiscoveryPlanner: Sendable {
                 verticalEntries: [],
                 emptyFallbackShelves: fallbacks,
                 countryFacets: countryFacets,
-                availableQuickChips: availableQuickChips,
                 dealsOfferCount: dealsCount,
                 totalMatchingCount: 0,
                 highlightedOfferIDs: [],
@@ -277,7 +266,6 @@ enum HolidayDiscoveryPlanner: Sendable {
             verticalEntries: verticalEntries,
             emptyFallbackShelves: [],
             countryFacets: countryFacets,
-            availableQuickChips: availableQuickChips,
             dealsOfferCount: dealsCount,
             totalMatchingCount: filtered.count,
             highlightedOfferIDs: highlightedIDs,

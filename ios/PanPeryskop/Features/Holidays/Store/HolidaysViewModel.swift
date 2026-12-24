@@ -553,19 +553,6 @@ final class HolidaysViewModel {
         handleV2FetchTargetMutation(previous: previousTarget)
     }
 
-    func toggleQuickChip(_ chip: HolidayQuickChip) {
-        let previousTarget = effectiveV2FetchTarget
-        let isNowActive = !chip.isActive(in: filter)
-        chip.toggle(in: &filter)
-        let value = HolidayAnalyticsFormatter.toggleValue(name: chip.rawValue, isNowActive: isNowActive)
-        analytics.filterChanged("holidays", "quick_chip", value)
-        handleV2FetchTargetMutation(previous: previousTarget)
-    }
-
-    func toggleQuickAllInclusive() {
-        toggleQuickChip(.allInclusive)
-    }
-
     func updateSort(_ option: HolidaySortOption) {
         guard filter.sort != option else { return }
         filter.sort = option

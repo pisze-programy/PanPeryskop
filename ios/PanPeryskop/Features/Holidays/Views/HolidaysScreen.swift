@@ -9,6 +9,7 @@ struct HolidaysScreen: View {
     @State private var showAirportSheet = false
     @State private var showDateSheet = false
     @State private var showDestinationSheet = false
+    @State private var showTravelersSheet = false
     @State private var showFilterSheet = false
     private enum PendingTermsAction {
         case openBrowser(HolidayOffer)
@@ -76,6 +77,12 @@ struct HolidaysScreen: View {
                     onApply: { viewModel.updateCountries($0) }
                 )
             }
+            .sheet(isPresented: $showTravelersSheet) {
+                HolidayTravelersSheet(
+                    initialTravelers: viewModel.filter.travelers,
+                    onApply: { viewModel.updateTravelers($0) }
+                )
+            }
             .sheet(isPresented: $showFilterSheet) {
                 HolidayFilterSheet(
                     offers: viewModel.currentOriginOffers,
@@ -87,7 +94,7 @@ struct HolidaysScreen: View {
             }
             .sheet(item: $browserOffer) { offer in
                 InAppBrowserView(
-                    url: HolidayURLValidator.launchURL(for: offer),
+                    url: launchURL(for: offer),
                     showsShareButton: true,
                     trackOutboundOnAppear: false,
                     onClose: { browserOffer = nil }
@@ -95,7 +102,7 @@ struct HolidaysScreen: View {
                 .presentationDetents([.medium, .large])
             }
             .sheet(item: $shareOffer) { offer in
-                ActivityViewController(items: [HolidayURLValidator.launchURL(for: offer)])
+                ActivityViewController(items: [launchURL(for: offer)])
             }
             .sheet(item: $termsSheetGroup, onDismiss: performPendingTermsAction) { group in
                 HolidayHotelTermsSheet(
@@ -126,8 +133,9 @@ struct HolidaysScreen: View {
             isAirportActive: viewModel.isAirportFilterActive,
             datePillTitle: datePillTitle,
             destinationPillTitle: destinationPillTitle,
+            travelersPillTitle: viewModel.travelersPillTitle,
+            isTravelersActive: viewModel.hasActiveTravelersFilter,
             filter: viewModel.filter,
-            availableQuickChips: viewModel.feedPlan.availableQuickChips,
             showsDealsChip: viewModel.showsDealsChip,
             isSearchPresented: viewModel.isSearchPresented,
             searchQuery: searchQueryBinding,
@@ -135,20 +143,12 @@ struct HolidaysScreen: View {
             onAirportTap: { showAirportSheet = true },
             onDateTap: { showDateSheet = true },
             onDestinationTap: { showDestinationSheet = true },
+            onTravelersTap: { showTravelersSheet = true },
             onFilterSheetTap: { showFilterSheet = true },
             onOpenSearch: { viewModel.openSearch() },
             onCancelSearch: { viewModel.dismissSearch() },
             onSubmitSearch: { viewModel.submitSearch() },
-            onSelectSort: { viewModel.updateSort($0) },
-            onToggleTripType: { viewModel.toggleTripType($0) },
-            onToggleQuickChip: { viewModel.toggleQuickChip($0) },
-            onClearDate: { viewModel.clearDateRange() },
-            onClearCountries: { viewModel.clearCountries() },
-            onRemoveBoard: { viewModel.removeBoard($0) },
-            onRemoveNights: { viewModel.removeNightsBucket($0) },
-            onClearStars: { viewModel.clearMinStars() },
-            onClearRating: { viewModel.clearMinRating() },
-            onClearMaxPrice: { viewModel.clearMaxPrice() }
+            onSelectSort: { viewModel.updateSort($0) }
         )
     }
 
@@ -270,19 +270,23 @@ struct HolidaysScreen: View {
         isSearchFocused = true
     }
 
+    private func launchURL(for offer: HolidayOffer) -> URL {
+        HolidayURLValidator.launchURL(for: offer, adults: viewModel.filter.travelers.adults)
+    }
+
     private func openOfferInBrowser(_ offer: HolidayOffer) {
         isSearchFocused = false
-        let launchURL = HolidayURLValidator.launchURL(for: offer)
-        viewModel.recordOfferOpened(offer, launchURL: launchURL)
-        MetaSignals.outbound(url: launchURL)
+        let resolvedURL = launchURL(for: offer)
+        viewModel.recordOfferOpened(offer, launchURL: resolvedURL)
+        MetaSignals.outbound(url: resolvedURL)
         browserOffer = offer
     }
 
     private func openOfferInSafari(_ offer: HolidayOffer) {
-        let launchURL = HolidayURLValidator.launchURL(for: offer)
-        viewModel.recordOfferOpened(offer, launchURL: launchURL)
-        MetaSignals.outbound(url: launchURL)
-        UIApplication.shared.open(launchURL)
+        let resolvedURL = launchURL(for: offer)
+        viewModel.recordOfferOpened(offer, launchURL: resolvedURL)
+        MetaSignals.outbound(url: resolvedURL)
+        UIApplication.shared.open(resolvedURL)
     }
 
     private func performPendingTermsAction() {

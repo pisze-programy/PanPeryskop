@@ -5,8 +5,9 @@ struct HolidayFilterBar: View {
     let isAirportActive: Bool
     let datePillTitle: String
     let destinationPillTitle: String
+    let travelersPillTitle: String
+    let isTravelersActive: Bool
     let filter: HolidayFilterState
-    let availableQuickChips: [HolidayQuickChip]
     let showsDealsChip: Bool
     let isSearchPresented: Bool
     @Binding var searchQuery: String
@@ -14,43 +15,34 @@ struct HolidayFilterBar: View {
     let onAirportTap: () -> Void
     let onDateTap: () -> Void
     let onDestinationTap: () -> Void
+    let onTravelersTap: () -> Void
     let onFilterSheetTap: () -> Void
     let onOpenSearch: () -> Void
     let onCancelSearch: () -> Void
     let onSubmitSearch: () -> Void
     let onSelectSort: (HolidaySortOption) -> Void
-    let onToggleTripType: (HolidayTripTypeFilter) -> Void
-    let onToggleQuickChip: (HolidayQuickChip) -> Void
-    let onClearDate: () -> Void
-    let onClearCountries: () -> Void
-    let onRemoveBoard: (HolidayBoardFilter) -> Void
-    let onRemoveNights: (HolidayNightsBucket) -> Void
-    let onClearStars: () -> Void
-    let onClearRating: () -> Void
-    let onClearMaxPrice: () -> Void
-
-    @Environment(\.region) private var region
 
     private static let leadingFadeWidth: CGFloat = 12
+    private static let secondaryScrollerLeadingPadding: CGFloat = 14
     private static let controlHeight: CGFloat = 40
+    private static let secondaryControlHeight: CGFloat = 36
     private static let minHitTarget: CGFloat = 44
     private static let searchButtonOuterLeading: CGFloat = 14
+    private static let circleHitSpacing: CGFloat = 4
     private static let scrollerOverlapOffset: CGFloat = -6
     private static let borderOpacity: Double = 0.08
+    private static let activeBorderOpacity: Double = 0.65
     private static let expandedStrokeOpacity: Double = 0.10
     private static let morphAnimation = Animation.spring(response: 0.28, dampingFraction: 0.88)
 
     var body: some View {
         VStack(spacing: 0) {
             topRow
-            secondaryChipsRow
+            secondaryRow
             Divider()
         }
         .background(Color(.systemGroupedBackground))
         .animation(Self.morphAnimation, value: isSearchPresented)
-        .onChange(of: isSearchPresented) { _, presented in
-            focusSearchIfNeeded(presented)
-        }
     }
 
     @ViewBuilder
@@ -65,9 +57,9 @@ struct HolidayFilterBar: View {
     }
 
     @ViewBuilder
-    private var secondaryChipsRow: some View {
+    private var secondaryRow: some View {
         if !isSearchPresented {
-            secondRowChipsScroller
+            secondaryPillsRow
                 .transition(.opacity)
         }
     }
@@ -86,7 +78,7 @@ struct HolidayFilterBar: View {
     }
 
     private var pinnedLeadingControls: some View {
-        HStack(spacing: Theme.Spacing.s) {
+        HStack(spacing: Self.circleHitSpacing) {
             searchTriggerButton
             filterSheetButton
         }
@@ -96,8 +88,6 @@ struct HolidayFilterBar: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: Theme.Spacing.s) {
                 airportPill
-                datePill
-                destinationPill
             }
             .padding(.leading, Self.leadingFadeWidth)
             .padding(.trailing, Theme.Spacing.l)
@@ -117,87 +107,156 @@ struct HolidayFilterBar: View {
                 onOpenSearch()
             }
         } label: {
-            Image(systemName: "magnifyingglass")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.primary)
-                .frame(width: Self.controlHeight, height: Self.controlHeight)
-                .background {
-                    Circle()
-                        .fill(Color(.secondarySystemGroupedBackground))
-                        .shadow(color: Theme.Palette.shadow, radius: 6, x: 0, y: 2)
-                }
-                .overlay(Circle().stroke(Color.primary.opacity(Self.borderOpacity), lineWidth: 0.75))
-                .frame(width: Self.minHitTarget, height: Self.minHitTarget)
-                .contentShape(Rectangle())
+            iconCircle(
+                systemImage: "magnifyingglass",
+                isActive: false
+            )
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Szukaj wycieczek")
     }
 
     private var filterSheetButton: some View {
-        Button {
+        let isActive = filter.sheetFilterCount > 0
+        return Button {
             Haptics.selection()
             onFilterSheetTap()
         } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "slider.horizontal.3")
-                    .font(.subheadline.weight(.semibold))
-                Text("Filtry")
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-                filterCountBadge
-            }
-            .foregroundStyle(filter.sheetFilterCount > 0 ? Color.accentColor : Color.primary)
-            .padding(.horizontal, 13)
-            .frame(height: Self.controlHeight)
-            .background {
-                Capsule()
-                    .fill(Color(.secondarySystemGroupedBackground))
-                    .shadow(color: Theme.Palette.shadow, radius: 6, x: 0, y: 2)
-            }
-            .overlay(Capsule().stroke(filterButtonBorderColor, lineWidth: filter.sheetFilterCount > 0 ? 1 : 0.75))
-            .fixedSize(horizontal: true, vertical: false)
+            iconCircle(
+                systemImage: "slider.horizontal.3",
+                isActive: isActive
+            )
         }
         .buttonStyle(.plain)
         .accessibilityLabel(filterAccessibilityLabel)
     }
 
-    @ViewBuilder
-    private var filterCountBadge: some View {
-        if filter.sheetFilterCount > 0 {
-            Text("\(filter.sheetFilterCount)")
-                .font(.caption2.weight(.bold))
-                .monospacedDigit()
-                .foregroundStyle(.white)
-                .padding(.horizontal, 5)
-                .frame(minWidth: 16, minHeight: 16)
-                .background(Color.accentColor, in: Capsule())
-        }
+    private func iconCircle(systemImage: String, isActive: Bool) -> some View {
+        let strokeColor = isActive ? Color.accentColor : Color.primary.opacity(Self.borderOpacity)
+        let strokeWidth: CGFloat = isActive ? 1.5 : 0.75
+        return Image(systemName: systemImage)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(isActive ? Color.accentColor : Color.primary)
+            .frame(width: Self.controlHeight, height: Self.controlHeight)
+            .background {
+                Circle()
+                    .fill(Color(.secondarySystemGroupedBackground))
+                    .shadow(color: Theme.Palette.shadow, radius: 6, x: 0, y: 2)
+            }
+            .overlay(Circle().stroke(strokeColor, lineWidth: strokeWidth))
+            .frame(width: Self.minHitTarget, height: Self.minHitTarget)
+            .contentShape(Rectangle())
     }
 
     private var airportPill: some View {
-        pickerPill(
-            systemImage: "airplane",
-            title: originCityLabel,
-            isActive: isAirportActive,
-            action: onAirportTap
-        )
+        Button {
+            Haptics.selection()
+            onAirportTap()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "airplane")
+                    .font(.caption.weight(.semibold))
+                Text(originCityLabel)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.caption2.weight(.semibold))
+            }
+            .foregroundStyle(isAirportActive ? Color.accentColor : Color.primary)
+            .padding(.horizontal, 14)
+            .frame(height: Self.controlHeight)
+            .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+            .overlay(Capsule().stroke(pillBorderColor(isActive: isAirportActive), lineWidth: isAirportActive ? 1 : 0.75))
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .buttonStyle(.plain)
         .accessibilityLabel("Lotnisko wylotu: \(originCityLabel)")
     }
 
-    private var datePill: some View {
-        pickerPill(
-            systemImage: nil,
-            title: datePillTitle,
-            isActive: filter.hasActiveDateFilter,
-            action: onDateTap
-        )
-        .accessibilityLabel("Termin wyjazdu: \(datePillTitle)")
+    private var secondaryPillsRow: some View {
+        HStack(spacing: 0) {
+            sortMenuChip
+                .padding(.leading, Theme.Spacing.l)
+                .zIndex(1)
+            secondaryPillsScroller
+                .padding(.leading, Self.scrollerOverlapOffset)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.top, Theme.Spacing.xs)
+        .padding(.bottom, Theme.Spacing.s)
+    }
+
+    private var secondaryPillsScroller: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: Theme.Spacing.s) {
+                destinationPill
+                datePill
+                travelersPill
+            }
+            .padding(.leading, Self.secondaryScrollerLeadingPadding)
+            .padding(.trailing, Theme.Spacing.l)
+            .padding(.vertical, 2)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .overlay(alignment: .leading) {
+            leadingFadeOverlay
+        }
+    }
+
+    private var visibleSortOptions: [HolidaySortOption] {
+        HolidaySortOption.visibleOptions(showsDealsChip: showsDealsChip, currentSort: filter.sort)
+    }
+
+    private var sortMenuChip: some View {
+        let isActive = filter.sort != .cheapest
+        return Menu {
+            ForEach(visibleSortOptions) { option in
+                Button {
+                    Haptics.selection()
+                    onSelectSort(option)
+                } label: {
+                    sortMenuOptionLabel(option)
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "arrow.up.arrow.down")
+                    .font(.caption.weight(.semibold))
+                Text(filter.sort.label)
+                    .font(.footnote.weight(.semibold))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.caption2.weight(.semibold))
+            }
+            .foregroundStyle(isActive ? Color.accentColor : Color.primary)
+            .padding(.horizontal, 12)
+            .frame(height: Self.secondaryControlHeight)
+            .background {
+                Capsule()
+                    .fill(Color(.secondarySystemGroupedBackground))
+                    .shadow(color: Theme.Palette.shadow, radius: 6, x: 0, y: 2)
+            }
+            .overlay(Capsule().stroke(pillBorderColor(isActive: isActive), lineWidth: isActive ? 1 : 0.75))
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .id(filter.sort.rawValue)
+        .fixedSize(horizontal: true, vertical: false)
+        .transaction { $0.animation = nil }
+        .accessibilityLabel("Sortowanie: \(filter.sort.label)")
+    }
+
+    @ViewBuilder
+    private func sortMenuOptionLabel(_ option: HolidaySortOption) -> some View {
+        if filter.sort == option {
+            Label(option.label, systemImage: "checkmark")
+        } else {
+            Text(option.label)
+        }
     }
 
     private var destinationPill: some View {
-        pickerPill(
-            systemImage: nil,
+        secondaryPickerPill(
             title: destinationPillTitle,
             isActive: filter.hasActiveCountryFilter,
             action: onDestinationTap
@@ -205,8 +264,25 @@ struct HolidayFilterBar: View {
         .accessibilityLabel("Kierunek: \(destinationPillTitle)")
     }
 
-    private func pickerPill(
-        systemImage: String?,
+    private var datePill: some View {
+        secondaryPickerPill(
+            title: datePillTitle,
+            isActive: filter.hasActiveDateFilter,
+            action: onDateTap
+        )
+        .accessibilityLabel("Termin wyjazdu: \(datePillTitle)")
+    }
+
+    private var travelersPill: some View {
+        secondaryPickerPill(
+            title: travelersPillTitle,
+            isActive: isTravelersActive,
+            action: onTravelersTap
+        )
+        .accessibilityLabel("Liczba osób: \(travelersPillTitle)")
+    }
+
+    private func secondaryPickerPill(
         title: String,
         isActive: Bool,
         action: @escaping () -> Void
@@ -216,19 +292,15 @@ struct HolidayFilterBar: View {
             action()
         } label: {
             HStack(spacing: 5) {
-                if let systemImage {
-                    Image(systemName: systemImage)
-                        .font(.caption.weight(.semibold))
-                }
                 Text(title)
-                    .font(.subheadline.weight(.semibold))
+                    .font(.footnote.weight(.semibold))
                     .lineLimit(1)
                 Image(systemName: "chevron.down")
                     .font(.caption2.weight(.semibold))
             }
             .foregroundStyle(isActive ? Color.accentColor : Color.primary)
-            .padding(.horizontal, 14)
-            .frame(height: Self.controlHeight)
+            .padding(.horizontal, 12)
+            .frame(height: Self.secondaryControlHeight)
             .background(Color(.secondarySystemGroupedBackground), in: Capsule())
             .overlay(Capsule().stroke(pillBorderColor(isActive: isActive), lineWidth: isActive ? 1 : 0.75))
             .fixedSize(horizontal: true, vertical: false)
@@ -268,6 +340,10 @@ struct HolidayFilterBar: View {
         .frame(height: Self.controlHeight)
         .background(Theme.Palette.surface, in: Capsule())
         .overlay(Capsule().stroke(Color.primary.opacity(Self.expandedStrokeOpacity), lineWidth: 0.75))
+        .contentShape(Capsule())
+        .onTapGesture {
+            isSearchFocused = true
+        }
     }
 
     @ViewBuilder
@@ -303,124 +379,6 @@ struct HolidayFilterBar: View {
         .fixedSize(horizontal: true, vertical: false)
     }
 
-    private var secondRowChipsScroller: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: Theme.Spacing.s) {
-                sortMenuChip
-                activeDismissibleChips
-                inactiveQuickChips
-            }
-            .padding(.horizontal, Theme.Spacing.l)
-            .padding(.top, Theme.Spacing.xs)
-            .padding(.bottom, Theme.Spacing.s)
-        }
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var visibleSortOptions: [HolidaySortOption] {
-        HolidaySortOption.visibleOptions(showsDealsChip: showsDealsChip, currentSort: filter.sort)
-    }
-
-    private var sortMenuChip: some View {
-        Menu {
-            ForEach(visibleSortOptions) { option in
-                Button {
-                    Haptics.selection()
-                    onSelectSort(option)
-                } label: {
-                    sortMenuOptionLabel(option)
-                }
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Text(filter.sort.label)
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 10, weight: .semibold))
-            }
-            .foregroundStyle(filter.sort == .cheapest ? Color.primary : Color.accentColor)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(Color(.secondarySystemGroupedBackground), in: Capsule())
-            .overlay(Capsule().stroke(Color.primary.opacity(Self.borderOpacity), lineWidth: 0.75))
-            .fixedSize(horizontal: true, vertical: false)
-        }
-        .id(filter.sort.rawValue)
-        .fixedSize(horizontal: true, vertical: false)
-        .transaction { $0.animation = nil }
-    }
-
-    @ViewBuilder
-    private func sortMenuOptionLabel(_ option: HolidaySortOption) -> some View {
-        if filter.sort == option {
-            Label(option.label, systemImage: "checkmark")
-        } else {
-            Text(option.label)
-        }
-    }
-
-    @ViewBuilder
-    private var activeDismissibleChips: some View {
-        if filter.hasActiveDateFilter {
-            HolidayFilterChip(title: datePillTitle, isSelected: true, showsDismissCross: true, action: onClearDate)
-        }
-        if filter.hasActiveCountryFilter {
-            HolidayFilterChip(title: destinationPillTitle, isSelected: true, showsDismissCross: true, action: onClearCountries)
-        }
-        ForEach(selectedTripTypes) { tripType in
-            HolidayFilterChip(title: tripType.label, isSelected: true, showsDismissCross: true) {
-                onToggleTripType(tripType)
-            }
-        }
-        ForEach(selectedBoards) { board in
-            HolidayFilterChip(title: board.label, isSelected: true, showsDismissCross: true) {
-                onRemoveBoard(board)
-            }
-        }
-        if let stars = filter.minStars {
-            let label = stars == .fourPlus ? "Min. 4★" : stars.label
-            HolidayFilterChip(title: label, isSelected: true, showsDismissCross: true, action: onClearStars)
-        }
-        if let rating = filter.minRating {
-            HolidayFilterChip(title: rating.label(for: region), isSelected: true, showsDismissCross: true, action: onClearRating)
-        }
-        ForEach(selectedNights) { bucket in
-            HolidayFilterChip(title: bucket.label, isSelected: true, showsDismissCross: true) {
-                onRemoveNights(bucket)
-            }
-        }
-        if let maxPrice = filter.maxPricePLN {
-            HolidayFilterChip(
-                title: "do \(region.localPrice(maxPrice))",
-                isSelected: true,
-                showsDismissCross: true,
-                action: onClearMaxPrice
-            )
-        }
-    }
-
-    private var inactiveQuickChips: some View {
-        ForEach(availableQuickChips) { chip in
-            HolidayFilterChip(title: chip.label, isSelected: false) {
-                onToggleQuickChip(chip)
-            }
-        }
-    }
-
-    private var selectedTripTypes: [HolidayTripTypeFilter] {
-        HolidayTripTypeFilter.allCases.filter { filter.tripTypes.contains($0) }
-    }
-
-    private var selectedBoards: [HolidayBoardFilter] {
-        HolidayBoardFilter.allCases.filter { filter.boards.contains($0) }
-    }
-
-    private var selectedNights: [HolidayNightsBucket] {
-        HolidayNightsBucket.allCases.filter { filter.nightsBuckets.contains($0) }
-    }
-
     private var leadingFadeOverlay: some View {
         LinearGradient(
             stops: [
@@ -435,23 +393,14 @@ struct HolidayFilterBar: View {
         .allowsHitTesting(false)
     }
 
-    private var filterButtonBorderColor: Color {
-        filter.sheetFilterCount > 0 ? Color.accentColor.opacity(0.5) : Color.primary.opacity(Self.borderOpacity)
-    }
-
     private func pillBorderColor(isActive: Bool) -> Color {
-        isActive ? Color.accentColor.opacity(0.5) : Color.primary.opacity(Self.borderOpacity)
+        isActive
+            ? Color.accentColor.opacity(Self.activeBorderOpacity)
+            : Color.primary.opacity(Self.borderOpacity)
     }
 
     private var filterAccessibilityLabel: String {
         guard filter.sheetFilterCount > 0 else { return "Filtry" }
         return "Filtry, aktywnych: \(filter.sheetFilterCount)"
-    }
-
-    private func focusSearchIfNeeded(_ presented: Bool) {
-        guard presented else { return }
-        Task { @MainActor in
-            isSearchFocused = true
-        }
     }
 }

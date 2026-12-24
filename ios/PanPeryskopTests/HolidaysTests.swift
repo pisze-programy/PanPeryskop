@@ -868,17 +868,6 @@ final class HolidaysTests: XCTestCase {
         XCTAssertEqual(requestCount, 0)
     }
 
-    func testToggleQuickAllInclusivePreservesOtherBoards() {
-        let vm = makeViewModel()
-        vm.filter.boards = [.allInclusive, .halfBoard]
-
-        vm.toggleQuickAllInclusive()
-        XCTAssertEqual(vm.filter.boards, [.halfBoard])
-
-        vm.toggleQuickAllInclusive()
-        XCTAssertEqual(vm.filter.boards, [.allInclusive, .halfBoard])
-    }
-
     func testSelectOriginResetsFeedPlanAndUpdatesPlanningState() async {
         StubURLProtocol.handler = { request in
             let path = request.url?.path ?? ""
@@ -1838,7 +1827,7 @@ final class HolidaysTests: XCTestCase {
         )
     }
 
-    func testMainFeedDynamicQuickChipPruningAndProgramBoardFilter() {
+    func testProgramBoardFilterAndSheetBoardVisibility() {
         let cityBreakOffer = makeOffer(
             id: "cb1",
             hotel: "Rome Central",
@@ -1879,17 +1868,6 @@ final class HolidaysTests: XCTestCase {
         XCTAssertEqual(HolidayBoardFilter.program.label, "Wg programu")
         XCTAssertTrue(HolidayBoardFilter.program.matches(programOffer))
         XCTAssertFalse(HolidayBoardFilter.program.matches(beachOffer))
-
-        let vm = makeViewModel(defaultCityId: "poznan")
-        vm.setLoadedOffersForTesting(offers, originCode: "POZ")
-        XCTAssertTrue(vm.feedPlan.availableQuickChips.contains(.allInclusive))
-        XCTAssertTrue(vm.feedPlan.availableQuickChips.contains(.weekStay))
-
-        vm.toggleTripType(.cityBreak)
-        vm.rebuildPlanSynchronously()
-        XCTAssertFalse(vm.feedPlan.availableQuickChips.contains(.allInclusive))
-        XCTAssertFalse(vm.feedPlan.availableQuickChips.contains(.weekStay))
-        XCTAssertFalse(vm.feedPlan.availableQuickChips.contains(.fourStars))
 
         let availableBoardsWithoutProg = HolidayFilterSheet.collectAvailableBoards(from: [cityBreakOffer, beachOffer])
         let visibleBoardsWithoutProg = HolidayFilterSheet.visibleBoards(
@@ -2174,7 +2152,9 @@ final class HolidaysTests: XCTestCase {
         vm.updateSort(.highestRated)
         vm.updateCountries(["Turcja"])
         vm.updateDateRange(DayRange(startOffset: 2, endOffset: 10))
-        vm.toggleQuickChip(.allInclusive)
+        var filterWithBoard = vm.filter
+        filterWithBoard.boards = [.allInclusive]
+        vm.applyFilterSheet(filterWithBoard)
         vm.clearAllFilters()
         vm.rebuildPlanSynchronously()
 
@@ -2409,10 +2389,7 @@ final class HolidaysTests: XCTestCase {
         vm.updateSort(.highestRated)
         XCTAssertEqual(spy.filters.count, countBeforeSameSort)
 
-        vm.toggleQuickChip(.allInclusive)
-        XCTAssertEqual(spy.filters.last?.1, "quick_chip")
-        XCTAssertEqual(spy.filters.last?.2, "allInclusive_on")
-
+        vm.filter.boards.insert(.allInclusive)
         vm.removeBoard(.allInclusive)
         XCTAssertEqual(spy.filters.last?.1, "board")
         XCTAssertEqual(spy.filters.last?.2, "clear_all_inclusive")

@@ -185,10 +185,11 @@ enum HolidayFuzzyMatcher: Sendable {
         languageCode: String = Region.fallback.languageCode,
         todayIso: String = HolidayFormatters.todayIso()
     ) -> [PreparedHolidaySearchDocument] {
+        let activeOffers = HolidayFiltering.activeOffers(offers, todayIso: todayIso)
         var cache = HolidayFuzzyTokenCache()
         var documents: [PreparedHolidaySearchDocument] = []
-        documents.reserveCapacity(offers.count)
-        for offer in offers {
+        documents.reserveCapacity(activeOffers.count)
+        for offer in activeOffers {
             documents.append(
                 PreparedHolidaySearchDocument(
                     offer: offer,

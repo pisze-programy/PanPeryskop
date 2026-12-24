@@ -98,6 +98,8 @@ extension HolidaysViewModel {
             return
         }
         scheduleHubAndIndexRebuild(forceHubRebuild: true)
+        guard trimmedSearchQuery.count >= HolidayFuzzyMatcher.minimumQueryLength else { return }
+        scheduleSearch(debounce: false)
     }
 
     func clearSearchIndexState() {
@@ -168,9 +170,10 @@ extension HolidaysViewModel {
 
     func scheduleHubAndIndexRebuild(forceHubRebuild: Bool = false) {
         guard isSearchPresented else { return }
-        let offers = currentOriginOffers
+        let offers = HolidayFiltering.activeOffers(currentOriginOffers, todayIso: todayIso)
         guard !offers.isEmpty else {
             clearSearchIndexState()
+            resetSearchResultState()
             return
         }
         let fingerprint = currentSearchIndexFingerprint
@@ -262,13 +265,14 @@ extension HolidaysViewModel {
         if let activeTask = searchIndexTask, searchIndexTaskFingerprint == fingerprint {
             return activeTask
         }
+        let activeOffers = HolidayFiltering.activeOffers(offers, todayIso: fingerprint.todayIso)
         searchIndexGeneration += 1
         let generation = searchIndexGeneration
         searchIndexTask?.cancel()
         searchIndexTaskFingerprint = fingerprint
         let task = Task.detached(priority: priority) { () -> [PreparedHolidaySearchDocument] in
             let docs = HolidayFuzzyMatcher.prepareDocuments(
-                from: offers,
+                from: activeOffers,
                 languageCode: fingerprint.languageCode,
                 todayIso: fingerprint.todayIso
             )
@@ -341,7 +345,7 @@ extension HolidaysViewModel {
 
     private func makeSearchBuildInput(query: String, debounce: Bool) -> SearchBuildInput {
         let fingerprint = currentSearchIndexFingerprint
-        let offers = currentOriginOffers
+        let offers = HolidayFiltering.activeOffers(currentOriginOffers, todayIso: todayIso)
         let readyDocs = hasValidPreparedSearchDocuments(for: fingerprint) ? preparedSearchDocuments : []
         let pendingIndexTask = readyDocs.isEmpty && !offers.isEmpty
             ? ensureSearchIndexTask(for: offers, fingerprint: fingerprint, priority: .userInitiated)
@@ -373,21 +377,30 @@ extension HolidaysViewModel {
         guard !Task.isCancelled else { return nil }
         let effectiveDocs = await resolveSearchDocuments(for: input)
         guard !Task.isCancelled else { return nil }
+        let activeDocs = filterActiveDocuments(effectiveDocs, todayIso: input.context.todayIso)
         let result = HolidayFuzzyMatcher.search(
             query: input.query,
-            in: effectiveDocs,
+            in: activeDocs,
             matchesFilter: { offer in
                 HolidayFiltering.matchesWithoutSearch(offer, state: input.filter, todayIso: input.context.todayIso)
             }
         )
-        let inFilterGroups = HolidayHotelGroup.group(result.inFilter.map(\.offer))
-        let allGroups = HolidayHotelGroup.group((result.inFilter + result.outsideFilter).map(\.offer))
+        let inFilterOffers = HolidayFiltering.activeOffers(
+            result.inFilter.map(\.offer),
+            todayIso: input.context.todayIso
+        )
+        let outsideFilterOffers = HolidayFiltering.activeOffers(
+            result.outsideFilter.map(\.offer),
+            todayIso: input.context.todayIso
+        )
+        let inFilterGroups = HolidayHotelGroup.group(inFilterOffers)
+        let allGroups = HolidayHotelGroup.group(inFilterOffers + outsideFilterOffers)
         let groupedMatches = input.ignoreFilters ? allGroups : inFilterGroups
         let initialGroups = Array(groupedMatches.prefix(HolidaysViewModel.searchPageSize))
         let rows = buildSearchResultRows(from: initialGroups, context: input.context)
         guard !Task.isCancelled else { return nil }
         return SearchBuildOutput(
-            effectiveDocs: effectiveDocs,
+            effectiveDocs: activeDocs,
             rows: rows,
             matchedGroups: groupedMatches,
             context: input.context,
@@ -396,24 +409,43 @@ extension HolidaysViewModel {
         )
     }
 
+    nonisolated private static func filterActiveDocuments(
+        _ documents: [PreparedHolidaySearchDocument],
+        todayIso: String
+    ) -> [PreparedHolidaySearchDocument] {
+        guard !todayIso.isEmpty else { return documents }
+        return documents.filter {
+            HolidayFiltering.isDepartingOnOrAfterToday($0.offer, todayIso: todayIso)
+        }
+    }
+
     nonisolated private static func resolveSearchDocuments(
         for input: SearchBuildInput
     ) async -> [PreparedHolidaySearchDocument] {
         if !input.docs.isEmpty {
             return input.docs
         }
-        if let pendingIndexTask = input.pendingIndexTask {
-            let indexed = await pendingIndexTask.value
-            if !indexed.isEmpty {
-                return indexed
-            }
+        if let indexed = await awaitPendingIndex(input.pendingIndexTask) {
+            return indexed
         }
         guard !Task.isCancelled else { return [] }
+        let activeFallback = HolidayFiltering.activeOffers(
+            input.fallbackOffers,
+            todayIso: input.context.todayIso
+        )
         return HolidayFuzzyMatcher.prepareDocuments(
-            from: input.fallbackOffers,
+            from: activeFallback,
             languageCode: input.context.region.languageCode,
             todayIso: input.context.todayIso
         )
+    }
+
+    nonisolated private static func awaitPendingIndex(
+        _ task: Task<[PreparedHolidaySearchDocument], Never>?
+    ) async -> [PreparedHolidaySearchDocument]? {
+        guard let task else { return nil }
+        let indexed = await task.value
+        return indexed.isEmpty ? nil : indexed
     }
 
     nonisolated private static func buildSearchResultRows(

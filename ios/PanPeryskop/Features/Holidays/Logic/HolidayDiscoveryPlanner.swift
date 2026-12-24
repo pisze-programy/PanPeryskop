@@ -87,6 +87,12 @@ struct HolidayFeedPresentationContext: Equatable, Sendable {
     )
 }
 
+struct HolidayMaterializedPage: Sendable {
+    let entries: [HolidayFeedEntry]
+    let placedModuleCount: Int
+    let nextModuleInsertionRow: Int
+}
+
 struct HolidayFeedPlan: Equatable, Sendable {
     let filteredOffers: [HolidayOffer]
     let groupedHotels: [HolidayHotelGroup]
@@ -300,6 +306,36 @@ enum HolidayDiscoveryPlanner: Sendable {
         return sortedEntries.compactMap { country, items in
             buildCountryFacetEntry(country: country, items: items, popularAssigned: &popularAssigned)
         }
+    }
+
+    static func materializePage(
+        groups: [HolidayHotelGroup],
+        range: Range<Int>,
+        highlightedIDs: Set<String>,
+        inlineModules: [HolidayDiscoveryModule],
+        context: HolidayFeedPresentationContext,
+        placedModuleCount: Int,
+        nextModuleInsertionRow: Int
+    ) -> HolidayMaterializedPage {
+        var entries: [HolidayFeedEntry] = []
+        entries.reserveCapacity(range.count + 2)
+        var moduleIndex = placedModuleCount
+        var nextInsertionRow = nextModuleInsertionRow
+        appendMaterializedRows(
+            groups: groups,
+            range: range,
+            highlightedIDs: highlightedIDs,
+            inlineModules: inlineModules,
+            context: context,
+            moduleIndex: &moduleIndex,
+            nextInsertionRow: &nextInsertionRow,
+            into: &entries
+        )
+        return HolidayMaterializedPage(
+            entries: entries,
+            placedModuleCount: moduleIndex,
+            nextModuleInsertionRow: nextInsertionRow
+        )
     }
 
     static func appendMaterializedRows(

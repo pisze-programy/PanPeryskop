@@ -66,7 +66,7 @@ extension HolidaysViewModel {
             resetPaginationAndRebuild()
             return
         }
-        loadMoreState.visibleRowCount = Self.pageSize
+        resetLoadMorePagination()
         isPlanning = true
         originFetchTask?.cancel()
         originFetchTask = Task { [weak self] in

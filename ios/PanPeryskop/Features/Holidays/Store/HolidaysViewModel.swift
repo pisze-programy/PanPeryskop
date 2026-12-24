@@ -95,7 +95,9 @@ final class HolidaysViewModel {
     static let pageSize = HolidayDiscoveryPlanner.defaultVisibleRowLimit
     static let refreshCooldownSeconds: TimeInterval = 60
     static let manifestRefreshDebounceSeconds: TimeInterval = 60
-    static let prefetchThreshold = 3
+    static let prefetchThreshold = 8
+    static let thumbnailPrefetchCount = 10
+    static let thumbnailPrefetchPixelSize = 260
     static let searchDebounceNanoseconds: UInt64 = 60_000_000
     static let maxRetainedOriginsInMemory = 2
 
@@ -157,10 +159,17 @@ final class HolidaysViewModel {
     @ObservationIgnored var etagByOrigin: [String: String] = [:]
     @ObservationIgnored var generationByOrigin: [String: String] = [:]
     @ObservationIgnored var planGeneration = 0
+    @ObservationIgnored var loadMoreGeneration = 0
     @ObservationIgnored var originFetchGeneration = 0
     @ObservationIgnored var searchGeneration = 0
     @ObservationIgnored var hubGeneration = 0
     @ObservationIgnored var planTask: Task<Void, Never>? = nil
+    @ObservationIgnored var loadMoreTask: Task<Void, Never>? = nil
+    @ObservationIgnored var isLoadMoreInFlight = false
+    @ObservationIgnored var requestedVisibleRowCount = HolidayDiscoveryPlanner.defaultVisibleRowLimit
+    @ObservationIgnored var materializedRowCount = 0
+    @ObservationIgnored var placedModuleCount = 0
+    @ObservationIgnored var nextModuleInsertionRow = HolidayDiscoveryPlanner.firstInlineModuleAfterRow
     @ObservationIgnored var originFetchTask: Task<Void, Never>? = nil
     @ObservationIgnored var allFallbackFetchTask: Task<Void, Never>? = nil
     @ObservationIgnored var searchTask: Task<Void, Never>? = nil
@@ -308,6 +317,8 @@ final class HolidaysViewModel {
             if newValue > feedPlan.materializedRowCount {
                 feedPlan = feedPlan.expandingVisibleRows(to: newValue)
             }
+            syncLoadMoreState(from: feedPlan)
+            requestedVisibleRowCount = max(Self.pageSize, newValue)
             loadMoreState.visibleRowCount = newValue
             loadMoreState.hasMore = newValue < feedPlan.groupedHotels.count
         }
@@ -459,15 +470,7 @@ final class HolidaysViewModel {
     }
 
     func loadNextPage() {
-        guard loadMoreState.hasMore else { return }
-        let totalRows = feedPlan.groupedHotels.count
-        let nextCount = min(totalRows, loadMoreState.visibleRowCount + Self.pageSize)
-        guard nextCount > loadMoreState.visibleRowCount else { return }
-        feedPlan = feedPlan.expandingVisibleRows(to: nextCount)
-        loadMoreState.visibleRowCount = nextCount
-        loadMoreState.hasMore = nextCount < totalRows
-        let value = HolidayAnalyticsFormatter.paginationValue(visibleCount: nextCount, pageSize: Self.pageSize)
-        analytics.filterChanged("holidays", "pagination", value)
+        scheduleNextPageLoad()
     }
 
     func updateDateRange(_ range: DayRange) {
@@ -667,6 +670,10 @@ final class HolidaysViewModel {
         await planTask?.value
     }
 
+    func waitForLoadMoreForTesting() async {
+        await loadMoreTask?.value
+    }
+
     func waitForAllFallbackForTesting() async {
         await allFallbackFetchTask?.value
     }
@@ -739,7 +746,7 @@ final class HolidaysViewModel {
             isCustomOriginSelection = !target.isEmpty
             store.saveOriginCodes(target)
         }
-        resetLoadMorePagination()
+        resetLoadMorePagination(clearEntries: true)
         errorMessage = nil
         planGeneration += 1
         planTask?.cancel()
@@ -796,6 +803,8 @@ final class HolidaysViewModel {
         planGeneration += 1
         planTask?.cancel()
         planTask = nil
+        cancelLoadMoreTask()
+        loadMoreState.isLoadingMore = false
         searchTask?.cancel()
         searchTask = nil
         isSearchInFlight = false

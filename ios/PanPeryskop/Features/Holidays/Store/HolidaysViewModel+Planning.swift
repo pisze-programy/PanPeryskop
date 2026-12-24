@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 
 extension HolidaysViewModel {
     func rebuildCalendarMetricsIfNeeded() {
@@ -22,20 +23,166 @@ extension HolidaysViewModel {
         calendarDayMinPrices = minPrices
     }
 
-    func resetLoadMorePagination() {
-        loadMoreState.visibleRowCount = Self.pageSize
-        loadMoreState.hasMore = false
+    func cancelLoadMoreTask() {
+        loadMoreGeneration += 1
+        loadMoreTask?.cancel()
+        loadMoreTask = nil
+        isLoadMoreInFlight = false
     }
 
-    func syncLoadMoreState(resetPage: Bool) {
-        if resetPage {
-            loadMoreState.visibleRowCount = Self.pageSize
+    func resetLoadMorePagination(clearEntries: Bool = false) {
+        cancelLoadMoreTask()
+        requestedVisibleRowCount = Self.pageSize
+        loadMoreState.visibleRowCount = Self.pageSize
+        loadMoreState.hasMore = false
+        loadMoreState.isLoadingMore = false
+        loadMoreState.prefetchIDs = []
+        guard clearEntries else { return }
+        materializedRowCount = 0
+        placedModuleCount = 0
+        nextModuleInsertionRow = HolidayDiscoveryPlanner.firstInlineModuleAfterRow
+        loadMoreState.entries = []
+    }
+
+    func syncLoadMoreState(from plan: HolidayFeedPlan) {
+        cancelLoadMoreTask()
+        materializedRowCount = plan.materializedRowCount
+        placedModuleCount = plan.placedModuleCount
+        nextModuleInsertionRow = plan.nextModuleInsertionRow
+        let visibleCount = max(Self.pageSize, plan.materializedRowCount)
+        requestedVisibleRowCount = visibleCount
+        let hasMore = plan.materializedRowCount < plan.groupedHotels.count
+        let prefetchIDs = Self.makePrefetchIDs(
+            groups: plan.groupedHotels,
+            visibleCount: plan.materializedRowCount,
+            hasMore: hasMore
+        )
+        loadMoreState.prefetchIDs = prefetchIDs
+        loadMoreState.entries = plan.verticalEntries
+        loadMoreState.visibleRowCount = visibleCount
+        loadMoreState.hasMore = hasMore
+        loadMoreState.isLoadingMore = false
+    }
+
+    func scheduleNextPageLoad() {
+        guard loadMoreState.hasMore, !loadMoreState.isLoadingMore, !isLoadMoreInFlight else { return }
+        let groups = feedPlan.groupedHotels
+        let startRow = materializedRowCount
+        let endRow = min(groups.count, startRow + Self.pageSize)
+        guard endRow > startRow else { return }
+
+        loadMoreGeneration += 1
+        let pageGeneration = loadMoreGeneration
+        let generation = planGeneration
+        let highlightedIDs = feedPlan.highlightedOfferIDs
+        let inlineModules = feedPlan.inlineModules
+        let context = feedPlan.presentationContext
+        let startModuleIndex = placedModuleCount
+        let startInsertionRow = nextModuleInsertionRow
+
+        isLoadMoreInFlight = true
+        requestedVisibleRowCount = max(requestedVisibleRowCount, endRow)
+        let analyticsValue = HolidayAnalyticsFormatter.paginationValue(visibleCount: endRow, pageSize: Self.pageSize)
+        analytics.filterChanged("holidays", "pagination", analyticsValue)
+
+        loadMoreTask = Task { @MainActor [weak self] in
+            guard let self,
+                  self.planGeneration == generation,
+                  self.loadMoreGeneration == pageGeneration
+            else {
+                return
+            }
+            self.loadMoreState.isLoadingMore = true
+            let page = await Task.detached(priority: .userInitiated) {
+                HolidayDiscoveryPlanner.materializePage(
+                    groups: groups,
+                    range: startRow..<endRow,
+                    highlightedIDs: highlightedIDs,
+                    inlineModules: inlineModules,
+                    context: context,
+                    placedModuleCount: startModuleIndex,
+                    nextModuleInsertionRow: startInsertionRow
+                )
+            }.value
+            self.commitMaterializedPage(
+                page,
+                groups: groups,
+                startRow: startRow,
+                endRow: endRow,
+                planGeneration: generation,
+                pageGeneration: pageGeneration
+            )
         }
-        loadMoreState.hasMore = loadMoreState.visibleRowCount < feedPlan.groupedHotels.count
+    }
+
+    private func commitMaterializedPage(
+        _ page: HolidayMaterializedPage,
+        groups: [HolidayHotelGroup],
+        startRow: Int,
+        endRow: Int,
+        planGeneration generation: Int,
+        pageGeneration: Int
+    ) {
+        guard !Task.isCancelled,
+              self.planGeneration == generation,
+              self.loadMoreGeneration == pageGeneration
+        else {
+            return
+        }
+        materializedRowCount = endRow
+        placedModuleCount = page.placedModuleCount
+        nextModuleInsertionRow = page.nextModuleInsertionRow
+        isLoadMoreInFlight = false
+        loadMoreTask = nil
+
+        let hasMore = endRow < groups.count
+        let nextPrefetchIDs = Self.makePrefetchIDs(
+            groups: groups,
+            visibleCount: endRow,
+            hasMore: hasMore
+        )
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            loadMoreState.prefetchIDs = nextPrefetchIDs
+            loadMoreState.entries.append(contentsOf: page.entries)
+            loadMoreState.visibleRowCount = endRow
+            loadMoreState.hasMore = hasMore
+            loadMoreState.isLoadingMore = false
+        }
+        prefetchUpcomingThumbnails(groups: groups, startingAt: startRow)
+    }
+
+    func prefetchUpcomingThumbnails(groups: [HolidayHotelGroup], startingAt index: Int) {
+        guard index < groups.count else { return }
+        var urls: [URL] = []
+        urls.reserveCapacity(Self.thumbnailPrefetchCount)
+        var seen: Set<URL> = []
+        for group in groups[index...] {
+            let url = group.primaryOffer.imageURL
+            guard seen.insert(url).inserted else { continue }
+            urls.append(url)
+            if urls.count == Self.thumbnailPrefetchCount { break }
+        }
+        guard !urls.isEmpty else { return }
+        RemoteImageStore.shared.prefetch(urls, maxPixelSize: Self.thumbnailPrefetchPixelSize)
+    }
+
+    static func makePrefetchIDs(
+        groups: [HolidayHotelGroup],
+        visibleCount: Int,
+        hasMore: Bool
+    ) -> Set<String> {
+        guard hasMore, visibleCount > 0 else { return [] }
+        let visibleGroups = groups.prefix(visibleCount)
+        return Set(visibleGroups.suffix(Self.prefetchThreshold).map(\.primaryOffer.id))
     }
 
     func resetPaginationAndRebuild() {
+        cancelLoadMoreTask()
+        requestedVisibleRowCount = Self.pageSize
         loadMoreState.visibleRowCount = Self.pageSize
+        loadMoreState.isLoadingMore = false
         schedulePlanRebuild()
         if isSearchPresented && trimmedSearchQuery.count >= HolidayFuzzyMatcher.minimumQueryLength {
             scheduleSearch(debounce: false)
@@ -57,11 +204,11 @@ extension HolidaysViewModel {
             filter: filter,
             todayIso: todayIso,
             region: activeRegion,
-            visibleRowLimit: loadMoreState.visibleRowCount
+            visibleRowLimit: max(Self.pageSize, requestedVisibleRowCount)
         )
         feedPlan = plan
         hasCompletedInitialPlan = true
-        syncLoadMoreState(resetPage: false)
+        syncLoadMoreState(from: plan)
     }
 
     func schedulePlanRebuild() {
@@ -76,7 +223,7 @@ extension HolidaysViewModel {
         let currentFilter = filter
         let currentTodayIso = todayIso
         let region = activeRegion
-        let rowLimit = loadMoreState.visibleRowCount
+        let rowLimit = max(Self.pageSize, requestedVisibleRowCount)
 
         isPlanning = true
         planTask?.cancel()
@@ -95,11 +242,13 @@ extension HolidaysViewModel {
             )
             await MainActor.run { [weak self] in
                 guard let self, self.planGeneration == generation else { return }
-                let expandedPlan = plan.expandingVisibleRows(to: self.loadMoreState.visibleRowCount)
+                let targetRows = max(rowLimit, self.requestedVisibleRowCount)
+                let expandedPlan = plan.expandingVisibleRows(to: targetRows)
                 self.feedPlan = expandedPlan
                 self.hasCompletedInitialPlan = true
                 self.isPlanning = false
-                self.syncLoadMoreState(resetPage: false)
+                self.syncLoadMoreState(from: expandedPlan)
+                self.prefetchUpcomingThumbnails(groups: expandedPlan.groupedHotels, startingAt: 0)
                 self.fetchAllFallbackIfNeeded(for: expandedPlan)
             }
         }

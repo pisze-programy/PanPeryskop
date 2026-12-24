@@ -18,14 +18,20 @@ import {
   type HolidayV2OriginManifestEntry,
   type HolidayV2TermsShard,
 } from '../src/config/holidays';
-import { HOLIDAY_SIGNAL_MULTI_SOURCE } from '../src/config/holidaySignals';
+import {
+  HOLIDAY_SIGNAL_HIST_DROP,
+  HOLIDAY_SIGNAL_MULTI_SOURCE,
+} from '../src/config/holidaySignals';
+import { HOLIDAY_AIRPORTS } from '../src/holidays/airports';
 import type { HolidayProvider, HolidayProviderContext, HolidayProviderResult } from '../src/holidays/provider';
 import { DreamtoursProvider } from '../src/holidays/providers/dreamtoursProvider';
 import { FlyProvider } from '../src/holidays/providers/flyProvider';
 import { RainbowProvider } from '../src/holidays/providers/rainbowProvider';
 import { WakacjeTuiProvider } from '../src/holidays/providers/wakacjeTuiProvider';
+import { createPeerMedianAccumulator, scoreHolidayOffers } from '../src/holidays/scoring';
 import type { HolidayRawOffer, HolidaySourceHost } from '../src/holidays/types';
 import {
+  DEFAULT_MIN_KEPT_GENERATIONS,
   LocalStaticCdnPublisher,
   R2SigV4CdnPublisher,
   type HolidayCdnPublisher,
@@ -38,19 +44,29 @@ import {
   type HolidayV2OfferSource,
 } from '../src/holidays/v2';
 import {
+  IMAGE_CACHE_PERMANENT_FAIL_TTL_MS,
   openHolidaysLocalDb,
+  saveImageCheck,
+  stageRawOfferBatch,
   stageScoredOfferBatch,
 } from '../src/holidays/holidaysLocalDb';
 import type { HolidayScoredOffer } from '../src/holidays/types';
 import { fetchHolidayV2SeoSummary } from '../src/seo/infra/apiClient';
 import {
   ALL_HOLIDAY_AIRPORT_CODES,
+  buildRunWidePeerMedianIndex,
+  computeKeptGenerations,
   createPlanBProviderLanes,
   createSqliteV2OfferSource,
+  isLegacyV1UploadEnabled,
+  parseHolidaysCliArgs,
   resolvePlanMode,
   resolveProviderLanes,
+  runHolidaysCli,
   runHolidaysJob,
+  selectAirportsForCommit,
   shouldSkipV2Publish,
+  toggleHolidaysManifestEnabled,
   type HolidaysJobOptions,
 } from '../src/seed/executors/vps/holidaysJob';
 
@@ -1093,5 +1109,789 @@ test('SQLite streaming iterateHolidayV2ArtifactsFromSource matches in-memory col
     assertStreamedArtifactsMatch(source, scored);
   } finally {
     db.close();
+  }
+});
+
+function readLocalGzipJson<T>(cdnDir: string, relativePath: string): T {
+  const gz = readFileSync(join(cdnDir, `${relativePath}.gz`));
+  return JSON.parse(gunzipSync(gz).toString('utf8')) as T;
+}
+
+function makeHealthyProviders(flyOffers: readonly HolidayRawOffer[]): {
+  laneA: readonly HolidayProvider[];
+  laneB: readonly HolidayProvider[];
+} {
+  return {
+    laneA: [createStaticProvider('fly.pl', flyOffers, ALL_HOLIDAY_AIRPORT_CODES)],
+    laneB: [createStaticProvider('dreamtours.pl', buildDreamtoursCorpus(), ALL_HOLIDAY_AIRPORT_CODES)],
+  };
+}
+
+test('Test Gap #4 (P0-1): V2 kill-switch fetches Worker enabled=false with V1 disabled and --set-enabled CLI toggles local & R2 manifests without scraping', async () => {
+  assert.deepEqual(parseHolidaysCliArgs(['--set-enabled=false', '--disabled-message=Przerwa']), {
+    dryRun: false,
+    skipImageHead: false,
+    setEnabled: false,
+    disabledMessage: 'Przerwa',
+  });
+  assert.deepEqual(parseHolidaysCliArgs(['--set-enabled', 'true', '--dry-run']), {
+    dryRun: true,
+    skipImageHead: false,
+    setEnabled: true,
+    disabledMessage: null,
+  });
+  assert.throws(() => parseHolidaysCliArgs(['--set-enabled=maybe']), /Invalid boolean/);
+
+  const workDir = mkdtempSync(join(tmpdir(), 'holidays-job-killswitch-'));
+  const dbPath = join(workDir, 'holidays.sqlite');
+  const cdnDir = join(workDir, 'cdn');
+
+  try {
+    const adminCalls: string[] = [];
+    const runAdminDisabled = await runHolidaysJob({
+      baseUrl: 'https://api.panperyskop.app',
+      token: 'killswitch-token',
+      dbPath,
+      todayIso: TODAY_ISO,
+      nowMs: BASE_NOW_MS,
+      dryRun: false,
+      skipImageHead: true,
+      snitchEnv: {},
+      providers: makeHealthyProviders(buildFlyCorpus()),
+      cdnEnv: { HOLIDAYS_CDN_MODE: 'local', HOLIDAYS_CDN_DIR: cdnDir },
+      v2Generation: 'ks1',
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        adminCalls.push(`${init?.method ?? 'GET'} ${new URL(url).pathname}`);
+        if (url.endsWith('/admin/holidays/state')) {
+          return new Response(
+            JSON.stringify({
+              enabledEnv: true,
+              origins: [
+                {
+                  origin_code: 'META',
+                  enabled: 0,
+                  disabled_message: 'Przerwa serwisowa V2',
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response('unexpected', { status: 500 });
+      },
+    });
+    assert.equal(runAdminDisabled.v2Publish?.generation, 'ks1');
+    assert.equal(runAdminDisabled.uploads.length, 0);
+    assert.deepEqual(adminCalls, ['GET /admin/holidays/state']);
+    const manifestAdminDisabled = readLocalManifest(cdnDir);
+    assert.equal(manifestAdminDisabled.enabled, false);
+    assert.equal(manifestAdminDisabled.disabledMessage, 'Przerwa serwisowa V2');
+
+    const publicCalls: string[] = [];
+    const runPublicDisabled = await runHolidaysJob({
+      baseUrl: 'https://api.panperyskop.app',
+      token: '',
+      dbPath,
+      todayIso: TODAY_ISO,
+      nowMs: BASE_NOW_MS + 60_000,
+      dryRun: false,
+      skipImageHead: true,
+      snitchEnv: {},
+      providers: makeHealthyProviders(buildFlyCorpus()),
+      cdnEnv: { HOLIDAYS_CDN_MODE: 'local', HOLIDAYS_CDN_DIR: cdnDir },
+      v2Generation: 'ks2',
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        publicCalls.push(`${init?.method ?? 'GET'} ${new URL(url).pathname}`);
+        return new Response(
+          JSON.stringify({
+            v: 1,
+            enabled: false,
+            disabledMessage: 'Wyłączone publicznie',
+            updatedAt: BASE_NOW_MS,
+            origins: [],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    assert.equal(runPublicDisabled.v2Publish?.generation, 'ks2');
+    assert.deepEqual(publicCalls, ['GET /holidays/manifest']);
+    const manifestPublicDisabled = readLocalManifest(cdnDir);
+    assert.equal(manifestPublicDisabled.enabled, false);
+    assert.equal(manifestPublicDisabled.disabledMessage, 'Wyłączone publicznie');
+
+    let providerFetchCount = 0;
+    await runHolidaysCli(
+      ['--set-enabled=true'],
+      { HOLIDAYS_CDN_MODE: 'local', HOLIDAYS_CDN_DIR: cdnDir },
+      async () => {
+        providerFetchCount += 1;
+        return new Response('must not call network', { status: 500 });
+      },
+    );
+    assert.equal(providerFetchCount, 0);
+    const reEnabled = readLocalManifest(cdnDir);
+    assert.equal(reEnabled.gen, 'ks2');
+    assert.equal(reEnabled.enabled, true);
+    assert.equal(reEnabled.disabledMessage, null);
+
+    await runHolidaysCli(
+      ['--set-enabled=false', '--disabled-message=Awaria pilna'],
+      { HOLIDAYS_CDN_MODE: 'local', HOLIDAYS_CDN_DIR: cdnDir },
+      async () => {
+        providerFetchCount += 1;
+        return new Response('must not call network', { status: 500 });
+      },
+    );
+    assert.equal(providerFetchCount, 0);
+    const fastDisabled = readLocalManifest(cdnDir);
+    assert.equal(fastDisabled.gen, 'ks2');
+    assert.equal(fastDisabled.enabled, false);
+    assert.equal(fastDisabled.disabledMessage, 'Awaria pilna');
+
+    const r2Objects = new Map<string, Buffer>();
+    const r2DeletedKeys: string[] = [];
+    const r2SeedJson = JSON.stringify(reEnabled);
+    r2Objects.set('manifest.json', Buffer.from(r2SeedJson, 'utf8'));
+    const r2Fetch: typeof fetch = async (input, init) => {
+      const parsed = new URL(String(input));
+      const method = init?.method ?? 'GET';
+      const key = parsed.pathname.replace(/^\/panperyskop-holidays\/?/, '');
+      if (method === 'GET' && key === 'manifest.json') {
+        const stored = r2Objects.get('manifest.json');
+        return stored ? new Response(stored, { status: 200 }) : new Response('missing', { status: 404 });
+      }
+      if (method === 'PUT') {
+        r2Objects.set(key, Buffer.from(init?.body as Uint8Array));
+        return new Response(null, { status: 200 });
+      }
+      return createR2MockFetch(r2Objects, r2DeletedKeys)(input, init);
+    };
+    const r2TogglePublisher = new R2SigV4CdnPublisher({
+      accountId: 'test-account',
+      bucket: 'panperyskop-holidays',
+      accessKeyId: 'test-key-id',
+      secretAccessKey: 'test-secret-key',
+      fetchImpl: r2Fetch,
+      now: () => new Date(BASE_NOW_MS),
+    });
+    const r2ToggleResult = await toggleHolidaysManifestEnabled({
+      enabled: false,
+      disabledMessage: 'R2 wyłączone',
+      nowMs: BASE_NOW_MS + 120_000,
+      cdnPublisher: r2TogglePublisher,
+      cdnEnv: {
+        HOLIDAYS_CDN_MODE: 'r2',
+        HOLIDAYS_R2_ACCOUNT_ID: 'test-account',
+        HOLIDAYS_R2_BUCKET: 'panperyskop-holidays',
+        HOLIDAYS_R2_ACCESS_KEY_ID: 'test-key-id',
+        HOLIDAYS_R2_SECRET_ACCESS_KEY: 'test-secret-key',
+      },
+      fetchImpl: r2Fetch,
+    });
+    assert.equal(r2ToggleResult.generation, 'ks2');
+    assert.equal(r2ToggleResult.enabled, false);
+    assert.equal(r2ToggleResult.publish?.filesPublished, 1);
+    const r2UpdatedManifest = JSON.parse(
+      gunzipSync(r2Objects.get('manifest.json')!).toString('utf8'),
+    ) as HolidayV2Manifest;
+    assert.equal(r2UpdatedManifest.enabled, false);
+    assert.equal(r2UpdatedManifest.disabledMessage, 'R2 wyłączone');
+    assert.equal(r2UpdatedManifest.gen, 'ks2');
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('Test Gap #5 (P0-2 & P0-4): mid-run fly.pl failure blocked despite dreamtours 17/17, per-airport guard, auxiliary wakacje WAF isolated, R2 cold baseline, and fail-closed V1', async () => {
+  assert.equal(computeKeptGenerations('g5', ['g4', 'g3', 'g2', 'g1']).length, DEFAULT_MIN_KEPT_GENERATIONS);
+  assert.equal(isLegacyV1UploadEnabled({ baseUrl: 'https://api.example.test', token: 'tok' }), false);
+  assert.equal(
+    isLegacyV1UploadEnabled({
+      baseUrl: 'https://api.example.test',
+      token: 'tok',
+      enableLegacyV1Upload: true,
+    }),
+    true,
+  );
+
+  const tenOrigins = ALL_HOLIDAY_AIRPORT_CODES.slice(0, 10);
+  const partialFlyResult: HolidayProviderResult = {
+    host: 'fly.pl',
+    requestsSent: 180,
+    offersEmitted: 80,
+    wafBlocked: false,
+    errors: ['LUZ/2027-07: HTTP 503'],
+    completedOrigins: tenOrigins,
+  };
+  const fullDreamtoursResult: HolidayProviderResult = {
+    host: 'dreamtours.pl',
+    requestsSent: 204,
+    offersEmitted: 12,
+    wafBlocked: false,
+    errors: [],
+    completedOrigins: [...ALL_HOLIDAY_AIRPORT_CODES],
+  };
+
+  const restrictedAirports = selectAirportsForCommit(
+    false,
+    ALL_HOLIDAY_AIRPORT_CODES,
+    [partialFlyResult, fullDreamtoursResult],
+  );
+  assert.equal(restrictedAirports.length, 10);
+  assert.ok(
+    shouldSkipV2Publish({
+      previousOfferCount: 120,
+      nextOfferCount: 92,
+      hasPreviousGeneration: true,
+      providerResults: [partialFlyResult, fullDreamtoursResult],
+    })?.includes('primary fly.pl incomplete'),
+  );
+
+  assert.ok(
+    shouldSkipV2Publish({
+      previousOfferCount: 200,
+      nextOfferCount: 160,
+      hasPreviousGeneration: true,
+      providerResults: [
+        {
+          host: 'fly.pl',
+          requestsSent: 284,
+          offersEmitted: 160,
+          wafBlocked: false,
+          errors: [],
+          completedOrigins: [...ALL_HOLIDAY_AIRPORT_CODES],
+        },
+      ],
+      previousOriginCounts: new Map([
+        ['WAW', 100],
+        ['POZ', 40],
+      ]),
+      nextOriginCounts: new Map([
+        ['WAW', 145],
+        ['POZ', 15],
+      ]),
+    })?.includes('airport POZ dropped >50%'),
+  );
+
+  const workDir = mkdtempSync(join(tmpdir(), 'holidays-job-gap5-'));
+  const dbPath = join(workDir, 'holidays.sqlite');
+  const cdnDir = join(workDir, 'cdn');
+
+  try {
+    const flyBulk120 = buildBulkFlyOffers(120);
+    const seedRun = await runHolidaysJob({
+      baseUrl: '',
+      token: '',
+      dbPath,
+      todayIso: TODAY_ISO,
+      nowMs: BASE_NOW_MS,
+      dryRun: false,
+      skipImageHead: true,
+      snitchEnv: {},
+      providers: {
+        laneA: [createStaticProvider('fly.pl', flyBulk120, ALL_HOLIDAY_AIRPORT_CODES)],
+        laneB: [
+          createStaticProvider('dreamtours.pl', buildDreamtoursCorpus(), ALL_HOLIDAY_AIRPORT_CODES),
+          createStaticProvider('r.pl', buildRainbowCorpus(), ['WAW', 'POZ']),
+          createStaticProvider('wakacje.pl', buildWakacjeTuiCorpus(HOLIDAY_TIER1_ORIGIN_CODES), HOLIDAY_TIER1_ORIGIN_CODES),
+        ],
+      },
+      cdnEnv: { HOLIDAYS_CDN_MODE: 'local', HOLIDAYS_CDN_DIR: cdnDir },
+      v2Generation: 'g5base',
+    });
+    assert.equal(seedRun.v2Publish?.generation, 'g5base');
+
+    const midRunFlyFail = await runHolidaysJob({
+      baseUrl: '',
+      token: '',
+      dbPath,
+      todayIso: TODAY_ISO,
+      nowMs: BASE_NOW_MS + 3_600_000,
+      dryRun: false,
+      skipImageHead: true,
+      snitchEnv: {},
+      providers: {
+        laneA: [
+          {
+            host: 'fly.pl',
+            async fetchOffers(ctx) {
+              ctx.onOfferBatch(buildBulkFlyOffers(90));
+              return {
+                host: 'fly.pl',
+                requestsSent: 150,
+                offersEmitted: 90,
+                wafBlocked: false,
+                errors: ['LUZ/2027-07: HTTP 503'],
+                completedOrigins: tenOrigins,
+              };
+            },
+          },
+        ],
+        laneB: [
+          createStaticProvider('dreamtours.pl', buildDreamtoursCorpus(), ALL_HOLIDAY_AIRPORT_CODES),
+        ],
+      },
+      cdnEnv: { HOLIDAYS_CDN_MODE: 'local', HOLIDAYS_CDN_DIR: cdnDir },
+      v2Generation: 'g5_mid_fail',
+    });
+    assert.equal(midRunFlyFail.v2Publish, null);
+    assert.equal(readLocalManifest(cdnDir).gen, 'g5base');
+
+    const auxWafRun = await runHolidaysJob({
+      baseUrl: '',
+      token: '',
+      dbPath,
+      todayIso: TODAY_ISO,
+      nowMs: BASE_NOW_MS + 7_200_000,
+      dryRun: false,
+      skipImageHead: true,
+      snitchEnv: {},
+      providers: {
+        laneA: [createStaticProvider('fly.pl', flyBulk120, ALL_HOLIDAY_AIRPORT_CODES)],
+        laneB: [
+          createStaticProvider('dreamtours.pl', buildDreamtoursCorpus(), ALL_HOLIDAY_AIRPORT_CODES),
+          createStaticProvider('r.pl', buildRainbowCorpus(), ['WAW', 'POZ']),
+          createWafBlockedProvider('wakacje.pl', 'WAW/tui: WAF block (403)'),
+        ],
+      },
+      cdnEnv: { HOLIDAYS_CDN_MODE: 'local', HOLIDAYS_CDN_DIR: cdnDir },
+      v2Generation: 'g5_aux_waf',
+    });
+    assert.equal(auxWafRun.wafBlocked, false);
+    assert.equal(auxWafRun.v2Publish?.generation, 'g5_aux_waf');
+    assert.equal(readLocalManifest(cdnDir).gen, 'g5_aux_waf');
+
+    const coldR2Objects = new Map<string, Buffer>();
+    const coldR2Deleted: string[] = [];
+    const coldR2Publisher = new R2SigV4CdnPublisher({
+      accountId: 'test-account',
+      bucket: 'panperyskop-holidays',
+      accessKeyId: 'test-key-id',
+      secretAccessKey: 'test-secret-key',
+      fetchImpl: createR2MockFetch(coldR2Objects, coldR2Deleted),
+      now: () => new Date(BASE_NOW_MS),
+    });
+    const remoteBaselineRequests: string[] = [];
+    const remoteManifestPayload: HolidayV2Manifest = {
+      v: 2,
+      enabled: true,
+      disabledMessage: null,
+      gen: 'remote_live_1',
+      updatedAt: BASE_NOW_MS - 3_600_000,
+      catalogPath: 'v2/hotels/catalog.remote_live_1.json',
+      catalogEtag: '"etag-live"',
+      seoSummaryPath: 'v2/seo/summary.remote_live_1.json',
+      totalOffers: 400,
+      totalHotels: 200,
+      activeSources: ['fly.pl'],
+      origins: HOLIDAY_AIRPORTS.map((airport) => ({
+        code: airport.code,
+        city: airport.city,
+        name: airport.name,
+        country: airport.country,
+        tier: airport.tier,
+        offerCount: airport.code === 'WAW' ? 120 : 0,
+        hotelCount: airport.code === 'WAW' ? 60 : 0,
+        minPricePln: airport.code === 'WAW' ? 2100 : null,
+        browsePath: `v2/browse/${airport.code}.remote_live_1.json`,
+        calendarPath: `v2/calendar/${airport.code}.remote_live_1.json`,
+        termShards: [],
+      })),
+    };
+    const coldR2Run = await runHolidaysJob({
+      baseUrl: '',
+      token: '',
+      dbPath: join(workDir, 'cold-r2.sqlite'),
+      todayIso: TODAY_ISO,
+      nowMs: BASE_NOW_MS,
+      dryRun: false,
+      skipImageHead: true,
+      snitchEnv: {},
+      providers: {
+        laneA: [createStaticProvider('fly.pl', buildBulkFlyOffers(40), ALL_HOLIDAY_AIRPORT_CODES)],
+        laneB: [],
+      },
+      cdnPublisher: coldR2Publisher,
+      cdnEnv: {
+        HOLIDAYS_CDN_MODE: 'r2',
+        HOLIDAYS_CDN_BASE_URL: 'https://cold-cdn.example.test',
+      },
+      v2Generation: 'cold_r2_drop',
+      fetchImpl: async (input) => {
+        const url = String(input);
+        remoteBaselineRequests.push(url);
+        if (url === 'https://cold-cdn.example.test/manifest.json') {
+          return new Response(JSON.stringify(remoteManifestPayload), { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    assert.deepEqual(remoteBaselineRequests, ['https://cold-cdn.example.test/manifest.json']);
+    assert.equal(coldR2Run.v2Publish, null);
+    assert.equal(coldR2Objects.size, 0);
+
+    const v1FailClosedCalls: RecordedWorkerCall[] = [];
+    const v1FailClosedRun = await runHolidaysJob({
+      baseUrl: 'https://api.panperyskop.app',
+      token: 'v1-token',
+      dbPath: join(workDir, 'v1-fail-closed.sqlite'),
+      todayIso: TODAY_ISO,
+      nowMs: BASE_NOW_MS,
+      dryRun: false,
+      skipImageHead: true,
+      enableLegacyV1Upload: true,
+      snitchEnv: {},
+      providers: {
+        laneA: [createStaticProvider('fly.pl', buildFlyCorpus(), ALL_HOLIDAY_AIRPORT_CODES)],
+        laneB: [createStaticProvider('wakacje.pl', buildWakacjeTuiCorpus(HOLIDAY_TIER1_ORIGIN_CODES), HOLIDAY_TIER1_ORIGIN_CODES)],
+      },
+      cdnEnv: { HOLIDAYS_CDN_MODE: 'local', HOLIDAYS_CDN_DIR: join(workDir, 'cdn-v1-fc') },
+      v2Generation: 'v1fc1',
+      fetchImpl: async (input, init) => {
+        const parsed = new URL(String(input));
+        const method = init?.method ?? 'GET';
+        v1FailClosedCalls.push({ method, path: parsed.pathname, body: null });
+        if (parsed.pathname === '/admin/holidays/state') {
+          return new Response('d1 unavailable', { status: 503 });
+        }
+        return new Response(JSON.stringify({ v: 1, enabled: true, disabledMessage: null, origins: [] }), {
+          status: 200,
+        });
+      },
+    });
+    assert.equal(v1FailClosedRun.uploads.length, 0);
+    assert.equal(
+      v1FailClosedCalls.some((call) => call.method === 'POST'),
+      false,
+    );
+    assert.equal(v1FailClosedRun.v2Publish?.generation, 'v1fc1');
+
+    const overlappingFly = makeRawOffer({
+      sourceHost: 'fly.pl',
+      sourceOfferId: `${FLY_TOKEN_PREFIX}_OVERLAP_FLY`,
+      hotelKey: '555001',
+      hotelName: 'TUI Blue Overlap',
+      country: 'Grecja',
+      region: 'Kreta',
+      city: 'Heraklion',
+      tourOperator: 'TUI',
+      operatorCode: 'TUI',
+      stars: 4,
+      originIata: 'WAW',
+      departureDate: '2027-07-10',
+      pricePln: 2200,
+      giataCode: '888111',
+      regionCluster: 'kreta',
+      offerUrl: `https://fly.pl/wycieczka/grecja,kreta/tui-blue-overlap/${FLY_TOKEN_PREFIX}_OVERLAP_FLY/`,
+    });
+    const overlappingWakacje = makeRawOffer({
+      sourceHost: 'wakacje.pl',
+      sourceOfferId: '888111',
+      hotelKey: '888111',
+      hotelName: 'TUI Blue Overlap',
+      country: 'Grecja',
+      region: 'Kreta',
+      city: 'Heraklion',
+      tourOperator: 'TUI',
+      operatorCode: 'TUI',
+      stars: 4,
+      originIata: 'WAW',
+      departureDate: '2027-07-10',
+      pricePln: 2500,
+      giataCode: '888111',
+      regionCluster: 'kreta',
+      imageUrl: 'https://i.wakacje.pl/no-index/hotel/tui-blue-overlap.jpg',
+      offerUrl: 'https://www.wakacje.pl/oferty/grecja/kreta/tui-blue-overlap-888111.html',
+    });
+    const preStage3Calls: RecordedWorkerCall[] = [];
+    const preStage3CdnDir = join(workDir, 'cdn-prestage3');
+    const preStage3Run = await runHolidaysJob({
+      baseUrl: 'https://api.panperyskop.app',
+      token: 'v1-token',
+      dbPath: join(workDir, 'v1-prestage3.sqlite'),
+      todayIso: TODAY_ISO,
+      nowMs: BASE_NOW_MS,
+      dryRun: false,
+      skipImageHead: true,
+      enableLegacyV1Upload: true,
+      snitchEnv: {},
+      fetchImpl: createWorkerFetchMock(preStage3Calls),
+      providers: {
+        laneA: [createStaticProvider('fly.pl', [overlappingFly], ALL_HOLIDAY_AIRPORT_CODES)],
+        laneB: [createStaticProvider('wakacje.pl', [overlappingWakacje], ['WAW'])],
+      },
+      cdnEnv: { HOLIDAYS_CDN_MODE: 'local', HOLIDAYS_CDN_DIR: preStage3CdnDir },
+      v2Generation: 'prestage3_1',
+    });
+    assert.equal(preStage3Run.v2Publish?.generation, 'prestage3_1');
+    const uploadedWawV1 = extractUploadedOffersForOrigin(preStage3Calls, 'WAW');
+    assert.equal(uploadedWawV1.length, 1);
+    assert.equal(uploadedWawV1[0].sh, 'wakacje.pl');
+    assert.equal(uploadedWawV1[0].z, 2500);
+    const v2ManifestPre = readLocalManifest(preStage3CdnDir);
+    assert.equal(v2ManifestPre.totalOffers, 1);
+    const v2TermsPre = readLocalGzipJson<HolidayV2TermsShard>(
+      preStage3CdnDir,
+      'v2/terms/WAW/2027-07.prestage3_1.json',
+    );
+    assert.equal(v2TermsPre.z[0], 2200);
+    assert.ok((v2TermsPre.fl[0] & HOLIDAY_SIGNAL_MULTI_SOURCE) !== 0);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('Test Gap #6 (P1-3, P1-6, P2-8): run-wide GIATA across dates/origins, 12-month PeerMedianIndex, E2E multi-room history, and cached-404 + budgeted image HEAD', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'holidays-job-gap6-'));
+  const dbPath = join(workDir, 'holidays.sqlite');
+  const cdnDir = join(workDir, 'cdn');
+
+  try {
+    const dbPeer = openHolidaysLocalDb(':memory:');
+    try {
+      const peakCheapOffers = Array.from({ length: 12 }, (_, idx) =>
+        makeRawOffer({
+          sourceHost: 'fly.pl',
+          sourceOfferId: `${FLY_TOKEN_PREFIX}_PEAK_${idx}`,
+          hotelKey: `peak-${idx}`,
+          country: 'Egipt',
+          region: 'Hurghada',
+          originIata: 'WAW',
+          departureDate: `2027-0${(idx % 4) + 5}-10`,
+          nights: 7,
+          boardGroup: 'all_inclusive',
+          pricePln: 2100,
+        }),
+      );
+      const offPeakExpensive = makeRawOffer({
+        sourceHost: 'fly.pl',
+        sourceOfferId: `${FLY_TOKEN_PREFIX}_NOV_EXP`,
+        hotelKey: 'nov-exp',
+        country: 'Egipt',
+        region: 'Hurghada',
+        originIata: 'SZY',
+        departureDate: '2027-11-12',
+        nights: 7,
+        boardGroup: 'all_inclusive',
+        pricePln: 4200,
+      });
+      stageRawOfferBatch(dbPeer.sqlite, [...peakCheapOffers, offPeakExpensive]);
+      const full12mIndex = buildRunWidePeerMedianIndex(dbPeer.sqlite, HOLIDAY_AIRPORTS);
+      assert.equal(full12mIndex.fallback.get('egipt|all_inclusive'), 300);
+
+      const singleSliceAcc = createPeerMedianAccumulator();
+      singleSliceAcc.addOffer(offPeakExpensive);
+      const singleSliceIndex = singleSliceAcc.finalize();
+      assert.equal(singleSliceIndex.fallback.get('egipt|all_inclusive'), undefined);
+
+      const scoredTemplate: HolidayScoredOffer = {
+        ...offPeakExpensive,
+        offerKey: 'k-nov',
+        routeMonthKey: 'rm-nov',
+        firstSeenAt: BASE_NOW_MS,
+        discountPercent: null,
+        previousPricePln: null,
+        discountSource: null,
+        cornerBadge: null,
+        operatorCount: 1,
+        maxOperatorPricePln: null,
+        score: 0,
+      };
+      const [scored12m] = scoreHolidayOffers([scoredTemplate], TODAY_ISO, full12mIndex);
+      const [scoredSingle] = scoreHolidayOffers([scoredTemplate], TODAY_ISO, singleSliceIndex);
+      assert.ok(
+        scored12m.score < scoredSingle.score,
+        `Expected 12-month peer median score (${scored12m.score}) < single-month score (${scoredSingle.score})`,
+      );
+    } finally {
+      dbPeer.close();
+    }
+
+    const preSeedDb = openHolidaysLocalDb(dbPath);
+    const cachedDeadImage = 'https://cdn-1.fly.pl/_/rs:fill:400:300/plain/TOPT/IMG/HRG/dead404.webp@webp';
+    try {
+      saveImageCheck(preSeedDb.sqlite, cachedDeadImage, false, BASE_NOW_MS, IMAGE_CACHE_PERMANENT_FAIL_TTL_MS);
+    } finally {
+      preSeedDb.close();
+    }
+
+    const flyNonOverlapMay = makeRawOffer({
+      sourceHost: 'fly.pl',
+      sourceOfferId: `${FLY_TOKEN_PREFIX}_GIATA_MAY_STD`,
+      hotelKey: '189516',
+      merlinxId: '189516',
+      hotelName: 'The District Hotel',
+      country: 'Malta',
+      region: 'Wyspa Malta',
+      originIata: 'WAW',
+      departureDate: '2027-05-12',
+      pricePln: 2000,
+      giataCode: null,
+      regionCluster: 'wyspa malta',
+      offerUrl: `https://fly.pl/wycieczka/malta,wyspa-malta/the-district/${FLY_TOKEN_PREFIX}_GIATA_MAY_STD/`,
+      imageUrl: 'https://cdn-1.fly.pl/_/rs:fill:400:300/plain/TOPT/IMG/MLA/img1.webp@webp',
+    });
+    const flySameKeySuite = makeRawOffer({
+      ...flyNonOverlapMay,
+      sourceOfferId: `${FLY_TOKEN_PREFIX}_GIATA_MAY_SUITE`,
+      pricePln: 2600,
+      offerUrl: `https://fly.pl/wycieczka/malta,wyspa-malta/the-district/${FLY_TOKEN_PREFIX}_GIATA_MAY_SUITE/`,
+    });
+    const flyDeadImageOffer = makeRawOffer({
+      sourceHost: 'fly.pl',
+      sourceOfferId: `${FLY_TOKEN_PREFIX}_CACHED_404`,
+      hotelKey: '900404',
+      hotelName: 'Dead Cached Image Hotel',
+      originIata: 'WAW',
+      departureDate: '2027-05-15',
+      pricePln: 1800,
+      imageUrl: cachedDeadImage,
+      offerUrl: `https://fly.pl/wycieczka/egipt,hurghada/dead-img/${FLY_TOKEN_PREFIX}_CACHED_404/`,
+    });
+    const dreamtoursNonOverlapJul = makeRawOffer({
+      sourceHost: 'dreamtours.pl',
+      sourceOfferId: 'giata_648529-POZ-20270718-7-all_inclusive-ITAK',
+      hotelKey: 'giata:648529',
+      merlinxId: '189516',
+      hotelName: 'The District',
+      country: 'Malta',
+      region: 'St Julian S',
+      originIata: 'POZ',
+      departureDate: '2027-07-18',
+      pricePln: 2450,
+      giataCode: '648529',
+      regionCluster: 'st julian s',
+      imageUrl: 'https://cdn.dreamtours.pl/img/hotels/merlinx/189516/district.webp',
+      offerUrl:
+        'https://dreamtours.pl/wakacje/malta,st-julian-s,the-district/648529?departureAirports=POZ&dateF=2027-07-18&dateT=2027-07-25&duration=7&board=AI&TO=ITAK&offerId=m-77',
+    });
+    const rainbowDeepLinkOffer = makeRawOffer({
+      sourceHost: 'r.pl',
+      sourceOfferId: '1335_13400-KTW-20270610-7-all_inclusive-51',
+      hotelKey: '1335_13400',
+      hotelName: 'Hilton Nubian',
+      country: 'Egipt',
+      region: 'Marsa Alam',
+      tourOperator: 'Rainbow',
+      operatorCode: 'RNBW',
+      originIata: 'KTW',
+      departureDate: '2027-06-10',
+      pricePln: 3100,
+      imageUrl: 'https://grafiki.r.pl/hotel/1335/hilton-nubian.jpg',
+      offerUrl: 'https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=TOK%3A1335',
+    });
+
+    const headProbes: string[] = [];
+    const runWithBudget0 = await runHolidaysJob({
+      baseUrl: '',
+      token: '',
+      dbPath,
+      todayIso: TODAY_ISO,
+      nowMs: BASE_NOW_MS,
+      dryRun: false,
+      skipImageHead: true,
+      snitchEnv: {},
+      providers: {
+        laneA: [
+          createStaticProvider(
+            'fly.pl',
+            [flyNonOverlapMay, flySameKeySuite, flyDeadImageOffer],
+            ALL_HOLIDAY_AIRPORT_CODES,
+          ),
+        ],
+        laneB: [
+          createStaticProvider('dreamtours.pl', [dreamtoursNonOverlapJul], ALL_HOLIDAY_AIRPORT_CODES),
+          createStaticProvider('r.pl', [rainbowDeepLinkOffer], ['KTW']),
+        ],
+      },
+      cdnEnv: { HOLIDAYS_CDN_MODE: 'local', HOLIDAYS_CDN_DIR: cdnDir },
+      v2Generation: 'gap6_d0',
+      fetchImpl: async (input) => {
+        headProbes.push(String(input));
+        return new Response(null, { status: 200 });
+      },
+    });
+    assert.equal(runWithBudget0.v2Publish?.generation, 'gap6_d0');
+    assert.deepEqual(headProbes, []);
+
+    const catalogD0 = readLocalGzipJson<HolidayV2Catalog>(cdnDir, 'v2/hotels/catalog.gap6_d0.json');
+    const districtEntries = catalogD0.hotels.filter((tuple) => tuple[1].includes('District'));
+    assert.equal(districtEntries.length, 1);
+    assert.equal(districtEntries[0][0], 'giata:648529');
+    assert.equal(
+      catalogD0.hotels.some((tuple) => tuple[1].includes('Dead Cached Image')),
+      false,
+    );
+
+    const pozTerms = readLocalGzipJson<HolidayV2TermsShard>(cdnDir, 'v2/terms/POZ/2027-07.gap6_d0.json');
+    const decodedDtUrl = decodeV2OfferUrl(
+      catalogD0.sources[pozTerms.src[0]],
+      catalogD0.hotels[pozTerms.h[0]][8],
+      pozTerms.u[0],
+    );
+    assert.equal(decodedDtUrl, dreamtoursNonOverlapJul.offerUrl);
+
+    const ktwTerms = readLocalGzipJson<HolidayV2TermsShard>(cdnDir, 'v2/terms/KTW/2027-06.gap6_d0.json');
+    const decodedRplUrl = decodeV2OfferUrl(
+      catalogD0.sources[ktwTerms.src[0]],
+      catalogD0.hotels[ktwTerms.h[0]][8],
+      ktwTerms.u[0],
+    );
+    assert.equal(decodedRplUrl, rainbowDeepLinkOffer.offerUrl);
+
+    const perRunProbes: number[] = [];
+    for (const dayOffset of [1, 2]) {
+      const runProbes: string[] = [];
+      await runHolidaysJob({
+        baseUrl: '',
+        token: '',
+        dbPath,
+        todayIso: `2027-05-0${1 + dayOffset}`,
+        nowMs: BASE_NOW_MS + dayOffset * 86_400_000,
+        dryRun: false,
+        skipImageHead: false,
+        imageHeadBudget: 2,
+        snitchEnv: {},
+        providers: {
+          laneA: [
+            createStaticProvider(
+              'fly.pl',
+              [flySameKeySuite, flyNonOverlapMay, flyDeadImageOffer],
+              ALL_HOLIDAY_AIRPORT_CODES,
+            ),
+          ],
+          laneB: [
+            createStaticProvider('dreamtours.pl', [dreamtoursNonOverlapJul], ALL_HOLIDAY_AIRPORT_CODES),
+            createStaticProvider('r.pl', [rainbowDeepLinkOffer], ['KTW']),
+          ],
+        },
+        cdnEnv: { HOLIDAYS_CDN_MODE: 'local', HOLIDAYS_CDN_DIR: cdnDir },
+        v2Generation: `gap6_d${dayOffset}`,
+        fetchImpl: async (input) => {
+          const url = String(input);
+          runProbes.push(url);
+          if (url.includes('hilton-nubian')) return new Response(null, { status: 503 });
+          return new Response(null, { status: 200 });
+        },
+      });
+      perRunProbes.push(runProbes.length);
+    }
+    assert.deepEqual(perRunProbes, [2, 2]);
+
+    const wawTermsDay2 = readLocalGzipJson<HolidayV2TermsShard>(
+      cdnDir,
+      'v2/terms/WAW/2027-05.gap6_d2.json',
+    );
+    assert.equal(wawTermsDay2.count, 1);
+    assert.equal(wawTermsDay2.z[0], 2000);
+    assert.equal(wawTermsDay2.fl[0] & HOLIDAY_SIGNAL_HIST_DROP, 0);
+
+    const manifestDay2 = readLocalManifest(cdnDir);
+    assert.equal(manifestDay2.totalOffers, 3);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
   }
 });

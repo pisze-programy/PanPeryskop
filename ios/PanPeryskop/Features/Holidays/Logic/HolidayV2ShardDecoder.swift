@@ -53,7 +53,7 @@ enum HolidayV2ShardDecoder: Sendable {
         let u: [String]
         let fl: [Int]
         let oc: [Int]
-        let sc: [Int]?
+        let sc: [Double]?
         let mp: [Int]?
         let tc: [Int]?
         let bm: [Int]?
@@ -199,11 +199,15 @@ enum HolidayV2ShardDecoder: Sendable {
         guard rowCount > 0, !isOriginRejectedUpFront(source: source, filter: filter) else { return [] }
         guard let preparedFilter = prepareFilter(filter, catalog: catalog) else { return [] }
         let baseEpochDays = baseDate.daysSinceEpoch
+        let usesUnitScoreScale = detectUnitScoreScale(for: source)
         let validatedImages = buildValidatedImageTable(for: catalog.hotels)
         var dayCache: [Int: String] = [:]
+        var seenOfferIDCounts: [String: Int] = [:]
         var offers: [HolidayOffer] = []
         let rowCap = preparedFilter.maxRows ?? Int.max
-        offers.reserveCapacity(min(rowCount, rowCap))
+        let expectedCapacity = min(rowCount, rowCap)
+        offers.reserveCapacity(expectedCapacity)
+        seenOfferIDCounts.reserveCapacity(expectedCapacity)
         var index = 0
         while index < rowCount && offers.count < rowCap {
             appendDecodedRow(
@@ -212,13 +216,23 @@ enum HolidayV2ShardDecoder: Sendable {
                 catalog: catalog,
                 validatedImages: validatedImages,
                 baseEpochDays: baseEpochDays,
+                usesUnitScoreScale: usesUnitScoreScale,
                 filter: preparedFilter,
                 dayCache: &dayCache,
+                seenOfferIDCounts: &seenOfferIDCounts,
                 into: &offers
             )
             index += 1
         }
         return offers
+    }
+
+    static func detectUnitScoreScale(for source: ColumnarSource) -> Bool {
+        guard let scores = source.sc, !scores.isEmpty else { return false }
+        if scores.contains(where: { $0.isFinite && $0.rounded() != $0 }) {
+            return true
+        }
+        return source.isBrowse && source.bm == nil && scores.allSatisfy { $0.isFinite && $0 <= 100.0 }
     }
 
     private static func isOriginRejectedUpFront(
@@ -272,8 +286,10 @@ enum HolidayV2ShardDecoder: Sendable {
         catalog: HolidayV2Catalog,
         validatedImages: [URL?],
         baseEpochDays: Int,
+        usesUnitScoreScale: Bool,
         filter: PreparedColumnarFilter,
         dayCache: inout [Int: String],
+        seenOfferIDCounts: inout [String: Int],
         into offers: inout [HolidayOffer]
     ) {
         guard passesColumnarPreFilter(
@@ -290,7 +306,9 @@ enum HolidayV2ShardDecoder: Sendable {
             catalog: catalog,
             validatedImages: validatedImages,
             baseEpochDays: baseEpochDays,
-            dayCache: &dayCache
+            usesUnitScoreScale: usesUnitScoreScale,
+            dayCache: &dayCache,
+            seenOfferIDCounts: &seenOfferIDCounts
         ) else {
             return
         }

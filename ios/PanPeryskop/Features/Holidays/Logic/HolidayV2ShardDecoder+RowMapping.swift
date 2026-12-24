@@ -19,7 +19,9 @@ extension HolidayV2ShardDecoder {
         catalog: HolidayV2Catalog,
         validatedImages: [URL?],
         baseEpochDays: Int,
-        dayCache: inout [Int: String]
+        usesUnitScoreScale: Bool,
+        dayCache: inout [Int: String],
+        seenOfferIDCounts: inout [String: Int]
     ) -> HolidayOffer? {
         let hotelIdx = source.h[index]
         guard catalog.hotels.indices.contains(hotelIdx),
@@ -80,7 +82,8 @@ extension HolidayV2ShardDecoder {
             operatorCount: operatorCount
         )
         let score = resolveScore(
-            scoreX10: source.sc?[index],
+            rawScore: source.sc?[index],
+            usesUnitScale: usesUnitScoreScale,
             stars: hotel.stars,
             rating: rating,
             reviewsCount: reviewsCount,
@@ -93,15 +96,17 @@ extension HolidayV2ShardDecoder {
             nights: nights,
             signalFlagsRaw: signalFlagsRaw
         )
-        let offerID = makeOfferID(
+        let baseOfferID = makeOfferID(
             prefix: provider.idPrefix,
             hotelId: hotel.hotelId,
             originCode: originCode,
             departureDate: departureDate,
             nights: nights,
             boardIndex: source.b[index],
-            operatorIndex: source.op[index]
+            operatorIndex: source.op[index],
+            pricePLN: price
         )
+        let offerID = disambiguateOfferID(baseOfferID, seenCounts: &seenOfferIDCounts)
 
         return HolidayOffer(
             id: offerID,
@@ -293,19 +298,26 @@ extension HolidayV2ShardDecoder {
     }
 
     private static func resolveScore(
-        scoreX10: Int?,
+        rawScore: Double?,
+        usesUnitScale: Bool,
         stars: Int,
         rating: Double?,
         reviewsCount: Int?,
         hasDiscount: Bool
     ) -> Double {
-        if let scoreX10 {
-            let clamped = max(0, min(1000, scoreX10))
-            return Double(clamped) / 10.0
+        if let rawScore, rawScore.isFinite {
+            return normalizeScore(rawScore, usesUnitScale: usesUnitScale)
         }
         let bayesian = HolidayScoring.bayesianRating(rating: rating, reviewsCount: reviewsCount) ?? 3.5
         let discountBonus = hasDiscount ? 10.0 : 0.0
         return bayesian * 15.0 + Double(max(0, stars)) * 3.0 + discountBonus
+    }
+
+    private static func normalizeScore(_ rawScore: Double, usesUnitScale: Bool) -> Double {
+        if usesUnitScale {
+            return min(100.0, max(0.0, rawScore))
+        }
+        return min(1000.0, max(0.0, rawScore)) / 10.0
     }
 
     private static func resolveBrowseCapabilities(
@@ -337,8 +349,19 @@ extension HolidayV2ShardDecoder {
         departureDate: String,
         nights: Int,
         boardIndex: Int,
-        operatorIndex: Int
+        operatorIndex: Int,
+        pricePLN: Int
     ) -> String {
-        "\(prefix):\(hotelId):\(originCode):\(departureDate):\(nights):\(boardIndex):\(operatorIndex)"
+        "\(prefix):\(hotelId):\(originCode):\(departureDate):\(nights):\(boardIndex):\(operatorIndex):\(pricePLN)"
+    }
+
+    private static func disambiguateOfferID(
+        _ baseID: String,
+        seenCounts: inout [String: Int]
+    ) -> String {
+        let nextCount = (seenCounts[baseID] ?? 0) + 1
+        seenCounts[baseID] = nextCount
+        guard nextCount > 1 else { return baseID }
+        return "\(baseID)#\(nextCount)"
     }
 }

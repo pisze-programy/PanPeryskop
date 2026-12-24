@@ -152,6 +152,8 @@ export interface LiveSiteData {
   holidaysManifest: HolidayManifestResponse | null;
   holidaysByOrigin: Record<string, HolidayOriginSnapshot>;
   holidaySummary?: HolidayV2SeoSummary | null;
+  holidaysDisabled?: boolean;
+  holidaysDisabledMessage?: string | null;
   travelCities: CityView[];
   travelEvents: TravelEventRow[];
   localHighlightsByCity: Record<string, LocalHighlightsSnapshot>;

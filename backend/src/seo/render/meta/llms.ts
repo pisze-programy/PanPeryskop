@@ -19,12 +19,18 @@ const GROUP_LABELS: Record<SitemapGroup, string> = {
   wydarzenia: 'Wydarzenia lokalne, mecze, biegi i Michelin',
 };
 
+function isHolidaysDisabled(data: LiveSiteData): boolean {
+  return data.holidaysDisabled === true || data.holidaysManifest?.enabled === false;
+}
+
 export function countLiveHolidayOrigins(data: LiveSiteData): number {
+  if (isHolidaysDisabled(data)) return 0;
   if (data.holidaySummary) return data.holidaySummary.activeOrigins;
   return Object.keys(data.holidaysByOrigin).filter((code) => code !== 'ALL').length;
 }
 
 export function countLiveHolidayOffers(data: LiveSiteData): number {
+  if (isHolidaysDisabled(data)) return 0;
   if (data.holidaySummary) return data.holidaySummary.totalOffers;
   const allSnap = data.holidaysByOrigin.ALL;
   if (allSnap) return allSnap.offers.length;

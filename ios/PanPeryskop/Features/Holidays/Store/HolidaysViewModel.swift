@@ -110,7 +110,7 @@ struct HolidayAnalyticsSink {
 @MainActor
 final class HolidaysViewModel {
     static let pageSize = HolidayDiscoveryPlanner.defaultVisibleRowLimit
-    static let searchPageSize = 30
+    nonisolated static let searchPageSize = 30
     static let refreshCooldownSeconds: TimeInterval = 60
     static let manifestRefreshDebounceSeconds: TimeInterval = 60
     static let prefetchThreshold = 8

@@ -1,7 +1,6 @@
 import {
   isAllowedHolidayImageUrl,
   isAllowedHolidayOfferUrl,
-  isBlockedHolidayUrl,
 } from '../../config/holidayProviders';
 import { isExoticCountry, normalizeOriginCode } from '../airports';
 import { normalizeRegionCluster } from '../dedup';
@@ -217,7 +216,7 @@ export function extractRainbowHotelKey(rawId: string | undefined): string | null
   return key.length > 0 ? key : null;
 }
 
-const RAINBOW_OFFER_TOKEN_RE = /^[A-Za-z0-9_.:-]{1,160}$/;
+const RAINBOW_OFFER_TOKEN_RE = /^[A-Za-z0-9_.:+/=-]{1,200}$/;
 
 export function canonicalizeRainbowOfferUrl(
   urlNoParams: string | undefined,
@@ -243,7 +242,7 @@ export function buildRainbowDeepLinkUrl(
   const query = new URLSearchParams();
   query.set('unikalnyKluczOferty', token);
   const built = `${cleanBase}?${query.toString()}`;
-  return isBlockedHolidayUrl(built) ? null : built;
+  return isAllowedHolidayOfferUrl(built, 'r.pl') ? built : null;
 }
 
 function firstValidRainbowImage(bloczek: RainbowBloczek): string | null {
@@ -417,7 +416,7 @@ export function buildRainbowOffer(
   const boardKey =
     entry.boardServiceId !== null ? `${board.group}-${entry.boardServiceId}` : board.group;
   const sourceOfferId = `${meta.hotelKey}-${entry.originIata}-${yyyymmdd}-${entry.nights}-${boardKey}`.slice(0, 88);
-  const offerUrl = buildRainbowDeepLinkUrl(meta.offerUrl, entry.token) ?? meta.offerUrl;
+  const offerUrl = stripUrlQueryAndHash(meta.offerUrl);
   return {
     sourceHost: 'r.pl',
     sourceOfferId,

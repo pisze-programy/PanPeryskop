@@ -571,10 +571,7 @@ test('RainbowProvider queries 13x12 wyszukaj slices and deduplicates bloczki hyd
   assert.equal(first.nights, 7);
   assert.equal(first.rating5, 4.5);
   assert.equal(first.boardGroup, 'all_inclusive');
-  assert.equal(
-    first.offerUrl,
-    'https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=TOKEN_JUN',
-  );
+  assert.equal(first.offerUrl, 'https://r.pl/marsa-alam-wczasy/hilton-nubian');
   assert.equal(first.imageUrl, 'https://grafiki.r.pl/hotel/1335/hilton-nubian-165637.jpg');
   assert.equal((first.tagsMask & TG_FAMILY) !== 0, true);
   assert.equal((first.tagsMask & TG_BEACHFRONT) !== 0, true);
@@ -819,9 +816,80 @@ test('DreamtoursProvider sends 27 PL TO codes, caps page at 2, extracts mappedGi
   assert.equal((mapped.tagsMask & TG_FAMILY) !== 0, true);
   assert.equal(
     mapped.offerUrl,
-    'https://dreamtours.pl/wakacje/malta,st-julian-s,st-julians,the-district/648529?departureAirports=WAW&dateF=2027-07-08&dateT=2027-07-15&duration=7&board=AI&TO=TOPT&offerId=m-991',
+    'https://dreamtours.pl/malta,st-julian-s,st-julians,the-district,648529',
   );
   assert.equal(toValidatedWireError(mapped), null);
+
+  const mappedMerlinx = mapDreamtoursOffer(
+    makeDreamtoursRaw({
+      hotel: {
+        ...makeDreamtoursRaw().hotel,
+        id: 'merlinx:33',
+        name: 'Sunrise Holidays Resort',
+        country: 'Egipt',
+        region: 'Hurghada',
+        mappedGiataId: null,
+        mappedMerlinxId: null,
+        seoSlug: 'egipt,hurghada,sunrise-holidays-resort',
+      },
+    }),
+    'WAW',
+    '2026-12-31',
+  );
+  assert.ok(mappedMerlinx);
+  assert.equal(mappedMerlinx.giataCode, null);
+  assert.equal(mappedMerlinx.merlinxId, '33');
+  assert.equal(
+    mappedMerlinx.offerUrl,
+    'https://dreamtours.pl/egipt,hurghada,sunrise-holidays-resort,33-m',
+  );
+  assert.equal(toValidatedWireError(mappedMerlinx), null);
+
+  const mappedCanonical = mapDreamtoursOffer(
+    makeDreamtoursRaw({
+      hotel: {
+        ...makeDreamtoursRaw().hotel,
+        canonicalSlug: '/egipt,sharm-el-sheikh,white-hills-resort,1342658',
+      },
+    }),
+    'RZE',
+    '2026-12-31',
+  );
+  assert.equal(
+    mappedCanonical?.offerUrl,
+    'https://dreamtours.pl/egipt,sharm-el-sheikh,white-hills-resort,1342658',
+  );
+
+  const mappedLegacyCanonicalIgnored = mapDreamtoursOffer(
+    makeDreamtoursRaw({
+      hotel: {
+        ...makeDreamtoursRaw().hotel,
+        canonicalSlug: '/wakacje/egipt,sharm-el-sheikh/185342',
+        mappedGiataId: '185342',
+        seoSlug: 'egipt,sharm-el-sheikh,rixos-sharm-el-sheikh',
+      },
+    }),
+    'RZE',
+    '2026-12-31',
+  );
+  assert.equal(
+    mappedLegacyCanonicalIgnored?.offerUrl,
+    'https://dreamtours.pl/egipt,sharm-el-sheikh,rixos-sharm-el-sheikh,185342',
+  );
+
+  const mappedUnknownPrefix = mapDreamtoursOffer(
+    makeDreamtoursRaw({
+      hotel: {
+        ...makeDreamtoursRaw().hotel,
+        id: 'urania:999',
+        mappedGiataId: null,
+        mappedMerlinxId: null,
+      },
+    }),
+    'WAW',
+    '2026-12-31',
+  );
+  assert.equal(mappedUnknownPrefix, null);
 
   assert.equal(mapDreamtoursOffer(makeDreamtoursRaw({ isGerman: true }), 'WAW', '2026-12-31'), null);
   assert.equal(
@@ -1232,6 +1300,22 @@ test('P2-5: buildRainbowDeepLinkUrl and buildDreamtoursDeepLinkUrl build valid t
     'https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=TOKEN_HILTON_1335',
   );
   assert.equal(isBlockedHolidayUrl(rplDeep!), false);
+
+  const realBase64Token =
+    'ApEGAooxA7jOAwEBA+/ZnwEBAgRsAREBAgEBAQEBAQABAgPO/REBAgP//REBAgECAQc=';
+  const rplBase64Deep = buildRainbowDeepLinkUrl(
+    'https://r.pl/marsa-alam-wczasy/hilton-nubian',
+    realBase64Token,
+  );
+  assert.equal(
+    rplBase64Deep,
+    'https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=ApEGAooxA7jOAwEBA%2B%2FZnwEBAgRsAREBAgEBAQEBAQABAgPO%2FREBAgP%2F%2FREBAgECAQc%3D',
+  );
+  assert.equal(isAllowedHolidayOfferUrl(rplBase64Deep!, 'r.pl'), true);
+  const rplBase64Tok = encodeV2OfferToken({ sourceHost: 'r.pl', offerUrl: rplBase64Deep! }, '');
+  assert.ok(rplBase64Tok);
+  assert.equal(decodeV2OfferUrl('r.pl', '', rplBase64Tok), rplBase64Deep);
+
   assert.equal(
     buildRainbowDeepLinkUrl('https://r.pl/marsa-alam-wczasy/hilton-nubian', 'bad#fragment'),
     'https://r.pl/marsa-alam-wczasy/hilton-nubian',
@@ -1242,24 +1326,50 @@ test('P2-5: buildRainbowDeepLinkUrl and buildDreamtoursDeepLinkUrl build valid t
   );
 
   const dtDeep = buildDreamtoursDeepLinkUrl(
-    'https://dreamtours.pl/wakacje/malta,st-julian-s,st-julians,the-district/648529',
+    'https://dreamtours.pl/malta,st-julian-s,st-julians,the-district,648529',
     {
       originIata: 'WAW',
       departureDate: '2027-07-08',
       nights: 7,
       boardGroup: 'all_inclusive',
-      boardType: 'AI',
-      operatorCode: 'TOPT',
-      providerOfferId: 'm-991',
     },
   );
   assert.equal(
     dtDeep,
-    'https://dreamtours.pl/wakacje/malta,st-julian-s,st-julians,the-district/648529?departureAirports=WAW&dateF=2027-07-08&dateT=2027-07-15&duration=7&board=AI&TO=TOPT&offerId=m-991',
+    'https://dreamtours.pl/malta,st-julian-s,st-julians,the-district,648529?dateF=2027-07-08&dateT=2027-07-15&durF=7&durT=7&dep=WAW&board=AI&adl=2&drawer=true',
   );
+  assert.equal(isAllowedHolidayOfferUrl(dtDeep!, 'dreamtours.pl'), true);
   assert.equal(isBlockedHolidayUrl(dtDeep!), false);
+  const dtDeepTok = encodeV2OfferToken({ sourceHost: 'dreamtours.pl', offerUrl: dtDeep! }, '');
+  assert.ok(dtDeepTok);
+  assert.equal(decodeV2OfferUrl('dreamtours.pl', '', dtDeepTok), dtDeep);
+
+  const dtMerlinxDeep = buildDreamtoursDeepLinkUrl(
+    'https://dreamtours.pl/egipt,hurghada,sunrise-holidays-resort,33-m',
+    {
+      originIata: 'RZE',
+      departureDate: '2027-01-24',
+      nights: 7,
+      boardGroup: 'hb',
+    },
+  );
   assert.equal(
-    buildDreamtoursDeepLinkUrl('https://dreamtours.pl/wakacje/tester/648529', {
+    dtMerlinxDeep,
+    'https://dreamtours.pl/egipt,hurghada,sunrise-holidays-resort,33-m?dateF=2027-01-24&dateT=2027-01-31&durF=7&durT=7&dep=RZE&board=HB&adl=2&drawer=true',
+  );
+  assert.equal(isAllowedHolidayOfferUrl(dtMerlinxDeep!, 'dreamtours.pl'), true);
+
+  assert.equal(
+    buildDreamtoursDeepLinkUrl('https://dreamtours.pl/wakacje/malta,the-district/648529', {
+      originIata: 'WAW',
+      departureDate: '2027-07-08',
+      nights: 7,
+      boardGroup: 'all_inclusive',
+    }),
+    null,
+  );
+  assert.equal(
+    buildDreamtoursDeepLinkUrl('https://dreamtours.pl/tester/648529', {
       originIata: 'WAW',
       departureDate: '2027-07-08',
       nights: 7,
@@ -1269,12 +1379,12 @@ test('P2-5: buildRainbowDeepLinkUrl and buildDreamtoursDeepLinkUrl build valid t
   );
 
   const meta = extractRainbowHotelMeta(makeRainbowBloczek())!;
-  const colonRainbowOffer = buildRainbowOffer(
+  const shardRainbowOffer = buildRainbowOffer(
     {
       originIata: 'WAW',
       hotelKey: meta.hotelKey,
-      token: 'TOKEN:HILTON:1335',
-      rawItem: makeRainbowSearchItem({ UnikalnyKluczOferty: 'TOKEN:HILTON:1335' }),
+      token: realBase64Token,
+      rawItem: makeRainbowSearchItem({ UnikalnyKluczOferty: realBase64Token }),
       departureDate: '2027-07-10',
       nights: 7,
       pricePln: 2945,
@@ -1285,27 +1395,27 @@ test('P2-5: buildRainbowDeepLinkUrl and buildDreamtoursDeepLinkUrl build valid t
     },
     meta,
   );
-  assert.equal(
-    colonRainbowOffer.offerUrl,
-    'https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=TOKEN%3AHILTON%3A1335',
-  );
-  assert.equal(isAllowedHolidayOfferUrl(colonRainbowOffer.offerUrl, 'r.pl'), true);
-  assert.equal(toValidatedWireError(colonRainbowOffer), null);
-  const rplToken = encodeV2OfferToken(colonRainbowOffer, '');
+  assert.equal(shardRainbowOffer.offerUrl, 'https://r.pl/marsa-alam-wczasy/hilton-nubian');
+  assert.equal(isAllowedHolidayOfferUrl(shardRainbowOffer.offerUrl, 'r.pl'), true);
+  assert.equal(toValidatedWireError(shardRainbowOffer), null);
+  const rplToken = encodeV2OfferToken(shardRainbowOffer, '');
   assert.ok(rplToken);
-  assert.equal(decodeV2OfferUrl('r.pl', '', rplToken), colonRainbowOffer.offerUrl);
+  assert.equal(decodeV2OfferUrl('r.pl', '', rplToken), shardRainbowOffer.offerUrl);
 
-  const colonDreamtoursOffer = mapDreamtoursOffer(
+  const shardDreamtoursOffer = mapDreamtoursOffer(
     makeDreamtoursRaw({ providerOfferId: 'merlinx:991:room1' }),
     'WAW',
     '2026-12-31',
   )!;
-  assert.ok(colonDreamtoursOffer.offerUrl.includes('offerId=merlinx%3A991%3Aroom1'));
-  assert.equal(isAllowedHolidayOfferUrl(colonDreamtoursOffer.offerUrl, 'dreamtours.pl'), true);
-  assert.equal(toValidatedWireError(colonDreamtoursOffer), null);
-  const dtToken = encodeV2OfferToken(colonDreamtoursOffer, '');
+  assert.equal(
+    shardDreamtoursOffer.offerUrl,
+    'https://dreamtours.pl/malta,st-julian-s,st-julians,the-district,648529',
+  );
+  assert.equal(isAllowedHolidayOfferUrl(shardDreamtoursOffer.offerUrl, 'dreamtours.pl'), true);
+  assert.equal(toValidatedWireError(shardDreamtoursOffer), null);
+  const dtToken = encodeV2OfferToken(shardDreamtoursOffer, '');
   assert.ok(dtToken);
-  assert.equal(decodeV2OfferUrl('dreamtours.pl', '', dtToken), colonDreamtoursOffer.offerUrl);
+  assert.equal(decodeV2OfferUrl('dreamtours.pl', '', dtToken), shardDreamtoursOffer.offerUrl);
 });
 
 test('P2-6: FlyProvider and DreamtoursProvider drop unrecognized non-empty departure codes, fix Fly rating scale, and handle whitespace hotel.id', () => {
@@ -1361,4 +1471,8 @@ test('P2-6: FlyProvider and DreamtoursProvider drop unrecognized non-empty depar
   assert.ok(dtWhitespaceHotelId);
   assert.equal(dtWhitespaceHotelId.hotelKey, '189516');
   assert.equal(dtWhitespaceHotelId.merlinxId, '189516');
+  assert.equal(
+    dtWhitespaceHotelId.offerUrl,
+    'https://dreamtours.pl/malta,st-julian-s,st-julians,the-district,189516-m',
+  );
 });

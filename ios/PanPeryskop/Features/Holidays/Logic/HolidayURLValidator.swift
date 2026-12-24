@@ -47,7 +47,7 @@ enum HolidayURLValidator: Sendable {
             case .boardCode:
                 return HolidayURLValidator.matchesScalarRule(value, min: 1, max: 24, predicate: HolidayURLValidator.isBoardScalar)
             case .rainbowBoardSlug:
-                return HolidayURLValidator.matchesScalarRule(value, min: 1, max: 24, predicate: HolidayURLValidator.isLowerSlugScalar)
+                return HolidayURLValidator.matchesScalarRule(value, min: 2, max: 32, predicate: HolidayURLValidator.isLowerSlugScalar)
             case .tourOperator:
                 return HolidayURLValidator.matchesScalarRule(value, min: 2, max: 16, predicate: HolidayURLValidator.isUpperTokenScalar)
             case .adultsCount:
@@ -55,7 +55,7 @@ enum HolidayURLValidator: Sendable {
             case .childAgesList:
                 return HolidayURLValidator.isChildAgesList(value)
             case .roomsCount:
-                return HolidayURLValidator.isIntegerInRange(value, range: 1...9)
+                return HolidayURLValidator.isIntegerInRange(value, range: 1...6)
             case .binaryFlag:
                 return value == "0" || value == "1"
             case .booleanFlag:
@@ -142,6 +142,10 @@ enum HolidayURLValidator: Sendable {
         "5doroslych",
         "6doroslych",
     ]
+
+    private static let wakacjeFamilyAdultsTokenSet: Set<String> = wakacjeAdultsTokenSet.union([
+        "1dorosla",
+    ])
 
     static func isBlockedHolidayURL(_ url: URL) -> Bool {
         HolidayProviderRegistry.isBlockedHolidayURL(url)
@@ -597,7 +601,7 @@ enum HolidayURLValidator: Sendable {
     }
 
     private static func stripWakacjeAdultsPrefix(from token: String) -> String? {
-        guard let matched = wakacjeAdultsTokenSet.first(where: { token.hasPrefix("\($0)-") }) else {
+        guard let matched = wakacjeFamilyAdultsTokenSet.first(where: { token.hasPrefix("\($0)-") }) else {
             return nil
         }
         return String(token.dropFirst(matched.count + 1))

@@ -231,6 +231,29 @@ final class HolidayLinksTravelersTests: XCTestCase {
         XCTAssertNil(HolidayURLValidator.validatedOfferURL(
             "https://r.pl/egipt-wczasy/hilton?wyzywienie=ALL_CAPS"
         ))
+        XCTAssertNotNil(HolidayURLValidator.validatedOfferURL(
+            "https://r.pl/egipt-wczasy/hilton?liczbaPokoi=6"
+        ))
+        XCTAssertNil(HolidayURLValidator.validatedOfferURL(
+            "https://r.pl/egipt-wczasy/hilton?liczbaPokoi=0"
+        ))
+        XCTAssertNil(HolidayURLValidator.validatedOfferURL(
+            "https://r.pl/egipt-wczasy/hilton?liczbaPokoi=7"
+        ))
+        XCTAssertNil(HolidayURLValidator.validatedOfferURL(
+            "https://r.pl/egipt-wczasy/hilton?wyzywienie=a"
+        ))
+        XCTAssertNotNil(HolidayURLValidator.validatedOfferURL(
+            "https://r.pl/egipt-wczasy/hilton?wyzywienie=ai"
+        ))
+        let maxBoardSlug = String(repeating: "a", count: 32)
+        let overMaxBoardSlug = String(repeating: "a", count: 33)
+        XCTAssertNotNil(HolidayURLValidator.validatedOfferURL(
+            "https://r.pl/egipt-wczasy/hilton?wyzywienie=\(maxBoardSlug)"
+        ))
+        XCTAssertNil(HolidayURLValidator.validatedOfferURL(
+            "https://r.pl/egipt-wczasy/hilton?wyzywienie=\(overMaxBoardSlug)"
+        ))
     }
 
     func testFlyLaunchURLPreservesOperatorAndRepeatsChildrenBirthDates() {
@@ -308,6 +331,18 @@ final class HolidayLinksTravelersTests: XCTestCase {
 
         XCTAssertNotNil(HolidayURLValidator.validatedOfferURL(
             "https://www.wakacje.pl/oferty/egipt/hurghada/sunrise-441850.html?od-2027-06-10,7-dni,all-inclusive,z-poznania,2dorosle"
+        ))
+        XCTAssertNotNil(HolidayURLValidator.validatedOfferURL(
+            "https://www.wakacje.pl/oferty/egipt/hurghada/sunrise-441850.html?od-2027-06-10,7-dni,all-inclusive,z-poznania,1dorosla-1dziecko-20200615"
+        ))
+        XCTAssertNotNil(HolidayURLValidator.validatedOfferURL(
+            "https://www.wakacje.pl/oferty/egipt/hurghada/sunrise-441850.html?od-2027-06-10,7-dni,all-inclusive,z-poznania,1dorosla-2dzieci-20200615-20180410"
+        ))
+        XCTAssertNil(HolidayURLValidator.validatedOfferURL(
+            "https://www.wakacje.pl/oferty/egipt/hurghada/sunrise-441850.html?od-2027-06-10,7-dni,all-inclusive,z-poznania,1dorosla"
+        ))
+        XCTAssertNil(HolidayURLValidator.validatedOfferURL(
+            "https://www.wakacje.pl/oferty/egipt/hurghada/sunrise-441850.html?od-2027-06-10,7-dni,all-inclusive,z-poznania,1dorosla-1dziecko"
         ))
         XCTAssertNil(HolidayURLValidator.validatedOfferURL(
             "https://www.wakacje.pl/oferty/egipt/hurghada/sunrise-441850.html?od-2027-06-10,7-dni,all-inclusive,z-poznania,2dorosle-1dziecko"

@@ -1,7 +1,17 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { gunzipSync } from 'node:zlib';
 import type {
@@ -482,4 +492,182 @@ test('LocalStaticCdnPublisher enforces 0644 files and 0755 directories even unde
     process.umask(prevUmask);
     rmSync(workDir, { recursive: true, force: true });
   }
+});
+
+function formatWarsawMidnightOffsetUtcGen(daysOffset: number, warsawHour: number, warsawMin: number): {
+  gen: string;
+  updatedAt: number;
+} {
+  const now = new Date();
+  const warsawDateStr = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Europe/Warsaw',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(now);
+  const [y, m, d] = warsawDateStr.split('-').map(Number);
+  const probeUtc = Date.UTC(y, m - 1, d + daysOffset, warsawHour, warsawMin, 0);
+  const offsetParts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Europe/Warsaw',
+    timeZoneName: 'shortOffset',
+  })
+    .formatToParts(new Date(probeUtc))
+    .find((part) => part.type === 'timeZoneName')?.value;
+  const offsetHours = Number((offsetParts ?? 'GMT+1').replace('GMT', '')) || 1;
+  const targetMs = probeUtc - offsetHours * 3_600_000;
+  const stamp = new Date(targetMs)
+    .toISOString()
+    .replace(/[-:]/g, '')
+    .replace(/\.\d{3}Z$/, 'Z');
+  return { gen: `${stamp}-test0001`, updatedAt: targetMs };
+}
+
+function writeExecutableStub(dir: string, name: string, script: string): void {
+  const filePath = join(dir, name);
+  writeFileSync(filePath, script, { mode: 0o755 });
+  chmodSync(filePath, 0o755);
+}
+
+test('holidays-run.sh handles Warsaw date rollover, degraded marker retry, and EXIT trap chmod on exit 2', () => {
+  const repoRoot = resolve(import.meta.dirname, '..', '..');
+  const runScript = join(repoRoot, 'admin', 'vps', 'holidays-run.sh');
+  const workDir = mkdtempSync(join(tmpdir(), 'holidays-run-sh-'));
+  const binDir = join(workDir, 'bin');
+  const cdnDir = join(workDir, 'cdn');
+  const stateDir = join(workDir, 'state');
+  const lockFile = join(workDir, 'holidays.lock');
+  const envFile = join(workDir, '.env.holidays');
+  const ranMarker = join(workDir, 'node-ran.txt');
+
+  mkdirSync(binDir, { recursive: true });
+  mkdirSync(cdnDir, { recursive: true });
+  writeFileSync(
+    envFile,
+    `HOLIDAYS_CDN_MODE=local\nHOLIDAYS_CDN_DIR=${cdnDir}\nIGNORE_MEM_CHECK=1\n`,
+  );
+
+  writeExecutableStub(binDir, 'flock', '#!/bin/sh\nshift\nshift\nexec "$@"\n');
+  writeExecutableStub(binDir, 'timeout', '#!/bin/sh\nshift\nexec "$@"\n');
+  writeExecutableStub(binDir, 'ionice', '#!/bin/sh\nshift\nshift\nexec "$@"\n');
+  writeExecutableStub(
+    binDir,
+    'node',
+    `#!/bin/sh
+echo "ran" > "${ranMarker}"
+if [ "\${MOCK_CREATE_SECRET_FILE:-0}" = "1" ]; then
+  umask 077
+  printf '{}' > "${cdnDir}/locked.json"
+fi
+exit "\${MOCK_NODE_EXIT:-0}"
+`,
+  );
+
+  const baseEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    PATH: `${binDir}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+    REPO_DIR: workDir,
+    ENV_FILE: envFile,
+    LOCK_FILE: lockFile,
+    VPS_STATE_DIR: stateDir,
+    IGNORE_MEM_CHECK: '1',
+  };
+
+  try {
+    const todayEarlyWarsaw = formatWarsawMidnightOffsetUtcGen(0, 0, 30);
+    writeFileSync(
+      join(cdnDir, 'manifest.json'),
+      JSON.stringify({ v: 2, enabled: true, gen: todayEarlyWarsaw.gen, updatedAt: todayEarlyWarsaw.updatedAt }),
+    );
+
+    const skipClean = spawnSync('/bin/sh', [runScript, '--if-stale-today'], {
+      env: baseEnv,
+      encoding: 'utf8',
+    });
+    assert.equal(skipClean.status, 0, skipClean.stderr);
+    assert.equal(existsSync(ranMarker), false);
+    assert.ok(skipClean.stdout.includes('Europe/Warsaw'));
+
+    writeFileSync(join(cdnDir, DEGRADED_MARKER_FILENAME), `${todayEarlyWarsaw.gen}\n`);
+    const retryDegraded = spawnSync('/bin/sh', [runScript, '--if-stale-today'], {
+      env: baseEnv,
+      encoding: 'utf8',
+    });
+    assert.equal(retryDegraded.status, 0, retryDegraded.stderr);
+    assert.equal(existsSync(ranMarker), true);
+    assert.ok(retryDegraded.stdout.includes('degraded'));
+
+    rmSync(ranMarker, { force: true });
+    rmSync(join(cdnDir, DEGRADED_MARKER_FILENAME), { force: true });
+    const yesterdayLateWarsaw = formatWarsawMidnightOffsetUtcGen(-1, 23, 30);
+    writeFileSync(
+      join(cdnDir, 'manifest.json'),
+      JSON.stringify({
+        v: 2,
+        enabled: true,
+        gen: yesterdayLateWarsaw.gen,
+        updatedAt: yesterdayLateWarsaw.updatedAt,
+      }),
+    );
+    const retryStale = spawnSync('/bin/sh', [runScript, '--if-stale-today'], {
+      env: baseEnv,
+      encoding: 'utf8',
+    });
+    assert.equal(retryStale.status, 0, retryStale.stderr);
+    assert.equal(existsSync(ranMarker), true);
+
+    rmSync(ranMarker, { force: true });
+    const wafExit = spawnSync('/bin/sh', [runScript], {
+      env: { ...baseEnv, MOCK_NODE_EXIT: '2', MOCK_CREATE_SECRET_FILE: '1' },
+      encoding: 'utf8',
+    });
+    assert.equal(wafExit.status, 2);
+    assert.equal(existsSync(join(cdnDir, 'locked.json')), true);
+    assert.equal(statSync(join(cdnDir, 'locked.json')).mode & 0o777, 0o644);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('deploy-holidays.sh verifies Europe/Warsaw timezone and scopes crontab cleanup inside markers', () => {
+  const repoRoot = resolve(import.meta.dirname, '..', '..');
+  const deployScript = readFileSync(join(repoRoot, 'admin', 'vps', 'deploy-holidays.sh'), 'utf8');
+
+  assert.ok(deployScript.includes('/etc/timezone'));
+  assert.ok(deployScript.includes('timedatectl'));
+  assert.ok(deployScript.includes('Europe/Warsaw'));
+  assert.ok(deployScript.includes('# BEGIN PANPERYSKOP HOLIDAYS CRON'));
+  assert.ok(deployScript.includes('# END PANPERYSKOP HOLIDAYS CRON'));
+  assert.equal(deployScript.includes('grep -vE'), false);
+
+  const sampleCrontab = [
+    'CRON_TZ=UTC',
+    '0 5 * * * /usr/local/bin/other-job.sh',
+    '# BEGIN panperyskop-holidays',
+    'CRON_TZ=UTC',
+    '0 1 * * * /opt/panperyskop/admin/vps/holidays-run.sh',
+    '# END panperyskop-holidays',
+    '# BEGIN PANPERYSKOP HOLIDAYS CRON',
+    'CRON_TZ=UTC',
+    '0 3 * * * /opt/panperyskop/admin/vps/holidays-run.sh',
+    '# END PANPERYSKOP HOLIDAYS CRON',
+    '15 6 * * * /usr/local/bin/second-job.sh',
+    '',
+  ].join('\n');
+
+  const awkResult = spawnSync(
+    'awk',
+    [
+      '/^# BEGIN (panperyskop-holidays|PANPERYSKOP HOLIDAYS CRON)$/ { skip = 1; next }\n' +
+        '/^# END (panperyskop-holidays|PANPERYSKOP HOLIDAYS CRON)$/ { skip = 0; next }\n' +
+        '!skip && $0 !~ /holidays-run\\.sh/',
+    ],
+    { input: sampleCrontab, encoding: 'utf8' },
+  );
+  assert.equal(awkResult.status, 0, awkResult.stderr);
+  const remainingLines = awkResult.stdout.trim().split('\n');
+  assert.deepEqual(remainingLines, [
+    'CRON_TZ=UTC',
+    '0 5 * * * /usr/local/bin/other-job.sh',
+    '15 6 * * * /usr/local/bin/second-job.sh',
+  ]);
 });

@@ -29,6 +29,21 @@ command -v node >/dev/null 2>&1 || { echo "Missing node binary on host."; exit 1
 command -v flock >/dev/null 2>&1 || { echo "Missing flock binary on host."; exit 1; }
 command -v timeout >/dev/null 2>&1 || { echo "Missing timeout binary on host."; exit 1; }
 
+HOST_TZ=""
+if [ -r /etc/timezone ]; then
+  HOST_TZ=$(tr -d '[:space:]' < /etc/timezone)
+fi
+if [ -z "$HOST_TZ" ] && command -v timedatectl >/dev/null 2>&1; then
+  HOST_TZ=$(timedatectl show -p Timezone --value 2>/dev/null | tr -d '[:space:]' || true)
+fi
+if [ -z "$HOST_TZ" ] && [ -L /etc/localtime ]; then
+  HOST_TZ=$(readlink /etc/localtime | sed -n 's|.*/zoneinfo/||p')
+fi
+if [ "$HOST_TZ" != "Europe/Warsaw" ]; then
+  echo "ERROR: host timezone must be Europe/Warsaw (found: ${HOST_TZ:-unknown})." >&2
+  exit 1
+fi
+
 mkdir -p "$REPO_DIR/backend/dist" "$REPO_DIR/admin/vps" "$LOGS_DIR" "$STATE_DIR" "$CDN_DIR" /var/lock
 chmod 0755 "$REPO_DIR" "$REPO_DIR/admin" "$REPO_DIR/admin/vps" "$STATE_DIR" "$CDN_DIR"
 chmod -R a+rX "$CDN_DIR"
@@ -63,16 +78,18 @@ chmod 0644 /etc/logrotate.d/panperyskop-holidays
 
 TMP_CRON=$(mktemp)
 crontab -l 2>/dev/null \
-  | awk '/^# BEGIN panperyskop-holidays$/{skip=1; next} /^# END panperyskop-holidays$/{skip=0; next} !skip' \
-  | grep -v 'holidays-run\.sh' \
-  | grep -vE '^[[:space:]]*#?[[:space:]]*CRON_TZ=UTC[[:space:]]*$' \
+  | awk '
+    /^# BEGIN (panperyskop-holidays|PANPERYSKOP HOLIDAYS CRON)$/ { skip = 1; next }
+    /^# END (panperyskop-holidays|PANPERYSKOP HOLIDAYS CRON)$/ { skip = 0; next }
+    !skip && $0 !~ /holidays-run\.sh/
+  ' \
   > "$TMP_CRON" || true
 cat >> "$TMP_CRON" <<CRON
-# BEGIN panperyskop-holidays
-# Europe/Warsaw (Vixie cron ignores CRON_TZ): 03:00=01:00-02:00Z, 09:00=07:00-08:00Z
+# BEGIN PANPERYSKOP HOLIDAYS CRON
+# Host timezone verified as Europe/Warsaw: 03:00 primary, 09:00 retry
 0 3 * * * $REPO_DIR/admin/vps/holidays-run.sh >> $LOGS_DIR/holidays.log 2>&1
 0 9 * * * $REPO_DIR/admin/vps/holidays-run.sh --if-stale-today >> $LOGS_DIR/holidays.log 2>&1
-# END panperyskop-holidays
+# END PANPERYSKOP HOLIDAYS CRON
 CRON
 crontab "$TMP_CRON"
 rm -f "$TMP_CRON"

@@ -359,22 +359,72 @@ final class DateTests: XCTestCase {
         XCTAssertEqual(CalendarMonthGrid.countLabel(22, unit: .offers), "22 oferty")
         XCTAssertEqual(CalendarMonthGrid.countLabel(101, unit: .offers), "101 ofert")
 
-        let pricedMonths = CalendarMonthGrid.buildMonths(
+        let unpricedMonths = CalendarMonthGrid.buildMonths(
             offsets: Array(0..<31),
             availableDayCounts: ["2026-12-05": 12],
-            dayMinPrices: ["2026-12-05": 1899, "2026-12-06": 0, "2026-12-20": 2499],
+            dayMinPrices: nil,
+            now: decNow
+        )
+        XCTAssertFalse(unpricedMonths[0].hasAnyPriceTier)
+        XCTAssertTrue(unpricedMonths[0].days.allSatisfy { $0.priceTier == nil })
+
+        let pricedMonths = CalendarMonthGrid.buildMonths(
+            offsets: Array(0..<31),
+            availableDayCounts: ["2026-12-05": 12, "2026-12-07": 4, "2026-12-09": 2],
+            dayMinPrices: [
+                "2026-12-05": 1000,
+                "2026-12-06": 0,
+                "2026-12-07": 2000,
+                "2026-12-08": -50,
+                "2026-12-09": 3000,
+                "2026-12-20": 2499,
+            ],
             maxCountedIsoDay: "2026-12-10",
             now: decNow
         )
-        XCTAssertTrue(pricedMonths[0].hasAnyMinPrice)
-        XCTAssertEqual(pricedMonths[0].days[4].minPricePLN, 1899)
+        XCTAssertTrue(pricedMonths[0].hasAnyPriceTier)
+        XCTAssertEqual(pricedMonths[0].days[4].priceTier, .low)
         XCTAssertEqual(pricedMonths[0].days[4].eventCount, 12)
-        XCTAssertNil(pricedMonths[0].days[5].minPricePLN)
-        XCTAssertNil(pricedMonths[0].days[19].minPricePLN)
-        XCTAssertEqual(
-            CalendarMonthGrid.compactPriceText(1899, region: .europePoland),
-            Region.europePoland.localPrice(1899)
+        XCTAssertNil(pricedMonths[0].days[5].priceTier)
+        XCTAssertEqual(pricedMonths[0].days[6].priceTier, .mid)
+        XCTAssertNil(pricedMonths[0].days[7].priceTier)
+        XCTAssertEqual(pricedMonths[0].days[8].priceTier, .high)
+        XCTAssertNil(pricedMonths[0].days[19].priceTier)
+
+        let equalPriceMonths = CalendarMonthGrid.buildMonths(
+            offsets: Array(0..<31),
+            availableDayCounts: nil,
+            dayMinPrices: ["2026-12-05": 2500, "2026-12-06": 2500],
+            now: decNow
         )
+        XCTAssertEqual(equalPriceMonths[0].days[4].priceTier, .mid)
+        XCTAssertEqual(equalPriceMonths[0].days[5].priceTier, .mid)
+
+        var outlierPrices: [String: Int] = [
+            "2026-12-01": 500,
+            "2026-12-02": 1000,
+            "2026-12-03": 1200,
+            "2026-12-04": 1400,
+            "2026-12-05": 1800,
+            "2026-12-06": 2000,
+            "2026-12-07": 2200,
+            "2026-12-08": 2600,
+            "2026-12-09": 3000,
+            "2026-12-10": 50000,
+        ]
+        outlierPrices["2026-12-11"] = 2900
+        let clampedMonths = CalendarMonthGrid.buildMonths(
+            offsets: Array(0..<31),
+            availableDayCounts: nil,
+            dayMinPrices: outlierPrices,
+            now: decNow
+        )
+        XCTAssertEqual(clampedMonths[0].days[0].priceTier, .low)
+        XCTAssertEqual(clampedMonths[0].days[1].priceTier, .low)
+        XCTAssertEqual(clampedMonths[0].days[5].priceTier, .mid)
+        XCTAssertEqual(clampedMonths[0].days[8].priceTier, .high)
+        XCTAssertEqual(clampedMonths[0].days[9].priceTier, .high)
+        XCTAssertEqual(clampedMonths[0].days[10].priceTier, .high)
     }
 
     func testPostValidForTodayMapAllowsSameWarsawDayBeforeSixAM() throws {

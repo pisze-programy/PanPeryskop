@@ -38,13 +38,27 @@ enum CalendarCountUnit: Equatable, Hashable, Sendable {
     }
 }
 
+enum CalendarPriceTier: Equatable, Hashable, Sendable {
+    case low
+    case mid
+    case high
+
+    func color(for scheme: ColorScheme) -> Color {
+        switch self {
+        case .low: return Theme.Palette.priceLow(scheme)
+        case .mid: return Theme.Palette.priceMid(scheme)
+        case .high: return Theme.Palette.priceHigh(scheme)
+        }
+    }
+}
+
 struct CalendarDayCell: Identifiable, Equatable, Sendable {
     let id: String
     let dayNumber: Int
     let isoDay: String
     let offset: Int?
     let eventCount: Int?
-    let minPricePLN: Int?
+    let priceTier: CalendarPriceTier?
     let isToday: Bool
 
     init(
@@ -53,7 +67,7 @@ struct CalendarDayCell: Identifiable, Equatable, Sendable {
         isoDay: String,
         offset: Int?,
         eventCount: Int?,
-        minPricePLN: Int? = nil,
+        priceTier: CalendarPriceTier? = nil,
         isToday: Bool
     ) {
         self.id = id
@@ -61,7 +75,7 @@ struct CalendarDayCell: Identifiable, Equatable, Sendable {
         self.isoDay = isoDay
         self.offset = offset
         self.eventCount = eventCount
-        self.minPricePLN = minPricePLN
+        self.priceTier = priceTier
         self.isToday = isToday
     }
 
@@ -79,8 +93,8 @@ struct CalendarMonthModel: Identifiable, Equatable, Sendable {
         days.contains { $0.eventCount != nil }
     }
 
-    var hasAnyMinPrice: Bool {
-        days.contains { $0.minPricePLN != nil }
+    var hasAnyPriceTier: Bool {
+        days.contains { $0.priceTier != nil }
     }
 }
 
@@ -149,7 +163,7 @@ struct CalendarMonthGrid: View {
     let countUnit: CalendarCountUnit
     let onSelectDay: (Int) -> Void
 
-    @Environment(\.region) private var region
+    @Environment(\.colorScheme) private var colorScheme
 
     init(
         month: CalendarMonthModel,
@@ -171,15 +185,22 @@ struct CalendarMonthGrid: View {
     }
 
     private static let cellHeight: CGFloat = 44
-    private static let priceCellHeight: CGFloat = 54
     private static let rowSpacing: CGFloat = Theme.Spacing.xs
     private static let capCornerRadius: CGFloat = 10
     private static let capHorizontalInset: CGFloat = 2
     private static let todayBorderWidth: CGFloat = 1.5
     private static let rangeTrackOpacity: Double = 0.16
+    private static let priceTierFillLightOpacity: Double = 0.12
+    private static let priceTierFillDarkOpacity: Double = 0.16
+    private static let outlierClampMinimumSamples = 10
+    private static let lowPercentileFraction = 0.05
+    private static let highPercentileFraction = 0.95
+    private static let lowTierThreshold = 0.33
+    private static let midTierThreshold = 0.66
 
-    private var resolvedCellHeight: CGFloat {
-        month.hasAnyMinPrice ? Self.priceCellHeight : Self.cellHeight
+    private struct PriceBounds {
+        let low: Double
+        let high: Double
     }
 
     private enum CalendarGridSlot: Identifiable {
@@ -243,7 +264,7 @@ struct CalendarMonthGrid: View {
     private func slotView(_ slot: CalendarGridSlot) -> some View {
         switch slot {
         case .blank:
-            Color.clear.frame(height: resolvedCellHeight)
+            Color.clear.frame(height: Self.cellHeight)
         case .day(let dayIndex, let cell):
             dayCell(cell, dayIndex: dayIndex)
         }
@@ -271,27 +292,39 @@ struct CalendarMonthGrid: View {
         highlight: CalendarDayHighlight,
         edges: CalendarCellEdges
     ) -> some View {
-        VStack(spacing: month.hasAnyMinPrice ? 1 : 2) {
+        VStack(spacing: 2) {
             Text("\(cell.dayNumber)")
                 .font(.subheadline.weight(dayWeight(for: cell, highlight: highlight)))
                 .monospacedDigit()
                 .foregroundStyle(dayTextColor(for: cell, highlight: highlight))
-            dayMetaStack(for: cell, highlight: highlight)
+            countLabel(for: cell, highlight: highlight)
         }
-        .frame(maxWidth: .infinity, minHeight: resolvedCellHeight)
-        .background(dayCellBackground(highlight: highlight, edges: edges))
+        .frame(maxWidth: .infinity, minHeight: Self.cellHeight)
+        .background(dayCellBackground(for: cell, highlight: highlight, edges: edges))
         .overlay(todayOutline(for: cell, highlight: highlight))
         .opacity(cell.isInHorizon ? 1 : 0.3)
         .contentShape(Rectangle())
     }
 
     private func dayCellBackground(
+        for cell: CalendarDayCell,
         highlight: CalendarDayHighlight,
         edges: CalendarCellEdges
     ) -> some View {
         ZStack {
+            priceTierFill(for: cell, highlight: highlight)
             rangeTrack(highlight: highlight, edges: edges)
             solidCap(highlight: highlight)
+        }
+    }
+
+    @ViewBuilder
+    private func priceTierFill(for cell: CalendarDayCell, highlight: CalendarDayHighlight) -> some View {
+        if highlight == .none, cell.isInHorizon, let tier = cell.priceTier {
+            let opacity = colorScheme == .dark ? Self.priceTierFillDarkOpacity : Self.priceTierFillLightOpacity
+            RoundedRectangle(cornerRadius: Self.capCornerRadius, style: .continuous)
+                .fill(tier.color(for: colorScheme).opacity(opacity))
+                .padding(.horizontal, Self.capHorizontalInset)
         }
     }
 
@@ -357,67 +390,18 @@ struct CalendarMonthGrid: View {
     }
 
     @ViewBuilder
-    private func dayMetaStack(for cell: CalendarDayCell, highlight: CalendarDayHighlight) -> some View {
-        if month.hasAnyMinPrice {
-            minPriceLabel(for: cell, highlight: highlight)
-            compactSecondaryCountLabel(for: cell, highlight: highlight)
-        } else {
-            countLabel(for: cell, highlight: highlight)
-        }
-    }
-
-    @ViewBuilder
-    private func minPriceLabel(for cell: CalendarDayCell, highlight: CalendarDayHighlight) -> some View {
-        if let price = cell.minPricePLN {
-            Text(Self.compactPriceText(price, region: region))
-                .font(.system(size: 9, weight: .semibold).monospacedDigit())
-                .lineLimit(1)
-                .minimumScaleFactor(0.65)
-                .padding(.horizontal, 2)
-                .foregroundStyle(priceTextColor(highlight: highlight))
-        } else {
-            Text("·")
-                .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(countTextColor(count: 0, highlight: highlight))
-                .opacity(cell.isInHorizon ? 1 : 0)
-        }
-    }
-
-    @ViewBuilder
-    private func compactSecondaryCountLabel(for cell: CalendarDayCell, highlight: CalendarDayHighlight) -> some View {
-        if let count = cell.eventCount, count > 0 {
-            Text(Self.compactCountText(count))
-                .font(.system(size: 8, weight: .medium).monospacedDigit())
-                .lineLimit(1)
-                .foregroundStyle(secondaryCountColor(highlight: highlight))
-        } else if month.hasAnyEventCount {
-            Text("·")
-                .font(.system(size: 8, weight: .medium))
-                .hidden()
-        }
-    }
-
-    @ViewBuilder
     private func countLabel(for cell: CalendarDayCell, highlight: CalendarDayHighlight) -> some View {
         if let count = cell.eventCount {
             Text(Self.compactCountText(count))
                 .font(.system(size: 10, weight: .semibold).monospacedDigit())
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
-                .foregroundStyle(countTextColor(count: count, highlight: highlight))
+                .foregroundStyle(countTextColor(for: cell, count: count, highlight: highlight))
         } else if month.hasAnyEventCount {
             Text("·")
                 .font(.system(size: 10, weight: .semibold))
                 .hidden()
         }
-    }
-
-    private func priceTextColor(highlight: CalendarDayHighlight) -> Color {
-        highlight.isSolidCap ? Color.white.opacity(0.95) : .accentColor
-    }
-
-    private func secondaryCountColor(highlight: CalendarDayHighlight) -> Color {
-        highlight.isSolidCap ? Color.white.opacity(0.75) : .secondary
     }
 
     private var rangeTrackColor: Color {
@@ -426,18 +410,27 @@ struct CalendarMonthGrid: View {
 
     private func dayWeight(for cell: CalendarDayCell, highlight: CalendarDayHighlight) -> Font.Weight {
         if highlight.isSolidCap || cell.isToday { return .bold }
+        if cell.priceTier != nil && cell.isInHorizon { return .semibold }
         return .medium
     }
 
     private func dayTextColor(for cell: CalendarDayCell, highlight: CalendarDayHighlight) -> Color {
         if highlight.isSolidCap { return .white }
+        if cell.isInHorizon, let tier = cell.priceTier { return tier.color(for: colorScheme) }
         if cell.isToday && cell.isInHorizon { return .accentColor }
         return .primary
     }
 
-    private func countTextColor(count: Int, highlight: CalendarDayHighlight) -> Color {
+    private func countTextColor(
+        for cell: CalendarDayCell,
+        count: Int,
+        highlight: CalendarDayHighlight
+    ) -> Color {
         if highlight.isSolidCap {
             return count > 0 ? Color.white.opacity(0.9) : Color.white.opacity(0.6)
+        }
+        if count > 0, cell.isInHorizon, let tier = cell.priceTier {
+            return tier.color(for: colorScheme)
         }
         return count > 0 ? .accentColor : Color.secondary.opacity(0.45)
     }
@@ -455,10 +448,6 @@ struct CalendarMonthGrid: View {
         if count <= 0 { return "·" }
         if count >= 1000 { return "999+" }
         return "\(count)"
-    }
-
-    static func compactPriceText(_ pricePLN: Int, region: Region) -> String {
-        region.localPrice(pricePLN)
     }
 
     static func countLabel(_ count: Int, unit: CalendarCountUnit) -> String {
@@ -492,6 +481,11 @@ struct CalendarMonthGrid: View {
         let today = calendar.startOfDay(for: now)
         let todayIso = AppConstants.isoDayFormatter.string(from: today)
         let index = buildHorizonIndex(offsets: offsets, today: today, calendar: calendar)
+        let priceBounds = computePriceBounds(
+            offsetByIso: index.offsetByIso,
+            prices: dayMinPrices,
+            maxCountedIsoDay: maxCountedIsoDay
+        )
         return index.monthStarts.map { monthStart in
             buildMonth(
                 startingAt: monthStart,
@@ -499,6 +493,7 @@ struct CalendarMonthGrid: View {
                 todayIso: todayIso,
                 counts: availableDayCounts,
                 minPrices: dayMinPrices,
+                priceBounds: priceBounds,
                 maxCountedIsoDay: maxCountedIsoDay,
                 calendar: calendar
             )
@@ -537,6 +532,7 @@ struct CalendarMonthGrid: View {
         todayIso: String,
         counts: [String: Int]?,
         minPrices: [String: Int]?,
+        priceBounds: PriceBounds?,
         maxCountedIsoDay: String?,
         calendar: Calendar
     ) -> CalendarMonthModel {
@@ -550,6 +546,7 @@ struct CalendarMonthGrid: View {
                 todayIso: todayIso,
                 counts: counts,
                 minPrices: minPrices,
+                priceBounds: priceBounds,
                 maxCountedIsoDay: maxCountedIsoDay,
                 calendar: calendar
             )
@@ -571,6 +568,7 @@ struct CalendarMonthGrid: View {
         todayIso: String,
         counts: [String: Int]?,
         minPrices: [String: Int]?,
+        priceBounds: PriceBounds?,
         maxCountedIsoDay: String?,
         calendar: Calendar
     ) -> CalendarDayCell {
@@ -583,10 +581,11 @@ struct CalendarMonthGrid: View {
             counts: counts,
             maxCountedIsoDay: maxCountedIsoDay
         )
-        let minPricePLN = resolveMinPrice(
+        let priceTier = resolvePriceTier(
             iso: iso,
             offset: offset,
             prices: minPrices,
+            bounds: priceBounds,
             maxCountedIsoDay: maxCountedIsoDay
         )
         return CalendarDayCell(
@@ -595,12 +594,61 @@ struct CalendarMonthGrid: View {
             isoDay: iso,
             offset: offset,
             eventCount: eventCount,
-            minPricePLN: minPricePLN,
+            priceTier: priceTier,
             isToday: iso == todayIso
         )
     }
 
-    private static func resolveMinPrice(
+    private static func computePriceBounds(
+        offsetByIso: [String: Int],
+        prices: [String: Int]?,
+        maxCountedIsoDay: String?
+    ) -> PriceBounds? {
+        guard let prices, !prices.isEmpty else { return nil }
+        let validPrices = offsetByIso.keys.compactMap { iso in
+            resolveValidPrice(iso: iso, offset: 0, prices: prices, maxCountedIsoDay: maxCountedIsoDay)
+        }.sorted()
+        guard !validPrices.isEmpty else { return nil }
+        return clampedPriceBounds(fromSorted: validPrices)
+    }
+
+    private static func clampedPriceBounds(fromSorted sorted: [Int]) -> PriceBounds {
+        let fullBounds = PriceBounds(low: Double(sorted[0]), high: Double(sorted[sorted.count - 1]))
+        guard sorted.count >= outlierClampMinimumSamples else { return fullBounds }
+        let span = Double(sorted.count - 1)
+        let lowIndex = min(sorted.count - 1, max(0, Int((span * lowPercentileFraction).rounded(.up))))
+        let highIndex = min(sorted.count - 1, max(0, Int((span * highPercentileFraction).rounded(.down))))
+        let low = sorted[lowIndex]
+        let high = sorted[highIndex]
+        guard high > low else { return fullBounds }
+        return PriceBounds(low: Double(low), high: Double(high))
+    }
+
+    private static func resolvePriceTier(
+        iso: String,
+        offset: Int?,
+        prices: [String: Int]?,
+        bounds: PriceBounds?,
+        maxCountedIsoDay: String?
+    ) -> CalendarPriceTier? {
+        guard let bounds,
+              let price = resolveValidPrice(iso: iso, offset: offset, prices: prices, maxCountedIsoDay: maxCountedIsoDay)
+        else {
+            return nil
+        }
+        return classifyPriceTier(price: price, bounds: bounds)
+    }
+
+    private static func classifyPriceTier(price: Int, bounds: PriceBounds) -> CalendarPriceTier {
+        guard bounds.high > bounds.low else { return .mid }
+        let clamped = min(bounds.high, max(bounds.low, Double(price)))
+        let ratio = (clamped - bounds.low) / (bounds.high - bounds.low)
+        if ratio <= lowTierThreshold { return .low }
+        if ratio <= midTierThreshold { return .mid }
+        return .high
+    }
+
+    private static func resolveValidPrice(
         iso: String,
         offset: Int?,
         prices: [String: Int]?,

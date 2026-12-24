@@ -84,7 +84,7 @@ export const WAKACJE_THEMES: readonly WakacjeThemeSpec[] = [
     kicker: 'Zweryfikowane obniżki i najniższe ceny z 30 dni',
     cardDescription: 'Oferty ze zweryfikowanym spadkiem ceny, najniższe ceny z 30 dni oraz różnice między biurami.',
     evergreenLead:
-      'Wyselekcjonowane okazje wakacyjne oparte na historii cen z 180 dni: zweryfikowane spadki cen, najniższe poziomy z 30 dni i oferty tańsze u konkurencyjnego touroperatora.',
+      'Wyselekcjonowane okazje wakacyjne oparte na 30-dniowej historii cen: zweryfikowane spadki cen, najniższe poziomy z 30 dni i oferty tańsze u konkurencyjnego touroperatora.',
     touristType: 'Okazje cenowe',
   },
 ];

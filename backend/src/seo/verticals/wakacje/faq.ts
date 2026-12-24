@@ -1,9 +1,7 @@
 import { formatPlMonth, formatPln } from '../../domain/polish';
 import type { SeoFaqItem } from '../../domain/types';
 import {
-  cheapestMonth,
   cheapestMonthFromSummaries,
-  summarizeByBoard,
   type AirportRouteSummary,
   type AirportSummary,
   type CountrySummary,
@@ -56,7 +54,7 @@ export function buildHubFaq(dataset: WakacjeDataset): SeoFaqItem[] {
     { q: 'Kiedy najtaniej polecieć na wakacje?', a: monthAnswer },
     {
       q: 'Skąd pochodzą oferty i jak wykrywacie prawdziwe spadki cen?',
-      a: `Oferty pobieramy codziennie z ${dataset.sourcesLabel}, a ceny archiwizujemy przez 180 dni. Spadek ceny oznaczamy wyłącznie po potwierdzeniu względem historii lub różnicy między touroperatorami dla tego samego hotelu i terminu.`,
+      a: `Oferty pobieramy codziennie z ${dataset.sourcesLabel}, a ceny archiwizujemy przez 30 dni. Spadek ceny oznaczamy wyłącznie po potwierdzeniu względem historii lub różnicy między touroperatorami dla tego samego hotelu i terminu.`,
     },
   ];
 }
@@ -148,11 +146,15 @@ export function buildCountryFaq(country: CountrySummary, sourcesLabel: string): 
 }
 
 export function buildRegionFaq(region: RegionSummary, sourcesLabel: string): SeoFaqItem[] {
-  const bestMonth = cheapestMonth(region.offers);
+  const bestMonth = cheapestMonthFromSummaries(region.months);
   const airportsText = region.airports
     .map((code) => WAKACJE_AIRPORT_BY_CODE.get(code)?.shortName ?? code)
     .slice(0, 6)
     .join(', ');
+  const airportsAnswer =
+    region.airports.length > 0
+      ? `Oferty do regionu ${region.name} obejmują obecnie wyloty ${formatAirportCountFromPl(region.airports.length)}: ${airportsText}.`
+      : `Wyloty do regionu ${region.name} są realizowane z głównych lotnisk w Polsce oraz z Berlina i Pragi.`;
   const aiSuffix =
     region.allInclusiveMinPrice !== null ? `, w tym All Inclusive od ${formatPln(region.allInclusiveMinPrice)}` : '';
   return [
@@ -162,7 +164,7 @@ export function buildRegionFaq(region: RegionSummary, sourcesLabel: string): Seo
     },
     {
       q: `Z jakich lotnisk są dostępne wyloty do regionu ${region.name}?`,
-      a: `Oferty do regionu ${region.name} obejmują obecnie wyloty ${formatAirportCountFromPl(region.airports.length)}: ${airportsText}.`,
+      a: airportsAnswer,
     },
     {
       q: `Kiedy najtaniej zaplanować urlop w regionie ${region.name}?`,
@@ -176,8 +178,8 @@ export function buildRegionFaq(region: RegionSummary, sourcesLabel: string): Seo
 export function buildAirportCountryFaq(route: AirportRouteSummary, sourcesLabel: string): SeoFaqItem[] {
   const { airport, countryName, countrySlug } = route;
   const toPhrase = countryToPhrase(countryName, countrySlug);
-  const bestMonth = cheapestMonth(route.offers);
-  const boardsText = summarizeByBoard(route.offers)
+  const bestMonth = cheapestMonthFromSummaries(route.months);
+  const boardsText = route.boards
     .map((b) => `${boardLabelForGroup(b.group)} od ${formatPln(b.minPrice)}`)
     .join(', ');
   const aiSuffix =

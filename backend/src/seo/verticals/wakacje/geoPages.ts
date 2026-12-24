@@ -5,7 +5,7 @@ import { renderSeoPage, type SeoCardSection } from '../../render/layout';
 import type { ItemListEntry } from '../../render/schema';
 import {
   buildAirportsOverviewTable,
-  buildBoardComparisonTable,
+  buildBoardComparisonTableFromSummaries,
   buildCountryAirportsTable,
   buildCuratedCountryCards,
   buildRegionsTable,
@@ -16,7 +16,7 @@ import {
 } from './components';
 import {
   buildRegionsForCountry,
-  cheapestMonth,
+  cheapestMonthFromSummaries,
   compareBestOffers,
   selectDiverseOffers,
   type AirportRouteSummary,
@@ -69,7 +69,7 @@ function buildCountryAnswerBox(country: CountrySummary, dataset: WakacjeDataset)
       ? ` Najchętniej wybierane regiony to ${grammar.popularRegions.join(', ')}.`
       : '';
   const seasonText = grammar ? ` Najlepszy sezon wyjazdowy: ${grammar.bestMonths}.` : '';
-  return `Wakacje ${inPhrase}: ${grammar?.evergreenSummary ?? `Wyjazdy zorganizowane ${toPhrase} z 17 lotnisk wylotu.`}${regionsText}${seasonText} Porównuj codzienne oferty z ${dataset.sourcesLabel} w aplikacji Pan Peryskop.`;
+  return `Wakacje ${inPhrase}: ${grammar?.evergreenSummary ?? `Wyjazdy zorganizowane ${toPhrase} ${formatAirportCountFromPl(WAKACJE_AIRPORTS.length)} wylotu.`}${regionsText}${seasonText} Porównuj codzienne oferty z ${dataset.sourcesLabel} w aplikacji Pan Peryskop.`;
 }
 
 function buildCountryStats(country: CountrySummary, dataset: WakacjeDataset): SeoStat[] {
@@ -81,7 +81,7 @@ function buildCountryStats(country: CountrySummary, dataset: WakacjeDataset): Se
       { label: 'Źródła', value: dataset.sourcesCommaLabel, hint: 'Codzienna aktualizacja' },
     ];
   }
-  const airportsCount = country.airports.length > 0 ? country.airports.length : WAKACJE_AIRPORTS.length;
+  const airportsCount = country.airports.length > 0 ? country.airports.length : dataset.activeOriginCount;
   return [
     { label: 'Aktualne oferty', value: formatPlNumber(country.offerCount), hint: formatRegionCountPl(country.regions.length) },
     { label: 'Najtaniej od', value: formatPln(country.minPrice), hint: 'Za osobę z przelotem' },
@@ -129,8 +129,8 @@ function buildCountryTables(country: CountrySummary, dataset: WakacjeDataset): S
       ? buildCountryAirportsTable(country.airports, country.name, dataset)
       : buildAirportsOverviewTable(dataset.airports),
   );
-  const boardTable = buildBoardComparisonTable(
-    country.offers,
+  const boardTable = buildBoardComparisonTableFromSummaries(
+    country.boards,
     `${country.name} — porównanie cen All Inclusive, HB, BB i innych opcji`,
   );
   if (boardTable.rows.length > 0) tables.push(boardTable);
@@ -186,7 +186,7 @@ export function buildCountryPage(
     faq: buildCountryFaq(country, dataset.sourcesLabel),
     cta: buildWakacjeCta(
       `Monitoruj ceny wyjazdów ${countryToPhrase(country.name, country.slug)}`,
-      'W darmowej aplikacji Pan Peryskop na iOS porównasz hotele, sprawdzisz oceny i zobaczysz prawdziwe obniżki z ostatnich 180 dni.',
+      'W darmowej aplikacji Pan Peryskop na iOS porównasz hotele, sprawdzisz oceny i zobaczysz prawdziwe obniżki z ostatnich 30 dni.',
       path,
     ),
     jsonLd: buildWakacjeJsonLd({
@@ -226,14 +226,14 @@ export function buildCountryPage(
 function buildRegionAnswerBox(region: RegionSummary, dataset: WakacjeDataset): string {
   const aiPart =
     region.allInclusiveMinPrice !== null ? `, w tym All Inclusive od ${formatPln(region.allInclusiveMinPrice)}` : '';
-  const bestMonth = cheapestMonth(region.offers);
+  const bestMonth = cheapestMonthFromSummaries(region.months);
   const monthPart = bestMonth ? ` Najniższe stawki widać obecnie w terminie ${formatPlMonth(bestMonth.yearMonth)}.` : '';
   return `Wakacje w regionie ${region.name} (${region.countryName}): aktualnie ${formatOfferCountPl(region.offerCount)} ${formatAirportCountFromPl(region.airports.length)} w cenach od ${formatPln(region.minPrice)} za osobę${aiPart}.${monthPart} Porównaj sprawdzone hotele, standard wyżywienia i bezpośrednie linki do ofert z ${dataset.sourcesLabel}.`;
 }
 
 function buildRegionTables(region: RegionSummary, dataset: WakacjeDataset): SeoTable[] {
   const tables: SeoTable[] = [];
-  const boardTable = buildBoardComparisonTable(region.offers, `${region.name} — ceny według wyżywienia`);
+  const boardTable = buildBoardComparisonTableFromSummaries(region.boards, `${region.name} — ceny według wyżywienia`);
   if (boardTable.rows.length > 0) tables.push(boardTable);
   const parentCountry = dataset.countryBySlug.get(region.countrySlug);
   const regionAirports = parentCountry
@@ -368,24 +368,74 @@ function buildAirportCountryNavCards(route: AirportRouteSummary, dataset: Wakacj
   return cards;
 }
 
+function findSummaryRouteRegions(
+  route: AirportRouteSummary,
+  dataset: WakacjeDataset,
+): RegionSummary[] {
+  if (!dataset.holidaySummary?.byRegion) return [];
+  const parentCountry = dataset.countryBySlug.get(route.countrySlug);
+  return (parentCountry?.regions ?? []).filter((region) =>
+    region.airports.includes(route.airport.code),
+  );
+}
+
+function resolveAirportCountryRegions(
+  route: AirportRouteSummary,
+  dataset: WakacjeDataset,
+): RegionSummary[] {
+  const fromSummary = findSummaryRouteRegions(route, dataset);
+  if (fromSummary.length > 0) return fromSummary;
+  return buildRegionsForCountry(route.countryName, route.countrySlug, route.offers);
+}
+
 function buildAirportCountryTables(
   route: AirportRouteSummary,
   routeRegions: readonly RegionSummary[],
   dataset: WakacjeDataset,
 ): SeoTable[] {
   const tables: SeoTable[] = [];
-  if (routeRegions.length > 0) {
+  if (routeRegions.length > 0 && route.offers.length >= route.offerCount) {
     tables.push(buildRegionsTable(routeRegions, `${route.countryName} (wylot ${route.airport.fromPhrase})`, dataset));
   }
-  const boardTable = buildBoardComparisonTable(
-    route.offers,
+  const boardTable = buildBoardComparisonTableFromSummaries(
+    route.boards,
     `${route.countryName} ${route.airport.fromPhrase} — ceny według wyżywienia`,
   );
   if (boardTable.rows.length > 0) tables.push(boardTable);
   return tables;
 }
 
-function buildAirportCountryCardSections(route: AirportRouteSummary, dataset: WakacjeDataset): SeoCardSection[] {
+function buildRouteRegionCards(
+  routeRegions: readonly RegionSummary[],
+  dataset: WakacjeDataset,
+): SeoLinkCard[] {
+  return routeRegions
+    .filter((region) => dataset.publishedRegionKeys.has(region.key))
+    .slice(0, 8)
+    .map((region) => ({
+      title: region.name,
+      href: wakacjeRegionPath(region.countrySlug, region.slug),
+      meta: `od ${formatPln(region.minPrice)} · ${formatOfferCountPl(region.offerCount)}`,
+      description: `Region w kraju ${region.countryName}.`,
+    }));
+}
+
+function buildRouteRegionSection(
+  route: AirportRouteSummary,
+  routeRegions: readonly RegionSummary[],
+  dataset: WakacjeDataset,
+): SeoCardSection | null {
+  if (!dataset.holidaySummary?.byRegion) return null;
+  const regionCards = buildRouteRegionCards(routeRegions, dataset);
+  if (regionCards.length === 0) return null;
+  return { heading: `Popularne regiony: ${route.countryName}`, cards: regionCards };
+}
+
+function buildAirportCountryCardSections(
+  route: AirportRouteSummary,
+  routeRegions: readonly RegionSummary[],
+  dataset: WakacjeDataset,
+): SeoCardSection[] {
   const { airport, countrySlug } = route;
   const airportSummary = dataset.airportByCode.get(airport.code);
   const siblingRoutes = (airportSummary?.countries ?? [])
@@ -398,6 +448,8 @@ function buildAirportCountryCardSections(route: AirportRouteSummary, dataset: Wa
       badge: airport.code,
     }));
   const sections: SeoCardSection[] = [{ heading: 'Powiązane zestawienia', cards: buildAirportCountryNavCards(route, dataset) }];
+  const regionSection = buildRouteRegionSection(route, routeRegions, dataset);
+  if (regionSection) sections.push(regionSection);
   if (siblingRoutes.length > 0) sections.push({ heading: `Inne kierunki ${airport.fromPhrase}`, cards: siblingRoutes });
   return sections;
 }
@@ -416,7 +468,7 @@ export function buildAirportCountryPage(route: AirportRouteSummary, dataset: Wak
   const path = wakacjeAirportCountryPath(airport.slug, countrySlug);
   const h1 = `Wakacje ${countryName} ${airport.fromPhrase}`;
   const title = `${h1} (${airport.code}) — ceny i All Inclusive | Pan Peryskop`;
-  const routeRegions = buildRegionsForCountry(countryName, countrySlug, route.offers);
+  const routeRegions = resolveAirportCountryRegions(route, dataset);
   const answerBox = buildAirportCountryAnswerBox(route, routeRegions, dataset);
   const topOffers = selectDiverseOffers(route.offers, 16, compareBestOffers, 1);
   const html = renderSeoPage({
@@ -436,7 +488,7 @@ export function buildAirportCountryPage(route: AirportRouteSummary, dataset: Wak
       `Aktualne pakiety z lotniska ${airport.name} (${airport.code}) ${countryToPhrase(countryName, countrySlug)}`,
     ),
     tables: buildAirportCountryTables(route, routeRegions, dataset),
-    cardSections: buildAirportCountryCardSections(route, dataset),
+    cardSections: buildAirportCountryCardSections(route, routeRegions, dataset),
     faq: buildAirportCountryFaq(route, dataset.sourcesLabel),
     cta: buildWakacjeCta(
       `Śledź ceny ${countryToPhrase(countryName, countrySlug)} ${airport.fromPhrase}`,

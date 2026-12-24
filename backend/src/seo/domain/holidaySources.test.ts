@@ -8,18 +8,12 @@ import {
   holidaySourceDisplayNames,
   resolveActiveHolidaySources,
 } from './holidaySources';
-import {
-  formatHolidaySourcesComma as wakacjeFormatComma,
-  formatHolidaySourcesPl as wakacjeFormatPl,
-} from '../verticals/wakacje/sourcesLabel';
 
 test('holidaySources formats default active Polish providers from HOLIDAY_PROVIDERS', () => {
   assert.deepEqual(DEFAULT_ACTIVE_HOLIDAY_SOURCES, ['fly.pl', 'r.pl', 'dreamtours.pl', 'wakacje.pl']);
   assert.equal(formatHolidaySourcesPl(), 'Fly.pl, Rainbow, Dreamtours.pl i Wakacje.pl');
   assert.equal(formatHolidaySourcesPl(null, 'oraz'), 'Fly.pl, Rainbow, Dreamtours.pl oraz Wakacje.pl');
   assert.equal(formatHolidaySourcesComma(), 'Fly.pl, Rainbow, Dreamtours.pl, Wakacje.pl');
-  assert.equal(wakacjeFormatPl(), formatHolidaySourcesPl());
-  assert.equal(wakacjeFormatComma(), formatHolidaySourcesComma());
 });
 
 test('holidaySources resolves custom active sources, deduplicates, and ignores unknown hosts', () => {

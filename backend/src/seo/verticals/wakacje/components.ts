@@ -1,4 +1,4 @@
-import { holidayProviderDisplayName } from '../../../config/holidayProviders';
+import { holidayProviderDisplayName, isHolidaySourceHost } from '../../../config/holidayProviders';
 import { HOLIDAY_SIGNAL_LOWEST_30D } from '../../../config/holidaySignals';
 import type { HolidayOfferWire } from '../../../config/holidays';
 import { formatPlDateShort, formatPln, formatPlNumber, pluralPl, slugifyPl } from '../../domain/polish';
@@ -17,6 +17,7 @@ import {
   summarizeByBoard,
   type AirportRouteSummary,
   type AirportSummary,
+  type BoardPriceSummary,
   type CountrySummary,
   type RegionSummary,
   type ThemeSummary,
@@ -33,7 +34,7 @@ import {
   WAKACJE_THEMES,
   type WakacjeAirportMeta,
 } from './grammar';
-import { formatHolidaySourcesComma } from './sourcesLabel';
+import { formatHolidaySourcesComma } from '../../domain/holidaySources';
 import {
   WAKACJE_CTA_CAMPAIGN,
   WAKACJE_HUB_PATH,
@@ -70,7 +71,9 @@ export function formatRatingText(rating: number | null | undefined, reviews?: nu
 
 function formatStarsAndRating(offer: HolidayOfferWire): string {
   const stars = offer.s > 0 ? `${offer.s}★` : '—';
-  if (offer.rt === undefined) return stars;
+  if (offer.rt === undefined || offer.rt === null || !Number.isFinite(offer.rt) || offer.rt <= 0) {
+    return stars;
+  }
   const rating = offer.rt.toFixed(1).replace('.', ',');
   return offer.s > 0 ? `${stars} · ${rating}/5` : `${rating}/5`;
 }
@@ -80,7 +83,9 @@ function renderHotelCell(offer: HolidayOfferWire): string {
   const nameHtml = launchUrl
     ? `<a href="${esc(launchUrl)}" rel="${OUTBOUND_LINK_REL}" target="_blank">${esc(offer.h)}</a>`
     : `<span>${esc(offer.h)}</span>`;
-  const sourceLabel = holidayProviderDisplayName(offer.sh);
+  const sourceLabel = isHolidaySourceHost(offer.sh)
+    ? holidayProviderDisplayName(offer.sh)
+    : String(offer.sh);
   const meta = offer.o ? `${offer.o} · ${sourceLabel}` : sourceLabel;
   return `${nameHtml}<br /><span class="muted">${esc(meta)}</span>`;
 }
@@ -104,16 +109,18 @@ function renderAirportCell(offer: HolidayOfferWire): string {
   return `<a href="${esc(wakacjeAirportPath(airport.slug))}">${esc(airport.shortName)}</a>`;
 }
 
+export function formatArbitrageBadgeHtml(saving: number, operatorCount: number): string {
+  const agencyWord = pluralPl(operatorCount, 'biuro', 'biura', 'biur');
+  return `<span class="seo-pill">-${esc(formatPln(saving))} (${esc(String(operatorCount))} ${esc(agencyWord)})</span>`;
+}
+
 function renderDealSignalCell(offer: HolidayOfferWire): string {
   if (offer.dp !== undefined && offer.dp >= 10) {
     const prev = offer.pp ? `<br /><span class="muted">było ${esc(formatPln(offer.pp))}</span>` : '';
-    return `<span class="seo-pill">-${offer.dp}%</span>${prev}`;
+    return `<span class="seo-pill">-${esc(String(offer.dp))}%</span>${prev}`;
   }
   const saving = offerArbitrageSaving(offer);
-  if (saving > 0 && offer.oc) {
-    const agencyWord = pluralPl(offer.oc, 'biuro', 'biura', 'biur');
-    return `<span class="seo-pill">-${esc(formatPln(saving))} (${offer.oc} ${agencyWord})</span>`;
-  }
+  if (saving > 0 && offer.oc) return formatArbitrageBadgeHtml(saving, offer.oc);
   if (((offer.fl ?? 0) & HOLIDAY_SIGNAL_LOWEST_30D) !== 0) return '<span class="seo-pill">Najniżej od 30 dni</span>';
   if (offer.bg === 'hot') return '<span class="seo-pill">Hit</span>';
   return '<span class="muted">—</span>';
@@ -332,8 +339,11 @@ export function buildCountryAirportsTable(
   };
 }
 
-export function buildBoardComparisonTable(offers: readonly HolidayOfferWire[], caption: string): SeoTable {
-  const rows = summarizeByBoard(offers).map((entry): SeoTableCell[] => [
+export function buildBoardComparisonTableFromSummaries(
+  boards: readonly BoardPriceSummary[],
+  caption: string,
+): SeoTable {
+  const rows = boards.map((entry): SeoTableCell[] => [
     boardLabelForGroup(entry.group),
     formatPln(entry.minPrice),
     formatPlNumber(entry.count),
@@ -343,6 +353,10 @@ export function buildBoardComparisonTable(offers: readonly HolidayOfferWire[], c
     columns: ['Wyżywienie', { label: 'Cena od', align: 'right' }, { label: 'Liczba ofert', align: 'right' }],
     rows,
   };
+}
+
+export function buildBoardComparisonTable(offers: readonly HolidayOfferWire[], caption: string): SeoTable {
+  return buildBoardComparisonTableFromSummaries(summarizeByBoard(offers), caption);
 }
 
 function buildThemeCardMeta(summary: ThemeSummary): string {

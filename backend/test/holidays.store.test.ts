@@ -573,3 +573,129 @@ test('B10 & B6: GET /holidays/origins/:iata enforces cached D1 META.enabled kill
     edge.restore();
   }
 });
+
+function createFailingDb(): D1Database {
+  return {
+    prepare() {
+      const stmt = {
+        bind() {
+          return stmt;
+        },
+        async all() {
+          throw new Error('D1 quota exhausted');
+        },
+        async first() {
+          throw new Error('D1 quota exhausted');
+        },
+        async run() {
+          throw new Error('D1 quota exhausted');
+        },
+      };
+      return stmt;
+    },
+    async batch() {
+      throw new Error('D1 quota exhausted');
+    },
+  } as unknown as D1Database;
+}
+
+test('P2-7: D1 error during resolveKillSwitchStatus fails open and serves cached origin and manifest', async () => {
+  const edge = installMockEdgeCache();
+  try {
+    const h = createHarness({ HOLIDAYS_ENABLED: 'true' });
+    assert.equal((await uploadAndCommit(h, 'POZ', '3333cccc', [[makeWireOffer('wk:30')]])).status, 200);
+
+    const warmOrigin = await h.app.request(
+      'https://api.panperyskop.app/holidays/origins/POZ?gen=3333cccc',
+      {},
+      h.env,
+    );
+    assert.equal(warmOrigin.status, 200);
+
+    const warmManifest = await h.app.request(
+      'https://api.panperyskop.app/holidays/manifest',
+      {},
+      h.env,
+    );
+    assert.equal(warmManifest.status, 200);
+
+    clearHolidaysCache();
+    edge.map.delete('https://api.panperyskop.app/holidays/__status');
+    const failingEnv = { ...h.env, DB: createFailingDb() };
+
+    const originRes = await h.app.request(
+      'https://api.panperyskop.app/holidays/origins/POZ?gen=3333cccc',
+      {},
+      failingEnv,
+    );
+    assert.equal(originRes.status, 200);
+    const originBody = (await originRes.json()) as { origin: string; gen: string };
+    assert.equal(originBody.origin, 'POZ');
+    assert.equal(originBody.gen, '3333cccc');
+
+    const manifestRes = await h.app.request(
+      'https://api.panperyskop.app/holidays/manifest',
+      {},
+      failingEnv,
+    );
+    assert.equal(manifestRes.status, 200);
+    const manifestBody = (await manifestRes.json()) as HolidayManifestResponse;
+    assert.equal(manifestBody.enabled, true);
+    assert.equal(manifestBody.origins.length, 1);
+
+    h.resetQueries();
+    const invalidOrigin = await h.app.request(
+      'https://api.panperyskop.app/holidays/origins/INVALID',
+      {},
+      h.env,
+    );
+    assert.equal(invalidOrigin.status, 404);
+    assert.equal(h.queries.length, 0);
+  } finally {
+    edge.restore();
+  }
+});
+
+test('P2-7: stale cached /manifest still honors D1 META.enabled=0 once kill-switch cache expires', async () => {
+  const edge = installMockEdgeCache();
+  try {
+    const h = createHarness({ HOLIDAYS_ENABLED: 'true' });
+    assert.equal((await uploadAndCommit(h, 'POZ', '4444dddd', [[makeWireOffer('wk:40')]])).status, 200);
+
+    const warmManifest = await h.app.request(
+      'https://api.panperyskop.app/holidays/manifest',
+      {},
+      h.env,
+    );
+    assert.equal(warmManifest.status, 200);
+    const cachedManifestCopy = edge.map.get('https://api.panperyskop.app/holidays/manifest')!.clone();
+
+    const disableRes = await h.app.request(
+      'https://api.panperyskop.app/admin/holidays/status',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer vps-secret-token',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ enabled: false, disabledMessage: 'Awaria' }),
+      },
+      h.env,
+    );
+    assert.equal(disableRes.status, 200);
+
+    edge.map.set('https://api.panperyskop.app/holidays/manifest', cachedManifestCopy);
+
+    const blockedManifest = await h.app.request(
+      'https://api.panperyskop.app/holidays/manifest',
+      {},
+      h.env,
+    );
+    assert.equal(blockedManifest.status, 200);
+    const body = (await blockedManifest.json()) as HolidayManifestResponse;
+    assert.equal(body.enabled, false);
+    assert.equal(body.disabledMessage, 'Awaria');
+  } finally {
+    edge.restore();
+  }
+});

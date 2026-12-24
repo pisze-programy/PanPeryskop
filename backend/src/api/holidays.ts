@@ -40,6 +40,11 @@ const CC_MANIFEST = 'public, max-age=300, s-maxage=900, stale-while-revalidate=3
 const CC_ORIGIN_PINNED = 'public, max-age=1800, s-maxage=21600, stale-while-revalidate=86400';
 const CC_ORIGIN_ACTIVE = 'public, max-age=300, s-maxage=1800, stale-while-revalidate=86400';
 const CC_NO_STORE = 'no-store';
+const FAIL_OPEN_KILL_SWITCH: CachedKillSwitchStatus = {
+  enabled: true,
+  disabledMessage: null,
+  updatedAt: 0,
+};
 
 function jsonResponse(body: string, status: number, cacheControl: string, etag?: string): Response {
   const headers = new Headers({
@@ -154,13 +159,42 @@ function respondFromEdge(
   return edgeHit;
 }
 
+async function checkManifestDisabled(
+  c: Context<{ Bindings: Env }>,
+  cachedKillSwitch: CachedKillSwitchStatus | null,
+): Promise<Response | null> {
+  const status = cachedKillSwitch ?? (await resolveKillSwitchStatus(c));
+  if (status.enabled) return null;
+  return disabledManifestResponse(
+    status.disabledMessage ?? HOLIDAY_DISABLED_MESSAGE_DEFAULT,
+    status.updatedAt,
+  );
+}
+
 async function handleManifestEnabled(c: Context<{ Bindings: Env }>): Promise<Response> {
   const ifNoneMatch = c.req.header('If-None-Match');
+  const cachedKillSwitch = await readCachedKillSwitchStatus(c);
+  if (cachedKillSwitch && !cachedKillSwitch.enabled) {
+    return disabledManifestResponse(
+      cachedKillSwitch.disabledMessage ?? HOLIDAY_DISABLED_MESSAGE_DEFAULT,
+      cachedKillSwitch.updatedAt,
+    );
+  }
   const isolateHit = getIsolateHolidayEntry('manifest');
-  if (isolateHit) return respondFromIsolate(isolateHit, ifNoneMatch);
+  if (isolateHit) {
+    return (
+      (await checkManifestDisabled(c, cachedKillSwitch)) ??
+      respondFromIsolate(isolateHit, ifNoneMatch)
+    );
+  }
   const cacheReq = canonicalEdgeRequest(c.req.url, '/holidays/manifest');
   const edgeHit = await holidaysEdgeCache()?.match(cacheReq);
-  if (edgeHit) return respondFromEdge(edgeHit, ifNoneMatch, CC_MANIFEST);
+  if (edgeHit) {
+    return (
+      (await checkManifestDisabled(c, cachedKillSwitch)) ??
+      respondFromEdge(edgeHit, ifNoneMatch, CC_MANIFEST)
+    );
+  }
   return loadManifestFromD1(c, cacheReq, ifNoneMatch);
 }
 
@@ -194,9 +228,11 @@ async function parseEdgeKillSwitchJson(edgeHit: Response): Promise<Partial<Cache
   }
 }
 
-async function readKillSwitchFromEdge(c: Context<{ Bindings: Env }>): Promise<CachedKillSwitchStatus | null> {
+async function readKillSwitchFromEdge(
+  c: Context<{ Bindings: Env }>,
+): Promise<CachedKillSwitchStatus | null> {
   const statusReq = canonicalEdgeRequest(c.req.url, HOLIDAYS_KILL_SWITCH_EDGE_PATH);
-  const edgeHit = await holidaysEdgeCache()?.match(statusReq);
+  const edgeHit = await holidaysEdgeCache()?.match(statusReq).catch(() => undefined);
   if (!edgeHit) return null;
   const parsed = await parseEdgeKillSwitchJson(edgeHit);
   if (!parsed || typeof parsed.enabled !== 'boolean') return null;
@@ -209,16 +245,34 @@ async function readKillSwitchFromEdge(c: Context<{ Bindings: Env }>): Promise<Ca
   return status;
 }
 
-async function resolveKillSwitchStatus(c: Context<{ Bindings: Env }>): Promise<CachedKillSwitchStatus> {
+async function readCachedKillSwitchStatus(
+  c: Context<{ Bindings: Env }>,
+): Promise<CachedKillSwitchStatus | null> {
   const isolateHit = getIsolateKillSwitchStatus();
   if (isolateHit) return isolateHit;
-  const edgeHit = await readKillSwitchFromEdge(c);
-  if (edgeHit) return edgeHit;
-  const store = new D1HolidaySnapshotStore(c.env.DB);
-  const metaRow = await store.getOriginMeta(META_ROW_KEY);
-  const status = statusFromMetaRow(metaRow);
-  cacheKillSwitchStatus(c, status);
-  return status;
+  return readKillSwitchFromEdge(c);
+}
+
+async function readKillSwitchFromD1(
+  c: Context<{ Bindings: Env }>,
+): Promise<CachedKillSwitchStatus> {
+  try {
+    const store = new D1HolidaySnapshotStore(c.env.DB);
+    const metaRow = await store.getOriginMeta(META_ROW_KEY);
+    const status = statusFromMetaRow(metaRow);
+    cacheKillSwitchStatus(c, status);
+    return status;
+  } catch {
+    return FAIL_OPEN_KILL_SWITCH;
+  }
+}
+
+async function resolveKillSwitchStatus(
+  c: Context<{ Bindings: Env }>,
+): Promise<CachedKillSwitchStatus> {
+  const cached = await readCachedKillSwitchStatus(c);
+  if (cached) return cached;
+  return readKillSwitchFromD1(c);
 }
 
 async function loadManifestFromD1(
@@ -320,28 +374,34 @@ async function loadOriginFromD1(
   return res;
 }
 
-holidaysRoutes.get('/origins/:iata', async (c) => {
-  if (c.env.HOLIDAYS_ENABLED !== 'true') {
-    return jsonResponse(JSON.stringify({ error: 'Holidays module disabled' }), 503, CC_NO_STORE);
-  }
+async function handleOriginEnabled(
+  c: Context<{ Bindings: Env }>,
+  origin: string,
+): Promise<Response> {
   const killSwitch = await resolveKillSwitchStatus(c);
   if (!killSwitch.enabled) {
     const message = killSwitch.disabledMessage ?? HOLIDAY_DISABLED_MESSAGE_DEFAULT;
     return jsonResponse(JSON.stringify({ error: message }), 503, CC_NO_STORE);
   }
-  const origin = normalizeSnapshotOrigin(c.req.param('iata'));
-  if (!origin) {
-    return jsonResponse(JSON.stringify({ error: 'Unknown origin IATA' }), 404, CC_NO_STORE);
-  }
   const genParam = parseWhitelistedGen(c.req.query('gen'));
   const ifNoneMatch = c.req.header('If-None-Match');
   const resolvedGen = genParam ?? getActiveOriginGeneration(origin);
   const isolateHit = resolvedGen ? getIsolateHolidayEntry(`origin:${origin}:${resolvedGen}`) : null;
-  if (isolateHit) {
-    return respondFromIsolate(isolateHit, ifNoneMatch, genParam ? CC_ORIGIN_PINNED : CC_ORIGIN_ACTIVE);
-  }
+  const cacheControl = genParam ? CC_ORIGIN_PINNED : CC_ORIGIN_ACTIVE;
+  if (isolateHit) return respondFromIsolate(isolateHit, ifNoneMatch, cacheControl);
   const cacheReq = canonicalEdgeRequest(c.req.url, `/holidays/origins/${origin}`, genParam);
   const edgeHit = await holidaysEdgeCache()?.match(cacheReq);
-  if (edgeHit) return respondFromEdge(edgeHit, ifNoneMatch, genParam ? CC_ORIGIN_PINNED : CC_ORIGIN_ACTIVE);
+  if (edgeHit) return respondFromEdge(edgeHit, ifNoneMatch, cacheControl);
   return loadOriginFromD1(c, origin, genParam, cacheReq, ifNoneMatch);
+}
+
+holidaysRoutes.get('/origins/:iata', async (c) => {
+  if (c.env.HOLIDAYS_ENABLED !== 'true') {
+    return jsonResponse(JSON.stringify({ error: 'Holidays module disabled' }), 503, CC_NO_STORE);
+  }
+  const origin = normalizeSnapshotOrigin(c.req.param('iata'));
+  if (!origin) {
+    return jsonResponse(JSON.stringify({ error: 'Unknown origin IATA' }), 404, CC_NO_STORE);
+  }
+  return handleOriginEnabled(c, origin);
 });

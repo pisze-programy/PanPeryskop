@@ -29,7 +29,7 @@ struct HolidayFilterSheet: View {
         self.showsDealsChip = showsDealsChip
         self.onApply = onApply
         let scopedOffers = Self.topBarScopedOffers(from: offers, filter: initialFilter)
-        self.availableTripTypes = Self.collectAvailableTripTypes(from: scopedOffers)
+        self.availableTripTypes = Self.collectAvailableTripTypes(from: scopedOffers, todayIso: todayIso)
         self.availableBoards = Self.collectAvailableBoards(from: scopedOffers)
         _draft = State(initialValue: initialFilter)
         _matchingCount = State(initialValue: nil)
@@ -85,9 +85,13 @@ struct HolidayFilterSheet: View {
         return true
     }
 
-    static func collectAvailableTripTypes(from offers: [HolidayOffer]) -> Set<HolidayTripTypeFilter> {
+    static func collectAvailableTripTypes(
+        from offers: [HolidayOffer],
+        todayIso: String? = nil
+    ) -> Set<HolidayTripTypeFilter> {
         var found: Set<HolidayTripTypeFilter> = []
-        for type in HolidayTripTypeFilter.allCases where offers.contains(where: { HolidayFiltering.matchesTripType($0, type: type) }) {
+        for type in HolidayTripTypeFilter.allCases
+        where offers.contains(where: { HolidayFiltering.matchesTripType($0, type: type, todayIso: todayIso) }) {
             found.insert(type)
         }
         return found

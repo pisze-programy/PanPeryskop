@@ -4,6 +4,41 @@ All notable changes to PanPeryskop. Format based on
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/); versions follow
 [SemVer](https://semver.org/).
 
+## [2.0.0] — build 131, 2026-12-24
+
+### Added
+
+- Connected iOS Holidays to the static V2 CDN (`holidays-cdn.panperyskop.app`)
+  with full-year coverage across 15 Polish airports plus Berlin (`BER`) and
+  Prague (`PRG`).
+- Added lazy `HolidayHotelTermsSheet` support and hotel capability masks in V2
+  Browse mode, with direct 30-day `v2/terms` routing for `Last Minute`.
+- Added LZFSE disk cache compression and manifest/catalog pinning in
+  `HolidayDiskCache`.
+
+### Changed
+
+- Enforced return-date window filtering (`departure >= from` and
+  `departure + nights <= to`) for multi-day ranges while keeping single-day
+  departure filtering exact.
+- Moved `HolidayFilterSheet` result counting off `@MainActor` and pre-filtered
+  columnar V2 shards before allocating offer models.
+- Moved shared `CalendarMonthGrid` and `DayListSheet` views to `DesignSystem`
+  and centralized provider host registries in `HolidayProviderRegistry`.
+
+### Fixed
+
+- Aligned Swift V2 wire decoding with backend `sc` score, `mp` cross-operator
+  price ceiling, `PROG` board group, `firstMinute` signal bit, and
+  `operatorCount` (`nil` for single operator).
+- Hard-blocked forbidden hosts (`fbsmaster.fly.pl`) and percent-encoded
+  `/tester/` URLs in `InAppBrowserView` and `HolidayURLValidator`, and enabled
+  whitelisted `r.pl` and `dreamtours.pl` trip deep links.
+- Fixed pagination race on `loadNextPage`, inter-batch shard cancellation,
+  partial-shard failure handling, expired multi-day date clamping, `PL15`
+  origin selection, V2-to-V1 fallback state, duplicate `ProductAnalytics`
+  outbound events, and `exoticCountries` parity.
+
 ## [2.0.0] — build 130, 2026-12-11
 
 ### Changed

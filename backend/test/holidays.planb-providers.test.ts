@@ -3,8 +3,11 @@ import { test } from 'node:test';
 import {
   isAllowedHolidayImageUrl,
   isAllowedHolidayOfferUrl,
+  isBlockedHolidayUrl,
 } from '../src/config/holidayProviders';
+import { dedupStage1ExactSource } from '../src/holidays/dedup';
 import {
+  buildDreamtoursDeepLinkUrl,
   buildDreamtoursSearchUrl,
   buildDreamtoursSliceMatrix,
   DREAMTOURS_MAX_PAGE,
@@ -18,9 +21,11 @@ import {
 import {
   buildFlySearchUrl,
   buildFlySliceMatrix,
+  FLY_DEFAULT_RATING_SCALE,
   FLY_DEPARTURE_LOCATION_BY_IATA,
   FlyProvider,
   mapFlyOffer,
+  parseFlyRating5,
   type FlyRawApiOffer,
 } from '../src/holidays/providers/flyProvider';
 import {
@@ -34,6 +39,7 @@ import {
 } from '../src/holidays/providers/providerUtils';
 import {
   buildRainbowBlocksPayload,
+  buildRainbowDeepLinkUrl,
   buildRainbowSearchPayload,
   buildRainbowSliceMatrix,
   RAINBOW_AIRPORTS,
@@ -972,4 +978,342 @@ test('All Plan B providers abort cleanly on WAF blocks (403, 429, 202) and notif
     assert.deepEqual(blocks, [{ host: scenario.host, status: scenario.status }]);
     assert.deepEqual(res.completedOrigins, []);
   }
+});
+
+test('P2-4(a): RainbowProvider paginates using Count across Strona=1,2,... and respects maxPagesPerSlice cap', async () => {
+  const requestedPages: number[] = [];
+  const emitted: HolidayRawOffer[] = [];
+  const provider = new RainbowProvider({
+    origins: ['WAW'],
+    paceMs: 0,
+    searchLimit: 2,
+    maxPagesPerSlice: 5,
+    blockBatchSize: 10,
+  });
+
+  const res = await provider.fetchOffers({
+    todayIso: '2026-12-31',
+    sleepMs: async () => {},
+    onOfferBatch: (batch) => emitted.push(...batch),
+    fetchImpl: async (url, init) => {
+      const target = String(url);
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      if (target === RAINBOW_SEARCH_ENDPOINT) {
+        const attrs = body.Atrybuty as { TerminWyjazdu: [string, string] };
+        const month = attrs.TerminWyjazdu[0].slice(0, 7);
+        const page = Number(body.Strona);
+        if (month !== '2027-07') {
+          return new Response(JSON.stringify({ Count: 0, CzyCenaZaOsobe: true, Wynik: [] }), {
+            status: 200,
+          });
+        }
+        requestedPages.push(page);
+        const pageItems =
+          page === 1
+            ? [
+                makeRainbowSearchItem({ Id: '201_1:1:1', UnikalnyKluczOferty: 'TOK_P1_A' }),
+                makeRainbowSearchItem({ Id: '202_1:1:1', UnikalnyKluczOferty: 'TOK_P1_B' }),
+              ]
+            : page === 2
+              ? [
+                  makeRainbowSearchItem({ Id: '203_1:1:1', UnikalnyKluczOferty: 'TOK_P2_A' }),
+                  makeRainbowSearchItem({ Id: '204_1:1:1', UnikalnyKluczOferty: 'TOK_P2_B' }),
+                ]
+              : [makeRainbowSearchItem({ Id: '205_1:1:1', UnikalnyKluczOferty: 'TOK_P3_A' })];
+        return new Response(
+          JSON.stringify({ Count: 5, CzyCenaZaOsobe: true, Wynik: pageItems }),
+          { status: 200 },
+        );
+      }
+      const items = body.Parametry as Array<{ Id?: string; UnikalnyKluczOferty?: string }>;
+      const bloczki = items.map((item) => {
+        const key = (item.Id ?? '').split(':')[0];
+        return makeRainbowBloczek({
+          Klucz: item.Id,
+          UnikalnyKluczOferty: item.UnikalnyKluczOferty,
+          BazoweInformacje: {
+            ...makeRainbowBloczek().BazoweInformacje,
+            KluczProduktHotel: key,
+            NazwaHoteluWWW: `Hotel Page ${key}`,
+            OfertaUrlNoParams: `/egipt-wczasy/hotel-${key.replace('_', '-')}`,
+          },
+        });
+      });
+      return new Response(JSON.stringify(bloczki), { status: 200 });
+    },
+  });
+
+  assert.deepEqual(requestedPages, [1, 2, 3]);
+  assert.equal(emitted.length, 5);
+  assert.deepEqual(res.completedOrigins, ['WAW']);
+
+  const cappedPages: number[] = [];
+  const cappedProvider = new RainbowProvider({
+    origins: ['POZ'],
+    paceMs: 0,
+    searchLimit: 1,
+    maxPagesPerSlice: 2,
+  });
+  await cappedProvider.fetchOffers({
+    todayIso: '2026-12-31',
+    sleepMs: async () => {},
+    onOfferBatch: () => {},
+    fetchImpl: async (url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      if (String(url) === RAINBOW_SEARCH_ENDPOINT) {
+        const attrs = body.Atrybuty as { TerminWyjazdu: [string, string] };
+        if (attrs.TerminWyjazdu[0].slice(0, 7) !== '2027-07') {
+          return new Response(JSON.stringify({ Count: 0, CzyCenaZaOsobe: true, Wynik: [] }), {
+            status: 200,
+          });
+        }
+        cappedPages.push(Number(body.Strona));
+        return new Response(
+          JSON.stringify({
+            Count: 100,
+            CzyCenaZaOsobe: true,
+            Wynik: [makeRainbowSearchItem({ UnikalnyKluczOferty: `CAP_${body.Strona}` })],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify([makeRainbowBloczek()]), { status: 200 });
+    },
+  });
+  assert.deepEqual(cappedPages, [1, 2]);
+});
+
+test('P2-4(b): RainbowProvider retries transient bloczki 5xx, avoids null-caching, and marks failedOrigins', async () => {
+  let blockAttempts = 0;
+  const recovered: HolidayRawOffer[] = [];
+  const retryProvider = new RainbowProvider({
+    origins: ['WAW'],
+    paceMs: 0,
+    blockBatchSize: 10,
+    blockRetries: 2,
+  });
+  const retryRes = await retryProvider.fetchOffers({
+    todayIso: '2026-12-31',
+    sleepMs: async () => {},
+    onOfferBatch: (batch) => recovered.push(...batch),
+    fetchImpl: async (url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      if (String(url) === RAINBOW_SEARCH_ENDPOINT) {
+        const attrs = body.Atrybuty as { TerminWyjazdu: [string, string] };
+        const items = attrs.TerminWyjazdu[0].slice(0, 7) === '2027-07' ? [makeRainbowSearchItem()] : [];
+        return new Response(JSON.stringify({ Count: items.length, CzyCenaZaOsobe: true, Wynik: items }), {
+          status: 200,
+        });
+      }
+      blockAttempts++;
+      if (blockAttempts === 1) return new Response('gateway timeout', { status: 503 });
+      return new Response(JSON.stringify([makeRainbowBloczek()]), { status: 200 });
+    },
+  });
+  assert.equal(blockAttempts, 2);
+  assert.equal(retryRes.errors.length, 0);
+  assert.equal(recovered.length, 1);
+  assert.deepEqual(retryRes.completedOrigins, ['WAW']);
+
+  let persistentBlockCalls = 0;
+  const secondOriginOffers: HolidayRawOffer[] = [];
+  const resilientProvider = new RainbowProvider({
+    origins: ['WAW', 'POZ'],
+    paceMs: 0,
+    blockBatchSize: 1,
+    blockRetries: 1,
+  });
+  const failThenRecoverRes = await resilientProvider.fetchOffers({
+    todayIso: '2026-12-31',
+    sleepMs: async () => {},
+    onOfferBatch: (batch) => secondOriginOffers.push(...batch),
+    fetchImpl: async (url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      if (String(url) === RAINBOW_SEARCH_ENDPOINT) {
+        const attrs = body.Atrybuty as { TerminWyjazdu: [string, string]; Miasta: string[] };
+        const items =
+          attrs.TerminWyjazdu[0].slice(0, 7) === '2027-07'
+            ? [makeRainbowSearchItem({ UnikalnyKluczOferty: `TOK_${attrs.Miasta[0]}` })]
+            : [];
+        return new Response(JSON.stringify({ Count: items.length, CzyCenaZaOsobe: true, Wynik: items }), {
+          status: 200,
+        });
+      }
+      persistentBlockCalls++;
+      if (persistentBlockCalls <= 2) {
+        return new Response('upstream 503', { status: 503 });
+      }
+      return new Response(
+        JSON.stringify([makeRainbowBloczek({ UnikalnyKluczOferty: 'TOK_POZ' })]),
+        { status: 200 },
+      );
+    },
+  });
+  assert.equal(persistentBlockCalls, 3);
+  assert.equal(failThenRecoverRes.errors.length, 1);
+  assert.equal(failThenRecoverRes.completedOrigins?.includes('WAW'), false);
+  assert.deepEqual(failThenRecoverRes.completedOrigins, ['POZ']);
+  assert.ok(secondOriginOffers.some((offer) => offer.originIata === 'POZ' && offer.hotelKey === '1335_13400'));
+});
+
+test('P2-4(c): RainbowProvider separates AI and Ultra-AI board service IDs without Stage-1 collision', async () => {
+  const emitted: HolidayRawOffer[] = [];
+  const provider = new RainbowProvider({ origins: ['WAW'], paceMs: 0, blockBatchSize: 10 });
+  await provider.fetchOffers({
+    todayIso: '2026-12-31',
+    sleepMs: async () => {},
+    onOfferBatch: (batch) => emitted.push(...batch),
+    fetchImpl: async (url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      if (String(url) === RAINBOW_SEARCH_ENDPOINT) {
+        const attrs = body.Atrybuty as { TerminWyjazdu: [string, string] };
+        if (attrs.TerminWyjazdu[0].slice(0, 7) !== '2027-07') {
+          return new Response(JSON.stringify({ Count: 0, CzyCenaZaOsobe: true, Wynik: [] }), {
+            status: 200,
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            Count: 2,
+            CzyCenaZaOsobe: true,
+            Wynik: [
+              makeRainbowSearchItem({
+                Cena: 3100,
+                UnikalnyKluczOferty: 'TOK_AI',
+                PodzialNaPokoje: { Klienci: [{ TypWyzywieniaId: 51 }] },
+              }),
+              makeRainbowSearchItem({
+                Cena: 3550,
+                UnikalnyKluczOferty: 'TOK_UAI',
+                PodzialNaPokoje: { Klienci: [{ TypWyzywieniaId: 52 }] },
+              }),
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify([
+          makeRainbowBloczek({
+            UnikalnyKluczOferty: 'TOK_AI',
+            Wyzywienia: [
+              { Nazwa: 'All Inclusive', Url: 'all-inclusive', UslugiId: [51] },
+              { Nazwa: 'All Inclusive Ultra 24h', Url: 'all-inclusive-ultra', UslugiId: [52] },
+            ],
+          }),
+        ]),
+        { status: 200 },
+      );
+    },
+  });
+
+  assert.equal(emitted.length, 2);
+  assert.notEqual(emitted[0].sourceOfferId, emitted[1].sourceOfferId);
+  assert.ok(emitted[0].sourceOfferId.endsWith('-all_inclusive-51'));
+  assert.ok(emitted[1].sourceOfferId.endsWith('-all_inclusive-52'));
+  assert.equal(dedupStage1ExactSource(emitted).length, 2);
+  assert.equal(emitted[0].tagsMask & TG_ULTRA_OR_24H_ALL_INCLUSIVE, 0);
+  assert.notEqual(emitted[1].tagsMask & TG_ULTRA_OR_24H_ALL_INCLUSIVE, 0);
+});
+
+test('P2-5: buildRainbowDeepLinkUrl and buildDreamtoursDeepLinkUrl build valid trip deep links and reject blocked URLs', () => {
+  const rplDeep = buildRainbowDeepLinkUrl(
+    'https://r.pl/marsa-alam-wczasy/hilton-nubian',
+    'TOKEN_HILTON_1335',
+  );
+  assert.equal(
+    rplDeep,
+    'https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=TOKEN_HILTON_1335',
+  );
+  assert.equal(isBlockedHolidayUrl(rplDeep!), false);
+  assert.equal(
+    buildRainbowDeepLinkUrl('https://r.pl/marsa-alam-wczasy/hilton-nubian', 'bad#fragment'),
+    'https://r.pl/marsa-alam-wczasy/hilton-nubian',
+  );
+  assert.equal(
+    buildRainbowDeepLinkUrl('https://r.pl/tester/hilton-nubian', 'TOKEN_HILTON_1335'),
+    null,
+  );
+
+  const dtDeep = buildDreamtoursDeepLinkUrl(
+    'https://dreamtours.pl/wakacje/malta,st-julian-s,st-julians,the-district/648529',
+    {
+      originIata: 'WAW',
+      departureDate: '2027-07-08',
+      nights: 7,
+      boardGroup: 'all_inclusive',
+      boardType: 'AI',
+      operatorCode: 'TOPT',
+      providerOfferId: 'm-991',
+    },
+  );
+  assert.equal(
+    dtDeep,
+    'https://dreamtours.pl/wakacje/malta,st-julian-s,st-julians,the-district/648529?departureAirports=WAW&dateF=2027-07-08&dateT=2027-07-15&duration=7&board=AI&TO=TOPT&offerId=m-991',
+  );
+  assert.equal(isBlockedHolidayUrl(dtDeep!), false);
+  assert.equal(
+    buildDreamtoursDeepLinkUrl('https://dreamtours.pl/wakacje/tester/648529', {
+      originIata: 'WAW',
+      departureDate: '2027-07-08',
+      nights: 7,
+      boardGroup: 'all_inclusive',
+    }),
+    null,
+  );
+});
+
+test('P2-6: FlyProvider and DreamtoursProvider drop unrecognized non-empty departure codes, fix Fly rating scale, and handle whitespace hotel.id', () => {
+  assert.equal(mapFlyOffer(makeFlyRaw({ departureCode: 'FRA' }), 'WAW', '2026-12-31'), null);
+  assert.equal(mapFlyOffer(makeFlyRaw({ departureCode: 'UNKNOWN' }), 'WAW', '2026-12-31'), null);
+  const flyFallback = mapFlyOffer(makeFlyRaw({ departureCode: '   ' }), 'WAW', '2026-12-31');
+  assert.equal(flyFallback?.originIata, 'WAW');
+  assert.equal(flyFallback?.merlinxId, '189516');
+
+  const dtRaw = makeDreamtoursRaw();
+  assert.equal(
+    mapDreamtoursOffer(
+      { ...dtRaw, transport: { ...dtRaw.transport, departureAirport: 'MUC' } },
+      'WAW',
+      '2026-12-31',
+    ),
+    null,
+  );
+  const dtFallback = mapDreamtoursOffer(
+    { ...dtRaw, transport: { ...dtRaw.transport, departureAirport: '' } },
+    'POZ',
+    '2026-12-31',
+  );
+  assert.equal(dtFallback?.originIata, 'POZ');
+  assert.equal(dtFallback?.merlinxId, '189516');
+
+  assert.equal(FLY_DEFAULT_RATING_SCALE, 10);
+  assert.equal(parseFlyRating5(8.4), 4.2);
+  assert.equal(parseFlyRating5(4.2), 2.1);
+  assert.equal(parseFlyRating5(5), 2.5);
+  assert.equal(parseFlyRating5(10), 5);
+  assert.equal(parseFlyRating5(10.5), null);
+  assert.equal(parseFlyRating5(4.2, 5), 4.2);
+  assert.equal(parseFlyRating5(86, 100), 4.3);
+  assert.equal(mapFlyOffer(makeFlyRaw({ rating: 4.5 }), 'POZ', '2026-12-31')?.rating5, 2.25);
+  assert.equal(
+    mapFlyOffer(makeFlyRaw({ rating: 4.5, ratingScale: 5 }), 'POZ', '2026-12-31')?.rating5,
+    4.5,
+  );
+
+  const dtWhitespaceHotelId = mapDreamtoursOffer(
+    makeDreamtoursRaw({
+      hotel: {
+        ...makeDreamtoursRaw().hotel,
+        id: '   ',
+        mappedGiataId: null,
+        mappedMerlinxId: '189516',
+      },
+    }),
+    'WAW',
+    '2026-12-31',
+  );
+  assert.ok(dtWhitespaceHotelId);
+  assert.equal(dtWhitespaceHotelId.hotelKey, '189516');
+  assert.equal(dtWhitespaceHotelId.merlinxId, '189516');
 });

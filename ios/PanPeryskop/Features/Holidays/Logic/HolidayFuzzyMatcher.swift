@@ -34,39 +34,47 @@ struct PreparedHolidaySearchDocument: Sendable, Identifiable {
     var id: String { offer.id }
 
     init(offer: HolidayOffer, languageCode: String = Region.fallback.languageCode) {
-        self.offer = offer
-        let hotel = PolishFuzzyMatcher.extractTokensAndCompounds(from: offer.hotelName)
-        let country = PolishFuzzyMatcher.extractTokensAndCompounds(from: offer.country)
-        let region = PolishFuzzyMatcher.extractTokensAndCompounds(from: offer.region)
-        let op = PolishFuzzyMatcher.extractTokensAndCompounds(from: offer.operatorName)
-        let boardText = HolidayFormatters.boardLabel(for: offer, languageCode: languageCode)
-        let themesText = Self.themePhrase(for: offer)
-        let board = PolishFuzzyMatcher.extractTokensAndCompounds(from: boardText)
-        let themes = PolishFuzzyMatcher.extractTokensAndCompounds(from: themesText)
-
-        self.normalizedHotel = hotel.tokens.map(\.text).joined(separator: " ")
-        self.normalizedCountry = country.tokens.map(\.text).joined(separator: " ")
-        self.normalizedRegion = region.tokens.map(\.text).joined(separator: " ")
-        self.normalizedOperator = op.tokens.map(\.text).joined(separator: " ")
-        self.normalizedBoard = board.tokens.map(\.text).joined(separator: " ")
-        self.normalizedThemes = themes.tokens.map(\.text).joined(separator: " ")
-        self.hotelTokens = hotel.tokens
-        self.hotelCompounds = hotel.compounds
-        self.countryTokens = country.tokens + country.compounds
-        self.regionTokens = region.tokens + region.compounds
-        self.operatorTokens = op.tokens + op.compounds
-        self.metaTokens = board.tokens + board.compounds + themes.tokens + themes.compounds
-        self.combinedCharMask = Self.mergeMasks(
-            hotel.tokens,
-            country.tokens,
-            region.tokens,
-            op.tokens,
-            board.tokens,
-            themes.tokens
-        )
+        var cache = HolidayFuzzyTokenCache()
+        self.init(offer: offer, languageCode: languageCode, cache: &cache)
     }
 
-    private static func themePhrase(for offer: HolidayOffer) -> String {
+    fileprivate init(
+        offer: HolidayOffer,
+        languageCode: String,
+        cache: inout HolidayFuzzyTokenCache
+    ) {
+        self.offer = offer
+        let hotel = HolidayFuzzyExtractedField(text: offer.hotelName)
+        let country = cache.extract(offer.country)
+        let region = cache.extract(offer.region)
+        let op = cache.extract(offer.operatorName)
+        let boardText = HolidayFormatters.boardLabel(for: offer, languageCode: languageCode)
+        let isExotic = offer.tagFlags.contains(.exotic) || cache.isExoticCountry(offer.country)
+        let themesText = Self.themePhrase(for: offer, isExotic: isExotic)
+        let board = cache.extract(boardText)
+        let themes = cache.extract(themesText)
+
+        self.normalizedHotel = hotel.normalized
+        self.normalizedCountry = country.normalized
+        self.normalizedRegion = region.normalized
+        self.normalizedOperator = op.normalized
+        self.normalizedBoard = board.normalized
+        self.normalizedThemes = themes.normalized
+        self.hotelTokens = hotel.tokens
+        self.hotelCompounds = hotel.compounds
+        self.countryTokens = country.combinedTokens
+        self.regionTokens = region.combinedTokens
+        self.operatorTokens = op.combinedTokens
+        self.metaTokens = board.combinedTokens + themes.combinedTokens
+        self.combinedCharMask = hotel.charMask
+            | country.charMask
+            | region.charMask
+            | op.charMask
+            | board.charMask
+            | themes.charMask
+    }
+
+    private static func themePhrase(for offer: HolidayOffer, isExotic: Bool) -> String {
         var parts: [String] = []
         if offer.isAllInclusive24h {
             parts.append("All Inclusive 24h Ultra")
@@ -86,7 +94,7 @@ struct PreparedHolidaySearchDocument: Sendable, Identifiable {
         if offer.tagFlags.contains(.cityBreak) {
             parts.append("City Break")
         }
-        if offer.tagFlags.contains(.exotic) || HolidayCatalog.isExoticCountry(offer.country) {
+        if isExotic {
             parts.append("Egzotyka")
         }
         if offer.isRoundTrip {
@@ -100,11 +108,41 @@ struct PreparedHolidaySearchDocument: Sendable, Identifiable {
         }
         return parts.joined(separator: " ")
     }
+}
 
-    private static func mergeMasks(_ groups: [IndexedToken]...) -> UInt64 {
-        groups.reduce(UInt64(0)) { partial, group in
-            partial | group.reduce(UInt64(0)) { $0 | $1.charMask }
-        }
+private struct HolidayFuzzyExtractedField {
+    let normalized: String
+    let tokens: [IndexedToken]
+    let compounds: [IndexedToken]
+    let combinedTokens: [IndexedToken]
+    let charMask: UInt64
+
+    init(text: String) {
+        let extracted = PolishFuzzyMatcher.extractTokensAndCompounds(from: text)
+        self.normalized = extracted.tokens.map(\.text).joined(separator: " ")
+        self.tokens = extracted.tokens
+        self.compounds = extracted.compounds
+        self.combinedTokens = extracted.tokens + extracted.compounds
+        self.charMask = extracted.tokens.reduce(UInt64(0)) { $0 | $1.charMask }
+    }
+}
+
+private struct HolidayFuzzyTokenCache {
+    private var fields: [String: HolidayFuzzyExtractedField] = [:]
+    private var exoticByCountry: [String: Bool] = [:]
+
+    mutating func extract(_ text: String) -> HolidayFuzzyExtractedField {
+        if let hit = fields[text] { return hit }
+        let computed = HolidayFuzzyExtractedField(text: text)
+        fields[text] = computed
+        return computed
+    }
+
+    mutating func isExoticCountry(_ country: String) -> Bool {
+        if let hit = exoticByCountry[country] { return hit }
+        let computed = HolidayCatalog.isExoticCountry(country)
+        exoticByCountry[country] = computed
+        return computed
     }
 }
 
@@ -138,7 +176,15 @@ enum HolidayFuzzyMatcher: Sendable {
         from offers: [HolidayOffer],
         languageCode: String = Region.fallback.languageCode
     ) -> [PreparedHolidaySearchDocument] {
-        offers.map { PreparedHolidaySearchDocument(offer: $0, languageCode: languageCode) }
+        var cache = HolidayFuzzyTokenCache()
+        var documents: [PreparedHolidaySearchDocument] = []
+        documents.reserveCapacity(offers.count)
+        for offer in offers {
+            documents.append(
+                PreparedHolidaySearchDocument(offer: offer, languageCode: languageCode, cache: &cache)
+            )
+        }
+        return documents
     }
 
     static func search(

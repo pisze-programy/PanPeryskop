@@ -1,4 +1,4 @@
-import { stripDiacriticsLower } from '../airports';
+import { normalizeOriginCode, stripDiacriticsLower } from '../airports';
 import type { HolidayProviderContext } from '../provider';
 import type { BoardGroup, HolidaySourceHost } from '../types';
 
@@ -349,6 +349,15 @@ export function fnv1aHex(input: string): string {
     hash = Math.imul(hash, 0x01000193);
   }
   return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+export function resolveOfferOriginIata(
+  rawDepartureCode: string | null | undefined,
+  fallbackOrigin: string,
+): string | null {
+  const trimmed = (rawDepartureCode ?? '').trim();
+  if (trimmed.length > 0) return normalizeOriginCode(trimmed);
+  return normalizeOriginCode(fallbackOrigin);
 }
 
 export function collectCompletedOrigins(

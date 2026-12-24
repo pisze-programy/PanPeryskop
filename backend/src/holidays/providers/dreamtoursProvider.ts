@@ -2,9 +2,10 @@ import {
   buildHolidayOfferUrl,
   isAllowedHolidayImageUrl,
   isAllowedHolidayOfferUrl,
+  isBlockedHolidayUrl,
 } from '../../config/holidayProviders';
-import { HOLIDAY_AIRPORTS, isExoticCountry, normalizeOriginCode, stripDiacriticsLower } from '../airports';
-import { normalizeRegionCluster } from '../dedup';
+import { HOLIDAY_AIRPORTS, isExoticCountry, stripDiacriticsLower } from '../airports';
+import { normalizeMerlinxId, normalizeRegionCluster } from '../dedup';
 import type { HolidayProvider, HolidayProviderContext, HolidayProviderResult } from '../provider';
 import {
   isUltraOr24hAllInclusive,
@@ -15,6 +16,7 @@ import {
 } from '../signals';
 import type { BoardGroup, HolidayRawOffer } from '../types';
 import {
+  addDaysIso,
   buildTwelveMonthRanges,
   clampStars,
   collectCompletedOrigins,
@@ -27,6 +29,7 @@ import {
   normalizeBoardGroup,
   paceRequest,
   PLAN_B_HUB_IATAS,
+  resolveOfferOriginIata,
   stripUrlQueryAndHash,
 } from './providerUtils';
 
@@ -201,6 +204,14 @@ export function extractDreamtoursGiataCode(hotel: DreamtoursRawOffer['hotel']): 
   return suffix && suffix !== '0' ? suffix : null;
 }
 
+export function extractDreamtoursMerlinxId(hotel: DreamtoursRawOffer['hotel']): string | null {
+  if (!hotel) return null;
+  const mapped = normalizeMerlinxId(hotel.mappedMerlinxId);
+  if (mapped) return mapped;
+  const rawId = (hotel.id ?? '').trim();
+  return /^merlinx:/i.test(rawId) ? normalizeMerlinxId(rawId) : null;
+}
+
 function slugifySegment(value: string): string {
   return stripDiacriticsLower(value)
     .replace(/[^a-z0-9]+/g, '-')
@@ -236,6 +247,62 @@ function resolveDreamtoursUrlToken(
 ): string {
   const candidates = [giataCode ?? '', String(hotel.mappedMerlinxId ?? ''), hotel.id ?? ''];
   return candidates.map(sanitizeUrlToken).find((token) => token.length > 0 && token !== '0') ?? '';
+}
+
+export interface DreamtoursDeepLinkParams {
+  originIata: string;
+  departureDate: string;
+  nights: number;
+  boardGroup: BoardGroup;
+  boardType?: string;
+  operatorCode?: string;
+  providerOfferId?: string;
+}
+
+const DREAMTOURS_BOARD_BY_GROUP: Readonly<Record<BoardGroup, string>> = {
+  all_inclusive: 'AI',
+  fb: 'FB',
+  hb: 'HB',
+  bb: 'BB',
+  ro: 'RO',
+  prog: 'PROG',
+};
+
+const DREAMTOURS_IATA_RE = /^[A-Z]{3}$/;
+const DREAMTOURS_ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const DREAMTOURS_BOARD_RE = /^[A-Za-z0-9_-]{1,24}$/;
+const DREAMTOURS_TO_RE = /^[A-Z0-9_-]{2,16}$/;
+const DREAMTOURS_OFFER_ID_RE = /^[A-Za-z0-9_.:-]{1,80}$/;
+
+function resolveDreamtoursBoardParam(boardGroup: BoardGroup, rawBoardType?: string): string {
+  const trimmed = (rawBoardType ?? '').trim();
+  if (DREAMTOURS_BOARD_RE.test(trimmed)) return trimmed;
+  return DREAMTOURS_BOARD_BY_GROUP[boardGroup];
+}
+
+export function buildDreamtoursDeepLinkUrl(
+  baseOfferUrl: string,
+  params: DreamtoursDeepLinkParams,
+): string | null {
+  const cleanBase = stripUrlQueryAndHash(baseOfferUrl);
+  if (!isAllowedHolidayOfferUrl(cleanBase, 'dreamtours.pl')) return null;
+  const origin = params.originIata.trim().toUpperCase();
+  const dateF = params.departureDate.trim();
+  const nights = Math.round(params.nights);
+  if (!DREAMTOURS_IATA_RE.test(origin) || !DREAMTOURS_ISO_DATE_RE.test(dateF)) return null;
+  if (nights < 1 || nights > 60) return null;
+  const query = new URLSearchParams();
+  query.set('departureAirports', origin);
+  query.set('dateF', dateF);
+  query.set('dateT', addDaysIso(dateF, nights));
+  query.set('duration', String(nights));
+  query.set('board', resolveDreamtoursBoardParam(params.boardGroup, params.boardType));
+  const operatorCode = (params.operatorCode ?? '').trim().toUpperCase();
+  if (DREAMTOURS_TO_RE.test(operatorCode)) query.set('TO', operatorCode);
+  const providerOfferId = (params.providerOfferId ?? '').trim();
+  if (DREAMTOURS_OFFER_ID_RE.test(providerOfferId)) query.set('offerId', providerOfferId);
+  const built = `${cleanBase}?${query.toString()}`;
+  return isBlockedHolidayUrl(built) ? null : built;
 }
 
 function buildDreamtoursCanonicalUrl(
@@ -330,13 +397,26 @@ export function mapDreamtoursOffer(
   if (raw.isGerman === true || raw.isSuspicious === true) return null;
   if (raw.price?.isAvailable === false) return null;
   if (raw.transport?.type && raw.transport.type.toLowerCase() !== 'flight') return null;
-  const originIata = normalizeOriginCode(raw.transport?.departureAirport) ?? normalizeOriginCode(fallbackOrigin);
+  const originIata = resolveOfferOriginIata(raw.transport?.departureAirport, fallbackOrigin);
   const departureDate = (raw.transport?.departureDateTime ?? '').trim().slice(0, 10);
   const pricePln = resolveDreamtoursPricePln(raw.price);
   if (!originIata || !isValidFutureIsoDate(departureDate, todayIso) || pricePln <= 0) return null;
   const nights = resolveDreamtoursNights(raw, departureDate);
   if (nights < 1 || nights > 60 || !raw.hotel) return null;
   return buildMappedDreamtoursOffer(raw, raw.hotel, originIata, departureDate, pricePln, nights);
+}
+
+function resolveDreamtoursHotelKey(
+  hotel: NonNullable<DreamtoursRawOffer['hotel']>,
+  giataCode: string | null,
+  merlinxId: string | null,
+  rawId: string | undefined,
+): string {
+  if (giataCode) return `giata:${giataCode}`;
+  const trimmedId = hotel.id?.trim() ?? '';
+  if (trimmedId) return trimmedId;
+  if (merlinxId) return merlinxId;
+  return (rawId ?? '').trim();
 }
 
 function buildMappedDreamtoursOffer(
@@ -351,16 +431,14 @@ function buildMappedDreamtoursOffer(
   const geo = resolveDreamtoursGeo(hotel);
   if (!hotelName || !geo.country || !geo.region) return null;
   const giataCode = extractDreamtoursGiataCode(hotel);
+  const merlinxId = extractDreamtoursMerlinxId(hotel);
   const offerUrl = buildDreamtoursCanonicalUrl(hotel, geo.country, geo.region, hotelName, giataCode);
   const imageUrl = firstValidDreamtoursImage(hotel);
   if (!offerUrl || !imageUrl) return null;
   const boardGroup = normalizeBoardGroup(raw.accommodation?.boardType, raw.accommodation?.boardDescription);
   const boardDesc = raw.accommodation?.boardDescription?.trim() || defaultBoardDesc(boardGroup);
   const operatorCode = (raw.tourOperatorCode ?? 'DT').trim().toUpperCase() || 'DT';
-  const hotelKey =
-    (giataCode ? `giata:${giataCode}` : null) ??
-    hotel.id?.trim() ??
-    String(hotel.mappedMerlinxId ?? raw.id ?? '').trim();
+  const hotelKey = resolveDreamtoursHotelKey(hotel, giataCode, merlinxId, raw.id);
   if (!hotelKey) return null;
   const safeHotelId = hotelKey.replace(/[^a-zA-Z0-9_-]/g, '_');
   const yyyymmdd = departureDate.replace(/-/g, '');
@@ -391,6 +469,7 @@ function buildMappedDreamtoursOffer(
     tagsMask: buildDreamtoursTags(hotel, boardGroup, `${raw.accommodation?.boardType ?? ''} ${boardDesc}`, geo.country),
     flagsMask: 0,
     giataCode,
+    ...(merlinxId ? { merlinxId } : {}),
     regionCluster: normalizeRegionCluster(geo.region),
   };
 }

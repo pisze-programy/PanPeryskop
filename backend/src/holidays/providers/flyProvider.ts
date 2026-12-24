@@ -1,6 +1,6 @@
 import { isAllowedHolidayImageUrl, isAllowedHolidayOfferUrl } from '../../config/holidayProviders';
-import { HOLIDAY_AIRPORTS, isExoticCountry, normalizeOriginCode } from '../airports';
-import { normalizeRegionCluster } from '../dedup';
+import { HOLIDAY_AIRPORTS, isExoticCountry } from '../airports';
+import { normalizeMerlinxId, normalizeRegionCluster } from '../dedup';
 import type { HolidayProvider, HolidayProviderContext, HolidayProviderResult } from '../provider';
 import {
   isUltraOr24hAllInclusive,
@@ -23,6 +23,7 @@ import {
   isValidFutureIsoDate,
   normalizeBoardGroup,
   paceRequest,
+  resolveOfferOriginIata,
   stripUrlQueryAndHash,
   type HolidayPlanMode,
 } from './providerUtils';
@@ -31,6 +32,7 @@ export const FLY_SEARCH_ENDPOINT = 'https://fly.pl/api/fqs/v1/offers/search';
 export const FLY_DEFAULT_PAGE_SIZE = 1_000;
 export const FLY_MERLINX_SLICE_CAP = 3_500;
 export const FLY_MAX_PAGES_PER_SLICE = 5;
+export const FLY_DEFAULT_RATING_SCALE = 10;
 
 export const FLY_DEPARTURE_LOCATION_BY_IATA: Readonly<Record<string, string>> = {
   WAW: 'Warszawa',
@@ -92,6 +94,8 @@ export interface FlyRawApiOffer {
   originalPrice?: number;
   categoryRating?: number;
   rating?: number;
+  ratingScale?: number;
+  maxRating?: number;
   reviewsCount?: number;
   thumbnailUrl?: string;
   publicUrl?: string;
@@ -168,13 +172,21 @@ function parseFlyStars(categoryRating: number | undefined): number {
   return clampStars(numeric > 5 ? numeric / 10 : numeric);
 }
 
-function parseFlyRating5(rating: number | undefined): number | null {
+function resolveFlyRatingScale(raw: Pick<FlyRawApiOffer, 'ratingScale' | 'maxRating'>): number {
+  const explicit = Number(raw.ratingScale ?? raw.maxRating ?? FLY_DEFAULT_RATING_SCALE);
+  if (!Number.isFinite(explicit) || explicit <= 0) return FLY_DEFAULT_RATING_SCALE;
+  return explicit;
+}
+
+export function parseFlyRating5(
+  rating: number | undefined,
+  ratingScale = FLY_DEFAULT_RATING_SCALE,
+): number | null {
   const numeric = Number(rating ?? 0);
   if (!Number.isFinite(numeric) || numeric <= 0) return null;
-  if (numeric <= 5) return Math.round(numeric * 100) / 100;
-  if (numeric <= 10) return Math.round((numeric / 2) * 100) / 100;
-  if (numeric <= 100) return Math.round((numeric / 20) * 100) / 100;
-  return null;
+  if (!Number.isFinite(ratingScale) || ratingScale <= 0) return null;
+  if (numeric > ratingScale) return null;
+  return Math.round((numeric / ratingScale) * 5 * 100) / 100;
 }
 
 function resolveFlyNights(raw: FlyRawApiOffer, departureDate: string): number {
@@ -222,7 +234,7 @@ export function mapFlyOffer(
   fallbackOrigin: string,
   todayIso: string,
 ): HolidayRawOffer | null {
-  const originIata = normalizeOriginCode(raw.departureCode) ?? normalizeOriginCode(fallbackOrigin);
+  const originIata = resolveOfferOriginIata(raw.departureCode, fallbackOrigin);
   const departureDate = (raw.departureDate ?? '').trim().slice(0, 10);
   const pricePln = Math.round(Number(raw.price ?? 0));
   if (!originIata || !isValidFutureIsoDate(departureDate, todayIso) || pricePln <= 0) return null;
@@ -248,6 +260,7 @@ function buildMappedFlyOffer(
   const boardGroup = normalizeBoardGroup(raw.catering, raw.cateringName);
   const boardDesc = raw.cateringName?.trim() || defaultBoardDesc(boardGroup);
   const hotelKey = String(raw.objectId ?? raw.hotelId ?? '').trim() || fnv1aHex(`${country}:${hotelName}`);
+  const merlinxId = normalizeMerlinxId(raw.objectId);
   const operatorCode = (raw.operator ?? 'FLY').trim().toUpperCase() || 'FLY';
   const rawId = String(raw.id ?? '').trim();
   const rawRef = Math.round(Number(raw.beforeDiscountPrice ?? raw.originalPrice ?? 0));
@@ -263,7 +276,7 @@ function buildMappedFlyOffer(
     tourOperator: raw.operatorName?.trim() || operatorCode,
     operatorCode,
     stars: parseFlyStars(raw.categoryRating),
-    rating5: parseFlyRating5(raw.rating),
+    rating5: parseFlyRating5(raw.rating, resolveFlyRatingScale(raw)),
     reviewsCount: reviewsNum > 0 ? reviewsNum : null,
     originIata,
     departureDate,
@@ -277,6 +290,7 @@ function buildMappedFlyOffer(
     tagsMask: buildFlyTags(raw, boardGroup, `${raw.catering ?? ''} ${boardDesc}`, country),
     flagsMask: 0,
     giataCode: null,
+    ...(merlinxId ? { merlinxId } : {}),
     regionCluster: normalizeRegionCluster(region),
   };
 }

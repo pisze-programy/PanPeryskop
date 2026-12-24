@@ -2,7 +2,6 @@ import {
   EXOTIC_WAKACJE_COUNTRY_IDS,
   HOLIDAY_AIRPORTS,
   isExoticCountry,
-  normalizeOriginCode,
   type HolidayAirportSpec,
 } from '../airports';
 import { normalizeRegionCluster } from '../dedup';
@@ -20,6 +19,7 @@ import {
 } from '../signals';
 import type { BoardGroup, HolidayRawOffer } from '../types';
 import { buildWakacjeOfferUrl, canonicalizeWakacjeImageUrl } from '../urlSanitizer';
+import { resolveOfferOriginIata } from './providerUtils';
 
 export const WAKACJE_OFFERS_ENDPOINT = 'https://www.wakacje.pl/v2/api/offers';
 export const WAKACJE_PAGE_LIMIT = 100;
@@ -451,7 +451,7 @@ function buildMappedWakacjeOffer(
   fallbackOrigin: string,
   isRoundTripSlice: boolean,
 ): HolidayRawOffer | null {
-  const originIata = normalizeOriginCode(raw.departurePlaceCode) ?? normalizeOriginCode(fallbackOrigin);
+  const originIata = resolveOfferOriginIata(raw.departurePlaceCode, fallbackOrigin);
   const isRoundTrip = isWakacjeRoundTrip(raw, isRoundTripSlice);
   const country = raw.place?.country?.name?.trim() ?? '';
   const region = resolveWakacjeRegion(raw.place?.region?.name, isRoundTrip);

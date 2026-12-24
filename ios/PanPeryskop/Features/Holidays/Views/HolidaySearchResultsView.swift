@@ -4,6 +4,7 @@ struct HolidaySearchResultsView: View {
     let trimmedQuery: String
     let results: [HolidaySearchResultRow]
     let discoveryHub: HolidaySearchDiscoveryHubData
+    let isLoadingHub: Bool
     let filter: HolidayFilterState
     let datePillTitle: String
     let destinationPillTitle: String
@@ -38,6 +39,8 @@ struct HolidaySearchResultsView: View {
                 onSelectOffer: onSelectOffer,
                 onSelectQuery: onSelectQuery
             )
+        } else if isLoadingHub {
+            HolidaySearchHubSkeletonView(bottomContentInset: bottomContentInset)
         } else {
             placeholderScrollView
         }

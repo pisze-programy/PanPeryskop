@@ -166,6 +166,7 @@ struct HolidaysScreen: View {
             trimmedQuery: viewModel.trimmedSearchQuery,
             results: viewModel.searchResultRows,
             discoveryHub: viewModel.searchDiscoveryHub,
+            isLoadingHub: viewModel.isSearchHubLoading,
             filter: viewModel.filter,
             datePillTitle: datePillTitle,
             destinationPillTitle: destinationPillTitle,

@@ -1777,6 +1777,533 @@ final class HolidaysV2ParityTests: XCTestCase {
         XCTAssertEqual(restartedFreshStore.loadSavedOriginCodes(), legacyPolandSet)
     }
 
+    func testPastDepartedOfferFilterAcrossFilteringPlannerHubAndFilterSheet() {
+        let todayIso = "2027-05-10"
+        let expiredDeal = makeParityOffer(
+            id: "past:1",
+            hotel: "Past Resort",
+            country: "Egipt",
+            departureDate: "2027-05-09",
+            price: 1500,
+            discountPercent: 25,
+            referencePricePLN: 2000,
+            discountSource: "hist"
+        )
+        let todayOffer = makeParityOffer(
+            id: "today:1",
+            hotel: "Today Resort",
+            country: "Grecja",
+            departureDate: "2027-05-10",
+            price: 2100
+        )
+        let futureOffer = makeParityOffer(
+            id: "future:1",
+            hotel: "Future Resort",
+            country: "Turcja",
+            departureDate: "2027-06-05",
+            price: 2500
+        )
+        let offers = [expiredDeal, todayOffer, futureOffer]
+
+        let openFiltered = HolidayFiltering.filterAndSort(offers, state: HolidayFilterState(), todayIso: todayIso)
+        XCTAssertEqual(openFiltered.map(\.id), ["today:1", "future:1"])
+
+        var staleWindowFilter = HolidayFilterState()
+        staleWindowFilter.dateWindow = HolidayDateWindow(fromIso: "2027-05-01", toIso: "2027-05-25")
+        let windowFiltered = HolidayFiltering.filterAndSort(offers, state: staleWindowFilter, todayIso: todayIso)
+        XCTAssertEqual(windowFiltered.map(\.id), ["today:1"])
+
+        let plan = HolidayDiscoveryPlanner.buildPlan(
+            originOffers: offers,
+            allCountryFallbackOffers: [expiredDeal, expiredDeal, expiredDeal],
+            showsOriginTag: false,
+            originCityLabel: "Poznań",
+            filter: HolidayFilterState(),
+            todayIso: todayIso
+        )
+        XCTAssertEqual(plan.filteredOffers.map(\.id), ["today:1", "future:1"])
+        XCTAssertEqual(plan.dealsOfferCount, 0)
+        XCTAssertEqual(Set(plan.countryFacets.map(\.country)), ["Grecja", "Turcja"])
+
+        var unmatchedCountryFilter = HolidayFilterState()
+        unmatchedCountryFilter.countries = ["Japonia"]
+        let emptyPlan = HolidayDiscoveryPlanner.buildPlan(
+            originOffers: [expiredDeal],
+            allCountryFallbackOffers: [expiredDeal, expiredDeal, expiredDeal],
+            showsOriginTag: false,
+            originCityLabel: "Poznań",
+            filter: unmatchedCountryFilter,
+            todayIso: todayIso
+        )
+        XCTAssertTrue(emptyPlan.emptyFallbackShelves.isEmpty)
+
+        let expiredOnlyHub = HolidayDiscoveryHubBuilder.build(
+            offers: [expiredDeal],
+            originLabel: "Poznań",
+            showsOriginTag: false,
+            todayIso: todayIso
+        )
+        XCTAssertTrue(expiredOnlyHub.isEmpty)
+
+        let scopedSheetOffers = HolidayFilterSheet.topBarScopedOffers(
+            from: offers,
+            filter: HolidayFilterState(),
+            todayIso: todayIso
+        )
+        XCTAssertEqual(scopedSheetOffers.map(\.id), ["today:1", "future:1"])
+    }
+
+    func testTripTypeOrSemanticsAndFilterSheetBrowseFallbackFacets() async {
+        let todayIso = "2027-05-01"
+        let lastMinuteOnly = makeParityOffer(
+            id: "lm:1",
+            hotel: "Urgent Bay",
+            country: "Egipt",
+            departureDate: "2027-05-12",
+            boardGroup: .allInclusive,
+            price: 1900,
+            tagFlags: [.lastMinute]
+        )
+        let firstMinuteOnly = makeParityOffer(
+            id: "fm:1",
+            hotel: "Summer Palace",
+            country: "Grecja",
+            departureDate: "2027-08-15",
+            boardGroup: .hb,
+            price: 2700,
+            tagFlags: [.firstMinute]
+        )
+        let plainFuture = makeParityOffer(
+            id: "plain:1",
+            hotel: "Regular Inn",
+            country: "Turcja",
+            departureDate: "2027-07-10",
+            boardGroup: .bb,
+            price: 2300
+        )
+
+        var orTripFilter = HolidayFilterState()
+        orTripFilter.tripTypes = [.lastMinute, .firstMinute]
+        let matched = HolidayFiltering.filterAndSort(
+            [lastMinuteOnly, firstMinuteOnly, plainFuture],
+            state: orTripFilter,
+            todayIso: todayIso
+        )
+        XCTAssertEqual(matched.map(\.id), ["lm:1", "fm:1"])
+
+        var activeLastMinuteFilter = HolidayFilterState()
+        activeLastMinuteFilter.tripTypes = [.lastMinute]
+        let browseFallback = [lastMinuteOnly, firstMinuteOnly, plainFuture]
+
+        let facets = HolidayFilterSheet.resolveAvailableFacets(
+            offers: [lastMinuteOnly],
+            facetSourceOffers: browseFallback,
+            filter: activeLastMinuteFilter,
+            todayIso: todayIso
+        )
+        XCTAssertTrue(facets.tripTypes.contains(.lastMinute))
+        XCTAssertTrue(facets.tripTypes.contains(.firstMinute))
+        XCTAssertTrue(facets.boards.contains(.halfBoard))
+
+        let lmDraftSource = HolidayFilterSheet.countSourceOffers(
+            offers: [lastMinuteOnly],
+            facetSourceOffers: browseFallback,
+            draft: activeLastMinuteFilter
+        )
+        XCTAssertEqual(lmDraftSource.map(\.id), ["lm:1"])
+
+        var clearedDraft = HolidayFilterState()
+        let clearedSource = HolidayFilterSheet.countSourceOffers(
+            offers: [lastMinuteOnly],
+            facetSourceOffers: browseFallback,
+            draft: clearedDraft
+        )
+        XCTAssertEqual(clearedSource.count, 3)
+
+        clearedDraft.tripTypes = [.firstMinute]
+        let fmDraftSource = HolidayFilterSheet.countSourceOffers(
+            offers: [lastMinuteOnly],
+            facetSourceOffers: browseFallback,
+            draft: clearedDraft
+        )
+        let fmCount = await HolidayFilterSheet.countMatchingOffMainActor(
+            offers: fmDraftSource,
+            state: clearedDraft,
+            todayIso: todayIso
+        )
+        XCTAssertEqual(fmCount, 1)
+
+        let combinedSource = HolidayFilterSheet.countSourceOffers(
+            offers: [lastMinuteOnly],
+            facetSourceOffers: browseFallback,
+            draft: orTripFilter
+        )
+        let combinedCount = await HolidayFilterSheet.countMatchingOffMainActor(
+            offers: combinedSource,
+            state: orTripFilter,
+            todayIso: todayIso
+        )
+        XCTAssertEqual(combinedCount, 2)
+
+        var datedFilter = HolidayFilterState()
+        datedFilter.dateWindow = HolidayDateWindow(fromIso: "2027-05-05", toIso: "2027-05-25")
+        let datedFacets = HolidayFilterSheet.resolveAvailableFacets(
+            offers: [lastMinuteOnly],
+            facetSourceOffers: browseFallback,
+            filter: datedFilter,
+            todayIso: todayIso
+        )
+        XCTAssertFalse(datedFacets.tripTypes.contains(.firstMinute))
+        let datedSource = HolidayFilterSheet.countSourceOffers(
+            offers: [lastMinuteOnly],
+            facetSourceOffers: browseFallback,
+            draft: datedFilter
+        )
+        XCTAssertEqual(datedSource.map(\.id), ["lm:1"])
+    }
+
+    func testFuzzyMatcherLastMinuteFifteenToThirtyDayParityHubIsEmptyAndFacetSSOT() {
+        let todayIso = "2027-05-01"
+        let twentyDayOffer = makeParityOffer(
+            id: "lm-20d",
+            hotel: "Horizon Sands",
+            country: "Egipt",
+            stars: 4,
+            departureDate: "2027-05-21",
+            boardGroup: .bb,
+            price: 2100
+        )
+        let thirtyOneDayOffer = makeParityOffer(
+            id: "non-lm-31d",
+            hotel: "Distant Palms",
+            country: "Grecja",
+            stars: 4,
+            departureDate: "2027-06-01",
+            boardGroup: .bb,
+            price: 2200
+        )
+        let offers = [twentyDayOffer, thirtyOneDayOffer]
+
+        let hub = HolidayDiscoveryHubBuilder.build(
+            offers: offers,
+            originLabel: "Poznań",
+            showsOriginTag: false,
+            todayIso: todayIso
+        )
+        XCTAssertTrue(hub.quickPresets.contains { $0.id == "last_minute" })
+        XCTAssertFalse(hub.isEmpty)
+
+        let docs = HolidayFuzzyMatcher.prepareDocuments(from: offers, todayIso: todayIso)
+        let lmMatches = HolidayFuzzyMatcher.search(query: "Last Minute", in: docs)
+        XCTAssertEqual(lmMatches.map(\.offer.id), ["lm-20d"])
+
+        let noPresetHub = HolidayDiscoveryHubBuilder.build(
+            offers: [thirtyOneDayOffer],
+            originLabel: "Poznań",
+            showsOriginTag: false,
+            todayIso: todayIso
+        )
+        XCTAssertTrue(noPresetHub.quickPresets.isEmpty)
+        XCTAssertTrue(noPresetHub.isEmpty)
+
+        let multiCountryOffers = [
+            makeParityOffer(id: "c1", hotel: "H1", country: "Egipt", departureDate: "2027-06-10", price: 2000),
+            makeParityOffer(id: "c2", hotel: "H2", country: "Egipt", departureDate: "2027-06-12", price: 1900),
+            makeParityOffer(id: "c3", hotel: "H3", country: "Grecja", departureDate: "2027-06-14", price: 2300),
+            makeParityOffer(id: "c4", hotel: "H4", country: "Turcja", departureDate: "2027-06-16", price: 2100),
+        ]
+        let allFacets = HolidayDiscoveryPlanner.buildCountryFacets(from: multiCountryOffers)
+        let limitedFacets = HolidayDiscoveryPlanner.buildCountryFacets(from: multiCountryOffers, limit: 2)
+        XCTAssertEqual(allFacets.count, 3)
+        XCTAssertEqual(limitedFacets, Array(allFacets.prefix(2)))
+        XCTAssertEqual(limitedFacets.map(\.country), ["Egipt", "Grecja"])
+    }
+
+    func testLoadHotelTermsForwardsMatchReturnDateForLastMinuteWindow() async throws {
+        let catalog = try JSONDecoder().decode(HolidayV2Catalog.self, from: makeWave1CatalogData())
+        let manifest = HolidayV2Manifest(
+            v: 2,
+            enabled: true,
+            disabledMessage: nil,
+            gen: "20270501",
+            updatedAt: 1_809_129_600_000,
+            catalogPath: "v2/hotels/catalog.20270501.json",
+            catalogEtag: "\"cat1\"",
+            seoSummaryPath: "v2/seo/summary.20270501.json",
+            totalOffers: 10,
+            totalHotels: 4,
+            activeSources: ["fly.pl"],
+            origins: [
+                HolidayV2OriginManifestEntry(
+                    code: "POZ",
+                    city: "Poznań",
+                    name: "Poznań",
+                    country: "PL",
+                    tier: 1,
+                    offerCount: 10,
+                    hotelCount: 4,
+                    minPricePln: 1800,
+                    browsePath: "v2/browse/POZ.20270501.json",
+                    calendarPath: "v2/calendar/POZ.20270501.json",
+                    termShards: ["2027-05", "2027-06"]
+                ),
+            ]
+        )
+
+        let requestedPaths = ParityLockedList<String>()
+        StubURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            requestedPaths.append(path)
+            if path == "/v2/terms/POZ/2027-05.20270501.json" {
+                let body = """
+                {"v":2,"gen":"20270501","origin":"POZ","shardKey":"2027-05","baseDay":"2027-05-01","count":2,
+                  "h":[1,1],"src":[0,0],"d":[9,28],"ni":[7,7],"b":[0,0],"op":[1,1],
+                  "z":[1899,1999],"r":[0,0],
+                  "u":["hiltonMay10Token123456789","hiltonMay29Token123456789"],
+                  "fl":[0,0],"oc":[1,1],"sc":[880,860]}
+                """.data(using: .utf8)!
+                return Self.stubResponse(for: request, statusCode: 200, body: body)
+            }
+            if path == "/v2/terms/POZ/2027-06.20270501.json" {
+                let body = """
+                {"v":2,"gen":"20270501","origin":"POZ","shardKey":"2027-06","baseDay":"2027-06-01","count":1,
+                  "h":[1],"src":[0],"d":[0],"ni":[7],"b":[0],"op":[1],
+                  "z":[2099],"r":[0],"u":["hiltonJun01Token123456789"],"fl":[0],"oc":[1],"sc":[840]}
+                """.data(using: .utf8)!
+                return Self.stubResponse(for: request, statusCode: 200, body: body)
+            }
+            return Self.stubResponse(for: request, statusCode: 404)
+        }
+
+        let seedOffer = makeParityOffer(
+            id: "seed:hilton",
+            hotel: "Hilton Nubian",
+            country: "Egipt",
+            region: "Marsa Alam",
+            origin: "POZ",
+            departureDate: "2027-05-10",
+            price: 1899,
+            catalogHotelId: "giata:1335"
+        )
+        let group = HolidayHotelGroup(id: seedOffer.id, primaryOffer: seedOffer, terms: [seedOffer])
+        let window = HolidayDateWindow(fromIso: "2027-05-02", toIso: "2027-06-01")
+        let client = makeHTTPClient(baseURL: "https://cdn.test.local")
+        let cache = HolidayV2ShardCache(diskCache: makeStore().diskCache)
+        let now = Date(timeIntervalSince1970: 1_809_129_600)
+
+        let strictTerms = await HolidayV2Loader.loadHotelTerms(
+            for: group,
+            origins: ["POZ"],
+            todayIso: "2027-05-02",
+            dateWindow: window,
+            matchReturnDate: true,
+            manifest: manifest,
+            catalog: catalog,
+            client: client,
+            cache: cache,
+            now: now
+        )
+        XCTAssertEqual(strictTerms.map(\.departureDate), ["2027-05-10"])
+        XCTAssertFalse(requestedPaths.values.contains("/v2/terms/POZ/2027-06.20270501.json"))
+
+        let departureOnlyTerms = await HolidayV2Loader.loadHotelTerms(
+            for: group,
+            origins: ["POZ"],
+            todayIso: "2027-05-02",
+            dateWindow: window,
+            matchReturnDate: false,
+            manifest: manifest,
+            catalog: catalog,
+            client: client,
+            cache: cache,
+            now: now
+        )
+        XCTAssertEqual(
+            Set(departureOnlyTerms.map(\.departureDate)),
+            ["2027-05-10", "2027-05-29", "2027-06-01"]
+        )
+        XCTAssertTrue(requestedPaths.values.contains("/v2/terms/POZ/2027-06.20270501.json"))
+    }
+
+    func testGen1IntegerTermsScoreScaleAndExactBrowseRepresentativeMatching() throws {
+        let catalog = try JSONDecoder().decode(HolidayV2Catalog.self, from: makeWave1CatalogData())
+
+        let gen1IntTermsJSON = """
+        {
+          "v": 2, "gen": "20261224", "origin": "PRG", "shardKey": "2027-06", "baseDay": "2027-06-01",
+          "count": 2,
+          "h": [1, 3], "src": [0, 0], "d": [5, 10], "ni": [7, 7], "b": [0, 0], "op": [1, 1],
+          "z": [2500, 2900], "r": [0, 0],
+          "u": ["prgTermsIntToken12345678", "prgTermsIntToken22345678"],
+          "fl": [0, 0], "oc": [1, 1], "sc": [75, 71]
+        }
+        """.data(using: .utf8)!
+        let gen1IntTerms = HolidayV2ShardDecoder.decode(
+            termsShard: try JSONDecoder().decode(HolidayV2TermsShard.self, from: gen1IntTermsJSON),
+            catalog: catalog
+        )
+        XCTAssertEqual(gen1IntTerms.count, 2)
+        XCTAssertEqual(gen1IntTerms[0].score, 75.0, accuracy: 0.001)
+        XCTAssertEqual(gen1IntTerms[1].score, 71.0, accuracy: 0.001)
+
+        let gen2LowScoreWithMpJSON = """
+        {
+          "v": 2, "gen": "20270501", "origin": "POZ", "shardKey": "2027-06", "baseDay": "2027-06-01",
+          "count": 2,
+          "h": [1, 3], "src": [0, 0], "d": [5, 10], "ni": [7, 7], "b": [0, 0], "op": [1, 1],
+          "z": [2500, 2900], "r": [0, 0],
+          "u": ["pozGen2LowToken123456789", "pozGen2LowToken223456789"],
+          "fl": [0, 0], "oc": [2, 1], "sc": [80, 60], "mp": [2800, 0]
+        }
+        """.data(using: .utf8)!
+        let gen2LowTerms = HolidayV2ShardDecoder.decode(
+            termsShard: try JSONDecoder().decode(HolidayV2TermsShard.self, from: gen2LowScoreWithMpJSON),
+            catalog: catalog
+        )
+        XCTAssertEqual(gen2LowTerms[0].score, 8.0, accuracy: 0.001)
+        XCTAssertEqual(gen2LowTerms[1].score, 6.0, accuracy: 0.001)
+
+        let gen2LowBrowseJSON = """
+        {
+          "v": 2, "gen": "20270501", "origin": "POZ", "baseDay": "2027-05-01", "count": 1,
+          "h": [1], "src": [0], "d": [10], "ni": [7], "b": [0], "op": [1],
+          "z": [2500], "r": [0], "u": ["pozGen2LowBrowseTok123456"],
+          "fl": [0], "oc": [1], "sc": [80], "tc": [1], "bm": [1], "fm": [0], "nm": [2], "lm": [0]
+        }
+        """.data(using: .utf8)!
+        let gen2LowBrowse = HolidayV2ShardDecoder.decode(
+            browseShard: try JSONDecoder().decode(HolidayV2BrowseShard.self, from: gen2LowBrowseJSON),
+            catalog: catalog
+        )
+        XCTAssertEqual(gen2LowBrowse.count, 1)
+        XCTAssertEqual(gen2LowBrowse[0].score, 8.0, accuracy: 0.001)
+
+        let representativeBrowseJSON = """
+        {
+          "v": 2, "gen": "20270501", "origin": "POZ", "baseDay": "2027-05-01", "count": 3,
+          "h":   [1, 1, 1],
+          "src": [0, 0, 0],
+          "d":   [20, 30, 45],
+          "ni":  [3, 7, 14],
+          "b":   [2, 0, 0],
+          "op":  [1, 1, 1],
+          "z":   [1200, 2400, 4200],
+          "r":   [0, 2460, 5250],
+          "u":   [
+            "hiltonBbThreeNightsToken1",
+            "hiltonAiSevenNightsToken2",
+            "hiltonAiFourteenDropTok3"
+          ],
+          "fl":  [0, 1, 2],
+          "oc":  [1, 1, 1],
+          "sc":  [720, 810, 890],
+          "tc":  [12, 12, 12],
+          "bm":  [4, 1, 1],
+          "fm":  [0, 1, 2],
+          "nm":  [1, 2, 4],
+          "lm":  [1, 0, 0]
+        }
+        """.data(using: .utf8)!
+        let repOffers = HolidayV2ShardDecoder.decode(
+            browseShard: try JSONDecoder().decode(HolidayV2BrowseShard.self, from: representativeBrowseJSON),
+            catalog: catalog
+        )
+        XCTAssertEqual(repOffers.count, 3)
+
+        var impossibleCombo = HolidayFilterState()
+        impossibleCombo.boards = [.allInclusive]
+        impossibleCombo.nightsBuckets = [.extended]
+        impossibleCombo.maxPricePLN = 3000
+        XCTAssertTrue(
+            HolidayFiltering.filterAndSort(repOffers, state: impossibleCombo, todayIso: "2027-05-01").isEmpty
+        )
+
+        var matchingExtended = impossibleCombo
+        matchingExtended.maxPricePLN = 5000
+        let extendedMatches = HolidayFiltering.filterAndSort(
+            repOffers,
+            state: matchingExtended,
+            todayIso: "2027-05-01"
+        )
+        XCTAssertEqual(extendedMatches.count, 1)
+        XCTAssertEqual(extendedMatches[0].pricePerPerson, 4200)
+        XCTAssertEqual(extendedMatches[0].nights, 14)
+        XCTAssertTrue(extendedMatches[0].offerURL.absoluteString.contains("hiltonAiFourteenDropTok3"))
+
+        var dealsFilter = HolidayFilterState()
+        dealsFilter.tripTypes = [.deals]
+        let dealMatches = HolidayFiltering.filterAndSort(repOffers, state: dealsFilter, todayIso: "2027-05-01")
+        XCTAssertEqual(dealMatches.count, 1)
+        XCTAssertEqual(dealMatches[0].pricePerPerson, 4200)
+        XCTAssertEqual(dealMatches[0].discountPercent, 20)
+
+        let aiPoz = makeParityOffer(
+            id: "poz:ai",
+            hotel: "Hilton Nubian",
+            country: "Egipt",
+            origin: "POZ",
+            departureDate: "2027-07-01",
+            boardGroup: .allInclusive,
+            price: 2400
+        )
+        let uaiBer = makeParityOffer(
+            id: "ber:uai",
+            hotel: "Hilton Nubian",
+            country: "Egipt",
+            origin: "BER",
+            departureDate: "2027-07-01",
+            boardGroup: .allInclusive,
+            price: 2700,
+            tagFlags: [.ultraOr24hAllInclusive]
+        )
+        let deduped = HolidayFiltering.deduplicateMultiOriginOffers([aiPoz, uaiBer])
+        XCTAssertEqual(Set(deduped.map(\.id)), ["poz:ai", "ber:uai"])
+    }
+
+    private func makeParityOffer(
+        id: String,
+        hotel: String,
+        country: String,
+        region: String = "Hurghada",
+        stars: Int = 5,
+        origin: String = "POZ",
+        departureDate: String,
+        nights: Int = 7,
+        boardGroup: HolidayBoardGroup = .allInclusive,
+        price: Int,
+        tagFlags: HolidayOfferTag = [],
+        discountPercent: Int? = nil,
+        referencePricePLN: Int? = nil,
+        discountSource: String? = nil,
+        catalogHotelId: String? = nil
+    ) -> HolidayOffer {
+        HolidayOffer(
+            id: id,
+            hotelName: hotel,
+            country: country,
+            region: region,
+            operatorName: "Itaka",
+            stars: stars,
+            originCode: origin,
+            departureDate: departureDate,
+            nights: nights,
+            boardGroup: boardGroup,
+            boardDescription: boardGroup.polishLabel,
+            pricePerPerson: price,
+            imageURL: URL(string: "https://cdn-1.fly.pl/img/hotel.jpg")!,
+            offerURL: URL(string: "https://fly.pl/wycieczka/egipt,hurghada/hotel/token123456789012/")!,
+            sourceHost: "fly.pl",
+            score: 82.0,
+            rating: 4.7,
+            reviewsCount: 240,
+            tagFlagsRaw: tagFlags.rawValue,
+            discountPercent: discountPercent,
+            referencePricePLN: referencePricePLN,
+            discountSource: discountSource,
+            catalogHotelId: catalogHotelId
+        )
+    }
+
     private func waitUntilGateEntered(_ gate: ParityLockedGate) async {
         var attempts = 0
         while !gate.isEntered && attempts < 200 {

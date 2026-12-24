@@ -661,6 +661,87 @@ test('safeOfferLaunchUrl rejects disallowed hosts and query injection while deco
   });
   assert.equal(safeOfferLaunchUrl(brokenDreamtours), null);
 
+  const legacyDreamtoursGiata = makeOffer({
+    id: 'dt:giata_185342-RZE-20270124-7-all_inclusive-TOPT',
+    sh: 'dreamtours.pl',
+    or: 'RZE',
+    d: '2027-01-24',
+    n: 7,
+    b: 'all_inclusive',
+    u: 'https://dreamtours.pl/wakacje/egipt,sharm-el-sheikh,rixos-sharm-el-sheikh/185342',
+  });
+  assert.equal(isUsableOffer(legacyDreamtoursGiata), true);
+  assert.equal(
+    safeOfferLaunchUrl(legacyDreamtoursGiata),
+    'https://dreamtours.pl/egipt,sharm-el-sheikh,rixos-sharm-el-sheikh,185342?dateF=2027-01-24&dateT=2027-01-31&durF=7&durT=7&dep=RZE&board=AI&adl=2&drawer=true',
+  );
+
+  const legacyDreamtoursMerlinx = makeOffer({
+    id: 'dt:merlinx_33-WAW-20261229-7-hb-TOPT',
+    sh: 'dreamtours.pl',
+    or: 'WAW',
+    d: '2026-12-29',
+    n: 7,
+    b: 'hb',
+    u: 'https://dreamtours.pl/wakacje/egipt,hurghada,sunrise-holidays-resort/33',
+  });
+  assert.equal(isUsableOffer(legacyDreamtoursMerlinx), true);
+  assert.equal(
+    safeOfferLaunchUrl(legacyDreamtoursMerlinx),
+    'https://dreamtours.pl/egipt,hurghada,sunrise-holidays-resort,33-m?dateF=2026-12-29&dateT=2027-01-05&durF=7&durT=7&dep=WAW&board=HB&adl=2&drawer=true',
+  );
+
+  const legacyDreamtoursUnprefixed = makeOffer({
+    id: 'dt:33-WAW-20261229-7-hb-TOPT',
+    sh: 'dreamtours.pl',
+    or: 'WAW',
+    d: '2026-12-29',
+    n: 7,
+    b: 'hb',
+    u: 'https://dreamtours.pl/wakacje/egipt,hurghada,sunrise-holidays-resort/33?departureAirports=WAW&dateF=2026-12-29',
+  });
+  assert.equal(isUsableOffer(legacyDreamtoursUnprefixed), true);
+  assert.equal(
+    safeOfferLaunchUrl(legacyDreamtoursUnprefixed),
+    'https://dreamtours.pl/egipt,hurghada,sunrise-holidays-resort,33-m?dateF=2026-12-29&dateT=2027-01-05&durF=7&durT=7&dep=WAW&board=HB&adl=2&drawer=true',
+  );
+
+  const legacyDreamtoursInjected = makeOffer({
+    id: 'dt:giata_185342-RZE-20270124-7-all_inclusive-TOPT',
+    sh: 'dreamtours.pl',
+    u: 'https://dreamtours.pl/wakacje/egipt,sharm-el-sheikh/185342?evil=1',
+  });
+  assert.equal(isUsableOffer(legacyDreamtoursInjected), false);
+  assert.equal(safeOfferLaunchUrl(legacyDreamtoursInjected), null);
+
+  const validRainbow = makeOffer({
+    id: 'rpl:2002',
+    sh: 'r.pl',
+    or: 'POZ',
+    d: '2026-06-11',
+    n: 7,
+    b: 'all_inclusive',
+    u: 'https://r.pl/grecja-kreta/rainbow-grecja-club',
+  });
+  assert.equal(
+    safeOfferLaunchUrl(validRainbow),
+    'https://r.pl/grecja-kreta/rainbow-grecja-club?data=2026-06-11&dlugoscPobytu=8&iataWyjazdu=POZ&wyzywienie=all-inclusive&liczbaPokoi=1&czyCenaZaWszystkich=1&wiek=1990-01-01&wiek=1990-01-01',
+  );
+
+  const validRainbowProg = makeOffer({
+    id: 'rpl:2003',
+    sh: 'r.pl',
+    or: 'WAW',
+    d: '2026-07-01',
+    n: 10,
+    b: 'prog',
+    u: 'https://r.pl/grecja-objazd/klasyczna-kreta?unikalnyKluczOferty=EXPIRED_TOKEN',
+  });
+  assert.equal(
+    safeOfferLaunchUrl(validRainbowProg),
+    'https://r.pl/grecja-objazd/klasyczna-kreta?data=2026-07-01&dlugoscPobytu=11&iataWyjazdu=WAW&liczbaPokoi=1&czyCenaZaWszystkich=1&wiek=1990-01-01&wiek=1990-01-01',
+  );
+
   const injectedWakacje = makeOffer({
     id: 'bad-1',
     u: 'https://www.wakacje.pl/oferty/egipt/hurghada/hotel-1.html?evil=1',
@@ -1012,7 +1093,13 @@ test('v2 holidaySummary drives full-catalog counts, prices, months, multi-provid
 
   const outbound = extractOutboundAnchors(hubHtml);
   assert.ok(outbound.some((a) => a.href.startsWith('https://fly.pl/wycieczka/')));
-  assert.ok(outbound.some((a) => a.href.startsWith('https://r.pl/grecja-kreta/')));
+  assert.ok(
+    outbound.some(
+      (a) =>
+        a.href ===
+        'https://r.pl/grecja-kreta/rainbow-grecja-club?data=2026-06-11&amp;dlugoscPobytu=8&amp;iataWyjazdu=POZ&amp;wyzywienie=all-inclusive&amp;liczbaPokoi=1&amp;czyCenaZaWszystkich=1&amp;wiek=1990-01-01&amp;wiek=1990-01-01',
+    ),
+  );
   assert.ok(
     outbound.some(
       (a) =>
@@ -1021,6 +1108,7 @@ test('v2 holidaySummary drives full-catalog counts, prices, months, multi-provid
     ),
   );
   assert.ok(outbound.some((a) => a.href.startsWith('https://www.wakacje.pl/oferty/')));
+  assert.equal(hubHtml.includes('przygraniczne'), false, 'Hub page must not contain przygraniczne wording');
 
   const hubSchemas = extractJsonLdBlocks(hubHtml);
   const agg = hubSchemas.find((node) => node['@type'] === 'AggregateOffer');
@@ -1516,4 +1604,63 @@ test('holidaysDisabled suppresses stale or legacy offers from wakacje generator'
   assert.equal(hubHtml.includes('<script>alert(1)</script>'), false);
   assert.ok(hubHtml.includes('Moduł &lt;script&gt;alert(1)&lt;/script&gt; wyłączony.'));
   assert.equal(extractOutboundAnchors(hubHtml).length, 0);
+});
+
+test('P1-9: generateWakacjePages retains legacy Gen-1 Dreamtours offers and migrates outbound URLs', () => {
+  const gen1Giata = makeOffer({
+    id: 'dt:giata_185342-RZE-20260704-7-all_inclusive-TOPT',
+    h: 'Rixos Legacy Gen1',
+    c: 'Egipt',
+    r: 'Sharm El Sheikh',
+    o: 'Top Touristik',
+    or: 'RZE',
+    d: '2026-07-04',
+    n: 7,
+    b: 'all_inclusive',
+    z: 2799,
+    u: 'https://dreamtours.pl/wakacje/egipt,sharm-el-sheikh,rixos-sharm-el-sheikh/185342',
+    im: 'https://cdn.dreamtours.pl/hotels/rixos.jpg',
+    sh: 'dreamtours.pl',
+    sc: 94,
+  });
+  const gen1Merlinx = makeOffer({
+    id: 'dt:33-WAW-20260710-7-hb-TOPT',
+    h: 'Sunrise Legacy MerlinX',
+    c: 'Egipt',
+    r: 'Hurghada',
+    o: 'Top Touristik',
+    or: 'WAW',
+    d: '2026-07-10',
+    n: 7,
+    b: 'hb',
+    z: 2399,
+    u: 'https://dreamtours.pl/wakacje/egipt,hurghada,sunrise-holidays-resort/33',
+    im: 'https://cdn.dreamtours.pl/hotels/sunrise.jpg',
+    sh: 'dreamtours.pl',
+    sc: 91,
+  });
+  const summary = buildSampleV2Summary();
+  summary.overall = {
+    ...summary.overall,
+    topOffers: [gen1Giata, gen1Merlinx],
+  };
+  const pages = generateWakacjePages({ ...makeBaseSiteData('live'), holidaySummary: summary });
+  const hubHtml = pages.find((p) => p.path === '/wakacje')?.html ?? '';
+  assert.ok(hubHtml.includes('Rixos Legacy Gen1'));
+  assert.ok(hubHtml.includes('Sunrise Legacy MerlinX'));
+  const outbound = extractOutboundAnchors(hubHtml);
+  assert.ok(
+    outbound.some(
+      (a) =>
+        a.href ===
+        'https://dreamtours.pl/egipt,sharm-el-sheikh,rixos-sharm-el-sheikh,185342?dateF=2026-07-04&amp;dateT=2026-07-11&amp;durF=7&amp;durT=7&amp;dep=RZE&amp;board=AI&amp;adl=2&amp;drawer=true',
+    ),
+  );
+  assert.ok(
+    outbound.some(
+      (a) =>
+        a.href ===
+        'https://dreamtours.pl/egipt,hurghada,sunrise-holidays-resort,33-m?dateF=2026-07-10&amp;dateT=2026-07-17&amp;durF=7&amp;durT=7&amp;dep=WAW&amp;board=HB&amp;adl=2&amp;drawer=true',
+    ),
+  );
 });

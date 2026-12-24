@@ -127,7 +127,7 @@ function buildHubCardSections(dataset: WakacjeDataset): SeoCardSection[] {
     },
     {
       heading: 'Wakacje według lotniska wylotu',
-      lead: '15 lotnisk w Polsce oraz wygodne wyloty przygraniczne z Berlina i Pragi.',
+      lead: '15 lotnisk w Polsce oraz wyloty z Berlina i Pragi.',
       cards: buildAirportCards(dataset.airports),
     },
   ];

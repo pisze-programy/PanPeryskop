@@ -1,6 +1,8 @@
 import {
   buildDreamtoursDeepLinkUrl,
+  buildRainbowDeepLinkUrl,
   isAllowedHolidayOfferUrl,
+  isBlockedHolidayUrl,
   isHolidaySourceHost,
 } from '../../../config/holidayProviders';
 import {
@@ -75,9 +77,53 @@ function hasValidOfferMetrics(offer: HolidayOfferWire): boolean {
   return typeof offer.sc === 'number' && Number.isFinite(offer.sc);
 }
 
+const LEGACY_DREAMTOURS_URL_RE =
+  /^https:\/\/(?:www\.)?dreamtours\.pl\/(?:wakacje|oferty|hotele)\/([a-z0-9,-]+(?:\/[a-z0-9,-]+){0,2})\/([1-9]\d*)\/?$/i;
+const DREAMTOURS_TRAILING_ID_RE = /,\d+(?:-m)?$/;
+
+function isGiataDreamtoursOfferId(offerId: string, rawToken: string): boolean {
+  const lower = offerId.trim().toLowerCase();
+  if (lower === `giata:${rawToken}`) return true;
+  if (lower === `dt:giata_${rawToken}` || lower === `dt:giata:${rawToken}`) return true;
+  return lower.startsWith(`dt:giata_${rawToken}-`) || lower.startsWith(`dt:giata:${rawToken}-`);
+}
+
+function normalizeLegacyDreamtoursSlug(rawSlug: string): string {
+  return rawSlug
+    .toLowerCase()
+    .replace(/\//g, ',')
+    .replace(/,+/g, ',')
+    .replace(/^,+|,+$/g, '')
+    .replace(DREAMTOURS_TRAILING_ID_RE, '')
+    .replace(/^,+|,+$/g, '');
+}
+
+function migrateLegacyDreamtoursUrl(rawUrl: string, offerId: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.includes('#') || isBlockedHolidayUrl(trimmed)) return null;
+  const queryIdx = trimmed.indexOf('?');
+  const basePart = queryIdx < 0 ? trimmed : trimmed.slice(0, queryIdx);
+  const match = LEGACY_DREAMTOURS_URL_RE.exec(basePart);
+  if (!match) return null;
+  const slug = normalizeLegacyDreamtoursSlug(match[1]);
+  const rawToken = match[2];
+  if (!slug) return null;
+  const resolvedToken = isGiataDreamtoursOfferId(offerId, rawToken) ? rawToken : `${rawToken}-m`;
+  const migratedBase = `https://dreamtours.pl/${slug},${resolvedToken}`;
+  const candidate = queryIdx < 0 ? migratedBase : `${migratedBase}?${trimmed.slice(queryIdx + 1)}`;
+  return isAllowedHolidayOfferUrl(candidate, 'dreamtours.pl') ? migratedBase : null;
+}
+
+function resolveValidatedOfferUrl(offer: Pick<HolidayOfferWire, 'id' | 'sh' | 'u'>): string | null {
+  if (!isHolidaySourceHost(offer.sh) || typeof offer.u !== 'string') return null;
+  if (isAllowedHolidayOfferUrl(offer.u, offer.sh)) return offer.u;
+  const offerId = typeof offer.id === 'string' ? offer.id : '';
+  if (offer.sh === 'dreamtours.pl') return migrateLegacyDreamtoursUrl(offer.u, offerId);
+  return null;
+}
+
 function hasValidOfferSourceAndOptionalFields(offer: HolidayOfferWire): boolean {
-  if (!isHolidaySourceHost(offer.sh)) return false;
-  if (typeof offer.u !== 'string' || !isAllowedHolidayOfferUrl(offer.u, offer.sh)) return false;
+  if (!resolveValidatedOfferUrl(offer)) return false;
   if (!isValidOptionalRating(offer.rt) || !isValidOptionalPositiveInt(offer.oc)) return false;
   if (!isValidOptionalDiscountPercent(offer.dp) || !isValidOptionalPositiveNumber(offer.pp)) {
     return false;
@@ -94,34 +140,50 @@ export function isUsableOffer(offer: HolidayOfferWire): boolean {
   return hasValidOfferSourceAndOptionalFields(offer);
 }
 
-function decorateWakacjeLaunchUrl(offer: HolidayOfferWire): string {
-  if (!isValidIsoDate(offer.d) || !Number.isInteger(offer.n) || offer.n <= 0) return offer.u;
+function decorateWakacjeLaunchUrl(offer: HolidayOfferWire, baseUrl: string): string {
+  const cleanBase = baseUrl.split('?')[0];
+  if (!isValidIsoDate(offer.d) || !Number.isInteger(offer.n) || offer.n <= 0) return cleanBase;
   const airport = WAKACJE_AIRPORT_BY_CODE.get(offer.or);
-  if (!airport) return offer.u;
+  if (!airport) return cleanBase;
   const boardToken = WAKACJE_BOARD_QUERY_TOKEN[offer.b];
-  return `${offer.u}?od-${offer.d},${offer.n}-dni,${boardToken},${airport.wakacjeQueryToken}`;
+  return `${cleanBase}?od-${offer.d},${offer.n}-dni,${boardToken},${airport.wakacjeQueryToken}`;
 }
 
-function decorateDreamtoursLaunchUrl(offer: HolidayOfferWire): string {
-  if (typeof offer.d !== 'string' || !Number.isInteger(offer.n)) return offer.u;
+function decorateDreamtoursLaunchUrl(offer: HolidayOfferWire, baseUrl: string): string {
+  if (typeof offer.d !== 'string' || !Number.isInteger(offer.n)) return baseUrl;
   const origin = typeof offer.or === 'string' ? offer.or.trim().toUpperCase() : '';
-  if (!KNOWN_ORIGIN_IATAS.has(origin)) return offer.u;
+  if (!KNOWN_ORIGIN_IATAS.has(origin)) return baseUrl;
   return (
-    buildDreamtoursDeepLinkUrl(offer.u, {
+    buildDreamtoursDeepLinkUrl(baseUrl, {
       originIata: origin,
       departureDate: offer.d,
       nights: offer.n,
       boardGroup: offer.b,
-    }) ?? offer.u
+    }) ?? baseUrl
+  );
+}
+
+function decorateRainbowLaunchUrl(offer: HolidayOfferWire, baseUrl: string): string {
+  if (typeof offer.d !== 'string' || !Number.isInteger(offer.n)) return baseUrl;
+  const origin = typeof offer.or === 'string' ? offer.or.trim().toUpperCase() : '';
+  if (!KNOWN_ORIGIN_IATAS.has(origin)) return baseUrl;
+  return (
+    buildRainbowDeepLinkUrl(baseUrl, {
+      originIata: origin,
+      departureDate: offer.d,
+      nights: offer.n,
+      boardGroup: offer.b,
+    }) ?? baseUrl
   );
 }
 
 export function safeOfferLaunchUrl(offer: HolidayOfferWire): string | null {
-  if (!isHolidaySourceHost(offer.sh) || typeof offer.u !== 'string') return null;
-  if (!isAllowedHolidayOfferUrl(offer.u, offer.sh)) return null;
-  if (offer.sh === 'wakacje.pl') return decorateWakacjeLaunchUrl(offer);
-  if (offer.sh === 'dreamtours.pl') return decorateDreamtoursLaunchUrl(offer);
-  return offer.u;
+  const resolvedUrl = resolveValidatedOfferUrl(offer);
+  if (!resolvedUrl) return null;
+  if (offer.sh === 'wakacje.pl') return decorateWakacjeLaunchUrl(offer, resolvedUrl);
+  if (offer.sh === 'dreamtours.pl') return decorateDreamtoursLaunchUrl(offer, resolvedUrl);
+  if (offer.sh === 'r.pl') return decorateRainbowLaunchUrl(offer, resolvedUrl);
+  return resolvedUrl;
 }
 
 export function offerArbitrageSaving(offer: HolidayOfferWire): number {

@@ -1,15 +1,22 @@
 import type { HolidaySourceIndex } from '../../config/holidayProviders';
 import {
   compareAscii,
+  type HolidayDiscountSource,
   type HolidayV2BoardIndex,
   type HolidayV2BrowseShard,
   type HolidayV2CalendarDayEntry,
   type HolidayV2CalendarShard,
 } from '../../config/holidays';
-import { nightsBucketMaskForNights } from '../../config/holidaySignals';
+import {
+  HOLIDAY_SIGNAL_HIST_DROP,
+  HOLIDAY_SIGNAL_OP_PROMO,
+  isVerifiedDropBadge,
+  nightsBucketMaskForNights,
+} from '../../config/holidaySignals';
 import type { EncodedV2OfferRow } from './rowEncoder';
 
 const BROWSE_LAST_MINUTE_MAX_DAYS = 30;
+export const MAX_BROWSE_ROWS_PER_HOTEL = 8;
 
 export interface MutableDayStat {
   count: number;
@@ -37,13 +44,16 @@ export interface CompactBrowseRow {
   wireId: string;
 }
 
-export interface BrowseHotelAccumulator {
+export interface BrowseBucketAccumulator {
   best: CompactBrowseRow;
+  bestDiscounted: CompactBrowseRow | null;
   termCount: number;
-  boardMask: number;
-  flagsMask: number;
-  nightsMask: number;
-  hasLastMinute30d: number;
+  discountedCount: number;
+}
+
+export interface BrowseHotelAccumulator {
+  buckets: Map<number, BrowseBucketAccumulator>;
+  termCount: number;
 }
 
 export interface OriginStreamAccumulator {
@@ -51,6 +61,11 @@ export interface OriginStreamAccumulator {
   minPricePln: number | null;
   browseByHotel: Map<number, BrowseHotelAccumulator>;
   calendarByDay: Map<string, MutableDayStat>;
+}
+
+interface EmittedBrowseRow {
+  row: CompactBrowseRow;
+  termCount: number;
 }
 
 function toCompactBrowseRow(row: EncodedV2OfferRow): CompactBrowseRow {
@@ -85,19 +100,82 @@ export function compareBrowseCandidateAsc(a: CompactBrowseRow, b: CompactBrowseR
   return compareAscii(a.wireId, b.wireId);
 }
 
+function resolveRowDiscountSource(flagsMask: number): HolidayDiscountSource | null {
+  if ((flagsMask & HOLIDAY_SIGNAL_HIST_DROP) !== 0) return 'hist';
+  if ((flagsMask & HOLIDAY_SIGNAL_OP_PROMO) !== 0) return 'op';
+  return null;
+}
+
+function verifiedDiscountPercent(row: CompactBrowseRow): number {
+  if (row.refPricePln <= row.pricePln) return 0;
+  const source = resolveRowDiscountSource(row.flagsMask);
+  if (!source) return 0;
+  const diff = row.refPricePln - row.pricePln;
+  const percent = Math.round((diff / row.refPricePln) * 100);
+  return isVerifiedDropBadge(percent, source, diff) ? percent : 0;
+}
+
+function compareDiscountedCandidate(a: CompactBrowseRow, b: CompactBrowseRow): number {
+  const pctDiff = verifiedDiscountPercent(b) - verifiedDiscountPercent(a);
+  if (pctDiff !== 0) return pctDiff;
+  return compareBrowseCandidateAsc(a, b);
+}
+
+function isSameBrowseRow(a: CompactBrowseRow, b: CompactBrowseRow): boolean {
+  return (
+    a.wireId === b.wireId &&
+    a.token === b.token &&
+    a.originIdx === b.originIdx &&
+    a.dayOffsetFromToday === b.dayOffsetFromToday &&
+    a.nights === b.nights &&
+    a.pricePln === b.pricePln
+  );
+}
+
 function isWithinLastMinute30d(dayOffsetFromToday: number): number {
   return dayOffsetFromToday >= 0 && dayOffsetFromToday <= BROWSE_LAST_MINUTE_MAX_DAYS ? 1 : 0;
 }
 
-function createBrowseHotelAccumulator(row: EncodedV2OfferRow): BrowseHotelAccumulator {
+function bucketKeyForRow(row: EncodedV2OfferRow): number {
+  return (row.boardIdx << 4) | nightsBucketMaskForNights(row.nights);
+}
+
+function createBrowseBucketAccumulator(candidate: CompactBrowseRow): BrowseBucketAccumulator {
+  const isDiscounted = verifiedDiscountPercent(candidate) > 0;
   return {
-    best: toCompactBrowseRow(row),
+    best: candidate,
+    bestDiscounted: isDiscounted ? candidate : null,
     termCount: 1,
-    boardMask: 1 << row.boardIdx,
-    flagsMask: row.flagsMask,
-    nightsMask: nightsBucketMaskForNights(row.nights),
-    hasLastMinute30d: isWithinLastMinute30d(row.dayOffsetFromToday),
+    discountedCount: isDiscounted ? 1 : 0,
   };
+}
+
+function updateBestDiscounted(
+  bucket: BrowseBucketAccumulator,
+  candidate: CompactBrowseRow,
+): void {
+  if (verifiedDiscountPercent(candidate) <= 0) return;
+  bucket.discountedCount += 1;
+  if (!bucket.bestDiscounted || compareDiscountedCandidate(candidate, bucket.bestDiscounted) < 0) {
+    bucket.bestDiscounted = candidate;
+  }
+}
+
+function updateBrowseBucketAccumulator(
+  bucket: BrowseBucketAccumulator,
+  candidate: CompactBrowseRow,
+): void {
+  bucket.termCount += 1;
+  if (compareBrowseCandidateAsc(candidate, bucket.best) < 0) {
+    bucket.best = candidate;
+  }
+  updateBestDiscounted(bucket, candidate);
+}
+
+function createBrowseHotelAccumulator(row: EncodedV2OfferRow): BrowseHotelAccumulator {
+  const buckets = new Map<number, BrowseBucketAccumulator>();
+  buckets.set(bucketKeyForRow(row), createBrowseBucketAccumulator(toCompactBrowseRow(row)));
+  return { buckets, termCount: 1 };
 }
 
 function updateBrowseHotelAccumulator(
@@ -110,14 +188,62 @@ function updateBrowseHotelAccumulator(
     return;
   }
   current.termCount += 1;
-  current.boardMask |= 1 << row.boardIdx;
-  current.flagsMask |= row.flagsMask;
-  current.nightsMask |= nightsBucketMaskForNights(row.nights);
-  current.hasLastMinute30d |= isWithinLastMinute30d(row.dayOffsetFromToday);
+  const key = bucketKeyForRow(row);
   const candidate = toCompactBrowseRow(row);
-  if (compareBrowseCandidateAsc(candidate, current.best) < 0) {
-    current.best = candidate;
+  const bucket = current.buckets.get(key);
+  if (!bucket) {
+    current.buckets.set(key, createBrowseBucketAccumulator(candidate));
+    return;
   }
+  updateBrowseBucketAccumulator(bucket, candidate);
+}
+
+function hasDistinctDiscountedRow(bucket: BrowseBucketAccumulator): boolean {
+  return bucket.bestDiscounted !== null && !isSameBrowseRow(bucket.best, bucket.bestDiscounted);
+}
+
+function resolveExtraDiscountSlots(buckets: readonly BrowseBucketAccumulator[]): number {
+  const remaining = MAX_BROWSE_ROWS_PER_HOTEL - buckets.length;
+  if (remaining > 0) return remaining;
+  const hasDiscountedBest = buckets.some((bucket) => verifiedDiscountPercent(bucket.best) > 0);
+  return hasDiscountedBest ? 0 : 1;
+}
+
+function selectExtraDiscountBuckets(
+  buckets: readonly BrowseBucketAccumulator[],
+): Set<BrowseBucketAccumulator> {
+  const extraSlots = resolveExtraDiscountSlots(buckets);
+  if (extraSlots <= 0) return new Set();
+  const eligible = buckets
+    .filter(hasDistinctDiscountedRow)
+    .sort((a, b) => compareDiscountedCandidate(a.bestDiscounted!, b.bestDiscounted!));
+  return new Set(eligible.slice(0, extraSlots));
+}
+
+function emitBucketRows(
+  bucket: BrowseBucketAccumulator,
+  includeDiscounted: boolean,
+): EmittedBrowseRow[] {
+  if (!includeDiscounted || !bucket.bestDiscounted) {
+    return [{ row: bucket.best, termCount: bucket.termCount }];
+  }
+  const discountedTermCount =
+    verifiedDiscountPercent(bucket.best) === 0
+      ? Math.min(bucket.termCount - 1, Math.max(1, bucket.discountedCount))
+      : 1;
+  const bestTermCount = bucket.termCount - discountedTermCount;
+  return [
+    { row: bucket.best, termCount: bestTermCount },
+    { row: bucket.bestDiscounted, termCount: discountedTermCount },
+  ];
+}
+
+function emitHotelBrowseRows(acc: BrowseHotelAccumulator): EmittedBrowseRow[] {
+  const buckets = [...acc.buckets.values()];
+  const extraDiscountBuckets = selectExtraDiscountBuckets(buckets);
+  return buckets.flatMap((bucket) =>
+    emitBucketRows(bucket, extraDiscountBuckets.has(bucket)),
+  );
 }
 
 export function recordDayStat(
@@ -172,37 +298,39 @@ export function buildBrowseShardFromMap(
   todayIso: string,
   includeOrigin: boolean,
 ): HolidayV2BrowseShard {
-  const winners = [...byHotel.values()].sort((a, b) => compareBrowseCandidateAsc(a.best, b.best));
-  const hasPositiveMp = winners.some((item) => item.best.maxOperatorPricePln > 0);
+  const emitted = [...byHotel.values()]
+    .flatMap(emitHotelBrowseRows)
+    .sort((a, b) => compareBrowseCandidateAsc(a.row, b.row));
+  const hasPositiveMp = emitted.some((item) => item.row.maxOperatorPricePln > 0);
   const shard: HolidayV2BrowseShard = {
     v: 2,
     gen,
     origin,
     baseDay: todayIso,
-    count: winners.length,
-    h: winners.map((item) => item.best.hotelIdx),
-    src: winners.map((item) => item.best.srcIdx),
-    d: winners.map((item) => item.best.dayOffsetFromToday),
-    ni: winners.map((item) => item.best.nights),
-    b: winners.map((item) => item.best.boardIdx),
-    op: winners.map((item) => item.best.operatorIdx),
-    z: winners.map((item) => item.best.pricePln),
-    r: winners.map((item) => item.best.refPricePln),
-    u: winners.map((item) => item.best.token),
-    fl: winners.map((item) => item.best.flagsMask),
-    oc: winners.map((item) => item.best.operatorCount),
-    sc: winners.map((item) => item.best.scoreX10),
-    tc: winners.map((item) => item.termCount),
-    bm: winners.map((item) => item.boardMask),
-    fm: winners.map((item) => item.flagsMask),
-    nm: winners.map((item) => item.nightsMask),
-    lm: winners.map((item) => item.hasLastMinute30d),
+    count: emitted.length,
+    h: emitted.map((item) => item.row.hotelIdx),
+    src: emitted.map((item) => item.row.srcIdx),
+    d: emitted.map((item) => item.row.dayOffsetFromToday),
+    ni: emitted.map((item) => item.row.nights),
+    b: emitted.map((item) => item.row.boardIdx),
+    op: emitted.map((item) => item.row.operatorIdx),
+    z: emitted.map((item) => item.row.pricePln),
+    r: emitted.map((item) => item.row.refPricePln),
+    u: emitted.map((item) => item.row.token),
+    fl: emitted.map((item) => item.row.flagsMask),
+    oc: emitted.map((item) => item.row.operatorCount),
+    sc: emitted.map((item) => item.row.scoreX10),
+    tc: emitted.map((item) => item.termCount),
+    bm: emitted.map((item) => 1 << item.row.boardIdx),
+    fm: emitted.map((item) => item.row.flagsMask),
+    nm: emitted.map((item) => nightsBucketMaskForNights(item.row.nights)),
+    lm: emitted.map((item) => isWithinLastMinute30d(item.row.dayOffsetFromToday)),
   };
   if (includeOrigin) {
-    shard.or = winners.map((item) => item.best.originIdx);
+    shard.or = emitted.map((item) => item.row.originIdx);
   }
   if (hasPositiveMp) {
-    shard.mp = winners.map((item) => item.best.maxOperatorPricePln);
+    shard.mp = emitted.map((item) => item.row.maxOperatorPricePln);
   }
   return shard;
 }

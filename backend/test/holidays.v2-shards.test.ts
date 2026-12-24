@@ -41,6 +41,7 @@ import {
   HOLIDAY_SIGNAL_LAST_MINUTE,
   HOLIDAY_SIGNAL_LOWEST_30D,
   HOLIDAY_SIGNAL_MULTI_SOURCE,
+  HOLIDAY_SIGNAL_OP_PROMO,
   HOLIDAY_SIGNAL_ROUND_TRIP,
   TG_CITY_BREAK,
   TG_EXOTIC,
@@ -528,19 +529,23 @@ test('shardBuilder emits 10-day ALL/PL15 shards, monthly single-origin shards, c
   assert.ok(Array.isArray(allJulD3.or));
   assert.equal(allJulD3.or!.length, 1);
 
-  // Browse shard picks cheapest offer per hotel with tc = 2, scoreX10, and capability masks.
+  // Browse shard emits exact per-(board, nightsBucket) representative rows with zero cross-term bitmask bleed.
   const pozBrowse = JSON.parse(artifacts.get(v2BrowsePath('POZ', gen))!) as HolidayV2BrowseShard;
   assert.equal(pozBrowse.baseDay, TODAY);
-  assert.equal(pozBrowse.count, 1);
+  assert.equal(pozBrowse.count, 2);
   assert.equal(pozBrowse.or, undefined);
-  assert.deepEqual(pozBrowse.z, [2100]);
-  assert.deepEqual(pozBrowse.sc, [720]);
-  assert.deepEqual(pozBrowse.tc, [2]);
-  assert.deepEqual(pozBrowse.bm, [(1 << 2) | (1 << 5)]);
-  assert.deepEqual(pozBrowse.fm, [HOLIDAY_SIGNAL_HIST_DROP | HOLIDAY_SIGNAL_LOWEST_30D]);
-  assert.deepEqual(pozBrowse.nm, [HOLIDAY_NIGHTS_BUCKET_6_8]);
-  assert.deepEqual(pozBrowse.lm, [0]);
-  assert.deepEqual(pozBrowse.d, [32]);
+  assert.deepEqual(pozBrowse.z, [2100, 2800]);
+  assert.deepEqual(pozBrowse.b, [2, 5]);
+  assert.deepEqual(pozBrowse.r, [0, 3300]);
+  assert.deepEqual(pozBrowse.sc, [720, 880]);
+  assert.deepEqual(pozBrowse.tc, [1, 1]);
+  assert.deepEqual(pozBrowse.bm, [1 << 2, 1 << 5]);
+  assert.deepEqual(pozBrowse.fm, [0, HOLIDAY_SIGNAL_HIST_DROP | HOLIDAY_SIGNAL_LOWEST_30D]);
+  assert.deepEqual(pozBrowse.nm, [HOLIDAY_NIGHTS_BUCKET_6_8, HOLIDAY_NIGHTS_BUCKET_6_8]);
+  assert.deepEqual(pozBrowse.lm, [0, 0]);
+  assert.deepEqual(pozBrowse.d, [32, 32]);
+  assert.equal(pozEntry.hotelCount, 1);
+  assert.equal(pozEntry.offerCount, 2);
 
   // Calendar computes count, minPrice, minAiPrice accurately.
   const pozCal = JSON.parse(artifacts.get(v2CalendarPath('POZ', gen))!) as HolidayV2CalendarShard;
@@ -643,27 +648,26 @@ test('V2 wire contract: sc, mp, PROG board 6, FIRST_MINUTE fl bit, Browse cheape
 
   const artifacts = collectHolidayV2Artifacts(offers, { gen, todayIso: TODAY, updatedAt: NOW_MS });
   const browse = JSON.parse(artifacts.get(v2BrowsePath('WAW', gen))!) as HolidayV2BrowseShard;
-  assert.equal(browse.count, 1);
-  assert.deepEqual(browse.z, [1900]);
-  assert.deepEqual(browse.d, [11]);
-  assert.deepEqual(browse.sc, [824]);
-  assert.deepEqual(browse.mp, [2150]);
-  assert.deepEqual(browse.tc, [3]);
-  assert.deepEqual(browse.bm, [(1 << 0) | (1 << 1) | (1 << 6)]);
-  assert.deepEqual(
-    browse.fm,
-    [
-      HOLIDAY_SIGNAL_MULTI_SOURCE |
-        HOLIDAY_SIGNAL_FIRST_MINUTE |
-        HOLIDAY_SIGNAL_LAST_MINUTE |
-        HOLIDAY_SIGNAL_ROUND_TRIP,
-    ],
-  );
-  assert.deepEqual(
-    browse.nm,
-    [HOLIDAY_NIGHTS_BUCKET_1_5 | HOLIDAY_NIGHTS_BUCKET_9_15 | HOLIDAY_NIGHTS_BUCKET_16_PLUS],
-  );
-  assert.deepEqual(browse.lm, [1]);
+  assert.equal(browse.count, 3);
+  assert.deepEqual(browse.z, [1900, 1900, 1900]);
+  assert.deepEqual(browse.d, [11, 14, 39]);
+  assert.deepEqual(browse.ni, [18, 10, 4]);
+  assert.deepEqual(browse.b, [1, 0, 6]);
+  assert.deepEqual(browse.sc, [824, 824, 744]);
+  assert.deepEqual(browse.mp, [2150, 0, 2350]);
+  assert.deepEqual(browse.tc, [1, 1, 1]);
+  assert.deepEqual(browse.bm, [1 << 1, 1 << 0, 1 << 6]);
+  assert.deepEqual(browse.fm, [
+    0,
+    HOLIDAY_SIGNAL_LAST_MINUTE,
+    HOLIDAY_SIGNAL_MULTI_SOURCE | HOLIDAY_SIGNAL_FIRST_MINUTE | HOLIDAY_SIGNAL_ROUND_TRIP,
+  ]);
+  assert.deepEqual(browse.nm, [
+    HOLIDAY_NIGHTS_BUCKET_16_PLUS,
+    HOLIDAY_NIGHTS_BUCKET_9_15,
+    HOLIDAY_NIGHTS_BUCKET_1_5,
+  ]);
+  assert.deepEqual(browse.lm, [1, 1, 0]);
 
   const julTerms = JSON.parse(
     artifacts.get(v2SingleOriginTermsPath('WAW', '2027-07', gen))!,
@@ -1187,4 +1191,287 @@ test('holidays-cdn-server serves gzip, gunzip fallback, 304 ETag, HEAD, CORS, he
     await new Promise<void>((resolvePromise) => server.close(() => resolvePromise()));
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('P1-12: browse shard emits exact per-(board, nightsBucket) and verified-discount representatives without cross-term bleed', () => {
+  const gen = 'p1120001';
+  const offers: HolidayScoredOffer[] = [
+    makeOffer({
+      originIata: 'WAW',
+      departureDate: '2027-07-05',
+      nights: 3,
+      boardGroup: 'ro',
+      boardDesc: 'Własne',
+      pricePln: 1000,
+      score: 70,
+      sourceOfferId: 'RO_SHORT_1_12345678901234',
+      offerUrl: 'https://fly.pl/wycieczka/malta,wyspa-malta/the-district/RO_SHORT_1_12345678901234/',
+    }),
+    makeOffer({
+      originIata: 'WAW',
+      departureDate: '2027-07-12',
+      nights: 4,
+      boardGroup: 'ro',
+      boardDesc: 'Własne',
+      pricePln: 1150,
+      score: 69,
+      sourceOfferId: 'RO_SHORT_2_12345678901234',
+      offerUrl: 'https://fly.pl/wycieczka/malta,wyspa-malta/the-district/RO_SHORT_2_12345678901234/',
+    }),
+    makeOffer({
+      originIata: 'WAW',
+      departureDate: '2027-07-06',
+      nights: 7,
+      boardGroup: 'all_inclusive',
+      boardDesc: 'All Inclusive',
+      pricePln: 2400,
+      score: 80,
+      sourceOfferId: 'AI_WEEK_1_123456789012345',
+      offerUrl: 'https://fly.pl/wycieczka/malta,wyspa-malta/the-district/AI_WEEK_1_123456789012345/',
+    }),
+    makeOffer({
+      originIata: 'WAW',
+      departureDate: '2027-07-13',
+      nights: 7,
+      boardGroup: 'all_inclusive',
+      boardDesc: 'All Inclusive',
+      pricePln: 2550,
+      score: 79,
+      sourceOfferId: 'AI_WEEK_2_123456789012345',
+      offerUrl: 'https://fly.pl/wycieczka/malta,wyspa-malta/the-district/AI_WEEK_2_123456789012345/',
+    }),
+    makeOffer({
+      originIata: 'WAW',
+      departureDate: '2027-07-20',
+      nights: 7,
+      boardGroup: 'all_inclusive',
+      boardDesc: 'All Inclusive',
+      pricePln: 2700,
+      score: 78,
+      sourceOfferId: 'AI_WEEK_3_123456789012345',
+      offerUrl: 'https://fly.pl/wycieczka/malta,wyspa-malta/the-district/AI_WEEK_3_123456789012345/',
+    }),
+    makeOffer({
+      originIata: 'WAW',
+      departureDate: '2027-07-08',
+      nights: 7,
+      boardGroup: 'all_inclusive',
+      boardDesc: 'All Inclusive',
+      pricePln: 2600,
+      previousPricePln: 3400,
+      discountPercent: 24,
+      discountSource: 'op',
+      flagsMask: HOLIDAY_SIGNAL_OP_PROMO,
+      score: 86,
+      sourceOfferId: 'AI_WEEK_DEAL_1_1234567890',
+      offerUrl: 'https://fly.pl/wycieczka/malta,wyspa-malta/the-district/AI_WEEK_DEAL_1_1234567890/',
+    }),
+    makeOffer({
+      originIata: 'WAW',
+      departureDate: '2027-07-15',
+      nights: 7,
+      boardGroup: 'all_inclusive',
+      boardDesc: 'All Inclusive',
+      pricePln: 2650,
+      previousPricePln: 3100,
+      discountPercent: 15,
+      discountSource: 'op',
+      flagsMask: HOLIDAY_SIGNAL_OP_PROMO,
+      score: 83,
+      sourceOfferId: 'AI_WEEK_DEAL_2_1234567890',
+      offerUrl: 'https://fly.pl/wycieczka/malta,wyspa-malta/the-district/AI_WEEK_DEAL_2_1234567890/',
+    }),
+    makeOffer({
+      originIata: 'WAW',
+      departureDate: '2027-07-10',
+      nights: 10,
+      boardGroup: 'all_inclusive',
+      boardDesc: 'All Inclusive',
+      pricePln: 3200,
+      score: 81,
+      sourceOfferId: 'AI_EXT_1_1234567890123456',
+      offerUrl: 'https://fly.pl/wycieczka/malta,wyspa-malta/the-district/AI_EXT_1_1234567890123456/',
+    }),
+  ];
+
+  const artifacts = collectHolidayV2Artifacts(offers, { gen, todayIso: TODAY, updatedAt: NOW_MS });
+  const manifest = JSON.parse(artifacts.get('manifest.json')!) as HolidayV2Manifest;
+  const wawManifest = manifest.origins.find((o) => o.code === 'WAW')!;
+  assert.equal(wawManifest.hotelCount, 1);
+  assert.equal(wawManifest.offerCount, 8);
+
+  const browse = JSON.parse(artifacts.get(v2BrowsePath('WAW', gen))!) as HolidayV2BrowseShard;
+  assert.equal(browse.count, 4);
+  assert.deepEqual(browse.z, [1000, 2400, 2600, 3200]);
+  assert.deepEqual(browse.ni, [3, 7, 7, 10]);
+  assert.deepEqual(browse.b, [4, 0, 0, 0]);
+  assert.deepEqual(browse.r, [0, 0, 3400, 0]);
+  assert.deepEqual(browse.tc, [2, 3, 2, 1]);
+  assert.equal(
+    browse.tc.reduce((sum, count) => sum + count, 0),
+    8,
+  );
+  assert.deepEqual(browse.bm, [1 << 4, 1 << 0, 1 << 0, 1 << 0]);
+  assert.deepEqual(browse.nm, [
+    HOLIDAY_NIGHTS_BUCKET_1_5,
+    HOLIDAY_NIGHTS_BUCKET_6_8,
+    HOLIDAY_NIGHTS_BUCKET_6_8,
+    HOLIDAY_NIGHTS_BUCKET_9_15,
+  ]);
+  assert.deepEqual(browse.fm, [0, 0, HOLIDAY_SIGNAL_OP_PROMO, 0]);
+  assert.deepEqual(browse.fl, browse.fm);
+  assert.deepEqual(browse.u, [
+    'RO_SHORT_1_12345678901234',
+    'AI_WEEK_1_123456789012345',
+    'AI_WEEK_DEAL_1_1234567890',
+    'AI_EXT_1_1234567890123456',
+  ]);
+
+  // All Inclusive + 9-15 nights + maxPrice 2500 must return zero rows (no cross-term bait-and-switch).
+  const impossibleMatches = browse.h.filter(
+    (_, idx) =>
+      (browse.bm[idx] & (1 << 0)) !== 0 &&
+      (browse.nm[idx] & HOLIDAY_NIGHTS_BUCKET_9_15) !== 0 &&
+      browse.z[idx] <= 2500,
+  );
+  assert.equal(impossibleMatches.length, 0);
+
+  // All Inclusive + 9-15 nights + maxPrice 3500 matches strictly the 10-night AI row.
+  const exactMatches = browse.u.filter(
+    (_, idx) =>
+      (browse.bm[idx] & (1 << 0)) !== 0 &&
+      (browse.nm[idx] & HOLIDAY_NIGHTS_BUCKET_9_15) !== 0 &&
+      browse.z[idx] <= 3500,
+  );
+  assert.deepEqual(exactMatches, ['AI_EXT_1_1234567890123456']);
+
+  // Deals filter matches strictly the verified-discounted row with exact discount term count.
+  const dealIndices = browse.h
+    .map((_, idx) => idx)
+    .filter((idx) => (browse.fm[idx] & HOLIDAY_SIGNAL_OP_PROMO) !== 0);
+  assert.deepEqual(dealIndices, [2]);
+  assert.equal(browse.tc[dealIndices[0]], 2);
+});
+
+test('P1-12: per-hotel browse cap preserves every distinct (board, nightsBucket) combo, top discounts, and exact tc sum', () => {
+  const gen = 'p112cap1';
+  const combos: Array<{ board: HolidayScoredOffer['boardGroup']; nights: number; pct: number }> = [
+    { board: 'ro', nights: 4, pct: 12 },
+    { board: 'bb', nights: 7, pct: 35 },
+    { board: 'hb', nights: 7, pct: 28 },
+    { board: 'fb', nights: 10, pct: 22 },
+    { board: 'all_inclusive', nights: 14, pct: 16 },
+  ];
+
+  const offers: HolidayScoredOffer[] = [];
+  combos.forEach((combo, idx) => {
+    const basePrice = 2000 + idx * 200;
+    const cheapTok = `CAP_CHEAP_${idx}_12345678901234`;
+    const extraTok = `CAP_EXTRA_${idx}_12345678901234`;
+    const dealPrice = basePrice + 100;
+    const refPrice = Math.round(dealPrice / (1 - combo.pct / 100));
+    const dealTok = `CAP_DEAL_${idx}_123456789012345`;
+    offers.push(
+      makeOffer({
+        originIata: 'WAW',
+        departureDate: '2027-07-05',
+        nights: combo.nights,
+        boardGroup: combo.board,
+        boardDesc: combo.board,
+        pricePln: basePrice,
+        sourceOfferId: cheapTok,
+        offerUrl: `https://fly.pl/wycieczka/malta,wyspa-malta/the-district/${cheapTok}/`,
+      }),
+      makeOffer({
+        originIata: 'WAW',
+        departureDate: '2027-07-12',
+        nights: combo.nights,
+        boardGroup: combo.board,
+        boardDesc: combo.board,
+        pricePln: basePrice + 50,
+        sourceOfferId: extraTok,
+        offerUrl: `https://fly.pl/wycieczka/malta,wyspa-malta/the-district/${extraTok}/`,
+      }),
+      makeOffer({
+        originIata: 'WAW',
+        departureDate: '2027-07-19',
+        nights: combo.nights,
+        boardGroup: combo.board,
+        boardDesc: combo.board,
+        pricePln: dealPrice,
+        previousPricePln: refPrice,
+        discountPercent: combo.pct,
+        discountSource: 'op',
+        flagsMask: HOLIDAY_SIGNAL_OP_PROMO,
+        sourceOfferId: dealTok,
+        offerUrl: `https://fly.pl/wycieczka/malta,wyspa-malta/the-district/${dealTok}/`,
+      }),
+    );
+  });
+
+  const artifacts = collectHolidayV2Artifacts(offers, { gen, todayIso: TODAY, updatedAt: NOW_MS });
+  const browse = JSON.parse(artifacts.get(v2BrowsePath('WAW', gen))!) as HolidayV2BrowseShard;
+  assert.equal(browse.count, 8);
+  assert.equal(
+    browse.tc.reduce((sum, count) => sum + count, 0),
+    15,
+  );
+  assert.equal(browse.tc.every((count) => count >= 1), true);
+
+  // All 5 cheapest combo rows stay present plus the top 3 highest-discount extra rows (35%, 28%, 22%).
+  const emittedTokens = new Set(browse.u);
+  for (let idx = 0; idx < combos.length; idx++) {
+    assert.equal(emittedTokens.has(`CAP_CHEAP_${idx}_12345678901234`), true);
+  }
+  assert.equal(emittedTokens.has('CAP_DEAL_1_123456789012345'), true);
+  assert.equal(emittedTokens.has('CAP_DEAL_2_123456789012345'), true);
+  assert.equal(emittedTokens.has('CAP_DEAL_3_123456789012345'), true);
+  assert.equal(emittedTokens.has('CAP_DEAL_0_123456789012345'), false);
+  assert.equal(emittedTokens.has('CAP_DEAL_4_123456789012345'), false);
+});
+
+test('P2-8: V2 catalog isolates hotelTagsMask while browse and terms shards carry CITY_BREAK and ROUND_TRIP in per-offer fl', () => {
+  const gen = 'p28fl001';
+  const offers: HolidayScoredOffer[] = [
+    makeOffer({
+      originIata: 'WAW',
+      departureDate: '2027-07-05',
+      nights: 7,
+      boardGroup: 'all_inclusive',
+      boardDesc: 'All Inclusive',
+      pricePln: 2400,
+      tagsMask: TG_FAMILY,
+      sourceOfferId: 'BEACH_STAY_12345678901234',
+      offerUrl: 'https://fly.pl/wycieczka/malta,wyspa-malta/the-district/BEACH_STAY_12345678901234/',
+    }),
+    makeOffer({
+      originIata: 'WAW',
+      departureDate: '2027-07-12',
+      nights: 4,
+      boardGroup: 'bb',
+      boardDesc: 'Śniadania',
+      pricePln: 1800,
+      tagsMask: TG_CITY_BREAK | TG_ROUND_TRIP,
+      sourceOfferId: 'CITY_ROUND_12345678901234',
+      offerUrl: 'https://fly.pl/wycieczka/malta,wyspa-malta/the-district/CITY_ROUND_12345678901234/',
+    }),
+  ];
+
+  const artifacts = collectHolidayV2Artifacts(offers, { gen, todayIso: TODAY, updatedAt: NOW_MS });
+  const catalog = JSON.parse(artifacts.get(v2CatalogPath(gen))!) as HolidayV2Catalog;
+  assert.equal(catalog.hotels.length, 1);
+  assert.equal((catalog.hotels[0][9] & TG_FAMILY) !== 0, true);
+  assert.equal(catalog.hotels[0][9] & (TG_CITY_BREAK | TG_ROUND_TRIP), 0);
+
+  const browse = JSON.parse(artifacts.get(v2BrowsePath('WAW', gen))!) as HolidayV2BrowseShard;
+  assert.equal(browse.count, 2);
+  assert.deepEqual(browse.u, ['CITY_ROUND_12345678901234', 'BEACH_STAY_12345678901234']);
+  assert.equal(browse.fl[0], HOLIDAY_SIGNAL_CITY_BREAK | HOLIDAY_SIGNAL_ROUND_TRIP);
+  assert.equal(browse.fl[1], 0);
+  assert.deepEqual(browse.fm, browse.fl);
+
+  const terms = JSON.parse(
+    artifacts.get(v2SingleOriginTermsPath('WAW', '2027-07', gen))!,
+  ) as HolidayV2TermsShard;
+  assert.deepEqual(terms.fl, [HOLIDAY_SIGNAL_CITY_BREAK | HOLIDAY_SIGNAL_ROUND_TRIP, 0]);
 });

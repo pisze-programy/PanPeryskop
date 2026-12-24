@@ -89,6 +89,7 @@ struct HolidaysScreen: View {
                 InAppBrowserView(
                     url: HolidayURLValidator.launchURL(for: offer),
                     showsShareButton: true,
+                    trackOutboundOnAppear: false,
                     onClose: { browserOffer = nil }
                 )
                 .presentationDetents([.medium, .large])
@@ -270,6 +271,7 @@ struct HolidaysScreen: View {
         isSearchFocused = false
         let launchURL = HolidayURLValidator.launchURL(for: offer)
         viewModel.recordOfferOpened(offer, launchURL: launchURL)
+        MetaSignals.outbound(url: launchURL)
         browserOffer = offer
     }
 

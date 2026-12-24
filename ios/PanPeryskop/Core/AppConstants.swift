@@ -59,6 +59,8 @@ enum AppConstants {
     static let travelRequestTimeout: TimeInterval = 10
     static let travelErrorToastSeconds: Double = 1
 
+    static let lastCityIdPrefsKey = "map.last_city_id"
+
     /// Springs — the app's three animation configs (was inline magic).
     static let springStandard = Animation.spring(response: 0.35, dampingFraction: 0.82)
     static let springSoft = Animation.spring(response: 0.35, dampingFraction: 0.8)

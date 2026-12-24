@@ -66,7 +66,10 @@ enum MetaTaxonomy {
         "mtp.pl"
     ]
 
-    private static let partnerHosts: [(suffix: String, kind: ContentKind)] = [
+    private static let partnerHosts: [(suffix: String, kind: ContentKind)] = nonHolidayPartnerHosts
+        + HolidayProviderRegistry.providers.map { ($0.host, .holiday) }
+
+    private static let nonHolidayPartnerHosts: [(suffix: String, kind: ContentKind)] = [
         ("ryanair.com", .flight),
         ("wizzair.com", .flight),
         ("flixbus.com", .bus),
@@ -91,12 +94,6 @@ enum MetaTaxonomy {
         ("qeeq.pl", .car),
         ("qeeq.com", .car),
         ("radicalstorage.com", .luggage),
-        ("tp.media", .luggage),
-        ("wakacje.pl", .holiday),
-        ("tui.pl", .holiday),
-        ("fly.pl", .holiday),
-        ("dreamtours.pl", .holiday),
-        ("r.pl", .holiday),
-        ("urlop.pl", .holiday)
+        ("tp.media", .luggage)
     ]
 }

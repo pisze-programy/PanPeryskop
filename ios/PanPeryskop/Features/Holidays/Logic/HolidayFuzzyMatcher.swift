@@ -80,7 +80,7 @@ struct PreparedHolidaySearchDocument: Sendable, Identifiable {
         if offer.tagFlags.contains(.cityBreak) {
             parts.append("City Break")
         }
-        if offer.tagFlags.contains(.exotic) || HolidayCatalog.exoticCountries.contains(offer.country) {
+        if offer.tagFlags.contains(.exotic) || HolidayCatalog.isExoticCountry(offer.country) {
             parts.append("Egzotyka")
         }
         if offer.isRoundTrip {

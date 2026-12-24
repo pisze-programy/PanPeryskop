@@ -197,7 +197,7 @@ enum HolidayFiltering: Sendable {
         case .cityBreak:
             return offer.tagFlags.contains(.cityBreak)
         case .exotic:
-            return offer.tagFlags.contains(.exotic) || HolidayCatalog.exoticCountries.contains(offer.country)
+            return offer.tagFlags.contains(.exotic) || HolidayCatalog.isExoticCountry(offer.country)
         case .roundTrip:
             return offer.isRoundTrip
         }

@@ -488,7 +488,7 @@ enum HolidayDiscoveryPlanner: Sendable {
         items: [HolidayOffer],
         popularAssigned: inout Int
     ) -> HolidayCountryFacet? {
-        let isExotic = HolidayCatalog.exoticCountries.contains(country)
+        let isExotic = HolidayCatalog.isExoticCountry(country)
         let isTopPopular = !isExotic && popularAssigned < HolidayCatalog.popularCountryLimit
         if isTopPopular {
             popularAssigned += 1
@@ -913,7 +913,7 @@ enum HolidayDiscoveryPlanner: Sendable {
         into shelves: inout [HolidayDiscoveryModule]
     ) {
         let candidates = HolidayFiltering.sortOffers(
-            filtered.filter { $0.tagFlags.contains(.exotic) || HolidayCatalog.exoticCountries.contains($0.country) },
+            filtered.filter { $0.tagFlags.contains(.exotic) || HolidayCatalog.isExoticCountry($0.country) },
             by: .recommended
         )
         appendDiverseShelf(

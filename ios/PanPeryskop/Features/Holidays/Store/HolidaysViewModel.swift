@@ -193,7 +193,7 @@ final class HolidaysViewModel {
     }
 
     static func defaultSavedCityId() -> String? {
-        UserDefaults.standard.string(forKey: MapViewModel.lastCityIdPrefsKey) ?? CatalogueStore.shared.defaultCity.id
+        UserDefaults.standard.string(forKey: AppConstants.lastCityIdPrefsKey) ?? CatalogueStore.shared.defaultCity.id
     }
 
     var selectedOriginCode: String {

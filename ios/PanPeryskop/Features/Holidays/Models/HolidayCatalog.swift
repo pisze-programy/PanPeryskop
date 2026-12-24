@@ -54,20 +54,31 @@ enum HolidayCatalog: Sendable {
 
     static let popularCountryLimit = 6
 
+    static let providerHosts: Set<String> = HolidayProviderRegistry.registrableHosts
+
     static let exoticCountries: Set<String> = [
+        "Bahrajn",
+        "Brazylia",
         "Dominikana",
         "Emiraty Arabskie",
         "Gambia",
+        "Indie",
         "Indonezja",
         "Jamajka",
         "Katar",
         "Kenia",
+        "Kolumbia",
+        "Kostaryka",
         "Kuba",
         "Madagaskar",
         "Malediwy",
+        "Malezja",
         "Mauritius",
         "Meksyk",
         "Oman",
+        "Panama",
+        "Polinezja Francuska",
+        "Senegal",
         "Seszele",
         "Sri Lanka",
         "Tajlandia",
@@ -75,9 +86,19 @@ enum HolidayCatalog: Sendable {
         "Wietnam",
         "Wyspy Zielonego Przylądka",
         "Zanzibar",
+        "ZEA",
         "Ziel. Przylądek",
+        "Zielony Przylądek",
         "Zjednoczone Emiraty Arabskie",
     ]
+
+    private static let exoticCountryNorms: Set<String> = Set(
+        exoticCountries.map { PolishFuzzyMatcher.normalize($0) }
+    )
+
+    static func isExoticCountry(_ country: String) -> Bool {
+        exoticCountryNorms.contains(PolishFuzzyMatcher.normalize(country))
+    }
 
     static let defaultAirports: [HolidayAirportOption] = [
         HolidayAirportOption(code: "WAW", city: "Warszawa", name: "Warszawa - Chopin", country: "PL", tier: 1, offerCount: nil),
@@ -121,12 +142,26 @@ enum HolidayCatalog: Sendable {
     }
 
     static func normalizedOriginSelection(_ codes: Set<String>) -> Set<String> {
-        let valid = Set(
-            codes
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() }
-                .filter { $0 != allOriginCode && APIClient.isValidHolidayOriginCode($0) }
-        )
-        return valid == knownOriginCodes ? [] : valid
+        let expanded = expandOriginCodes(codes)
+        return expanded == knownOriginCodes ? [] : expanded
+    }
+
+    private static func expandOriginCodes(_ codes: Set<String>) -> Set<String> {
+        var result: Set<String> = []
+        for raw in codes {
+            insertNormalizedOrigin(raw, into: &result)
+        }
+        return result
+    }
+
+    private static func insertNormalizedOrigin(_ raw: String, into result: inout Set<String>) {
+        let upper = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard upper != allOriginCode, APIClient.isValidHolidayOriginCode(upper) else { return }
+        if upper == polandOriginCode {
+            result.formUnion(polishOriginCodes)
+            return
+        }
+        result.insert(upper)
     }
 
     static func fetchOriginCodes(
@@ -340,7 +375,7 @@ enum HolidayCatalog: Sendable {
     }
 
     static func destinationGroup(for country: String, isTopPopular: Bool = false) -> HolidayDestinationGroup {
-        if exoticCountries.contains(country) { return .exotic }
+        if isExoticCountry(country) { return .exotic }
         return isTopPopular ? .popular : .other
     }
 }

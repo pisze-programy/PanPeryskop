@@ -59,10 +59,10 @@ class MapViewModel: ObservableObject, MapContentProvider, StoryActions {
         let stories: [Post]
     }
 
-    static let lastCityIdPrefsKey = MapPrefs.cityId
+    static let lastCityIdPrefsKey = AppConstants.lastCityIdPrefsKey
 
     private enum MapPrefs {
-        static let cityId = "map.last_city_id"
+        static let cityId = AppConstants.lastCityIdPrefsKey
         static let selectedTags = "map.selected_tags"
         static let selectedDay = "map.selected_day"
         static let vpLat = "map.viewport.lat"

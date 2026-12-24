@@ -3,7 +3,7 @@ import WebKit
 
 // Restrict in-app hosts to keep App Store "Unrestricted Web Access = No" accurate.
 enum AllowedWebDomains {
-    static let registrableDomains: Set<String> = [
+    private static let nonHolidayDomains: Set<String> = [
         "kupbilecik.pl", "goingapp.pl",
         "helios.pl", "cinema-city.pl", "multikino.pl",
         "meetup.com", "getyourguide.com", "maratonypolskie.pl",
@@ -14,27 +14,19 @@ enum AllowedWebDomains {
         "booking.com", "airbnb.com", "espn.com",
         "viator.com",
         "ticketmaster.pl", "ra.co",
-        "wakacje.pl", "tui.pl",
-        "fly.pl", "dreamtours.pl", "r.pl", "urlop.pl",
         "panperyskop.app",
     ]
 
-    private static let blockedHosts: Set<String> = [
-        "fbsmaster.fly.pl",
-    ]
+    static let registrableDomains: Set<String> = nonHolidayDomains.union(HolidayProviderRegistry.registrableHosts)
 
     static func isAllowed(_ host: String) -> Bool {
         let host = host.lowercased()
         guard !isBlocked(host) else { return false }
-        return registrableDomains.contains { matchesDomain(host, domain: $0) }
+        return registrableDomains.contains { HolidayProviderRegistry.matchesDomain(host, domain: $0) }
     }
 
-    private static func isBlocked(_ host: String) -> Bool {
-        blockedHosts.contains { matchesDomain(host, domain: $0) }
-    }
-
-    private static func matchesDomain(_ host: String, domain: String) -> Bool {
-        host == domain || host.hasSuffix("." + domain)
+    static func isBlocked(_ host: String) -> Bool {
+        HolidayProviderRegistry.isBlockedHost(host)
     }
 }
 
@@ -215,6 +207,7 @@ struct InAppBrowserView: View {
     var bottomInset: CGFloat = 0
     var allowAnyHost: Bool = false
     var showsShareButton: Bool = false
+    var trackOutboundOnAppear: Bool = true
     var outboundKind: ContentKind? = nil
     var outboundId: String? = nil
     var outboundName: String? = nil
@@ -429,7 +422,7 @@ struct InAppBrowserView: View {
     }
 
     private func trackOutboundOnce() {
-        guard trackedURL != url else { return }
+        guard trackOutboundOnAppear, trackedURL != url else { return }
         trackedURL = url
         MetaSignals.outbound(url: url)
         ProductAnalytics.outbound(

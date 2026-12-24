@@ -204,7 +204,8 @@ enum HolidayFiltering: Sendable {
 
     private static func multiOriginDedupKey(for offer: HolidayOffer) -> String {
         let foldedHotel = PolishFuzzyMatcher.normalize(offer.hotelName)
-        return "\(offer.country)|\(foldedHotel)|\(offer.departureDate)|\(offer.nights)|\(offer.boardGroup.rawValue)"
+        let boardKey = offer.isAllInclusive24h ? "all_inclusive_24h" : offer.boardGroup.rawValue
+        return "\(offer.country)|\(foldedHotel)|\(offer.departureDate)|\(offer.nights)|\(boardKey)"
     }
 
     private static func preferredDuplicate(existing: HolidayOffer?, candidate: HolidayOffer) -> HolidayOffer {
@@ -230,7 +231,7 @@ enum HolidayFiltering: Sendable {
         todayIso: String
     ) -> Bool {
         guard !tripTypes.isEmpty else { return true }
-        return tripTypes.allSatisfy { matchesTripType(offer, type: $0, todayIso: todayIso) }
+        return tripTypes.contains { matchesTripType(offer, type: $0, todayIso: todayIso) }
     }
 
     static func matchesTripType(

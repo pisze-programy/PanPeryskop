@@ -2,6 +2,7 @@ import SwiftUI
 
 struct HolidayFilterSheet: View {
     let offers: [HolidayOffer]
+    let facetSourceOffers: [HolidayOffer]?
     let initialFilter: HolidayFilterState
     let todayIso: String
     let showsDealsChip: Bool
@@ -18,19 +19,26 @@ struct HolidayFilterSheet: View {
 
     init(
         offers: [HolidayOffer],
+        facetSourceOffers: [HolidayOffer]? = nil,
         initialFilter: HolidayFilterState,
         todayIso: String,
         showsDealsChip: Bool,
         onApply: @escaping (HolidayFilterState) -> Void
     ) {
         self.offers = offers
+        self.facetSourceOffers = facetSourceOffers
         self.initialFilter = initialFilter
         self.todayIso = todayIso
         self.showsDealsChip = showsDealsChip
         self.onApply = onApply
-        let scopedOffers = Self.topBarScopedOffers(from: offers, filter: initialFilter)
-        self.availableTripTypes = Self.collectAvailableTripTypes(from: scopedOffers, todayIso: todayIso)
-        self.availableBoards = Self.collectAvailableBoards(from: scopedOffers)
+        let facets = Self.resolveAvailableFacets(
+            offers: offers,
+            facetSourceOffers: facetSourceOffers,
+            filter: initialFilter,
+            todayIso: todayIso
+        )
+        self.availableTripTypes = facets.tripTypes
+        self.availableBoards = facets.boards
         _draft = State(initialValue: initialFilter)
         _matchingCount = State(initialValue: nil)
     }
@@ -65,17 +73,73 @@ struct HolidayFilterSheet: View {
         )
     }
 
-    static func topBarScopedOffers(
-        from offers: [HolidayOffer],
-        filter: HolidayFilterState
-    ) -> [HolidayOffer] {
-        guard filter.hasActiveCountryFilter || filter.hasActiveDateFilter else {
-            return offers
+    static func resolveAvailableFacets(
+        offers: [HolidayOffer],
+        facetSourceOffers: [HolidayOffer]?,
+        filter: HolidayFilterState,
+        todayIso: String
+    ) -> (tripTypes: Set<HolidayTripTypeFilter>, boards: Set<HolidayBoardFilter>) {
+        guard filter.dateWindow == nil,
+              let fallback = facetSourceOffers,
+              !fallback.isEmpty
+        else {
+            let scopedOffers = topBarScopedOffers(from: offers, filter: filter, todayIso: todayIso)
+            return (
+                collectAvailableTripTypes(from: scopedOffers, todayIso: todayIso),
+                collectAvailableBoards(from: scopedOffers)
+            )
         }
-        return offers.filter { matchesTopBarScope($0, filter: filter) }
+        let scopedFallback = topBarScopedOffers(from: fallback, filter: filter, todayIso: todayIso)
+        let baseTripTypes = collectAvailableTripTypes(from: scopedFallback, todayIso: todayIso)
+        let baseBoards = collectAvailableBoards(from: scopedFallback)
+        if hasSameOfferEndpoints(offers, fallback) {
+            return (baseTripTypes, baseBoards)
+        }
+        let scopedOffers = topBarScopedOffers(from: offers, filter: filter, todayIso: todayIso)
+        return (
+            collectAvailableTripTypes(from: scopedOffers, todayIso: todayIso, excluding: baseTripTypes),
+            collectAvailableBoards(from: scopedOffers, excluding: baseBoards)
+        )
     }
 
-    private static func matchesTopBarScope(_ offer: HolidayOffer, filter: HolidayFilterState) -> Bool {
+    static func countSourceOffers(
+        offers: [HolidayOffer],
+        facetSourceOffers: [HolidayOffer]?,
+        draft: HolidayFilterState
+    ) -> [HolidayOffer] {
+        guard draft.dateWindow == nil,
+              let fallback = facetSourceOffers,
+              !fallback.isEmpty,
+              draft.tripTypes != [.lastMinute]
+        else {
+            return offers
+        }
+        return fallback
+    }
+
+    private static func hasSameOfferEndpoints(_ lhs: [HolidayOffer], _ rhs: [HolidayOffer]) -> Bool {
+        lhs.count == rhs.count && lhs.first?.id == rhs.first?.id && lhs.last?.id == rhs.last?.id
+    }
+
+    static func topBarScopedOffers(
+        from offers: [HolidayOffer],
+        filter: HolidayFilterState,
+        todayIso: String = ""
+    ) -> [HolidayOffer] {
+        guard filter.hasActiveCountryFilter || filter.hasActiveDateFilter || !todayIso.isEmpty else {
+            return offers
+        }
+        return offers.filter { matchesTopBarScope($0, filter: filter, todayIso: todayIso) }
+    }
+
+    private static func matchesTopBarScope(
+        _ offer: HolidayOffer,
+        filter: HolidayFilterState,
+        todayIso: String
+    ) -> Bool {
+        guard HolidayFiltering.isDepartingOnOrAfterToday(offer, todayIso: todayIso) else {
+            return false
+        }
         if let window = filter.dateWindow, !window.matches(departureIso: offer.departureDate, nights: offer.nights) {
             return false
         }
@@ -87,19 +151,26 @@ struct HolidayFilterSheet: View {
 
     static func collectAvailableTripTypes(
         from offers: [HolidayOffer],
-        todayIso: String? = nil
+        todayIso: String? = nil,
+        excluding alreadyFound: Set<HolidayTripTypeFilter> = []
     ) -> Set<HolidayTripTypeFilter> {
-        var found: Set<HolidayTripTypeFilter> = []
+        var found = alreadyFound
         for type in HolidayTripTypeFilter.allCases
-        where offers.contains(where: { HolidayFiltering.matchesTripType($0, type: type, todayIso: todayIso) }) {
+        where !found.contains(type)
+            && offers.contains(where: { HolidayFiltering.matchesTripType($0, type: type, todayIso: todayIso) })
+        {
             found.insert(type)
         }
         return found
     }
 
-    static func collectAvailableBoards(from offers: [HolidayOffer]) -> Set<HolidayBoardFilter> {
-        var found: Set<HolidayBoardFilter> = []
-        for board in HolidayBoardFilter.allCases where offers.contains(where: { board.matches($0) }) {
+    static func collectAvailableBoards(
+        from offers: [HolidayOffer],
+        excluding alreadyFound: Set<HolidayBoardFilter> = []
+    ) -> Set<HolidayBoardFilter> {
+        var found = alreadyFound
+        for board in HolidayBoardFilter.allCases
+        where !found.contains(board) && offers.contains(where: { board.matches($0) }) {
             found.insert(board)
         }
         return found
@@ -178,8 +249,13 @@ struct HolidayFilterSheet: View {
     }
 
     private func recomputeMatchingCount() async {
-        let computed = await Self.countMatchingOffMainActor(
+        let sourceOffers = Self.countSourceOffers(
             offers: offers,
+            facetSourceOffers: facetSourceOffers,
+            draft: draft
+        )
+        let computed = await Self.countMatchingOffMainActor(
+            offers: sourceOffers,
             state: draft,
             todayIso: todayIso
         )

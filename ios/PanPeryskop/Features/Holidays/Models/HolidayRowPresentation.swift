@@ -7,6 +7,20 @@ struct HolidayTermPillPresentation: Identifiable, Equatable, Hashable, Sendable 
     let isPrimary: Bool
     let accessibilityLabel: String
 
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id == rhs.id
+            && lhs.label == rhs.label
+            && lhs.isPrimary == rhs.isPrimary
+            && lhs.accessibilityLabel == rhs.accessibilityLabel
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
+        hasher.combine(label)
+        hasher.combine(isPrimary)
+        hasher.combine(accessibilityLabel)
+    }
+
     static func make(
         for offer: HolidayOffer,
         isPrimary: Bool,
@@ -98,6 +112,42 @@ struct HolidayRowPresentation: Equatable, Hashable, Sendable {
     let overflowTermsCount: Int
     let allTerms: [HolidayOffer]
     let accessibilitySummary: String
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.eyebrowText == rhs.eyebrowText
+            && lhs.starsText == rhs.starsText
+            && lhs.ratingText == rhs.ratingText
+            && lhs.isRoundTrip == rhs.isRoundTrip
+            && lhs.savingsText == rhs.savingsText
+            && lhs.tripSummaryText == rhs.tripSummaryText
+            && lhs.priceText == rhs.priceText
+            && lhs.originBadgeText == rhs.originBadgeText
+            && lhs.cornerBadge == rhs.cornerBadge
+            && lhs.hasVerifiedDiscount == rhs.hasVerifiedDiscount
+            && lhs.overflowTermsCount == rhs.overflowTermsCount
+            && lhs.allTerms.count == rhs.allTerms.count
+            && lhs.allTerms.first?.id == rhs.allTerms.first?.id
+            && lhs.termPills == rhs.termPills
+            && lhs.accessibilitySummary == rhs.accessibilitySummary
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(eyebrowText)
+        hasher.combine(starsText)
+        hasher.combine(ratingText)
+        hasher.combine(isRoundTrip)
+        hasher.combine(savingsText)
+        hasher.combine(tripSummaryText)
+        hasher.combine(priceText)
+        hasher.combine(originBadgeText)
+        hasher.combine(cornerBadge)
+        hasher.combine(hasVerifiedDiscount)
+        hasher.combine(overflowTermsCount)
+        hasher.combine(allTerms.count)
+        hasher.combine(allTerms.first?.id)
+        hasher.combine(termPills)
+        hasher.combine(accessibilitySummary)
+    }
 
     var moreTermsLabel: String? {
         overflowTermsCount > 0 ? "+\(overflowTermsCount) więcej" : nil

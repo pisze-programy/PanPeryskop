@@ -84,8 +84,12 @@ struct HolidayOfferRow: View, Equatable {
 
     private var showAllTermsAction: (() -> Void)? {
         guard presentation.overflowTermsCount > 0, let onShowAllTerms else { return nil }
-        let group = HolidayHotelGroup(id: offer.id, primaryOffer: offer, terms: presentation.allTerms)
-        return { onShowAllTerms(group) }
+        let selectedOffer = offer
+        let terms = presentation.allTerms
+        return {
+            let group = HolidayHotelGroup(id: selectedOffer.id, primaryOffer: selectedOffer, terms: terms)
+            onShowAllTerms(group)
+        }
     }
 
     @ViewBuilder
@@ -160,7 +164,6 @@ struct HolidayOfferRow: View, Equatable {
             .foregroundStyle(primaryStyle)
             .lineLimit(2)
             .multilineTextAlignment(.leading)
-            .fixedSize(horizontal: false, vertical: true)
     }
 
     @ViewBuilder
@@ -267,7 +270,8 @@ struct HolidayOfferRow: View, Equatable {
                 .font(.caption2)
                 .foregroundStyle(secondaryStyle)
         }
-        .fixedSize(horizontal: true, vertical: false)
+        .lineLimit(1)
+        .layoutPriority(1)
     }
 
     @ViewBuilder

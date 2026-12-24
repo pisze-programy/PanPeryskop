@@ -8,6 +8,7 @@ struct HolidayTermPillsStrip: View, Equatable {
     let onShowAllTerms: (() -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
+    @ScaledMetric(relativeTo: .caption2) private var stripHeight: CGFloat = 32
 
     private static let pillSpacing: CGFloat = 8
     private static let pillCornerRadius: CGFloat = 8
@@ -36,18 +37,32 @@ struct HolidayTermPillsStrip: View, Equatable {
     }
 
     var body: some View {
+        if pills.isEmpty {
+            overflowOnlyRow
+        } else {
+            pillsScrollRow
+        }
+    }
+
+    private var overflowOnlyRow: some View {
+        HStack(spacing: 0) {
+            moreTermsButton
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, Self.scrollHorizontalMargin)
+    }
+
+    private var pillsScrollRow: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            LazyHStack(spacing: Self.pillSpacing) {
-                ForEach(pills) { pill in
+            HStack(spacing: Self.pillSpacing) {
+                ForEach(Array(pills.enumerated()), id: \.offset) { _, pill in
                     pillButton(pill)
                 }
                 moreTermsButton
             }
-            .scrollTargetLayout()
+            .padding(.horizontal, Self.scrollHorizontalMargin)
         }
-        .scrollTargetBehavior(.viewAligned(limitBehavior: .always))
-        .contentMargins(.horizontal, Self.scrollHorizontalMargin, for: .scrollContent)
-        .fixedSize(horizontal: false, vertical: true)
+        .frame(height: stripHeight)
     }
 
     @ViewBuilder
@@ -67,7 +82,6 @@ struct HolidayTermPillsStrip: View, Equatable {
                     .padding(.vertical, Self.verticalPadding)
                     .background(backgroundColor(isPrimary: true), in: shape)
                     .overlay(shape.stroke(borderColor(isPrimary: true), lineWidth: 0.75))
-                    .fixedSize(horizontal: true, vertical: false)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Pokaż wszystkie terminy, jeszcze \(overflowTermsCount)")
@@ -89,7 +103,6 @@ struct HolidayTermPillsStrip: View, Equatable {
                 .padding(.vertical, Self.verticalPadding)
                 .background(backgroundColor(isPrimary: pill.isPrimary), in: shape)
                 .overlay(shape.stroke(borderColor(isPrimary: pill.isPrimary), lineWidth: 0.75))
-                .fixedSize(horizontal: true, vertical: false)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(pill.accessibilityLabel)

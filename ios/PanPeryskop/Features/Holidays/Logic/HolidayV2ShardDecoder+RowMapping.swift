@@ -246,6 +246,9 @@ extension HolidayV2ShardDecoder {
         }
     }
 
+    private static let signalCityBreakMask = 1 << 8
+    private static let signalRoundTripMask = 1 << 9
+
     private static func resolveTagFlags(
         hotelTagsMask: Int,
         boardExtraTagMask: Int,
@@ -254,7 +257,13 @@ extension HolidayV2ShardDecoder {
         let firstMinuteTag = HolidaySignalFlags(rawValue: signalFlagsRaw).contains(.firstMinute)
             ? HolidayOfferTag.firstMinute.rawValue
             : 0
-        return hotelTagsMask | boardExtraTagMask | firstMinuteTag
+        let cityBreakTag = (signalFlagsRaw & signalCityBreakMask) != 0
+            ? HolidayOfferTag.cityBreak.rawValue
+            : 0
+        let roundTripTag = (signalFlagsRaw & signalRoundTripMask) != 0
+            ? HolidayOfferTag.roundTrip.rawValue
+            : 0
+        return hotelTagsMask | boardExtraTagMask | firstMinuteTag | cityBreakTag | roundTripTag
     }
 
     private static func resolveOperatorCount(_ rawCount: Int) -> Int? {

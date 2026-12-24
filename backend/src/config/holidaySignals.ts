@@ -6,6 +6,7 @@ export const HOLIDAY_SIGNAL_LOWEST_30D = 4;
 export const HOLIDAY_SIGNAL_LAST_MINUTE = 8;
 export const HOLIDAY_SIGNAL_MULTI_SOURCE = 16;
 export const HOLIDAY_SIGNAL_NEW_OFFER = 32;
+export const HOLIDAY_SIGNAL_FIRST_MINUTE = 64;
 
 export const TG_LAST_MINUTE = 1;
 export const TG_FIRST_MINUTE = 2;
@@ -20,7 +21,20 @@ export const TG_BEACHFRONT = 512;
 export const TG_ROUND_TRIP = 1024;
 
 export const TG_MAX_MASK = 4095;
-export const FL_MAX_MASK = 63;
+export const FL_MAX_MASK = 127;
+
+export const HOLIDAY_NIGHTS_BUCKET_1_5 = 1;
+export const HOLIDAY_NIGHTS_BUCKET_6_8 = 2;
+export const HOLIDAY_NIGHTS_BUCKET_9_15 = 4;
+export const HOLIDAY_NIGHTS_BUCKET_16_PLUS = 8;
+
+export function nightsBucketMaskForNights(nights: number): number {
+  if (!Number.isFinite(nights) || nights < 1) return 0;
+  if (nights <= 5) return HOLIDAY_NIGHTS_BUCKET_1_5;
+  if (nights <= 8) return HOLIDAY_NIGHTS_BUCKET_6_8;
+  if (nights <= 15) return HOLIDAY_NIGHTS_BUCKET_9_15;
+  return HOLIDAY_NIGHTS_BUCKET_16_PLUS;
+}
 
 const ULTRA_OR_24H_RE = /24\s*h|ultra|luxury|maxx|plus|dine\s+around/i;
 

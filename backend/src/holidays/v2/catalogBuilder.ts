@@ -6,8 +6,10 @@ import {
   type HolidaySourceHost,
 } from '../../config/holidayProviders';
 import {
+  compareAscii,
   HOLIDAY_AIRPORTS,
   HOLIDAY_V2_BOARDS,
+  ISO_DATE_RE,
   KNOWN_ORIGIN_IATAS,
   type BoardGroup,
   type HolidayV2BoardIndex,
@@ -15,6 +17,8 @@ import {
   type HolidayV2CatalogHotelTuple,
 } from '../../config/holidays';
 import {
+  FL_MAX_MASK,
+  HOLIDAY_SIGNAL_FIRST_MINUTE,
   isUltraOr24hAllInclusive,
   TG_AGENT_REVIEWED,
   TG_BEACHFRONT,
@@ -22,14 +26,13 @@ import {
   TG_CITY_BREAK,
   TG_EXOTIC,
   TG_FAMILY,
+  TG_FIRST_MINUTE,
   TG_ROUND_TRIP,
   TG_TOP_10,
   TG_ULTRA_OR_24H_ALL_INCLUSIVE,
 } from '../../config/holidaySignals';
 import { normalizeGiataCode, resolveAtomicRatingPair } from '../dedup';
 import type { HolidayRawOffer, HolidayScoredOffer } from '../types';
-
-const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 const HOTEL_LEVEL_TAGS_MASK =
   TG_TOP_10 |
@@ -126,7 +129,7 @@ export function encodeV2OfferToken(
   if (!parsed || !parsed.pathname.startsWith('/')) return null;
   const bareToken =
     offer.sourceHost === 'fly.pl' ? extractBareFlyOfferToken(parsed.pathname, hotelSlug) : null;
-  return bareToken ?? parsed.pathname;
+  return bareToken ?? `${parsed.pathname}${parsed.search}`;
 }
 
 export function decodeV2OfferUrl(
@@ -135,12 +138,12 @@ export function decodeV2OfferUrl(
   token: string,
 ): string | null {
   const trimmed = token.trim();
-  if (!trimmed || /\s|\?|#/.test(trimmed) || trimmed.startsWith('//')) return null;
+  if (!trimmed || /\s|#/.test(trimmed) || trimmed.startsWith('//')) return null;
   if (trimmed.startsWith('/')) {
     const candidate = `${getHolidayProvider(sourceHost).canonicalOrigin}${trimmed}`;
     return isAllowedHolidayOfferUrl(candidate, sourceHost) ? candidate : null;
   }
-  if (sourceHost !== 'fly.pl') return null;
+  if (sourceHost !== 'fly.pl' || trimmed.includes('?')) return null;
   const cleanSlug = trimSlashes(hotelSlug);
   if (!cleanSlug || trimmed.includes('/')) return null;
   const candidate = `https://fly.pl/wycieczka/${cleanSlug}/${trimmed}/`;
@@ -161,7 +164,14 @@ export function toV2BoardIndex(
   if (boardGroup === 'hb') return 1;
   if (boardGroup === 'bb') return 2;
   if (boardGroup === 'fb') return 3;
+  if (boardGroup === 'prog') return 6;
   return 4;
+}
+
+export function encodeV2OfferFlags(flagsMask: number, tagsMask: number): number {
+  const safeFlags = Number.isFinite(flagsMask) ? flagsMask & FL_MAX_MASK : 0;
+  const firstMinuteBit = (tagsMask & TG_FIRST_MINUTE) !== 0 ? HOLIDAY_SIGNAL_FIRST_MINUTE : 0;
+  return safeFlags | firstMinuteBit;
 }
 
 function hasNonEmptyText(value: string): boolean {
@@ -258,12 +268,6 @@ function buildRankedLookup(counts: ReadonlyMap<string, number>): {
     .map(([value]) => value);
   const indexByValue = new Map(values.map((value, idx) => [value, idx]));
   return { values, indexByValue };
-}
-
-function compareAscii(a: string, b: string): number {
-  if (a < b) return -1;
-  if (a > b) return 1;
-  return 0;
 }
 
 function toRatingX100(rating5: number | null): number {

@@ -197,6 +197,14 @@ export function quotaForTier(fetchTier: HolidayQuotaTier): HolidayQuotaSpec {
   };
 }
 
+export const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+export function compareAscii(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
 export function stripDiacriticsLower(value: string): string {
   return value
     .replace(/ł/g, 'l')
@@ -205,6 +213,12 @@ export function stripDiacriticsLower(value: string): string {
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
     .trim();
+}
+
+export function slugifyHolidayLabel(value: string): string {
+  return stripDiacriticsLower(value)
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
 }
 
 export function isExoticCountry(countryName: string): boolean {
@@ -266,14 +280,16 @@ export interface HolidayManifestResponse {
   origins: HolidayOriginManifestItem[];
 }
 
-export const BOARD_GROUPS: ReadonlySet<BoardGroup> = new Set([
+export const BOARD_GROUP_ORDER: readonly BoardGroup[] = [
   'all_inclusive',
   'fb',
   'hb',
   'bb',
   'ro',
   'prog',
-]);
+];
+
+export const BOARD_GROUPS: ReadonlySet<BoardGroup> = new Set(BOARD_GROUP_ORDER);
 
 export const HOLIDAY_CORNER_BADGES: ReadonlySet<HolidayCornerBadge> = new Set([
   'drop',
@@ -288,9 +304,36 @@ export const HOLIDAY_DISCOUNT_SOURCES: ReadonlySet<HolidayDiscountSource> = new 
 
 export const HOLIDAY_DISABLED_MESSAGE_DEFAULT = 'Moduł Wycieczki jest chwilowo niedostępny.';
 
-export const HOLIDAY_V2_BOARDS = ['AI', 'HB', 'BB', 'FB', 'RO', 'UAI'] as const;
+export const DEFAULT_HOLIDAYS_CDN_DIR = '/var/lib/panperyskop/holidays-cdn';
+export const DEFAULT_HOLIDAYS_R2_BUCKET = 'panperyskop-holidays';
+export const DEFAULT_GZIP_LEVEL = 6;
+export const DEFAULT_MIN_KEPT_GENERATIONS = 4;
+export const IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable';
+export const MANIFEST_CACHE_CONTROL =
+  'public, max-age=60, s-maxage=300, stale-while-revalidate=3600';
+export const MANIFEST_OBJECT_PATH = 'manifest.json';
+export const SAFE_V2_OBJECT_PATH_RE = /^v2\/(?:[A-Za-z0-9_-]+\/){1,4}[A-Za-z0-9._-]+\.json$/;
+export const GENERATION_SUFFIX_RE = /\.([A-Za-z0-9_-]+)\.json(?:\.gz)?$/;
+
+export function assertSafeCdnObjectPath(objectPath: string): void {
+  if (objectPath === MANIFEST_OBJECT_PATH) return;
+  if (objectPath.includes('..') || !SAFE_V2_OBJECT_PATH_RE.test(objectPath)) {
+    throw new Error(`Invalid holiday CDN object path: ${objectPath}`);
+  }
+}
+
+export function cacheControlForObjectPath(objectPath: string): string {
+  return objectPath === MANIFEST_OBJECT_PATH ? MANIFEST_CACHE_CONTROL : IMMUTABLE_CACHE_CONTROL;
+}
+
+export function extractGenerationFromPath(filePath: string): string | null {
+  const match = GENERATION_SUFFIX_RE.exec(filePath);
+  return match ? match[1] : null;
+}
+
+export const HOLIDAY_V2_BOARDS = ['AI', 'HB', 'BB', 'FB', 'RO', 'UAI', 'PROG'] as const;
 export type HolidayV2BoardCode = (typeof HOLIDAY_V2_BOARDS)[number];
-export type HolidayV2BoardIndex = 0 | 1 | 2 | 3 | 4 | 5;
+export type HolidayV2BoardIndex = 0 | 1 | 2 | 3 | 4 | 5 | 6;
 export type HolidayV2DecadeBucket = 1 | 2 | 3;
 export type HolidayV2AggregateOrigin = 'ALL' | 'PL15';
 
@@ -414,6 +457,8 @@ export interface HolidayV2TermsShard {
   u: readonly string[];
   fl: readonly number[];
   oc: readonly number[];
+  sc: readonly number[];
+  mp?: readonly number[];
 }
 
 export interface HolidayV2BrowseShard {
@@ -435,7 +480,12 @@ export interface HolidayV2BrowseShard {
   fl: readonly number[];
   oc: readonly number[];
   sc: readonly number[];
-  tc?: readonly number[];
+  mp?: readonly number[];
+  tc: readonly number[];
+  bm: readonly number[];
+  fm: readonly number[];
+  nm: readonly number[];
+  lm: readonly number[];
 }
 
 export interface HolidayV2CalendarDayEntry {
@@ -459,6 +509,21 @@ export interface HolidayV2SeoMonthStat {
   minAiPricePln: number | null;
 }
 
+export interface HolidayV2SeoBoardStat {
+  board: BoardGroup;
+  offerCount: number;
+  minPricePln: number;
+}
+
+export interface HolidayV2SeoCountryStat {
+  countryName: string;
+  offerCount: number;
+  hotelCount: number;
+  minPricePln: number;
+  maxPricePln: number;
+  allInclusiveMinPricePln: number | null;
+}
+
 export interface HolidayV2SeoSliceSummary {
   offerCount: number;
   hotelCount: number;
@@ -466,8 +531,25 @@ export interface HolidayV2SeoSliceSummary {
   maxPricePln: number | null;
   allInclusiveMinPricePln: number | null;
   topRating: number | null;
+  verifiedDropCount?: number;
   months: readonly HolidayV2SeoMonthStat[];
+  boards?: readonly HolidayV2SeoBoardStat[];
+  byCountry?: Readonly<Record<string, HolidayV2SeoCountryStat>>;
   topOffers: readonly HolidayOfferWire[];
+}
+
+export interface HolidayV2SeoRegionSummary extends HolidayV2SeoSliceSummary {
+  countrySlug: string;
+  countryName: string;
+  regionSlug: string;
+  regionName: string;
+  airports: readonly string[];
+}
+
+export interface HolidayV2SeoAirportCountrySummary extends HolidayV2SeoSliceSummary {
+  origin: string;
+  countrySlug: string;
+  countryName: string;
 }
 
 export interface HolidayV2SeoSummary {
@@ -478,8 +560,11 @@ export interface HolidayV2SeoSummary {
   totalHotels: number;
   activeOrigins: number;
   activeSources: readonly HolidaySourceHost[];
+  verifiedDropCount?: number;
   overall: HolidayV2SeoSliceSummary;
   byOrigin: Readonly<Record<string, HolidayV2SeoSliceSummary>>;
   byCountry: Readonly<Record<string, HolidayV2SeoSliceSummary>>;
   byTheme: Readonly<Record<string, HolidayV2SeoSliceSummary>>;
+  byRegion?: Readonly<Record<string, HolidayV2SeoRegionSummary>>;
+  byAirportCountry?: Readonly<Record<string, HolidayV2SeoAirportCountrySummary>>;
 }

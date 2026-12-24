@@ -6,15 +6,15 @@ import {
 } from '../../config/holidayProviders';
 import {
   AIRPORT_BY_CODE,
+  compareAscii,
   HOLIDAY_ALL_ORIGIN,
+  ISO_DATE_RE,
   KNOWN_ORIGIN_IATAS,
   type HolidayOfferWire,
 } from '../../config/holidays';
 import { computeDaysUntilDeparture } from '../../config/holidaySignals';
 import { compareByScoreDesc, toWireOffer } from '../scoring';
 import type { HolidayScoredOffer } from '../types';
-
-const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 // Shipped legacy v1 iOS builds validate only wakacje.pl and tui.pl offer/image hosts.
 export const LEGACY_V1_ALLOWED_HOSTS: ReadonlySet<HolidaySourceHost> = new Set([
@@ -78,12 +78,6 @@ function isEligibleLegacyOffer(
     isAllowedHolidayOfferUrl(offer.offerUrl, offer.sourceHost) &&
     isAllowedHolidayImageUrl(offer.imageUrl)
   );
-}
-
-function compareAscii(a: string, b: string): number {
-  if (a < b) return -1;
-  if (a > b) return 1;
-  return 0;
 }
 
 function appendToMonthMap(

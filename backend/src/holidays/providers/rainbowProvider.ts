@@ -1,7 +1,6 @@
 import {
   isAllowedHolidayImageUrl,
   isAllowedHolidayOfferUrl,
-  RAINBOW_OFFER_TOKEN_RE,
 } from '../../config/holidayProviders';
 import { isExoticCountry, normalizeOriginCode } from '../airports';
 import { normalizeRegionCluster } from '../dedup';
@@ -229,20 +228,6 @@ export function canonicalizeRainbowOfferUrl(
     ? cleaned
     : `https://r.pl${cleaned.startsWith('/') ? '' : '/'}${cleaned}`;
   return isAllowedHolidayOfferUrl(absolute, 'r.pl') ? absolute : null;
-}
-
-export function buildRainbowDeepLinkUrl(
-  baseOfferUrl: string,
-  offerToken: string | undefined,
-): string | null {
-  const cleanBase = stripUrlQueryAndHash(baseOfferUrl);
-  if (!isAllowedHolidayOfferUrl(cleanBase, 'r.pl')) return null;
-  const token = (offerToken ?? '').trim();
-  if (!token || !RAINBOW_OFFER_TOKEN_RE.test(token)) return cleanBase;
-  const query = new URLSearchParams();
-  query.set('unikalnyKluczOferty', token);
-  const built = `${cleanBase}?${query.toString()}`;
-  return isAllowedHolidayOfferUrl(built, 'r.pl') ? built : null;
 }
 
 function firstValidRainbowImage(bloczek: RainbowBloczek): string | null {

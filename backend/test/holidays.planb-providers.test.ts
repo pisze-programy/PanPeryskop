@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  buildRainbowDeepLinkUrl,
   isAllowedHolidayImageUrl,
   isAllowedHolidayOfferUrl,
   isBlockedHolidayUrl,
@@ -39,7 +40,6 @@ import {
 } from '../src/holidays/providers/providerUtils';
 import {
   buildRainbowBlocksPayload,
-  buildRainbowDeepLinkUrl,
   buildRainbowOffer,
   buildRainbowSearchPayload,
   buildRainbowSliceMatrix,
@@ -1292,38 +1292,50 @@ test('P2-4(c): RainbowProvider separates AI and Ultra-AI board service IDs witho
 
 test('P2-5: buildRainbowDeepLinkUrl and buildDreamtoursDeepLinkUrl build valid trip deep links and reject blocked URLs', () => {
   const rplDeep = buildRainbowDeepLinkUrl(
-    'https://r.pl/marsa-alam-wczasy/hilton-nubian',
-    'TOKEN_HILTON_1335',
+    'https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=EXPIRED',
+    {
+      originIata: 'KTW',
+      departureDate: '2027-06-11',
+      nights: 7,
+      boardGroup: 'all_inclusive',
+    },
   );
   assert.equal(
     rplDeep,
-    'https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=TOKEN_HILTON_1335',
+    'https://r.pl/marsa-alam-wczasy/hilton-nubian?data=2027-06-11&dlugoscPobytu=8&iataWyjazdu=KTW&wyzywienie=all-inclusive&liczbaPokoi=1&czyCenaZaWszystkich=1&wiek=1990-01-01&wiek=1990-01-01',
   );
+  assert.equal(isAllowedHolidayOfferUrl(rplDeep!, 'r.pl'), true);
   assert.equal(isBlockedHolidayUrl(rplDeep!), false);
+
+  const rplFamilyDeep = buildRainbowDeepLinkUrl(
+    'https://r.pl/marsa-alam-wczasy/hilton-nubian',
+    {
+      originIata: 'KTW',
+      departureDate: '2027-06-11',
+      nights: 7,
+      boardGroup: 'hb',
+      adults: 2,
+      childBirthDates: ['2020-06-15'],
+    },
+  );
+  assert.equal(
+    rplFamilyDeep,
+    'https://r.pl/marsa-alam-wczasy/hilton-nubian?data=2027-06-11&dlugoscPobytu=8&iataWyjazdu=KTW&wyzywienie=2-posilki&liczbaPokoi=1&czyCenaZaWszystkich=1&wiek=1990-01-01&wiek=1990-01-01&wiek=2020-06-15',
+  );
+  assert.equal(isAllowedHolidayOfferUrl(rplFamilyDeep!, 'r.pl'), true);
+
+  assert.equal(
+    buildRainbowDeepLinkUrl('https://r.pl/tester/hilton-nubian', {
+      originIata: 'KTW',
+      departureDate: '2027-06-11',
+      nights: 7,
+      boardGroup: 'all_inclusive',
+    }),
+    null,
+  );
 
   const realBase64Token =
     'ApEGAooxA7jOAwEBA+/ZnwEBAgRsAREBAgEBAQEBAQABAgPO/REBAgP//REBAgECAQc=';
-  const rplBase64Deep = buildRainbowDeepLinkUrl(
-    'https://r.pl/marsa-alam-wczasy/hilton-nubian',
-    realBase64Token,
-  );
-  assert.equal(
-    rplBase64Deep,
-    'https://r.pl/marsa-alam-wczasy/hilton-nubian?unikalnyKluczOferty=ApEGAooxA7jOAwEBA%2B%2FZnwEBAgRsAREBAgEBAQEBAQABAgPO%2FREBAgP%2F%2FREBAgECAQc%3D',
-  );
-  assert.equal(isAllowedHolidayOfferUrl(rplBase64Deep!, 'r.pl'), true);
-  const rplBase64Tok = encodeV2OfferToken({ sourceHost: 'r.pl', offerUrl: rplBase64Deep! }, '');
-  assert.ok(rplBase64Tok);
-  assert.equal(decodeV2OfferUrl('r.pl', '', rplBase64Tok), rplBase64Deep);
-
-  assert.equal(
-    buildRainbowDeepLinkUrl('https://r.pl/marsa-alam-wczasy/hilton-nubian', 'bad#fragment'),
-    'https://r.pl/marsa-alam-wczasy/hilton-nubian',
-  );
-  assert.equal(
-    buildRainbowDeepLinkUrl('https://r.pl/tester/hilton-nubian', 'TOKEN_HILTON_1335'),
-    null,
-  );
 
   const dtDeep = buildDreamtoursDeepLinkUrl(
     'https://dreamtours.pl/malta,st-julian-s,st-julians,the-district,648529',

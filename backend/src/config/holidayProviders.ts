@@ -20,6 +20,8 @@ export interface HolidayProviderSpec {
   readonly canonicalOrigin: string;
   readonly offerUrlPattern: RegExp;
   readonly allowedQueryParams?: HolidayQueryWhitelist;
+  readonly repeatableQueryParams?: Readonly<Record<string, number>>;
+  readonly validateRawQuery?: (rawQuery: string) => boolean;
   readonly imageCdnHosts: readonly string[];
   readonly imageUrlPattern: RegExp;
   readonly redirectHosts: readonly string[];
@@ -33,6 +35,27 @@ export const RAINBOW_OFFER_TOKEN_RE = /^[A-Za-z0-9_.:+/=-]{1,200}$/;
 
 const RAINBOW_ALLOWED_QUERY_PARAMS: HolidayQueryWhitelist = {
   unikalnyKluczOferty: RAINBOW_OFFER_TOKEN_RE,
+  data: /^\d{4}-\d{2}-\d{2}$/,
+  dlugoscPobytu: /^(?:[1-9]|[1-5]\d|6[01])$/,
+  iataWyjazdu: /^[A-Z]{3}$/,
+  wyzywienie: /^[a-z0-9-]{2,32}$/,
+  liczbaPokoi: /^[1-6]$/,
+  czyCenaZaWszystkich: /^[01]$/,
+  wiek: /^\d{4}-\d{2}-\d{2}$/,
+};
+
+const RAINBOW_REPEATABLE_QUERY_PARAMS: Readonly<Record<string, number>> = {
+  wiek: 10,
+};
+
+const FLY_ALLOWED_QUERY_PARAMS: HolidayQueryWhitelist = {
+  operator: /^[A-Z0-9_-]{2,16}$/,
+  adults: /^[1-6]$/,
+  children: /^\d{4}-\d{2}-\d{2}$/,
+};
+
+const FLY_REPEATABLE_QUERY_PARAMS: Readonly<Record<string, number>> = {
+  children: 6,
 };
 
 const DREAMTOURS_ALLOWED_QUERY_PARAMS: HolidayQueryWhitelist = {
@@ -42,13 +65,52 @@ const DREAMTOURS_ALLOWED_QUERY_PARAMS: HolidayQueryWhitelist = {
   durT: /^(?:[1-9]|[1-5]\d|60)$/,
   dep: /^[A-Z]{3}$/,
   board: /^[A-Za-z0-9_-]{1,24}$/,
-  adl: /^[1-9]$/,
+  adl: /^[1-6]$/,
+  chd: /^(?:[0-9]|1[0-7])(?:,(?:[0-9]|1[0-7])){0,5}$/,
   drawer: /^(?:true|false)$/,
   departureAirports: /^[A-Z]{3}$/,
   duration: /^(?:[1-9]|[1-5]\d|60)$/,
   TO: /^[A-Z0-9_-]{2,16}$/,
   offerId: /^[A-Za-z0-9_.:-]{1,80}$/,
 };
+
+const WAKACJE_DATE_TOKEN_RE = /^od-(\d{4}-\d{2}-\d{2})$/;
+const WAKACJE_DURATION_TOKEN_RE = /^(?:[1-9]|[1-5]\d|60)-dni$/;
+const WAKACJE_BOARD_TOKEN_RE = /^(?:all-inclusive|FB|HB|BB|wlasne|ZO)$/;
+const WAKACJE_AIRPORT_TOKEN_RE = /^(?:z|ze)-[a-z]+(?:-[a-z]+){0,3}$/;
+const WAKACJE_OCCUPANCY_ADULTS_RE = /^(?:dla-singli|[2-4]dorosle|[56]doroslych)$/;
+const WAKACJE_OCCUPANCY_FAMILY_RE =
+  /^(?:dla-singli|1dorosla|[2-4]dorosle|[56]doroslych)-(1dziecko|[2-4]dzieci)-((?:\d{8})(?:-\d{8}){0,3})$/;
+
+function isCompactIsoDate(raw: string): boolean {
+  if (raw.length !== 8) return false;
+  return isValidIsoDate(`${raw.slice(0, 4)}-${raw.slice(4, 6)}-${raw.slice(6, 8)}`);
+}
+
+function isAllowedWakacjeOccupancyToken(token: string): boolean {
+  if (WAKACJE_OCCUPANCY_ADULTS_RE.test(token)) return true;
+  const match = WAKACJE_OCCUPANCY_FAMILY_RE.exec(token);
+  if (!match) return false;
+  const expectedChildren = Number(match[1][0]);
+  const birthDates = match[2].split('-');
+  if (birthDates.length !== expectedChildren) return false;
+  return birthDates.every(isCompactIsoDate);
+}
+
+function isAllowedWakacjeQuery(rawQuery: string): boolean {
+  if (!rawQuery || rawQuery.includes('?') || rawQuery.includes('&') || rawQuery.includes('=')) {
+    return false;
+  }
+  const tokens = rawQuery.split(',');
+  if (tokens.length !== 4 && tokens.length !== 5) return false;
+  const dateMatch = WAKACJE_DATE_TOKEN_RE.exec(tokens[0]);
+  if (!dateMatch || !isValidIsoDate(dateMatch[1])) return false;
+  if (!WAKACJE_DURATION_TOKEN_RE.test(tokens[1])) return false;
+  if (!WAKACJE_BOARD_TOKEN_RE.test(tokens[2])) return false;
+  if (!WAKACJE_AIRPORT_TOKEN_RE.test(tokens[3])) return false;
+  if (tokens.length === 4) return true;
+  return isAllowedWakacjeOccupancyToken(tokens[4]);
+}
 
 const FLY_OFFER_URL_RE =
   /^https:\/\/(?:www\.)?fly\.pl\/wycieczka\/(?:[a-z0-9,-]|%[0-9a-fA-F]{2})+\/(?:[a-z0-9-]|%[0-9a-fA-F]{2})+\/[A-Za-z0-9_-]{16,320}\/?$/;
@@ -147,6 +209,8 @@ export const HOLIDAY_PROVIDERS: readonly HolidayProviderSpec[] = [
     displayName: 'Fly.pl',
     canonicalOrigin: 'https://fly.pl',
     offerUrlPattern: FLY_OFFER_URL_RE,
+    allowedQueryParams: FLY_ALLOWED_QUERY_PARAMS,
+    repeatableQueryParams: FLY_REPEATABLE_QUERY_PARAMS,
     imageCdnHosts: ['cdn-1.fly.pl', 'cdn-2.fly.pl', 'cdn.fly.pl'],
     imageUrlPattern: FLY_IMAGE_URL_RE,
     redirectHosts: ['fly.pl'],
@@ -173,6 +237,7 @@ export const HOLIDAY_PROVIDERS: readonly HolidayProviderSpec[] = [
     canonicalOrigin: 'https://r.pl',
     offerUrlPattern: RAINBOW_OFFER_URL_RE,
     allowedQueryParams: RAINBOW_ALLOWED_QUERY_PARAMS,
+    repeatableQueryParams: RAINBOW_REPEATABLE_QUERY_PARAMS,
     imageCdnHosts: ['r.pl', 'static.r.pl', 'grafiki.r.pl', 'media.r.pl', 'ir.r.pl', 'dist-cdn.r.pl'],
     imageUrlPattern: RAINBOW_IMAGE_URL_RE,
     redirectHosts: ['r.pl'],
@@ -185,6 +250,7 @@ export const HOLIDAY_PROVIDERS: readonly HolidayProviderSpec[] = [
     displayName: 'Wakacje.pl',
     canonicalOrigin: 'https://www.wakacje.pl',
     offerUrlPattern: WAKACJE_OFFER_URL_RE,
+    validateRawQuery: isAllowedWakacjeQuery,
     imageCdnHosts: ['i.wakacje.pl'],
     imageUrlPattern: WAKACJE_IMAGE_URL_RE,
     redirectHosts: ['wakacje.pl'],
@@ -299,33 +365,44 @@ function decodeQueryValueSafe(rawValue: string): string | null {
   }
 }
 
+function maxOccurrencesForKey(
+  key: string,
+  repeatable: Readonly<Record<string, number>> | undefined,
+): number {
+  if (!repeatable || !Object.prototype.hasOwnProperty.call(repeatable, key)) return 1;
+  return repeatable[key];
+}
+
 function isAllowedQuerySegment(
   segment: string,
   whitelist: HolidayQueryWhitelist,
-  seenKeys: Set<string>,
+  repeatable: Readonly<Record<string, number>> | undefined,
+  seenCounts: Map<string, number>,
 ): boolean {
   const eqIdx = segment.indexOf('=');
   if (eqIdx <= 0) return false;
   const key = segment.slice(0, eqIdx);
-  if (seenKeys.has(key)) return false;
   if (!Object.prototype.hasOwnProperty.call(whitelist, key)) return false;
+  const nextCount = (seenCounts.get(key) ?? 0) + 1;
+  if (nextCount > maxOccurrencesForKey(key, repeatable)) return false;
   const decodedValue = decodeQueryValueSafe(segment.slice(eqIdx + 1));
   if (decodedValue === null) return false;
   const pattern = whitelist[key];
   if (!pattern.test(decodedValue)) return false;
-  seenKeys.add(key);
+  seenCounts.set(key, nextCount);
   return true;
 }
 
 function isAllowedQueryString(
   rawQuery: string,
   whitelist: HolidayQueryWhitelist | undefined,
+  repeatable: Readonly<Record<string, number>> | undefined,
 ): boolean {
   if (!whitelist || rawQuery.length === 0 || rawQuery.includes('?')) return false;
-  const seenKeys = new Set<string>();
+  const seenCounts = new Map<string, number>();
   return rawQuery
     .split('&')
-    .every((segment) => isAllowedQuerySegment(segment, whitelist, seenKeys));
+    .every((segment) => isAllowedQuerySegment(segment, whitelist, repeatable, seenCounts));
 }
 
 export function isBlockedHolidayUrl(rawUrl: string): boolean {
@@ -346,7 +423,8 @@ export function isAllowedHolidayOfferUrl(url: string, host: HolidaySourceHost): 
   const baseUrl = url.slice(0, queryIdx);
   const rawQuery = url.slice(queryIdx + 1);
   if (!provider.offerUrlPattern.test(baseUrl)) return false;
-  return isAllowedQueryString(rawQuery, provider.allowedQueryParams);
+  if (provider.validateRawQuery) return provider.validateRawQuery(rawQuery);
+  return isAllowedQueryString(rawQuery, provider.allowedQueryParams, provider.repeatableQueryParams);
 }
 
 export function isAllowedHolidayImageUrl(url: string): boolean {
@@ -354,7 +432,9 @@ export function isAllowedHolidayImageUrl(url: string): boolean {
   return HOLIDAY_PROVIDERS.some((provider) => provider.imageUrlPattern.test(url));
 }
 
-export type DreamtoursBoardKey = 'all_inclusive' | 'fb' | 'hb' | 'bb' | 'ro' | 'prog';
+export type HolidayDeepLinkBoardKey = 'all_inclusive' | 'fb' | 'hb' | 'bb' | 'ro' | 'prog';
+export type DreamtoursBoardKey = HolidayDeepLinkBoardKey;
+export type RainbowBoardKey = HolidayDeepLinkBoardKey;
 
 export interface DreamtoursDeepLinkParams {
   originIata: string;
@@ -362,6 +442,16 @@ export interface DreamtoursDeepLinkParams {
   nights: number;
   boardGroup: DreamtoursBoardKey;
   adults?: number;
+  childrenAges?: readonly number[];
+}
+
+export interface RainbowDeepLinkParams {
+  originIata: string;
+  departureDate: string;
+  nights: number;
+  boardGroup: RainbowBoardKey;
+  adults?: number;
+  childBirthDates?: readonly string[];
 }
 
 export const DREAMTOURS_BOARD_QUERY_TOKEN: Readonly<Record<DreamtoursBoardKey, string>> = {
@@ -373,12 +463,46 @@ export const DREAMTOURS_BOARD_QUERY_TOKEN: Readonly<Record<DreamtoursBoardKey, s
   prog: 'PROG',
 };
 
-const DREAMTOURS_IATA_RE = /^[A-Z]{3}$/;
+export const RAINBOW_BOARD_QUERY_SLUG: Readonly<Record<RainbowBoardKey, string>> = {
+  all_inclusive: 'all-inclusive',
+  fb: '3-posilki',
+  hb: '2-posilki',
+  bb: 'sniadania',
+  ro: 'bez-wyzywienia',
+  prog: '',
+};
 
-function resolveDreamtoursAdults(adults: number | undefined): number | null {
+const IATA_CODE_RE = /^[A-Z]{3}$/;
+const RAINBOW_DEFAULT_ADULT_BIRTH_DATE = '1990-01-01';
+const MAX_DEEP_LINK_ADULTS = 6;
+const MAX_DEEP_LINK_CHILDREN = 6;
+
+function resolveTravelerAdults(adults: number | undefined): number | null {
   if (adults === undefined) return 2;
   const rounded = Math.round(adults);
-  return Number.isFinite(rounded) && rounded >= 1 && rounded <= 9 ? rounded : null;
+  return Number.isFinite(rounded) && rounded >= 1 && rounded <= MAX_DEEP_LINK_ADULTS ? rounded : null;
+}
+
+function resolveDreamtoursChildrenAges(
+  childrenAges: readonly number[] | undefined,
+): readonly number[] | null {
+  if (!childrenAges || childrenAges.length === 0) return [];
+  if (childrenAges.length > MAX_DEEP_LINK_CHILDREN) return null;
+  const normalized = childrenAges.map((age) => Math.round(age));
+  const allValid = normalized.every((age) => Number.isFinite(age) && age >= 0 && age <= 17);
+  return allValid ? normalized : null;
+}
+
+function resolveRainbowChildBirthDates(
+  childBirthDates: readonly string[] | undefined,
+  adults: number,
+): readonly string[] | null {
+  if (!childBirthDates || childBirthDates.length === 0) return [];
+  if (childBirthDates.length > MAX_DEEP_LINK_CHILDREN || adults + childBirthDates.length > 10) {
+    return null;
+  }
+  const normalized = childBirthDates.map((dob) => dob.trim());
+  return normalized.every(isValidIsoDate) ? normalized : null;
 }
 
 export function buildDreamtoursDeepLinkUrl(
@@ -390,21 +514,67 @@ export function buildDreamtoursDeepLinkUrl(
   const origin = params.originIata.trim().toUpperCase();
   const dateF = params.departureDate.trim();
   const nights = Math.round(params.nights);
-  const adults = resolveDreamtoursAdults(params.adults);
+  const adults = resolveTravelerAdults(params.adults);
+  const childrenAges = resolveDreamtoursChildrenAges(params.childrenAges);
   const board = DREAMTOURS_BOARD_QUERY_TOKEN[params.boardGroup];
-  if (!DREAMTOURS_IATA_RE.test(origin) || !isValidIsoDate(dateF) || !board) return null;
-  if (!Number.isFinite(nights) || nights < 1 || nights > 60 || adults === null) return null;
-  const query = new URLSearchParams();
-  query.set('dateF', dateF);
-  query.set('dateT', addDaysIso(dateF, nights));
-  query.set('durF', String(nights));
-  query.set('durT', String(nights));
-  query.set('dep', origin);
-  query.set('board', board);
-  query.set('adl', String(adults));
-  query.set('drawer', 'true');
-  const built = `${cleanBase}?${query.toString()}`;
+  if (!IATA_CODE_RE.test(origin) || !isValidIsoDate(dateF) || !board) return null;
+  if (!Number.isFinite(nights) || nights < 1 || nights > 60 || adults === null || childrenAges === null) {
+    return null;
+  }
+  const pairs = [
+    `dateF=${dateF}`,
+    `dateT=${addDaysIso(dateF, nights)}`,
+    `durF=${nights}`,
+    `durT=${nights}`,
+    `dep=${origin}`,
+    `board=${board}`,
+    `adl=${adults}`,
+  ];
+  if (childrenAges.length > 0) pairs.push(`chd=${childrenAges.join(',')}`);
+  pairs.push('drawer=true');
+  const built = `${cleanBase}?${pairs.join('&')}`;
   return isAllowedHolidayOfferUrl(built, 'dreamtours.pl') ? built : null;
+}
+
+function appendRainbowTravelerAges(
+  query: URLSearchParams,
+  adults: number,
+  childBirthDates: readonly string[],
+): void {
+  Array.from({ length: adults }).forEach(() =>
+    query.append('wiek', RAINBOW_DEFAULT_ADULT_BIRTH_DATE),
+  );
+  childBirthDates.forEach((dob) => query.append('wiek', dob));
+}
+
+export function buildRainbowDeepLinkUrl(
+  baseOfferUrl: string,
+  params: RainbowDeepLinkParams,
+): string | null {
+  const cleanBase = baseOfferUrl.trim().split('#')[0].split('?')[0];
+  if (!isAllowedHolidayOfferUrl(cleanBase, 'r.pl')) return null;
+  const origin = params.originIata.trim().toUpperCase();
+  const departureDate = params.departureDate.trim();
+  const nights = Math.round(params.nights);
+  const adults = resolveTravelerAdults(params.adults);
+  if (!IATA_CODE_RE.test(origin) || !isValidIsoDate(departureDate)) return null;
+  if (!Number.isFinite(nights) || nights < 1 || nights > 60 || adults === null) return null;
+  if (!Object.prototype.hasOwnProperty.call(RAINBOW_BOARD_QUERY_SLUG, params.boardGroup)) {
+    return null;
+  }
+  const childBirthDates = resolveRainbowChildBirthDates(params.childBirthDates, adults);
+  if (childBirthDates === null) return null;
+  const boardSlug = RAINBOW_BOARD_QUERY_SLUG[params.boardGroup];
+  const query = new URLSearchParams();
+  query.set('data', departureDate);
+  query.set('dlugoscPobytu', String(nights + 1));
+  query.set('iataWyjazdu', origin);
+  if (boardSlug) query.set('wyzywienie', boardSlug);
+  query.set('liczbaPokoi', '1');
+  query.set('czyCenaZaWszystkich', '1');
+  appendRainbowTravelerAges(query, adults, childBirthDates);
+  const built = `${cleanBase}?${query.toString()}`;
+  return isAllowedHolidayOfferUrl(built, 'r.pl') ? built : null;
 }
 
 export function buildHolidayOfferUrl(

@@ -224,10 +224,6 @@ final class HolidaysViewModel {
         return only
     }
 
-    var activeAirportPreset: HolidayAirportPreset? {
-        HolidayCatalog.activeAirportPreset(for: selectedOriginCodes)
-    }
-
     var effectiveFetchOriginCodes: [String] {
         HolidayCatalog.fetchOriginCodes(for: selectedOriginCodes, in: airportOptions)
     }
@@ -396,21 +392,13 @@ final class HolidaysViewModel {
     }
 
     func selectOrigin(_ code: String) {
-        let normalized = code.uppercased()
+        let normalized = code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard APIClient.isValidHolidayOriginCode(normalized) else { return }
-        if normalized == HolidayCatalog.allOriginCode {
+        if HolidayCatalog.isAggregateOriginCode(normalized) {
             selectOrigins([])
             return
         }
-        if normalized == HolidayCatalog.polandOriginCode {
-            selectOrigins(HolidayCatalog.polishOriginCodes)
-            return
-        }
         selectOrigins([normalized])
-    }
-
-    func selectAirportPreset(_ preset: HolidayAirportPreset) {
-        selectOrigins(HolidayCatalog.originCodes(for: preset))
     }
 
     func selectOrigins(_ codes: Set<String>) {

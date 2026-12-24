@@ -122,7 +122,7 @@ extension HolidayDiscoveryPlanner {
         guard nationwide.count >= minimumShelfCards else { return }
         shelves.append(makeShelf(
             id: "fallback-poland",
-            title: "Najlepsze okazje (PL, Berlin, Praga)",
+            title: "Najlepsze okazje",
             offers: nationwide,
             showsOriginTag: true,
             originCityByCode: context.originCityByCode,

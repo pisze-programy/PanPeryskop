@@ -124,7 +124,7 @@ enum HolidayFormatters: Sendable {
 
     static func dateRangePill(_ window: HolidayDateWindow?, referenceYear: Int) -> String {
         guard let window, let start = HolidayISODate.parse(window.fromIso) else {
-            return "Wybierz daty"
+            return "Kiedy"
         }
         guard let toIso = window.toIso, let end = HolidayISODate.parse(toIso) else {
             return "Od \(shortMonthText(start, includeYear: start.year != referenceYear))"
@@ -232,10 +232,8 @@ enum HolidayAnalyticsFormatter: Sendable {
         for codes: Set<String>,
         in options: [HolidayAirportOption]
     ) -> String {
-        if let preset = HolidayCatalog.activeAirportPreset(for: codes) {
-            return preset.rawValue
-        }
-        let ordered = HolidayCatalog.orderedOriginCodes(codes, in: options)
+        let normalized = HolidayCatalog.normalizedOriginSelection(codes)
+        let ordered = HolidayCatalog.orderedOriginCodes(normalized, in: options)
         guard !ordered.isEmpty else { return "all" }
         return ordered.joined(separator: ",")
     }

@@ -30,32 +30,23 @@ struct HolidayAirportPickerSheet: View {
         return options.filter { matchesOption($0, query: normalizedQuery) }
     }
 
-    private var visiblePresets: [HolidayAirportPreset] {
-        guard !normalizedQuery.isEmpty else { return HolidayAirportPreset.allCases }
-        return HolidayAirportPreset.allCases.filter { preset in
-            PolishFuzzyMatcher.normalize(preset.title).contains(normalizedQuery)
-        }
+    private var allAirportsOption: HolidayAirportOption? {
+        filteredOptions.first(where: \.isAllAirports)
     }
 
-    private var activePreset: HolidayAirportPreset? {
-        HolidayCatalog.activeAirportPreset(for: draft)
-    }
-
-    private var polishAirports: [HolidayAirportOption] {
-        filteredOptions.filter { !$0.isAllAirports && !$0.isCrossBorder }
-    }
-
-    private var crossBorderAirports: [HolidayAirportOption] {
-        filteredOptions.filter(\.isCrossBorder)
+    private var specificAirports: [HolidayAirportOption] {
+        let specific = filteredOptions.filter { !$0.isAllAirports }
+        let domestic = specific.filter { $0.country.uppercased() == "PL" }
+        let foreign = specific.filter { $0.country.uppercased() != "PL" }
+        return domestic + foreign
     }
 
     var body: some View {
         SheetShell(detent: $detent) {
             NavigationStack {
                 List {
-                    presetsSection
-                    polishSection
-                    crossBorderSection
+                    allSection
+                    airportsSection
                 }
                 .listStyle(.insetGrouped)
                 .searchable(text: $query, prompt: "Szukaj lotniska lub kodu IATA")
@@ -79,53 +70,23 @@ struct HolidayAirportPickerSheet: View {
     }
 
     @ViewBuilder
-    private var presetsSection: some View {
-        if !visiblePresets.isEmpty {
-            Section("Szybki wybór") {
-                ForEach(visiblePresets) { preset in
-                    presetRow(preset)
-                }
+    private var allSection: some View {
+        if let allOption = allAirportsOption {
+            Section {
+                airportRow(allOption)
             }
         }
     }
 
     @ViewBuilder
-    private var polishSection: some View {
-        if !polishAirports.isEmpty {
-            Section("Polska") {
-                ForEach(polishAirports) { option in
+    private var airportsSection: some View {
+        if !specificAirports.isEmpty {
+            Section {
+                ForEach(specificAirports) { option in
                     airportRow(option)
                 }
             }
         }
-    }
-
-    @ViewBuilder
-    private var crossBorderSection: some View {
-        if !crossBorderAirports.isEmpty {
-            Section("Przygraniczne") {
-                ForEach(crossBorderAirports) { option in
-                    airportRow(option)
-                }
-            }
-        }
-    }
-
-    private func presetRow(_ preset: HolidayAirportPreset) -> some View {
-        let selected = activePreset == preset
-        return Button {
-            selectPreset(preset)
-        } label: {
-            HStack(spacing: Theme.Spacing.m) {
-                Text(preset.title)
-                    .font(.body.weight(selected ? .semibold : .regular))
-                    .foregroundStyle(.primary)
-                Spacer(minLength: 8)
-                selectionCheckmark(isSelected: selected)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
     }
 
     private func airportRow(_ option: HolidayAirportOption) -> some View {
@@ -166,14 +127,6 @@ struct HolidayAirportPickerSheet: View {
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(Color.accentColor)
         }
-    }
-
-    private func selectPreset(_ preset: HolidayAirportPreset) {
-        Haptics.selection()
-        let next = HolidayCatalog.originCodes(for: preset)
-        draft = next
-        onApply(next)
-        dismiss()
     }
 
     private func isOptionSelected(_ option: HolidayAirportOption) -> Bool {

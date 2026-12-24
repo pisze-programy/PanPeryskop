@@ -15,6 +15,11 @@ final class HolidayStore {
 
     private static let fromKey = "from"
     private static let toKey = "to"
+    private static let legacyPolandPresetCodes: Set<String> = Set(
+        HolidayCatalog.defaultAirports
+            .filter { $0.country.uppercased() == "PL" }
+            .map(\.code)
+    )
 
     init(
         directoryURL: URL? = nil,
@@ -103,9 +108,13 @@ final class HolidayStore {
 
     func loadSavedOriginCodes() -> Set<String>? {
         if let rawList = defaults.array(forKey: Self.originsPrefsKey) as? [String] {
-            return parseSavedOriginList(rawList)
+            return migrateOrParseSavedOriginList(rawList)
         }
         guard let legacy = loadSavedOriginCode() else { return nil }
+        if legacy == HolidayCatalog.polandOriginCode {
+            saveOriginCodes([])
+            return []
+        }
         return legacy == HolidayCatalog.allOriginCode ? [] : [legacy]
     }
 
@@ -133,13 +142,9 @@ final class HolidayStore {
     }
 
     func saveOriginCode(_ code: String) {
-        let upper = code.uppercased()
-        if upper == HolidayCatalog.allOriginCode {
+        let upper = code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if HolidayCatalog.isAggregateOriginCode(upper) {
             saveOriginCodes([])
-            return
-        }
-        if upper == HolidayCatalog.polandOriginCode {
-            saveOriginCodes(HolidayCatalog.polishOriginCodes)
             return
         }
         saveOriginCodes([upper])
@@ -162,10 +167,24 @@ final class HolidayStore {
         return HolidayDateWindow(fromIso: fromIso, toIso: nil)
     }
 
-    private func parseSavedOriginList(_ rawList: [String]) -> Set<String> {
+    private func migrateOrParseSavedOriginList(_ rawList: [String]) -> Set<String> {
         let upper = rawList.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() }
-        if upper.contains(HolidayCatalog.allOriginCode) { return [] }
-        return HolidayCatalog.normalizedOriginSelection(Set(upper))
+        if upper.contains(HolidayCatalog.polandOriginCode) {
+            saveOriginCodes([])
+            return []
+        }
+        if upper.contains(HolidayCatalog.allOriginCode) {
+            return []
+        }
+        let normalized = HolidayCatalog.normalizedOriginSelection(Set(upper))
+        if normalized == Self.legacyPolandPresetCodes {
+            saveOriginCodes([])
+            return []
+        }
+        if loadSavedOriginCode() == HolidayCatalog.polandOriginCode {
+            saveOriginCodes(normalized)
+        }
+        return normalized
     }
 
     private func loadBoundedDateWindow(fromIso: String, toIso: String, todayIso: String) -> HolidayDateWindow? {

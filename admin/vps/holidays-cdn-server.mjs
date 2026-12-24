@@ -1,5 +1,13 @@
 #!/usr/bin/env node
-import { createReadStream, existsSync, realpathSync, statSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  createReadStream,
+  existsSync,
+  fstatSync,
+  openSync,
+  realpathSync,
+} from 'node:fs';
 import { createServer } from 'node:http';
 import { resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream';
@@ -9,6 +17,7 @@ import { createGunzip } from 'node:zlib';
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 8788;
 const DEFAULT_CDN_DIR = '/var/lib/panperyskop/holidays-cdn';
+export const DEFAULT_MAX_CONCURRENT_GUNZIP = 8;
 
 const IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable';
 const MANIFEST_CACHE_CONTROL =
@@ -17,6 +26,7 @@ const MANIFEST_CACHE_CONTROL =
 const SAFE_V2_ROUTE_RE = /^\/v2\/(?:[A-Za-z0-9_-]+\/){1,4}[A-Za-z0-9._-]+\.json$/;
 const RAW_TRAVERSAL_RE = /(?:^|\/)\.\.(?:\/|$)|\\|\0|%2e|%2f|%5c|%00|\/\//i;
 const ACCEPT_GZIP_RE = /\bgzip\b(?!\s*;\s*q\s*=\s*0(?:\.0+)?(?:\s*,|$))/i;
+const OPEN_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -35,9 +45,8 @@ export function clientAcceptsGzip(headerValue) {
   return ACCEPT_GZIP_RE.test(headerValue);
 }
 
-function stripQueryString(rawUrl) {
-  const queryIdx = rawUrl.indexOf('?');
-  return queryIdx >= 0 ? rawUrl.slice(0, queryIdx) : rawUrl;
+function hasQueryString(rawUrl) {
+  return typeof rawUrl === 'string' && rawUrl.includes('?');
 }
 
 function decodePathnameSafe(rawPathname) {
@@ -53,8 +62,8 @@ function isAllowedStaticRoute(pathname) {
 }
 
 export function resolveSafeCdnPath(cdnDir, rawUrl) {
-  const rawPath = stripQueryString(rawUrl || '/');
-  if (!rawPath.startsWith('/') || RAW_TRAVERSAL_RE.test(rawPath)) {
+  const rawPath = rawUrl || '/';
+  if (hasQueryString(rawPath) || !rawPath.startsWith('/') || RAW_TRAVERSAL_RE.test(rawPath)) {
     return { ok: false, status: 400 };
   }
   const decoded = decodePathnameSafe(rawPath);
@@ -72,29 +81,64 @@ export function resolveSafeCdnPath(cdnDir, rawUrl) {
   return { ok: true, pathname: decoded, absRoot, absTarget };
 }
 
-function isContainedRealPath(rootRealPath, filePath) {
+function closeFdSafe(fd) {
   try {
-    const targetRealPath = realpathSync(filePath);
-    return targetRealPath.startsWith(`${rootRealPath}${sep}`);
+    closeSync(fd);
   } catch {
-    return false;
+    return;
   }
 }
 
-function statContainedFile(rootRealPath, filePath) {
-  if (!existsSync(filePath) || !isContainedRealPath(rootRealPath, filePath)) return null;
-  const stats = statSync(filePath);
-  return stats.isFile() ? stats : null;
+function resolveRootRealPath(absRoot) {
+  try {
+    return realpathSync(absRoot);
+  } catch {
+    return null;
+  }
+}
+
+function resolveContainedRealPath(rootRealPath, filePath) {
+  try {
+    const targetRealPath = realpathSync(filePath);
+    return targetRealPath.startsWith(`${rootRealPath}${sep}`) ? targetRealPath : null;
+  } catch {
+    return null;
+  }
+}
+
+function fstatSafe(fd) {
+  try {
+    return fstatSync(fd);
+  } catch {
+    return null;
+  }
+}
+
+function validateOpenFile(fd) {
+  const stats = fstatSafe(fd);
+  if (stats && stats.isFile()) return { fd, stats };
+  closeFdSafe(fd);
+  return null;
+}
+
+function openContainedFile(rootRealPath, filePath) {
+  const targetRealPath = resolveContainedRealPath(rootRealPath, filePath);
+  if (!targetRealPath) return null;
+  try {
+    const fd = openSync(targetRealPath, OPEN_FLAGS);
+    return validateOpenFile(fd);
+  } catch {
+    return null;
+  }
 }
 
 function locateArtifactFile(absRoot, absTarget) {
-  if (!existsSync(absRoot)) return null;
-  const rootRealPath = realpathSync(absRoot);
-  const gzPath = `${absTarget}.gz`;
-  const gzStat = statContainedFile(rootRealPath, gzPath);
-  if (gzStat) return { filePath: gzPath, stats: gzStat, precompressed: true };
-  const plainStat = statContainedFile(rootRealPath, absTarget);
-  if (plainStat) return { filePath: absTarget, stats: plainStat, precompressed: false };
+  const rootRealPath = resolveRootRealPath(absRoot);
+  if (!rootRealPath) return null;
+  const gzFile = openContainedFile(rootRealPath, `${absTarget}.gz`);
+  if (gzFile) return { ...gzFile, precompressed: true };
+  const plainFile = openContainedFile(rootRealPath, absTarget);
+  if (plainFile) return { ...plainFile, precompressed: false };
   return null;
 }
 
@@ -141,15 +185,55 @@ function handleHealthz(cdnDir, method, res) {
   sendJsonResponse(res, 200, { ok: true, manifest: manifestExists }, method);
 }
 
-function streamDecompressed(filePath, res) {
-  pipeline(createReadStream(filePath), createGunzip(), res, (err) => {
-    if (err && !res.destroyed) res.destroy(err);
+function destroyStreamSafe(stream) {
+  if (stream && !stream.destroyed) stream.destroy();
+}
+
+function openFdReadStream(fd) {
+  try {
+    return createReadStream('', { fd, autoClose: true });
+  } catch {
+    closeFdSafe(fd);
+    return null;
+  }
+}
+
+function createGunzipRelease(state) {
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    state.activeGunzip = Math.max(0, state.activeGunzip - 1);
+  };
+}
+
+function streamRawFd(fd, res) {
+  const readStream = openFdReadStream(fd);
+  if (!readStream) {
+    destroyStreamSafe(res);
+    return;
+  }
+  pipeline(readStream, res, (err) => {
+    destroyStreamSafe(readStream);
+    if (err) destroyStreamSafe(res);
   });
 }
 
-function streamRawFile(filePath, res) {
-  pipeline(createReadStream(filePath), res, (err) => {
-    if (err && !res.destroyed) res.destroy(err);
+function streamDecompressedFd(fd, res, release) {
+  const gunzip = createGunzip();
+  const readStream = openFdReadStream(fd);
+  if (!readStream) {
+    destroyStreamSafe(gunzip);
+    release();
+    destroyStreamSafe(res);
+    return;
+  }
+  gunzip.once('close', release);
+  pipeline(readStream, gunzip, res, (err) => {
+    release();
+    destroyStreamSafe(readStream);
+    destroyStreamSafe(gunzip);
+    if (err) destroyStreamSafe(res);
   });
 }
 
@@ -170,7 +254,22 @@ function buildArtifactResponseHeaders(baseHeaders, located, sendGzip) {
   return baseHeaders;
 }
 
-function serveLocatedArtifact(req, res, pathname, located) {
+function serveDecompressedArtifact(state, res, baseHeaders, located) {
+  if (state.activeGunzip >= state.maxConcurrentGunzip) {
+    closeFdSafe(located.fd);
+    sendJsonResponse(res, 503, { error: 'service_unavailable' }, 'GET', {
+      'Retry-After': '2',
+    });
+    return;
+  }
+  state.activeGunzip += 1;
+  const release = createGunzipRelease(state);
+  res.writeHead(200, buildArtifactResponseHeaders(baseHeaders, located, false));
+  streamDecompressedFd(located.fd, res, release);
+}
+
+function serveLocatedArtifact(state, req, res, pathname, located) {
+  const method = req.method || 'GET';
   const sendGzip = located.precompressed && clientAcceptsGzip(req.headers['accept-encoding']);
   const etag = buildEtag(located.stats, sendGzip);
   const baseHeaders = {
@@ -182,25 +281,29 @@ function serveLocatedArtifact(req, res, pathname, located) {
   };
 
   if (matchesIfNoneMatch(req.headers['if-none-match'], etag)) {
+    closeFdSafe(located.fd);
     res.writeHead(304, baseHeaders);
     res.end();
     return;
   }
 
-  const headers = buildArtifactResponseHeaders(baseHeaders, located, sendGzip);
-  res.writeHead(200, headers);
-  if (req.method === 'HEAD') {
+  if (method === 'HEAD') {
+    closeFdSafe(located.fd);
+    res.writeHead(200, buildArtifactResponseHeaders(baseHeaders, located, sendGzip));
     res.end();
     return;
   }
+
   if (located.precompressed && !sendGzip) {
-    streamDecompressed(located.filePath, res);
+    serveDecompressedArtifact(state, res, baseHeaders, located);
     return;
   }
-  streamRawFile(located.filePath, res);
+
+  res.writeHead(200, buildArtifactResponseHeaders(baseHeaders, located, sendGzip));
+  streamRawFd(located.fd, res);
 }
 
-function handleRequest(cdnDir, req, res) {
+function handleRequest(state, req, res) {
   const method = req.method || 'GET';
   if (method === 'OPTIONS') {
     res.writeHead(204, CORS_HEADERS);
@@ -214,13 +317,17 @@ function handleRequest(cdnDir, req, res) {
     return;
   }
 
-  const rawPath = stripQueryString(req.url || '/');
-  if (rawPath === '/healthz') {
-    handleHealthz(cdnDir, method, res);
+  const rawUrl = req.url || '/';
+  if (hasQueryString(rawUrl)) {
+    sendJsonResponse(res, 400, { error: 'bad_request' }, method);
+    return;
+  }
+  if (rawUrl === '/healthz') {
+    handleHealthz(state.cdnDir, method, res);
     return;
   }
 
-  const resolved = resolveSafeCdnPath(cdnDir, req.url || '/');
+  const resolved = resolveSafeCdnPath(state.cdnDir, rawUrl);
   if (!resolved.ok) {
     const errorCode = resolved.status === 400 ? 'bad_request' : 'not_found';
     sendJsonResponse(res, resolved.status, { error: errorCode }, method);
@@ -233,13 +340,41 @@ function handleRequest(cdnDir, req, res) {
     return;
   }
 
-  serveLocatedArtifact(req, res, resolved.pathname, located);
+  serveLocatedArtifact(state, req, res, resolved.pathname, located);
+}
+
+function resolveMaxConcurrentGunzip(value) {
+  const parsed = Number(value);
+  if (Number.isInteger(parsed) && parsed >= 1) return parsed;
+  return DEFAULT_MAX_CONCURRENT_GUNZIP;
+}
+
+function sendFallbackServerError(req, res) {
+  if (res.headersSent) {
+    destroyStreamSafe(res);
+    return;
+  }
+  sendJsonResponse(res, 500, { error: 'internal_error' }, req.method || 'GET');
+}
+
+function handleSafeRequest(state, req, res) {
+  try {
+    handleRequest(state, req, res);
+  } catch {
+    sendFallbackServerError(req, res);
+  }
 }
 
 export function createHolidaysCdnServer(options = {}) {
-  const cdnDir = resolve(options.cdnDir || process.env.HOLIDAYS_CDN_DIR || DEFAULT_CDN_DIR);
+  const state = {
+    cdnDir: resolve(options.cdnDir || process.env.HOLIDAYS_CDN_DIR || DEFAULT_CDN_DIR),
+    maxConcurrentGunzip: resolveMaxConcurrentGunzip(
+      options.maxConcurrentGunzip ?? process.env.HOLIDAYS_CDN_MAX_GUNZIP,
+    ),
+    activeGunzip: 0,
+  };
   return createServer((req, res) => {
-    handleRequest(cdnDir, req, res);
+    handleSafeRequest(state, req, res);
   });
 }
 

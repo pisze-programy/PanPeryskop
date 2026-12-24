@@ -71,16 +71,6 @@ final class RemoteImageStore {
         return BundledMediaStore.cached(url)
     }
 
-    func cachedOnDisk(_ url: URL, maxPixelSize: Int? = nil) async -> UIImage? {
-        if let hit = cached(url, maxPixelSize: maxPixelSize) { return hit }
-        if Task.isCancelled { return nil }
-        let key = Self.cacheKey(for: url, maxPixelSize: maxPixelSize)
-        let decoded = await Self.loadFromLocalStorage(url, key: key, maxPixelSize: maxPixelSize)
-        guard let decoded, !Task.isCancelled else { return nil }
-        store(decoded, for: url, key: key, maxPixelSize: maxPixelSize)
-        return decoded
-    }
-
     func load(_ url: URL, maxPixelSize: Int? = nil) async -> UIImage? {
         await loadWithOrigin(url, maxPixelSize: maxPixelSize)?.image
     }
@@ -489,6 +479,7 @@ final class RemoteImageStore {
         private var didCreateDirectory = false
         private var didInitialPrune = false
         private var writesSincePrune = 0
+        private var isPruning = false
 
         init() {
             let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
@@ -522,10 +513,27 @@ final class RemoteImageStore {
             let fileURL = fileURL(forKey: key)
             try? data.write(to: fileURL, options: .atomic)
             writesSincePrune += 1
-            guard !didInitialPrune || writesSincePrune >= Self.pruneWriteInterval else { return }
+            schedulePruneIfNeeded()
+        }
+
+        private var shouldSchedulePrune: Bool {
+            !isPruning && (!didInitialPrune || writesSincePrune >= Self.pruneWriteInterval)
+        }
+
+        private func schedulePruneIfNeeded() {
+            guard shouldSchedulePrune else { return }
             didInitialPrune = true
             writesSincePrune = 0
-            pruneIfNeeded()
+            isPruning = true
+            let directory = directoryURL
+            Task.detached(priority: .utility) { [weak self] in
+                Self.pruneDirectory(directory)
+                await self?.finishPruning()
+            }
+        }
+
+        private func finishPruning() {
+            isPruning = false
         }
 
         private func ensureDirectory() {
@@ -538,9 +546,10 @@ final class RemoteImageStore {
             directoryURL.appendingPathComponent("\(Self.sha256Hex(key)).img", isDirectory: false)
         }
 
-        private func pruneIfNeeded() {
+        nonisolated private static func pruneDirectory(_ directoryURL: URL) {
+            let fileManager = FileManager()
             let keys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey]
-            guard let urls = try? FileManager.default.contentsOfDirectory(
+            guard let urls = try? fileManager.contentsOfDirectory(
                 at: directoryURL,
                 includingPropertiesForKeys: Array(keys),
                 options: [.skipsHiddenFiles]
@@ -551,23 +560,31 @@ final class RemoteImageStore {
             var liveEntries: [DiskEntry] = []
             var totalBytes: Int64 = 0
             for url in urls {
-                appendOrEvictExpired(url, keys: keys, now: now, live: &liveEntries, totalBytes: &totalBytes)
+                appendOrEvictExpired(
+                    url,
+                    keys: keys,
+                    now: now,
+                    fileManager: fileManager,
+                    live: &liveEntries,
+                    totalBytes: &totalBytes
+                )
             }
-            guard totalBytes > Self.maxDiskBytes else { return }
-            evictOldestEntries(&liveEntries, totalBytes: totalBytes)
+            guard totalBytes > maxDiskBytes else { return }
+            evictOldestEntries(&liveEntries, totalBytes: totalBytes, fileManager: fileManager)
         }
 
-        private func appendOrEvictExpired(
+        nonisolated private static func appendOrEvictExpired(
             _ url: URL,
             keys: Set<URLResourceKey>,
             now: Date,
+            fileManager: FileManager,
             live: inout [DiskEntry],
             totalBytes: inout Int64
         ) {
             guard let values = try? url.resourceValues(forKeys: keys) else { return }
             let modifiedAt = values.contentModificationDate ?? .distantPast
-            if now.timeIntervalSince(modifiedAt) > Self.ttlSeconds {
-                try? FileManager.default.removeItem(at: url)
+            if now.timeIntervalSince(modifiedAt) > ttlSeconds {
+                try? fileManager.removeItem(at: url)
                 return
             }
             let size = Int64(values.fileSize ?? 0)
@@ -575,13 +592,19 @@ final class RemoteImageStore {
             totalBytes += size
         }
 
-        private func evictOldestEntries(_ entries: inout [DiskEntry], totalBytes: Int64) {
+        nonisolated private static func evictOldestEntries(
+            _ entries: inout [DiskEntry],
+            totalBytes: Int64,
+            fileManager: FileManager
+        ) {
             entries.sort { $0.modifiedAt < $1.modifiedAt }
             var remainingBytes = totalBytes
-            for entry in entries {
-                guard remainingBytes > Self.trimTargetBytes else { break }
-                try? FileManager.default.removeItem(at: entry.url)
+            var index = 0
+            while index < entries.count && remainingBytes > trimTargetBytes {
+                let entry = entries[index]
+                try? fileManager.removeItem(at: entry.url)
                 remainingBytes -= entry.size
+                index += 1
             }
         }
 

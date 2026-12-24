@@ -99,12 +99,6 @@ struct RemoteImage<Placeholder: View>: View {
             applyImmediate(ramHit, for: url)
             return
         }
-        if let diskHit = await RemoteImageStore.shared.cachedOnDisk(url, maxPixelSize: maxPixelSize) {
-            guard !Task.isCancelled else { return }
-            applyImmediate(diskHit, for: url)
-            return
-        }
-        guard !Task.isCancelled else { return }
         resetState()
         let result = await RemoteImageStore.shared.loadWithOrigin(url, maxPixelSize: maxPixelSize)
         guard !Task.isCancelled else { return }

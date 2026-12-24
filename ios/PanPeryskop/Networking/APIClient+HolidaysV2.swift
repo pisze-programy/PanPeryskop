@@ -30,12 +30,14 @@ extension APIClient {
 
     static func fetchHolidaysV2Manifest(
         ifNoneMatch: String? = nil,
+        ignoreLocalCache: Bool = false,
         using client: HTTPClient = holidaysV2HTTP
     ) async throws -> (manifest: HolidayV2Manifest?, rawData: Data?, etag: String?) {
         let result = try await client.getPublicData(
             "/manifest.json",
             ifNoneMatch: ifNoneMatch,
-            timeout: holidaysV2ManifestTimeout
+            timeout: holidaysV2ManifestTimeout,
+            ignoreLocalCache: ignoreLocalCache
         )
         guard let data = result.data else {
             return (manifest: nil, rawData: nil, etag: result.etag)

@@ -53,9 +53,16 @@ struct HTTPClient {
     func getPublic<T: Decodable>(
         _ path: String,
         params: [String: String] = [:],
-        timeout: TimeInterval? = nil
+        timeout: TimeInterval? = nil,
+        ignoreLocalCache: Bool = false
     ) async throws -> T {
-        let result = try await getPublicData(path, params: params, ifNoneMatch: nil, timeout: timeout)
+        let result = try await getPublicData(
+            path,
+            params: params,
+            ifNoneMatch: nil,
+            timeout: timeout,
+            ignoreLocalCache: ignoreLocalCache
+        )
         return try decoder.decode(T.self, from: result.data ?? Data())
     }
 
@@ -63,9 +70,13 @@ struct HTTPClient {
         _ path: String,
         params: [String: String] = [:],
         ifNoneMatch: String? = nil,
-        timeout: TimeInterval? = nil
+        timeout: TimeInterval? = nil,
+        ignoreLocalCache: Bool = false
     ) async throws -> (data: Data?, etag: String?) {
         var request = publicRequest(path, params: params)
+        if ignoreLocalCache {
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+        }
         if let header = ifNoneMatch.flatMap(Self.formattedIfNoneMatch) {
             request.setValue(header, forHTTPHeaderField: "If-None-Match")
         }

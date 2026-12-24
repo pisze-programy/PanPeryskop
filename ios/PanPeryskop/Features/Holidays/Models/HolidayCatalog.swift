@@ -225,10 +225,14 @@ enum HolidayCatalog: Sendable {
     }
 
     private static func airportDisplayName(for option: HolidayAirportOption) -> String {
-        switch option.code {
+        airportDisplayName(forCode: option.code.uppercased(), fallbackCity: option.city)
+    }
+
+    private static func airportDisplayName(forCode code: String, fallbackCity: String) -> String {
+        switch code {
         case "WMI": return "Warszawa-Modlin"
         case "RDO": return "Warszawa-Radom"
-        default: return option.city
+        default: return fallbackCity
         }
     }
 
@@ -258,9 +262,10 @@ enum HolidayCatalog: Sendable {
         let specific = manifestOrigins
             .filter { !isAggregateOriginCode($0.code) }
             .map { meta in
-                HolidayAirportOption(
-                    code: meta.code.uppercased(),
-                    city: meta.city,
+                let code = meta.code.uppercased()
+                return HolidayAirportOption(
+                    code: code,
+                    city: airportDisplayName(forCode: code, fallbackCity: meta.city),
                     name: meta.name,
                     country: meta.country,
                     tier: meta.tier,
@@ -290,9 +295,10 @@ enum HolidayCatalog: Sendable {
         let specific = manifestOrigins
             .filter { !isAggregateOriginCode($0.code) }
             .map { entry in
-                HolidayAirportOption(
-                    code: entry.code.uppercased(),
-                    city: entry.city,
+                let code = entry.code.uppercased()
+                return HolidayAirportOption(
+                    code: code,
+                    city: airportDisplayName(forCode: code, fallbackCity: entry.city),
                     name: entry.name,
                     country: entry.country,
                     tier: entry.tier,
@@ -311,9 +317,13 @@ enum HolidayCatalog: Sendable {
     static func displayCity(for originCode: String, in options: [HolidayAirportOption]) -> String {
         let upper = originCode.uppercased()
         if isAggregateOriginCode(upper) { return "Wszystkie" }
-        return options.first { $0.code == upper }?.city
-            ?? defaultAirports.first { $0.code == upper }?.city
-            ?? upper
+        if let option = options.first(where: { $0.code.uppercased() == upper }) {
+            return airportDisplayName(for: option)
+        }
+        if let fallback = defaultAirports.first(where: { $0.code == upper }) {
+            return airportDisplayName(for: fallback)
+        }
+        return airportDisplayName(forCode: upper, fallbackCity: upper)
     }
 
     static func destinationGroup(for country: String, isTopPopular: Bool = false) -> HolidayDestinationGroup {

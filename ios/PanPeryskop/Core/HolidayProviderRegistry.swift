@@ -124,4 +124,70 @@ enum HolidayProviderRegistry: Sendable {
     static func matchesDomain(_ host: String, domain: String) -> Bool {
         host == domain || host.hasSuffix(".\(domain)")
     }
+
+    static func isBlockedHolidayURL(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased(), !host.isEmpty else { return false }
+        if isBlockedHost(host) { return true }
+        guard isHolidayDomain(host) else { return false }
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return true
+        }
+        return hasBlockedPath(components.percentEncodedPath)
+    }
+
+    static func hasBlockedPath(_ rawPath: String) -> Bool {
+        if containsTesterSegment(rawPath) { return true }
+        let pass1 = decodePercentOnce(rawPath)
+        if containsTesterSegment(pass1) { return true }
+        if pass1 == rawPath { return false }
+        return containsTesterSegment(decodePercentOnce(pass1))
+    }
+
+    private static func containsTesterSegment(_ path: String) -> Bool {
+        path.split(separator: "/").contains { $0.lowercased() == "tester" }
+    }
+
+    private static func decodePercentOnce(_ value: String) -> String {
+        let bytes = Array(value.utf8)
+        var output: [UInt8] = []
+        output.reserveCapacity(bytes.count)
+        var index = 0
+        while index < bytes.count {
+            appendNextDecodedChunk(from: bytes, index: &index, into: &output)
+        }
+        return String(decoding: output, as: UTF8.self)
+    }
+
+    private static func appendNextDecodedChunk(
+        from bytes: [UInt8],
+        index: inout Int,
+        into output: inout [UInt8]
+    ) {
+        let runEnd = scanPercentRun(in: bytes, from: index)
+        guard runEnd > index else {
+            output.append(bytes[index])
+            index += 1
+            return
+        }
+        let encoded = String(decoding: bytes[index..<runEnd], as: UTF8.self)
+        let decoded = encoded.removingPercentEncoding ?? encoded
+        output.append(contentsOf: decoded.utf8)
+        index = runEnd
+    }
+
+    private static func scanPercentRun(in bytes: [UInt8], from start: Int) -> Int {
+        var cursor = start
+        while cursor + 2 < bytes.count,
+              bytes[cursor] == 0x25,
+              isHexByte(bytes[cursor + 1]),
+              isHexByte(bytes[cursor + 2])
+        {
+            cursor += 3
+        }
+        return cursor
+    }
+
+    private static func isHexByte(_ byte: UInt8) -> Bool {
+        (48...57).contains(byte) || (65...70).contains(byte) || (97...102).contains(byte)
+    }
 }

@@ -162,7 +162,8 @@ enum HolidayDiscoveryHubBuilder: Sendable {
         region: Region = .fallback,
         countryFacets: [HolidayCountryFacet]? = nil
     ) -> HolidaySearchDiscoveryHubData {
-        guard !offers.isEmpty else { return .empty }
+        let activeOffers = HolidayFiltering.activeOffers(offers, todayIso: todayIso)
+        guard !activeOffers.isEmpty else { return .empty }
         let context = ShelfContext(
             originLabel: originLabel,
             showsOriginTag: showsOriginTag,
@@ -172,11 +173,11 @@ enum HolidayDiscoveryHubBuilder: Sendable {
             region: region
         )
         var usedIDs: Set<String> = []
-        let quickPresets = buildQuickPresets(from: offers, todayIso: todayIso)
-        let popularCountries = resolvePopularCountries(from: offers, precomputed: countryFacets)
-        let recommendedShelf = buildRecommendedShelf(from: offers, context: context, usedIDs: &usedIDs)
-        let valueShelf = buildValueShelf(from: offers, context: context, usedIDs: &usedIDs)
-        let countryShelves = buildCountryShelves(from: offers, context: context, usedIDs: &usedIDs)
+        let quickPresets = buildQuickPresets(from: activeOffers, todayIso: todayIso)
+        let popularCountries = resolvePopularCountries(from: activeOffers, precomputed: countryFacets)
+        let recommendedShelf = buildRecommendedShelf(from: activeOffers, context: context, usedIDs: &usedIDs)
+        let valueShelf = buildValueShelf(from: activeOffers, context: context, usedIDs: &usedIDs)
+        let countryShelves = buildCountryShelves(from: activeOffers, context: context, usedIDs: &usedIDs)
 
         return HolidaySearchDiscoveryHubData(
             quickPresets: quickPresets,

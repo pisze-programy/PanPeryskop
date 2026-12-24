@@ -185,11 +185,12 @@ enum HolidayDiscoveryPlanner: Sendable {
         region: Region = .fallback,
         visibleRowLimit: Int = HolidayDiscoveryPlanner.defaultVisibleRowLimit
     ) -> HolidayFeedPlan {
-        let filtered = HolidayFiltering.filterAndSort(originOffers, state: filter, todayIso: todayIso)
+        let activeOriginOffers = HolidayFiltering.activeOffers(originOffers, todayIso: todayIso)
+        let filtered = HolidayFiltering.filterAndSort(activeOriginOffers, state: filter, todayIso: todayIso)
         let groupedHotels = HolidayHotelGroup.group(filtered)
-        let dealsCount = HolidayFiltering.dealsCount(in: originOffers)
+        let dealsCount = HolidayFiltering.dealsCount(in: activeOriginOffers)
         let countryScopeOffers = offersForCountryFacets(
-            originOffers: originOffers,
+            originOffers: activeOriginOffers,
             filter: filter,
             todayIso: todayIso
         )
@@ -204,13 +205,15 @@ enum HolidayDiscoveryPlanner: Sendable {
         )
 
         guard !filtered.isEmpty else {
+            let activeOriginFallbackOffers = HolidayFiltering.activeOffers(originFallbackOffers, todayIso: todayIso)
+            let activeAllFallbackOffers = HolidayFiltering.activeOffers(allCountryFallbackOffers, todayIso: todayIso)
             let fallbackOriginPool = mergedFallbackOriginOffers(
-                primary: originOffers,
-                secondary: originFallbackOffers
+                primary: activeOriginOffers,
+                secondary: activeOriginFallbackOffers
             )
             let fallbacks = buildEmptyFallbackShelves(
                 originOffers: fallbackOriginPool,
-                allFallbackOffers: allCountryFallbackOffers,
+                allFallbackOffers: activeAllFallbackOffers,
                 originCityLabel: originCityLabel,
                 filter: filter,
                 context: context

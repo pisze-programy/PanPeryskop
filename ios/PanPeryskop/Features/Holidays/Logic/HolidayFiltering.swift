@@ -95,12 +95,24 @@ enum HolidayFiltering: Sendable {
         matchesOffer(offer, state: state, queryTokens: [], todayIso: todayIso)
     }
 
+    static func isDepartingOnOrAfterToday(_ offer: HolidayOffer, todayIso: String) -> Bool {
+        todayIso.isEmpty || offer.departureDate >= todayIso
+    }
+
+    static func activeOffers(_ offers: [HolidayOffer], todayIso: String) -> [HolidayOffer] {
+        guard !todayIso.isEmpty else { return offers }
+        return offers.filter { $0.departureDate >= todayIso }
+    }
+
     static func matchesOffer(
         _ offer: HolidayOffer,
         state: HolidayFilterState,
         queryTokens: [String],
         todayIso: String
     ) -> Bool {
+        guard isDepartingOnOrAfterToday(offer, todayIso: todayIso) else {
+            return false
+        }
         if let window = state.dateWindow, !window.matches(departureIso: offer.departureDate, nights: offer.nights) {
             return false
         }

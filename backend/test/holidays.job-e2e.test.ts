@@ -38,18 +38,15 @@ import {
   type HolidayV2OfferSource,
 } from '../src/holidays/v2';
 import {
-  iterateStagedScoredOffers,
-  listStagedScoredAggregateDecades,
-  listStagedScoredOriginMonths,
-  loadStagedScoredAggregateDecade,
-  loadStagedScoredOriginMonth,
   openHolidaysLocalDb,
   stageScoredOfferBatch,
 } from '../src/holidays/holidaysLocalDb';
 import type { HolidayScoredOffer } from '../src/holidays/types';
 import { fetchHolidayV2SeoSummary } from '../src/seo/infra/apiClient';
 import {
+  ALL_HOLIDAY_AIRPORT_CODES,
   createPlanBProviderLanes,
+  createSqliteV2OfferSource,
   resolvePlanMode,
   resolveProviderLanes,
   runHolidaysJob,
@@ -572,8 +569,6 @@ async function assertGenerationRotation(
   });
   assert.equal(run2.v2Publish?.generation, 'gen2');
   assert.equal(run2.v2Prune?.deletedCount, 0);
-  assert.equal((await rawHttpGet(port, '/v2/hotels/catalog.gen1.json')).status, 200);
-  assert.equal((await rawHttpGet(port, '/v2/hotels/catalog.gen2.json')).status, 200);
 
   const run3 = await runHolidaysJob({
     ...baseOpts,
@@ -581,13 +576,33 @@ async function assertGenerationRotation(
     v2Generation: 'gen3',
   });
   assert.equal(run3.v2Publish?.generation, 'gen3');
-  assert.ok((run3.v2Prune?.deletedCount ?? 0) > 0);
-  assert.ok(run3.v2Prune?.deletedPaths.some((path) => path.includes('.gen1.json')));
+  assert.equal(run3.v2Prune?.deletedCount, 0);
+
+  const run4 = await runHolidaysJob({
+    ...baseOpts,
+    nowMs: BASE_NOW_MS + 10_800_000,
+    v2Generation: 'gen4',
+  });
+  assert.equal(run4.v2Publish?.generation, 'gen4');
+  assert.equal(run4.v2Prune?.deletedCount, 0);
+  assert.equal((await rawHttpGet(port, '/v2/hotels/catalog.gen1.json')).status, 200);
+  assert.equal((await rawHttpGet(port, '/v2/hotels/catalog.gen4.json')).status, 200);
+
+  const run5 = await runHolidaysJob({
+    ...baseOpts,
+    nowMs: BASE_NOW_MS + 14_400_000,
+    v2Generation: 'gen5',
+  });
+  assert.equal(run5.v2Publish?.generation, 'gen5');
+  assert.ok((run5.v2Prune?.deletedCount ?? 0) > 0);
+  assert.ok(run5.v2Prune?.deletedPaths.some((path) => path.includes('.gen1.json')));
   assert.equal((await rawHttpGet(port, '/v2/hotels/catalog.gen1.json')).status, 404);
   assert.equal((await rawHttpGet(port, '/v2/hotels/catalog.gen2.json')).status, 200);
   assert.equal((await rawHttpGet(port, '/v2/hotels/catalog.gen3.json')).status, 200);
+  assert.equal((await rawHttpGet(port, '/v2/hotels/catalog.gen4.json')).status, 200);
+  assert.equal((await rawHttpGet(port, '/v2/hotels/catalog.gen5.json')).status, 200);
   const latestManifest = await fetchGzipJson<HolidayV2Manifest>(port, '/manifest.json');
-  assert.equal(latestManifest.json.gen, 'gen3');
+  assert.equal(latestManifest.json.gen, 'gen5');
 }
 
 async function assertServedE2eArtifacts(
@@ -712,7 +727,7 @@ test('Plan B provider lanes configure 2-host concurrency (Fly in Lane A, Rainbow
   assert.ok(customEvents.indexOf('end:dreamtours.pl') < customEvents.indexOf('start:wakacje.pl'));
 });
 
-test('holidaysJob E2E: multi-source GIATA dedup, local CDN server, SEO summary, legacy v1 stratification, and gen-2 pruning', async () => {
+test('holidaysJob E2E: multi-source GIATA dedup, local CDN server, SEO summary, legacy v1 stratification, and gen-4 pruning', async () => {
   const workDir = mkdtempSync(join(tmpdir(), 'holidays-job-e2e-'));
   const dbPath = join(workDir, 'holidays.sqlite');
   const cdnDir = join(workDir, 'cdn');
@@ -722,9 +737,8 @@ test('holidaysJob E2E: multi-source GIATA dedup, local CDN server, SEO summary, 
   const dreamtoursOffers = buildDreamtoursCorpus();
   const tuiOffers = buildWakacjeTuiCorpus(HOLIDAY_TIER1_ORIGIN_CODES);
 
-  const allOrigins = [...HOLIDAY_TIER1_ORIGIN_CODES, 'BER', 'PRG'];
   const providers = {
-    laneA: [createStaticProvider('fly.pl', flyOffers, allOrigins)],
+    laneA: [createStaticProvider('fly.pl', flyOffers, ALL_HOLIDAY_AIRPORT_CODES)],
     laneB: [
       createStaticProvider('r.pl', rainbowOffers, ['WAW', 'POZ']),
       createStaticProvider('dreamtours.pl', dreamtoursOffers, ['POZ', 'BER']),
@@ -741,6 +755,7 @@ test('holidaysJob E2E: multi-source GIATA dedup, local CDN server, SEO summary, 
     nowMs: BASE_NOW_MS,
     dryRun: false,
     skipImageHead: true,
+    enableLegacyV1Upload: true,
     snitchEnv: {},
     fetchImpl: createWorkerFetchMock(workerCalls),
     providers,
@@ -774,7 +789,7 @@ test('holidaysJob respects legacy v1 ALL Tier-1 guard while still publishing v2 
 
   const partialTier1 = HOLIDAY_TIER1_ORIGIN_CODES.filter((code) => code !== 'POZ');
   const providers = {
-    laneA: [createStaticProvider('fly.pl', buildFlyCorpus(), [...HOLIDAY_TIER1_ORIGIN_CODES, 'BER', 'PRG'])],
+    laneA: [createStaticProvider('fly.pl', buildFlyCorpus(), ALL_HOLIDAY_AIRPORT_CODES)],
     laneB: [createStaticProvider('wakacje.pl', buildWakacjeTuiCorpus(partialTier1), partialTier1)],
   };
 
@@ -800,6 +815,7 @@ test('holidaysJob respects legacy v1 ALL Tier-1 guard while still publishing v2 
       nowMs: BASE_NOW_MS,
       dryRun: false,
       skipImageHead: true,
+      enableLegacyV1Upload: true,
       snitchEnv: {},
       fetchImpl: createWorkerFetchMock(workerCalls),
       providers,
@@ -819,12 +835,22 @@ test('holidaysJob respects legacy v1 ALL Tier-1 guard while still publishing v2 
     );
 
     await runHolidaysJob({ ...baseOpts, nowMs: BASE_NOW_MS + 3_600_000, v2Generation: 'r2g2' });
-    const run3 = await runHolidaysJob({ ...baseOpts, nowMs: BASE_NOW_MS + 7_200_000, v2Generation: 'r2g3' });
-    assert.ok((run3.v2Prune?.deletedCount ?? 0) > 0);
+    await runHolidaysJob({ ...baseOpts, nowMs: BASE_NOW_MS + 7_200_000, v2Generation: 'r2g3' });
+    await runHolidaysJob({ ...baseOpts, nowMs: BASE_NOW_MS + 10_800_000, v2Generation: 'r2g4' });
+    assert.equal(r2Objects.has('v2/hotels/catalog.r2g1.json'), true);
+
+    const run5 = await runHolidaysJob({
+      ...baseOpts,
+      nowMs: BASE_NOW_MS + 14_400_000,
+      v2Generation: 'r2g5',
+    });
+    assert.ok((run5.v2Prune?.deletedCount ?? 0) > 0);
     assert.ok(r2DeletedKeys.some((key) => key.includes('.r2g1.json')));
     assert.equal(r2Objects.has('v2/hotels/catalog.r2g1.json'), false);
     assert.equal(r2Objects.has('v2/hotels/catalog.r2g2.json'), true);
     assert.equal(r2Objects.has('v2/hotels/catalog.r2g3.json'), true);
+    assert.equal(r2Objects.has('v2/hotels/catalog.r2g4.json'), true);
+    assert.equal(r2Objects.has('v2/hotels/catalog.r2g5.json'), true);
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }
@@ -909,7 +935,7 @@ test('holidaysJob v2 publish guard preserves live manifest on primary fly.pl WAF
       skipImageHead: true,
       snitchEnv: {},
       providers: {
-        laneA: [createStaticProvider('fly.pl', flyBulk120, ['WAW', 'KTW', 'POZ', 'BER'])],
+        laneA: [createStaticProvider('fly.pl', flyBulk120, ALL_HOLIDAY_AIRPORT_CODES)],
         laneB: [createStaticProvider('wakacje.pl', tuiOffers, HOLIDAY_TIER1_ORIGIN_CODES)],
       },
       cdnEnv: { HOLIDAYS_CDN_MODE: 'local', HOLIDAYS_CDN_DIR: cdnDir },
@@ -950,7 +976,7 @@ test('holidaysJob v2 publish guard preserves live manifest on primary fly.pl WAF
       skipImageHead: true,
       snitchEnv: {},
       providers: {
-        laneA: [createStaticProvider('fly.pl', buildBulkFlyOffers(30), ['WAW', 'KTW', 'POZ', 'BER'])],
+        laneA: [createStaticProvider('fly.pl', buildBulkFlyOffers(30), ALL_HOLIDAY_AIRPORT_CODES)],
         laneB: [createStaticProvider('wakacje.pl', tuiOffers, HOLIDAY_TIER1_ORIGIN_CODES)],
       },
       cdnEnv: { HOLIDAYS_CDN_MODE: 'local', HOLIDAYS_CDN_DIR: cdnDir },
@@ -983,7 +1009,7 @@ test('holidaysJob persists v2 generation history before prune so transient prune
   };
 
   const providers = {
-    laneA: [createStaticProvider('fly.pl', buildFlyCorpus(), ['WAW', 'POZ', 'BER', 'PRG'])],
+    laneA: [createStaticProvider('fly.pl', buildFlyCorpus(), ALL_HOLIDAY_AIRPORT_CODES)],
     laneB: [],
   };
 
@@ -1007,15 +1033,20 @@ test('holidaysJob persists v2 generation history before prune so transient prune
       runHolidaysJob({ ...optsBase, nowMs: BASE_NOW_MS + 3_600_000, v2Generation: 'pg2' }),
       /simulated transient prune error/,
     );
-    const run3 = await runHolidaysJob({
+    await runHolidaysJob({ ...optsBase, nowMs: BASE_NOW_MS + 7_200_000, v2Generation: 'pg3' });
+    await runHolidaysJob({ ...optsBase, nowMs: BASE_NOW_MS + 10_800_000, v2Generation: 'pg4' });
+    assert.equal(existsSync(join(cdnDir, 'v2', 'hotels', 'catalog.pg1.json.gz')), true);
+    const run5 = await runHolidaysJob({
       ...optsBase,
-      nowMs: BASE_NOW_MS + 7_200_000,
-      v2Generation: 'pg3',
+      nowMs: BASE_NOW_MS + 14_400_000,
+      v2Generation: 'pg5',
     });
-    assert.ok((run3.v2Prune?.deletedCount ?? 0) > 0);
+    assert.ok((run5.v2Prune?.deletedCount ?? 0) > 0);
     assert.equal(existsSync(join(cdnDir, 'v2', 'hotels', 'catalog.pg1.json.gz')), false);
     assert.equal(existsSync(join(cdnDir, 'v2', 'hotels', 'catalog.pg2.json.gz')), true);
     assert.equal(existsSync(join(cdnDir, 'v2', 'hotels', 'catalog.pg3.json.gz')), true);
+    assert.equal(existsSync(join(cdnDir, 'v2', 'hotels', 'catalog.pg4.json.gz')), true);
+    assert.equal(existsSync(join(cdnDir, 'v2', 'hotels', 'catalog.pg5.json.gz')), true);
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }
@@ -1058,14 +1089,7 @@ test('SQLite streaming iterateHolidayV2ArtifactsFromSource matches in-memory col
   const db = openHolidaysLocalDb(':memory:');
   try {
     stageScoredOfferBatch(db.sqlite, scored);
-    const source: HolidayV2OfferSource = {
-      iterateAllBatches: () => iterateStagedScoredOffers(db.sqlite, 3),
-      listOriginMonths: (origin) => listStagedScoredOriginMonths(db.sqlite, origin),
-      loadOriginMonth: (origin, ym) => loadStagedScoredOriginMonth(db.sqlite, origin, ym),
-      listAggregateDecades: (pl15Only) => listStagedScoredAggregateDecades(db.sqlite, pl15Only),
-      loadAggregateDecade: (ym, dec, pl15Only) =>
-        loadStagedScoredAggregateDecade(db.sqlite, ym, dec, pl15Only),
-    };
+    const source = createSqliteV2OfferSource(db.sqlite);
     assertStreamedArtifactsMatch(source, scored);
   } finally {
     db.close();

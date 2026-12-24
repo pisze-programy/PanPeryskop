@@ -13,16 +13,19 @@ import {
   WakacjeProvider,
 } from '../src/holidays/providers/wakacjeProvider';
 import {
+  ALL_HOLIDAY_AIRPORT_CODES,
   classifyImageProbeStatus,
   countWakacjeErrorsByOrigin,
+  createImageValidationState,
   probeImageHead,
-  processOrigin,
+  resolveImageHeadBudget,
   runHolidaysJob,
   selectAirportsForCommit,
   shouldCommitAllAndMeta,
   shouldSkipAllCommit,
   shouldSkipThinOriginCommit,
   uploadAllAndCommitManifest,
+  verifyOfferImages,
 } from '../src/seed/executors/vps/holidaysJob';
 import {
   IMAGE_CACHE_PERMANENT_FAIL_TTL_MS,
@@ -30,6 +33,7 @@ import {
   IMAGE_CACHE_TTL_MS,
   loadStagedOffersForOrigin,
   openHolidaysLocalDb,
+  saveImageCheck,
   stageRawOfferBatch,
 } from '../src/holidays/holidaysLocalDb';
 import { epochDayFromIso } from '../src/holidays/priceHistory';
@@ -605,19 +609,112 @@ test('B3: runHolidaysJob does not invoke TuiSsrProvider (zero requests to tui.pl
   assert.equal(requestedUrls.some((u) => u.includes('tui.pl')), false);
 });
 
-test('B14: probeImageHead differentiates 200/404/5xx/timeout TTLs and processOrigin verifies images before history', async () => {
-  assert.deepEqual(classifyImageProbeStatus(200), { ok: true, ttlMs: IMAGE_CACHE_TTL_MS });
-  assert.deepEqual(classifyImageProbeStatus(404), { ok: false, ttlMs: IMAGE_CACHE_PERMANENT_FAIL_TTL_MS });
-  assert.deepEqual(classifyImageProbeStatus(410), { ok: false, ttlMs: IMAGE_CACHE_PERMANENT_FAIL_TTL_MS });
-  assert.deepEqual(classifyImageProbeStatus(503), { ok: false, ttlMs: IMAGE_CACHE_TRANSIENT_FAIL_TTL_MS });
+test('P2-8: image validator differentiates 200/404/410/5xx/timeout, enforces cached 404 drops at budget=0, and caps cold probes', async () => {
+  assert.deepEqual(classifyImageProbeStatus(200), {
+    ok: true,
+    permanentFail: false,
+    ttlMs: IMAGE_CACHE_TTL_MS,
+  });
+  assert.deepEqual(classifyImageProbeStatus(404), {
+    ok: false,
+    permanentFail: true,
+    ttlMs: IMAGE_CACHE_PERMANENT_FAIL_TTL_MS,
+  });
+  assert.deepEqual(classifyImageProbeStatus(410), {
+    ok: false,
+    permanentFail: true,
+    ttlMs: IMAGE_CACHE_PERMANENT_FAIL_TTL_MS,
+  });
+  assert.deepEqual(classifyImageProbeStatus(503), {
+    ok: false,
+    permanentFail: false,
+    ttlMs: IMAGE_CACHE_TRANSIENT_FAIL_TTL_MS,
+  });
 
   const timeoutProbe = await probeImageHead('https://i.wakacje.pl/slow.jpg', async () => {
     throw new Error('AbortError: timeout');
   });
-  assert.deepEqual(timeoutProbe, { ok: false, ttlMs: IMAGE_CACHE_TRANSIENT_FAIL_TTL_MS });
+  assert.deepEqual(timeoutProbe, {
+    ok: false,
+    permanentFail: false,
+    ttlMs: IMAGE_CACHE_TRANSIENT_FAIL_TTL_MS,
+  });
+
+  assert.equal(resolveImageHeadBudget({ skipImageHead: true }), 0);
+  assert.equal(
+    resolveImageHeadBudget({
+      skipImageHead: false,
+      cdnEnv: { HOLIDAYS_SKIP_IMAGE_HEAD: '1', HOLIDAYS_IMAGE_HEAD_BUDGET: '500' },
+    }),
+    0,
+  );
+  assert.equal(
+    resolveImageHeadBudget({
+      skipImageHead: false,
+      cdnEnv: { HOLIDAYS_IMAGE_HEAD_BUDGET: '250' },
+    }),
+    250,
+  );
 
   const db = openHolidaysLocalDb(':memory:');
   try {
+    const nowMs = Date.parse('2026-12-09T04:00:00Z');
+    const cached404Url = 'https://i.wakacje.pl/no-index/hotel/cached-404-570-428.jpg';
+    saveImageCheck(db.sqlite, cached404Url, false, nowMs, IMAGE_CACHE_PERMANENT_FAIL_TTL_MS);
+
+    const zeroBudgetProbes: string[] = [];
+    const zeroState = createImageValidationState(0);
+    const filteredAtZero = await verifyOfferImages(
+      db,
+      [
+        { imageUrl: cached404Url, id: 'cached-bad' },
+        { imageUrl: 'https://i.wakacje.pl/no-index/hotel/uncached-1-570-428.jpg', id: 'uncached' },
+      ],
+      nowMs,
+      zeroState,
+      async (input) => {
+        zeroBudgetProbes.push(String(input));
+        return new Response(null, { status: 200 });
+      },
+    );
+    assert.deepEqual(zeroBudgetProbes, []);
+    assert.deepEqual(
+      filteredAtZero.map((item) => item.id),
+      ['uncached'],
+    );
+    assert.equal(zeroState.droppedCachedCount, 1);
+
+    const probedUrls: string[] = [];
+    const budgetedState = createImageValidationState(3);
+    const offers = [
+      { imageUrl: 'https://i.wakacje.pl/no-index/hotel/good-200-570-428.jpg', id: 'good' },
+      { imageUrl: 'https://i.wakacje.pl/no-index/hotel/gone-410-570-428.jpg', id: 'gone' },
+      { imageUrl: 'https://i.wakacje.pl/no-index/hotel/flaky-503-570-428.jpg', id: 'flaky' },
+      { imageUrl: 'https://i.wakacje.pl/no-index/hotel/over-budget-570-428.jpg', id: 'over' },
+    ];
+    const budgetedOut = await verifyOfferImages(
+      db,
+      offers,
+      nowMs,
+      budgetedState,
+      async (input) => {
+        const url = String(input);
+        probedUrls.push(url);
+        if (url.includes('gone-410')) return new Response(null, { status: 410 });
+        if (url.includes('flaky-503')) return new Response(null, { status: 503 });
+        return new Response(null, { status: 200 });
+      },
+    );
+    assert.equal(probedUrls.length, 3);
+    assert.equal(budgetedState.remainingBudget, 0);
+    assert.equal(budgetedState.probedCount, 3);
+    assert.equal(budgetedState.droppedProbedCount, 1);
+    assert.deepEqual(
+      budgetedOut.map((item) => item.id),
+      ['good', 'flaky', 'over'],
+    );
+    assert.equal(budgetedState.transientUrls.has(offers[2].imageUrl), true);
+
     const goodRaw = mapWakacjeOffer(
       {
         id: 8001,
@@ -668,44 +765,45 @@ test('B14: probeImageHead differentiates 200/404/5xx/timeout TTLs and processOri
       'POZ',
       '2026-12-09',
     )!;
-    stageRawOfferBatch(db.sqlite, [goodRaw, brokenRaw]);
 
-    const pozAirport = AIRPORT_BY_CODE.get('POZ')!;
-    const out = await processOrigin(
-      db,
-      pozAirport,
-      epochDayFromIso('2026-12-09'),
-      0,
-      0,
-      {
-        baseUrl: 'https://api.panperyskop.app',
-        token: 'test-token',
-        dbPath: ':memory:',
-        todayIso: '2026-12-09',
-        nowMs: Date.parse('2026-12-09T04:00:00Z'),
-        dryRun: true,
-        skipImageHead: false,
-        snitchEnv: {},
-        fetchImpl: async (input) => {
-          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-          if (url.includes('good-570-428.jpg')) return new Response(null, { status: 200 });
-          return new Response(null, { status: 404 });
-        },
+    const jobDbPath = ':memory:';
+    const jobResult = await runHolidaysJob({
+      baseUrl: '',
+      token: '',
+      dbPath: jobDbPath,
+      todayIso: '2026-12-09',
+      nowMs,
+      dryRun: true,
+      skipImageHead: false,
+      imageHeadBudget: 10,
+      snitchEnv: {},
+      providers: {
+        laneA: [
+          {
+            host: 'fly.pl',
+            async fetchOffers(ctx) {
+              ctx.onOfferBatch([goodRaw, brokenRaw]);
+              return {
+                host: 'fly.pl',
+                requestsSent: 1,
+                offersEmitted: 2,
+                wafBlocked: false,
+                errors: [],
+                completedOrigins: [...ALL_HOLIDAY_AIRPORT_CODES],
+              };
+            },
+          },
+        ],
+        laneB: [],
       },
-    );
-    assert.equal(out.selected.length, 1);
-    assert.equal(out.selected[0].hotelName, 'Hotel Good Image');
-
-    const histRows = db.sqlite
-      .prepare('SELECT offer_key FROM local_offer_keys')
-      .all() as Array<{ offer_key: string }>;
-    assert.equal(histRows.length, 1);
-    assert.ok(histRows[0].offer_key.includes(goodRaw.hotelKey));
-
-    const baselineRows = db.sqlite
-      .prepare('SELECT route_month_key FROM hotel_route_baseline')
-      .all() as Array<{ route_month_key: string }>;
-    assert.equal(baselineRows.length, 0);
+      fetchImpl: async (input) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes('good-570-428.jpg')) return new Response(null, { status: 200 });
+        return new Response(null, { status: 404 });
+      },
+    });
+    assert.equal(jobResult.wafBlocked, false);
+    assert.equal(jobResult.originErrors.length, 0);
   } finally {
     db.close();
   }

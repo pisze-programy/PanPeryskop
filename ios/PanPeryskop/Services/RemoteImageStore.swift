@@ -297,7 +297,7 @@ final class RemoteImageStore {
                 await decodeBundled(url, maxPixelSize: maxPixelSize)
             }
         }
-        guard let diskData = await diskCache.readData(forKey: key), !Task.isCancelled else {
+        guard let diskData = diskCache.readData(forKey: key), !Task.isCancelled else {
             return nil
         }
         return await withDecodeSlot {
@@ -487,7 +487,7 @@ final class RemoteImageStore {
             self.directoryURL = base.appendingPathComponent("RemoteImages", isDirectory: true)
         }
 
-        func readData(forKey key: String) -> Data? {
+        nonisolated func readData(forKey key: String) -> Data? {
             let fileURL = fileURL(forKey: key)
             guard let values = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]),
                   let modifiedAt = values.contentModificationDate else {
@@ -495,16 +495,46 @@ final class RemoteImageStore {
             }
             let age = Date().timeIntervalSince(modifiedAt)
             if age > Self.ttlSeconds {
-                try? FileManager.default.removeItem(at: fileURL)
+                scheduleRemoveExpired(at: fileURL)
                 return nil
             }
             guard let data = try? Data(contentsOf: fileURL), !data.isEmpty else {
                 return nil
             }
             if age > Self.touchIntervalSeconds {
-                try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: fileURL.path)
+                scheduleTouch(at: fileURL)
             }
             return data
+        }
+
+        private func removeExpired(at fileURL: URL) {
+            guard let values = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]),
+                  let modifiedAt = values.contentModificationDate,
+                  Date().timeIntervalSince(modifiedAt) > Self.ttlSeconds else {
+                return
+            }
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+
+        private func touch(at fileURL: URL) {
+            guard let values = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]),
+                  let modifiedAt = values.contentModificationDate,
+                  Date().timeIntervalSince(modifiedAt) > Self.touchIntervalSeconds else {
+                return
+            }
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: fileURL.path)
+        }
+
+        nonisolated private func scheduleRemoveExpired(at fileURL: URL) {
+            Task.detached(priority: .utility) {
+                await self.removeExpired(at: fileURL)
+            }
+        }
+
+        nonisolated private func scheduleTouch(at fileURL: URL) {
+            Task.detached(priority: .utility) {
+                await self.touch(at: fileURL)
+            }
         }
 
         func writeData(_ data: Data, forKey key: String) {
@@ -542,7 +572,7 @@ final class RemoteImageStore {
             didCreateDirectory = true
         }
 
-        private func fileURL(forKey key: String) -> URL {
+        nonisolated private func fileURL(forKey key: String) -> URL {
             directoryURL.appendingPathComponent("\(Self.sha256Hex(key)).img", isDirectory: false)
         }
 

@@ -102,6 +102,9 @@ struct HolidaysScreen: View {
                     group: group,
                     originCityByCode: viewModel.originCityByCode,
                     referenceYear: viewModel.referenceYear,
+                    loadAdditionalTerms: group.needsLazyTermsFetch && viewModel.isV2Active
+                        ? { await viewModel.loadHotelTerms(for: group) }
+                        : nil,
                     onSelectOffer: { pendingTermsAction = .openBrowser($0) },
                     onOpenInSafari: openOfferInSafari,
                     onShare: { pendingTermsAction = .share($0) }

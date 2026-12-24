@@ -8,13 +8,33 @@ struct HolidaySearchResultRow: Identifiable, Equatable, Sendable {
     var id: String { offer.id }
 }
 
-private struct OriginFetchOutcome: Sendable {
-    let code: String
-    let snapshot: HolidayOriginSnapshot?
-    let etag: String?
-    let existingEtag: String?
-    let succeeded: Bool
-    let isCancelled: Bool
+enum HolidayV2FetchTarget: Equatable, Hashable, Sendable {
+    case browse
+    case dateWindow(HolidayDateWindow)
+    case lastMinute(HolidayDateWindow)
+
+    var dateWindow: HolidayDateWindow? {
+        switch self {
+        case .browse: return nil
+        case .dateWindow(let window), .lastMinute(let window): return window
+        }
+    }
+
+    var matchReturnDate: Bool {
+        if case .lastMinute = self { return false }
+        return true
+    }
+
+    var signatureComponent: String {
+        switch self {
+        case .browse:
+            return "browse"
+        case .dateWindow(let window):
+            return "win:\(window.fromIso)_\(window.toIso ?? "open")"
+        case .lastMinute(let window):
+            return "lm:\(window.fromIso)_\(window.toIso ?? "open")"
+        }
+    }
 }
 
 @MainActor
@@ -79,12 +99,12 @@ final class HolidaysViewModel {
     static let searchDebounceNanoseconds: UInt64 = 60_000_000
     static let maxRetainedOriginsInMemory = 2
 
-    private let httpClient: HTTPClient
-    private let v2Client: HTTPClient?
-    private let store: HolidayStore
-    private let v2ShardCache: HolidayV2ShardCache
-    private let nowProvider: () -> Date
-    private let analytics: HolidayAnalyticsSink
+    let httpClient: HTTPClient
+    let v2Client: HTTPClient?
+    let store: HolidayStore
+    let v2ShardCache: HolidayV2ShardCache
+    let nowProvider: () -> Date
+    let analytics: HolidayAnalyticsSink
 
     @ObservationIgnored let loadMoreState = HolidayLoadMoreState()
 
@@ -95,11 +115,11 @@ final class HolidaysViewModel {
     var filter: HolidayFilterState
     var feedPlan: HolidayFeedPlan = .empty
     var isInitialLoading = false
-    private(set) var hasCompletedInitialPlan = false
+    var hasCompletedInitialPlan = false
     var isPlanning = false
     var isRefreshing = false
     var errorMessage: String? = nil
-    private var isCustomOriginSelection = false
+    var isCustomOriginSelection = false
 
     var isSearchPresented = false
     var searchQuery: String = ""
@@ -110,45 +130,46 @@ final class HolidaysViewModel {
     var ignoreFiltersInSearch: Bool = false
     var isSearchDebouncing: Bool = false
 
-    private(set) var todayIso: String
-    private(set) var referenceYear: Int
-
-    private var activeRegion: Region = .fallback
-    private var manifestEtag: String? = nil
-    private var v2Manifest: HolidayV2Manifest? = nil
-    private var v2ManifestEtag: String? = nil
-    private var v2CalendarSelectionKey: String? = nil
-    private var loadedV2SelectionSignature: String? = nil
-    private var hasLoadedV2OffersOnce = false
-    private var lastManifestFetchAt: Date? = nil
-    private var lastOriginRefreshAt: [String: Date] = [:]
-    private var offersByOrigin: [String: [HolidayOffer]] = [:]
-    private var originRetentionOrder: [String] = []
-    private var mergedCurrentOffers: [HolidayOffer] = [] {
+    var todayIso: String
+    var referenceYear: Int
+    var v2Manifest: HolidayV2Manifest? = nil
+    var offersByOrigin: [String: [HolidayOffer]] = [:]
+    var mergedCurrentOffers: [HolidayOffer] = [] {
         didSet {
             rebuildCalendarMetricsIfNeeded()
         }
     }
-    private(set) var calendarDayCounts: [String: Int]? = nil
-    private(set) var calendarDayMinPrices: [String: Int]? = nil
-    private var preparedSearchDocuments: [PreparedHolidaySearchDocument] = []
-    private var searchDocumentsGeneration = 0
-    private var etagByOrigin: [String: String] = [:]
-    private var generationByOrigin: [String: String] = [:]
-    private var planGeneration = 0
-    private var originFetchGeneration = 0
-    private var searchGeneration = 0
-    private var hubGeneration = 0
-    private var planTask: Task<Void, Never>? = nil
-    private var originFetchTask: Task<Void, Never>? = nil
-    private var allFallbackFetchTask: Task<Void, Never>? = nil
-    private var searchTask: Task<Void, Never>? = nil
-    private var hubTask: Task<Void, Never>? = nil
-    private var didSeedOriginFromCity = false
-    private var didAttemptAllFallbackFetch = false
-    private var isSearchInFlight = false
-    private var pendingSearchLogOnComplete = false
-    private var lastLoggedSearchKey: String? = nil
+    var calendarDayCounts: [String: Int]? = nil
+    var calendarDayMinPrices: [String: Int]? = nil
+
+    @ObservationIgnored var activeRegion: Region = .fallback
+    @ObservationIgnored var manifestEtag: String? = nil
+    @ObservationIgnored var v2ManifestEtag: String? = nil
+    @ObservationIgnored var v2CalendarSelectionKey: String? = nil
+    @ObservationIgnored var loadedV2SelectionSignature: String? = nil
+    @ObservationIgnored var hasLoadedV2OffersOnce = false
+    @ObservationIgnored var lastManifestFetchAt: Date? = nil
+    @ObservationIgnored var lastOriginRefreshAt: [String: Date] = [:]
+    @ObservationIgnored var originRetentionOrder: [String] = []
+    @ObservationIgnored var v2OriginBrowseFallbackBySelection: [String: [HolidayOffer]] = [:]
+    @ObservationIgnored var preparedSearchDocuments: [PreparedHolidaySearchDocument] = []
+    @ObservationIgnored var searchDocumentsGeneration = 0
+    @ObservationIgnored var etagByOrigin: [String: String] = [:]
+    @ObservationIgnored var generationByOrigin: [String: String] = [:]
+    @ObservationIgnored var planGeneration = 0
+    @ObservationIgnored var originFetchGeneration = 0
+    @ObservationIgnored var searchGeneration = 0
+    @ObservationIgnored var hubGeneration = 0
+    @ObservationIgnored var planTask: Task<Void, Never>? = nil
+    @ObservationIgnored var originFetchTask: Task<Void, Never>? = nil
+    @ObservationIgnored var allFallbackFetchTask: Task<Void, Never>? = nil
+    @ObservationIgnored var searchTask: Task<Void, Never>? = nil
+    @ObservationIgnored var hubTask: Task<Void, Never>? = nil
+    @ObservationIgnored var didSeedOriginFromCity = false
+    @ObservationIgnored var didAttemptAllFallbackFetch = false
+    @ObservationIgnored var isSearchInFlight = false
+    @ObservationIgnored var pendingSearchLogOnComplete = false
+    @ObservationIgnored var lastLoggedSearchKey: String? = nil
 
     init(
         httpClient: HTTPClient = .shared,
@@ -215,6 +236,14 @@ final class HolidaysViewModel {
         HolidayCatalog.v2OriginCodes(for: selectedOriginCodes, in: airportOptions)
     }
 
+    var effectiveV2FetchTarget: HolidayV2FetchTarget {
+        Self.resolveV2FetchTarget(
+            dateWindow: filter.dateWindow,
+            tripTypes: filter.tripTypes,
+            todayIso: todayIso
+        )
+    }
+
     var isV2Active: Bool {
         v2Manifest != nil && v2Client != nil
     }
@@ -229,6 +258,10 @@ final class HolidaysViewModel {
 
     var shardCacheForTesting: HolidayV2ShardCache {
         v2ShardCache
+    }
+
+    var loadedV2SelectionSignatureForTesting: String? {
+        loadedV2SelectionSignature
     }
 
     var showsOriginTag: Bool {
@@ -291,6 +324,11 @@ final class HolidaysViewModel {
         return map
     }
 
+    var shouldFetchManifest: Bool {
+        guard let lastManifestFetchAt else { return true }
+        return nowProvider().timeIntervalSince(lastManifestFetchAt) >= Self.manifestRefreshDebounceSeconds
+    }
+
     func updateRegion(_ region: Region) {
         let regionChanged = activeRegion != region
         activeRegion = region
@@ -299,11 +337,7 @@ final class HolidaysViewModel {
         applyEnabledState(nextEnabled)
         guard regionChanged, !mergedCurrentOffers.isEmpty else { return }
         schedulePlanRebuild()
-        if isSearchPresented {
-            scheduleHubAndIndexRebuild()
-        } else {
-            clearSearchIndexState()
-        }
+        refreshSearchIndexIfPresented()
     }
 
     func syncCity(_ city: City) {
@@ -358,29 +392,21 @@ final class HolidaysViewModel {
             await loadCurrentV2OriginIfNeeded()
             return
         }
-        await hydrateManifestFromDiskIfNeeded()
-        guard isHolidaysTabEnabled else { return }
-        refreshTodayCache()
-        let codes = effectiveFetchOriginCodes
-        for code in codes {
-            await hydrateOriginFromDiskIfNeeded(code)
-        }
-        await hydrateAllOriginFallbackFromDiskIfNeeded()
-        guard codes == effectiveFetchOriginCodes else { return }
-        if hasAnyLoadedOffers(for: codes) {
-            await rebuildMergedOffersAndPlan(for: codes, preservePagination: false)
-            isInitialLoading = false
-        }
-        let missingOrStale = codes.filter { needsOriginNetworkFetch(for: $0) }
-        guard !missingOrStale.isEmpty else { return }
-        _ = await fetchOriginSnapshots(codes: missingOrStale, allSelectedCodes: codes, force: false)
+        await loadCurrentLegacyV1OriginIfNeeded()
     }
 
     func selectOrigin(_ code: String) {
         let normalized = code.uppercased()
         guard APIClient.isValidHolidayOriginCode(normalized) else { return }
-        let target: Set<String> = normalized == HolidayCatalog.allOriginCode ? [] : [normalized]
-        selectOrigins(target)
+        if normalized == HolidayCatalog.allOriginCode {
+            selectOrigins([])
+            return
+        }
+        if normalized == HolidayCatalog.polandOriginCode {
+            selectOrigins(HolidayCatalog.polishOriginCodes)
+            return
+        }
+        selectOrigins([normalized])
     }
 
     func selectAirportPreset(_ preset: HolidayAirportPreset) {
@@ -410,16 +436,6 @@ final class HolidaysViewModel {
         if succeeded {
             lastOriginRefreshAt[refreshKey] = nowProvider()
         }
-    }
-
-    private func performPullRefreshReload() async -> Bool {
-        if isV2Active {
-            v2CalendarSelectionKey = nil
-            loadedV2SelectionSignature = nil
-            return await loadV2ActiveSelection(preservePagination: true)
-        }
-        let codes = effectiveFetchOriginCodes
-        return await fetchOriginSnapshots(codes: codes, allSelectedCodes: codes, force: true)
     }
 
     func retryLoad() {
@@ -455,26 +471,26 @@ final class HolidaysViewModel {
     }
 
     func updateDateRange(_ range: DayRange) {
+        let previousTarget = effectiveV2FetchTarget
         let previousWindow = filter.dateWindow
         let nextWindow = HolidayFormatters.dateWindow(from: range, todayIso: todayIso)
-        let changed = nextWindow != previousWindow
         filter.dateWindow = nextWindow
         store.saveDateWindow(nextWindow)
-        if changed {
+        if nextWindow != previousWindow {
             analytics.filterChanged("holidays", "date_range", HolidayAnalyticsFormatter.dateWindowValue(nextWindow))
         }
-        handleDateWindowMutation(previous: previousWindow)
+        handleV2FetchTargetMutation(previous: previousTarget)
     }
 
     func clearDateRange() {
-        let previousWindow = filter.dateWindow
-        let hadWindow = previousWindow != nil
+        let previousTarget = effectiveV2FetchTarget
+        let hadWindow = filter.dateWindow != nil
         filter.dateWindow = nil
         store.saveDateWindow(nil)
         if hadWindow {
             analytics.filterChanged("holidays", "date_range", "clear")
         }
-        handleDateWindowMutation(previous: previousWindow)
+        handleV2FetchTargetMutation(previous: previousTarget)
     }
 
     func updateCountries(_ countries: Set<String>) {
@@ -493,17 +509,18 @@ final class HolidaysViewModel {
     }
 
     func applyFilterSheet(_ updated: HolidayFilterState) {
-        let previousWindow = filter.dateWindow
+        let previousTarget = effectiveV2FetchTarget
         let changed = updated != filter
         filter = updated
         store.saveDateWindow(updated.dateWindow)
         if changed {
             analytics.filterChanged("holidays", "filter_sheet", HolidayAnalyticsFormatter.filterSheetValue(for: updated))
         }
-        handleDateWindowMutation(previous: previousWindow)
+        handleV2FetchTargetMutation(previous: previousTarget)
     }
 
     func toggleTripType(_ type: HolidayTripTypeFilter) {
+        let previousTarget = effectiveV2FetchTarget
         let isNowActive = !filter.tripTypes.contains(type)
         if isNowActive {
             filter.tripTypes.insert(type)
@@ -512,15 +529,16 @@ final class HolidaysViewModel {
         }
         let value = HolidayAnalyticsFormatter.toggleValue(name: type.rawValue, isNowActive: isNowActive)
         analytics.filterChanged("holidays", "trip_type", value)
-        resetPaginationAndRebuild()
+        handleV2FetchTargetMutation(previous: previousTarget)
     }
 
     func toggleQuickChip(_ chip: HolidayQuickChip) {
+        let previousTarget = effectiveV2FetchTarget
         let isNowActive = !chip.isActive(in: filter)
         chip.toggle(in: &filter)
         let value = HolidayAnalyticsFormatter.toggleValue(name: chip.rawValue, isNowActive: isNowActive)
         analytics.filterChanged("holidays", "quick_chip", value)
-        resetPaginationAndRebuild()
+        handleV2FetchTargetMutation(previous: previousTarget)
     }
 
     func toggleQuickAllInclusive() {
@@ -532,77 +550,6 @@ final class HolidaysViewModel {
         filter.sort = option
         analytics.filterChanged("holidays", "sort", option.rawValue)
         resetPaginationAndRebuild()
-    }
-
-    func updateSearchQuery(_ query: String) {
-        guard searchQuery != query else { return }
-        searchQuery = query
-        ignoreFiltersInSearch = false
-        pendingSearchLogOnComplete = false
-        if trimmedSearchQuery.count < HolidayFuzzyMatcher.minimumQueryLength {
-            lastLoggedSearchKey = nil
-        }
-        scheduleSearch(debounce: true)
-    }
-
-    func selectHubQuery(_ query: String) {
-        searchQuery = query
-        ignoreFiltersInSearch = false
-        analytics.filterChanged("holidays_search", "hub_country", query)
-        pendingSearchLogOnComplete = true
-        scheduleSearch(debounce: false)
-    }
-
-    func submitSearch() {
-        guard isSearchPresented, trimmedSearchQuery.count >= HolidayFuzzyMatcher.minimumQueryLength else {
-            return
-        }
-        if isSearchInFlight {
-            pendingSearchLogOnComplete = true
-            return
-        }
-        recordCurrentSearchIfNeeded()
-    }
-
-    func setIgnoreFiltersInSearch(_ ignore: Bool) {
-        guard ignoreFiltersInSearch != ignore else { return }
-        ignoreFiltersInSearch = ignore
-        analytics.filterChanged("holidays_search", "search_scope", ignore ? "all" : "filtered")
-        scheduleSearch(debounce: false)
-    }
-
-    func openSearch() {
-        let wasPresented = isSearchPresented
-        isSearchPresented = true
-        if !wasPresented {
-            analytics.filterChanged("holidays", "search_mode", "open")
-        }
-        if preparedSearchDocuments.isEmpty && !mergedCurrentOffers.isEmpty {
-            scheduleHubAndIndexRebuild()
-        }
-    }
-
-    func dismissSearch() {
-        let wasPresented = isSearchPresented
-        if wasPresented {
-            recordSettledSearchIfNeeded()
-            analytics.filterChanged("holidays", "search_mode", "close")
-        }
-        isSearchPresented = false
-        isSearchInFlight = false
-        pendingSearchLogOnComplete = false
-        lastLoggedSearchKey = nil
-        searchGeneration += 1
-        searchTask?.cancel()
-        searchTask = nil
-        isSearchDebouncing = false
-        ignoreFiltersInSearch = false
-        clearSearchIndexState()
-        guard !searchQuery.isEmpty || !searchResultRows.isEmpty else { return }
-        searchQuery = ""
-        searchResultRows = []
-        inFilterSearchCount = 0
-        outsideFilterSearchCount = 0
     }
 
     func recordOfferOpened(_ offer: HolidayOffer, launchURL: URL) {
@@ -680,13 +627,13 @@ final class HolidaysViewModel {
     }
 
     func clearAllFilters() {
-        let previousWindow = filter.dateWindow
+        let previousTarget = effectiveV2FetchTarget
         var next = HolidayFilterState()
         next.sort = filter.sort
         filter = next
         store.saveDateWindow(nil)
         analytics.filterChanged("holidays", "clear_all", "all")
-        handleDateWindowMutation(previous: previousWindow)
+        handleV2FetchTargetMutation(previous: previousTarget)
     }
 
     func setLoadedOffersForTesting(_ offers: [HolidayOffer], originCode: String) {
@@ -702,25 +649,21 @@ final class HolidaysViewModel {
         rebuildPlanSynchronously()
     }
 
-    func rebuildPlanSynchronously() {
-        planGeneration += 1
-        planTask?.cancel()
-        planTask = nil
-        isPlanning = false
-        let plan = HolidayDiscoveryPlanner.buildPlan(
-            originOffers: currentOriginOffers,
-            allCountryFallbackOffers: offersByOrigin[HolidayCatalog.allOriginCode] ?? [],
-            showsOriginTag: showsOriginTag,
-            originCityLabel: selectedOriginCityLabel,
-            originCityByCode: originCityByCode,
-            filter: filter,
-            todayIso: todayIso,
-            region: activeRegion,
-            visibleRowLimit: loadMoreState.visibleRowCount
-        )
-        feedPlan = plan
-        hasCompletedInitialPlan = true
-        syncLoadMoreState(resetPage: false)
+    func waitForOriginFetchForTesting() async {
+        await originFetchTask?.value
+    }
+
+    func waitForPlanForTesting() async {
+        await planTask?.value
+    }
+
+    func waitForAllFallbackForTesting() async {
+        await allFallbackFetchTask?.value
+    }
+
+    func waitForSearchForTesting() async {
+        await hubTask?.value
+        await searchTask?.value
     }
 
     static func sliceVerticalEntries(_ entries: [HolidayFeedEntry], maxOfferRows: Int) -> [HolidayFeedEntry] {
@@ -734,17 +677,17 @@ final class HolidaysViewModel {
         return result
     }
 
-    private static func isOfferEntry(_ entry: HolidayFeedEntry) -> Bool {
+    static func isOfferEntry(_ entry: HolidayFeedEntry) -> Bool {
         if case .offer = entry { return true }
         return false
     }
 
-    private static func resolveInitialOriginCode(from cityId: String?) -> String {
+    static func resolveInitialOriginCode(from cityId: String?) -> String {
         guard let cityId, !cityId.isEmpty else { return HolidayCatalog.allOriginCode }
         return HolidayCatalog.resolvedOriginCode(forCityId: cityId)
     }
 
-    private static func resolveV2Client(
+    static func resolveV2Client(
         explicit: HTTPClient?,
         v1Client: HTTPClient
     ) -> HTTPClient? {
@@ -752,78 +695,29 @@ final class HolidaysViewModel {
         return v1Client.baseURL == HTTPClient.shared.baseURL ? APIClient.holidaysV2HTTP : nil
     }
 
-    private func clearSearchIndexState() {
-        hubGeneration += 1
-        hubTask?.cancel()
-        hubTask = nil
-        preparedSearchDocuments = []
-        searchDiscoveryHub = .empty
+    nonisolated static func isCancellationErrorStatic(_ error: Error) -> Bool {
+        if Task.isCancelled || error is CancellationError { return true }
+        return (error as? URLError)?.code == .cancelled
     }
 
-    private func storeOriginOffers(_ offers: [HolidayOffer], for code: String) {
-        let key = code.uppercased()
-        offersByOrigin[key] = offers
-        touchOriginRetentionOrder(key)
-        evictExcessRetainedOrigins()
+    func performPullRefreshReload() async -> Bool {
+        if isV2Active {
+            v2CalendarSelectionKey = nil
+            loadedV2SelectionSignature = nil
+            return await loadV2ActiveSelection(preservePagination: true)
+        }
+        let codes = effectiveFetchOriginCodes
+        return await fetchOriginSnapshots(codes: codes, allSelectedCodes: codes, force: true)
     }
 
-    private func touchOriginRetentionOrder(_ code: String) {
-        if let existingIndex = originRetentionOrder.firstIndex(of: code) {
-            originRetentionOrder.remove(at: existingIndex)
-        }
-        originRetentionOrder.append(code)
-    }
-
-    private func evictExcessRetainedOrigins() {
-        let activeCodes = Set(isV2Active ? effectiveV2OriginCodes : effectiveFetchOriginCodes)
-        let limit = max(Self.maxRetainedOriginsInMemory, activeCodes.count)
-        guard offersByOrigin.count > limit else { return }
-        originRetentionOrder = originRetentionOrder.filter { code in
-            keepOrEvictRetainedOrigin(code, activeCodes: activeCodes, limit: limit)
-        }
-    }
-
-    private func keepOrEvictRetainedOrigin(
-        _ code: String,
-        activeCodes: Set<String>,
-        limit: Int
-    ) -> Bool {
-        guard offersByOrigin.count > limit, !activeCodes.contains(code) else {
-            return true
-        }
-        offersByOrigin.removeValue(forKey: code)
-        return false
-    }
-
-    private func rebuildCalendarMetricsIfNeeded() {
-        let currentV2Key = originSelectionKey(for: effectiveV2OriginCodes)
-        if isV2Active && v2CalendarSelectionKey == currentV2Key && calendarDayCounts != nil {
-            return
-        }
-        guard !mergedCurrentOffers.isEmpty else {
-            calendarDayCounts = nil
-            calendarDayMinPrices = nil
-            return
-        }
-        var counts: [String: Int] = [:]
-        var minPrices: [String: Int] = [:]
-        for offer in mergedCurrentOffers {
-            let day = offer.departureDate
-            counts[day, default: 0] += 1
-            minPrices[day] = min(minPrices[day] ?? offer.pricePerPerson, offer.pricePerPerson)
-        }
-        calendarDayCounts = counts
-        calendarDayMinPrices = minPrices
-    }
-
-    private func refreshTodayCache() {
+    func refreshTodayCache() {
         let latest = HolidayFormatters.todayIso(now: nowProvider())
         guard latest != todayIso else { return }
         todayIso = latest
         referenceYear = HolidayFormatters.referenceYear(from: latest)
     }
 
-    private func applyOriginSelection(_ target: Set<String>, persist: Bool) {
+    func applyOriginSelection(_ target: Set<String>, persist: Bool) {
         selectedOriginCodes = target
         didSeedOriginFromCity = true
         didAttemptAllFallbackFetch = false
@@ -866,164 +760,16 @@ final class HolidaysViewModel {
         }
     }
 
-    private func hasAnyLoadedOffers(for codes: [String]) -> Bool {
-        codes.contains { offersByOrigin[$0] != nil }
-    }
-
-    private func originSelectionKey(for codes: [String]) -> String {
+    func originSelectionKey(for codes: [String]) -> String {
         codes.joined(separator: ",")
     }
 
-    private var shouldFetchManifest: Bool {
-        guard let lastManifestFetchAt else { return true }
-        return nowProvider().timeIntervalSince(lastManifestFetchAt) >= Self.manifestRefreshDebounceSeconds
-    }
-
-    private func canPullRefresh(selectionKey: String) -> Bool {
+    func canPullRefresh(selectionKey: String) -> Bool {
         guard let last = lastOriginRefreshAt[selectionKey] else { return true }
         return nowProvider().timeIntervalSince(last) >= Self.refreshCooldownSeconds
     }
 
-    private func refreshV2ManifestIfConfigured() async -> Bool {
-        guard let v2Client else { return false }
-        return await refreshV2Manifest(using: v2Client)
-    }
-
-    private func loadCurrentV2OriginIfNeeded() async {
-        guard isHolidaysTabEnabled else { return }
-        refreshTodayCache()
-        guard !isCurrentV2SelectionAlreadyLoaded() else { return }
-        _ = await loadV2ActiveSelection(preservePagination: false)
-    }
-
-    private func refreshV2Manifest(using client: HTTPClient) async -> Bool {
-        await hydrateV2ManifestFromDiskIfNeeded()
-        do {
-            let response = try await APIClient.fetchHolidaysV2Manifest(
-                ifNoneMatch: v2ManifestEtag,
-                using: client
-            )
-            await handleV2ManifestResponse(response.manifest, etag: response.etag)
-            return v2Manifest != nil
-        } catch {
-            return false
-        }
-    }
-
-    private func handleV2ManifestResponse(_ fetched: HolidayV2Manifest?, etag: String?) async {
-        if let etag {
-            v2ManifestEtag = etag
-        }
-        guard let fetched else { return }
-        let previousGen = v2Manifest?.gen
-        v2Manifest = fetched
-        manifest = fetched.asLegacyManifest()
-        airportOptions = HolidayCatalog.airportOptions(from: fetched.origins)
-        store.saveManifestEnabled(fetched.enabled)
-        await v2ShardCache.saveManifest(fetched, etag: v2ManifestEtag, now: nowProvider())
-        let enabled = fetched.enabled && activeRegion.id == Region.europePoland.id
-        applyEnabledState(enabled)
-        if let previousGen, previousGen != fetched.gen {
-            await v2ShardCache.invalidateForNewGeneration(fetched.gen)
-            v2CalendarSelectionKey = nil
-            loadedV2SelectionSignature = nil
-            refreshActiveV2IfLoaded(enabled: enabled)
-        }
-    }
-
-    private func hydrateV2ManifestFromDiskIfNeeded() async {
-        guard v2Manifest == nil,
-              manifest == nil,
-              let cached = await v2ShardCache.loadCachedManifest(now: nowProvider())
-        else {
-            return
-        }
-        guard v2Manifest == nil, manifest == nil else { return }
-        v2Manifest = cached.manifest
-        v2ManifestEtag = cached.etag
-        manifest = cached.manifest.asLegacyManifest()
-        airportOptions = HolidayCatalog.airportOptions(from: cached.manifest.origins)
-        let enabled = cached.manifest.enabled && activeRegion.id == Region.europePoland.id
-        applyEnabledState(enabled)
-    }
-
-    private func refreshActiveV2IfLoaded(enabled: Bool) {
-        guard enabled, !isRefreshing, !mergedCurrentOffers.isEmpty else { return }
-        originFetchTask?.cancel()
-        originFetchTask = Task { [weak self] in
-            _ = await self?.loadV2ActiveSelection(preservePagination: false)
-        }
-    }
-
-    private func refreshLegacyV1Manifest() async {
-        await hydrateManifestFromDiskIfNeeded()
-        do {
-            let response = try await APIClient.fetchHolidaysManifest(
-                ifNoneMatch: manifestEtag,
-                using: httpClient
-            )
-            await clearV2StateForLegacyFallback()
-            await handleManifestResponse(response.manifest, etag: response.etag)
-        } catch {
-            applyOfflineManifestFallback()
-        }
-    }
-
-    private func clearV2StateForLegacyFallback() async {
-        v2Manifest = nil
-        v2ManifestEtag = nil
-        v2CalendarSelectionKey = nil
-        loadedV2SelectionSignature = nil
-        await v2ShardCache.clearMemory()
-        await v2ShardCache.clearCachedManifest()
-    }
-
-    private func applyOfflineManifestFallback() {
-        if let cachedV2 = v2Manifest {
-            applyEnabledState(cachedV2.enabled && activeRegion.id == Region.europePoland.id)
-            return
-        }
-        applyEnabledState(store.loadLastKnownManifestEnabled() && activeRegion.id == Region.europePoland.id)
-    }
-
-    private func handleManifestResponse(_ fetched: HolidayManifest?, etag: String?) async {
-        if let etag {
-            manifestEtag = etag
-        }
-        guard let fetched else { return }
-        manifest = fetched
-        airportOptions = HolidayCatalog.airportOptions(from: fetched.origins)
-        await store.saveManifest(fetched, etag: manifestEtag, now: nowProvider())
-        let enabled = fetched.enabled && activeRegion.id == Region.europePoland.id
-        applyEnabledState(enabled)
-        refreshActiveOriginsIfStale(enabled: enabled)
-    }
-
-    private func hydrateManifestFromDiskIfNeeded() async {
-        guard manifest == nil,
-              let cached = await store.loadCachedManifest(now: nowProvider())
-        else {
-            return
-        }
-        guard manifest == nil else { return }
-        manifest = cached.manifest
-        manifestEtag = cached.etag
-        airportOptions = HolidayCatalog.airportOptions(from: cached.manifest.origins)
-        let enabled = cached.manifest.enabled && activeRegion.id == Region.europePoland.id
-        applyEnabledState(enabled)
-    }
-
-    private func refreshActiveOriginsIfStale(enabled: Bool) {
-        let codes = effectiveFetchOriginCodes
-        let staleCodes = codes.filter { offersByOrigin[$0] != nil && needsOriginNetworkFetch(for: $0) }
-        guard enabled, !isRefreshing, !staleCodes.isEmpty else { return }
-        originFetchTask?.cancel()
-        originFetchTask = Task { [weak self] in
-            _ = await self?.fetchOriginSnapshots(codes: staleCodes, allSelectedCodes: codes, force: false)
-        }
-    }
-
-    private func applyEnabledState(_ enabled: Bool) {
+    func applyEnabledState(_ enabled: Bool) {
         isHolidaysTabEnabled = enabled
         if enabled {
             syncInitialLoadingForPendingLoad()
@@ -1050,796 +796,16 @@ final class HolidaysViewModel {
         isRefreshing = false
     }
 
-    private func syncInitialLoadingForPendingLoad() {
+    func syncInitialLoadingForPendingLoad() {
         guard !hasCompletedInitialPlan, mergedCurrentOffers.isEmpty else { return }
         let candidateCodes = Set(effectiveFetchOriginCodes + effectiveV2OriginCodes)
         let hasDiskCache = candidateCodes.contains { store.hasCachedSnapshot(for: $0) }
         isInitialLoading = !hasDiskCache
     }
 
-    private func hydrateOriginFromDiskIfNeeded(_ code: String) async {
-        guard offersByOrigin[code] == nil,
-              let cached = await store.loadSnapshot(for: code, now: nowProvider())
-        else {
-            return
-        }
-        guard offersByOrigin[code] == nil else { return }
-        storeOriginOffers(cached.snapshot.offers, for: code)
-        etagByOrigin[code] = cached.etag
-        generationByOrigin[code] = cached.snapshot.gen
-    }
-
-    private func hydrateAllOriginFallbackFromDiskIfNeeded() async {
-        let allCode = HolidayCatalog.allOriginCode
-        guard !selectedOriginCodes.isEmpty,
-              offersByOrigin[allCode] == nil,
-              let cached = await store.loadSnapshot(for: allCode, now: nowProvider())
-        else {
-            return
-        }
-        guard offersByOrigin[allCode] == nil else { return }
-        storeOriginOffers(cached.snapshot.offers, for: allCode)
-    }
-
-    private func handleDateWindowMutation(previous: HolidayDateWindow?) {
-        guard isV2Active, filter.dateWindow != previous else {
-            resetPaginationAndRebuild()
-            return
-        }
-        loadMoreState.visibleRowCount = Self.pageSize
-        isPlanning = true
-        originFetchTask?.cancel()
-        originFetchTask = Task { [weak self] in
-            guard let self else { return }
-            _ = await self.loadV2ActiveSelection(preservePagination: false)
-        }
-    }
-
-    private func isCurrentV2SelectionAlreadyLoaded() -> Bool {
-        guard let activeManifest = v2Manifest,
-              hasCompletedInitialPlan,
-              errorMessage == nil
-        else {
-            return false
-        }
-        let signature = makeV2SelectionSignature(
-            gen: activeManifest.gen,
-            origins: effectiveV2OriginCodes,
-            dateWindow: filter.dateWindow
-        )
-        return loadedV2SelectionSignature == signature
-    }
-
-    private func makeV2SelectionSignature(
-        gen: String,
-        origins: [String],
-        dateWindow: HolidayDateWindow?
-    ) -> String {
-        let originsKey = originSelectionKey(for: origins)
-        let windowKey = dateWindow.map { "\($0.fromIso)_\($0.toIso ?? "open")" } ?? "browse"
-        return "\(gen)|\(originsKey)|\(windowKey)"
-    }
-
-    @discardableResult
-    private func loadV2ActiveSelection(preservePagination: Bool) async -> Bool {
-        guard isHolidaysTabEnabled,
-              let activeManifest = v2Manifest,
-              let client = v2Client
-        else {
-            return false
-        }
-        originFetchGeneration += 1
-        let generation = originFetchGeneration
-        let selectedSnapshot = selectedOriginCodes
-        let origins = effectiveV2OriginCodes
-        let activeWindow = filter.dateWindow
-        let selectionKey = originSelectionKey(for: origins)
-        let signature = makeV2SelectionSignature(gen: activeManifest.gen, origins: origins, dateWindow: activeWindow)
-        let hasExisting = !mergedCurrentOffers.isEmpty
-        if !hasExisting {
-            isInitialLoading = true
-        }
-
-        let catalog = await fetchV2CatalogOrHandleFailure(
-            manifest: activeManifest,
-            client: client,
-            hasExisting: hasExisting,
-            preservePagination: preservePagination
-        )
-        guard let catalog else { return false }
-        guard isV2RequestStillCurrent(
-            selectedSnapshot: selectedSnapshot,
-            activeWindow: activeWindow,
-            generation: generation
-        ) else {
-            return false
-        }
-
-        let (calendarMetrics, outcome) = await fetchV2CalendarAndOffers(
-            origins: origins,
-            selectionKey: selectionKey,
-            activeWindow: activeWindow,
-            manifest: activeManifest,
-            catalog: catalog,
-            client: client
-        )
-
-        guard isV2RequestStillCurrent(
-            selectedSnapshot: selectedSnapshot,
-            activeWindow: activeWindow,
-            generation: generation
-        ) else {
-            return false
-        }
-
-        applyV2CalendarMetricsIfPresent(calendarMetrics, selectionKey: selectionKey)
-        return await commitV2OffersOutcome(
-            outcome,
-            activeWindow: activeWindow,
-            signature: signature,
-            preservePagination: preservePagination,
-            hasExisting: hasExisting
-        )
-    }
-
-    private func fetchV2CatalogOrHandleFailure(
-        manifest: HolidayV2Manifest,
-        client: HTTPClient,
-        hasExisting: Bool,
-        preservePagination: Bool
-    ) async -> HolidayV2Catalog? {
-        do {
-            return try await HolidayV2Loader.loadCatalog(
-                manifest: manifest,
-                client: client,
-                cache: v2ShardCache,
-                now: nowProvider()
-            )
-        } catch {
-            await handleV2CatalogError(
-                error,
-                hasExisting: hasExisting,
-                preservePagination: preservePagination
-            )
-            return nil
-        }
-    }
-
-    private func handleV2CatalogError(
-        _ error: Error,
-        hasExisting: Bool,
-        preservePagination: Bool
-    ) async {
-        guard !Self.isCancellationErrorStatic(error) else { return }
-        guard !hasLoadedV2OffersOnce, !hasExisting else {
-            handleV2LoadFailure(hasExisting: hasExisting)
-            return
-        }
-        _ = await fallbackToLegacyV1AfterV2Failure(preservePagination: preservePagination)
-    }
-
-    private func fetchV2CalendarAndOffers(
-        origins: [String],
-        selectionKey: String,
-        activeWindow: HolidayDateWindow?,
-        manifest: HolidayV2Manifest,
-        catalog: HolidayV2Catalog,
-        client: HTTPClient
-    ) async -> (HolidayV2CalendarMetrics?, HolidayV2LoadOutcome) {
-        let shouldFetchCalendar = v2CalendarSelectionKey != selectionKey || calendarDayCounts == nil
-        let cache = v2ShardCache
-        let now = nowProvider()
-
-        async let calendarResult: HolidayV2CalendarMetrics? = shouldFetchCalendar
-            ? HolidayV2Loader.loadCalendarMetrics(
-                origins: origins,
-                manifest: manifest,
-                client: client,
-                cache: cache,
-                now: now
-            )
-            : nil
-
-        async let offersOutcome = HolidayV2Loader.loadOffers(
-            origins: origins,
-            dateWindow: activeWindow,
-            manifest: manifest,
-            catalog: catalog,
-            client: client,
-            cache: cache,
-            now: now
-        )
-
-        return await (calendarResult, offersOutcome)
-    }
-
-    private func isV2RequestStillCurrent(
-        selectedSnapshot: Set<String>,
-        activeWindow: HolidayDateWindow?,
-        generation: Int
-    ) -> Bool {
-        !Task.isCancelled
-            && isHolidaysTabEnabled
-            && selectedSnapshot == selectedOriginCodes
-            && activeWindow == filter.dateWindow
-            && generation == originFetchGeneration
-    }
-
-    private func applyV2CalendarMetricsIfPresent(
-        _ metrics: HolidayV2CalendarMetrics?,
-        selectionKey: String
-    ) {
-        guard let metrics else { return }
-        v2CalendarSelectionKey = selectionKey
-        calendarDayCounts = metrics.dayCounts
-        calendarDayMinPrices = metrics.dayMinPrices
-    }
-
-    private func commitV2OffersOutcome(
-        _ outcome: HolidayV2LoadOutcome,
-        activeWindow: HolidayDateWindow?,
-        signature: String,
-        preservePagination: Bool,
-        hasExisting: Bool
-    ) async -> Bool {
-        guard outcome.succeeded else {
-            return await handleFailedV2Outcome(
-                outcome,
-                preservePagination: preservePagination,
-                hasExisting: hasExisting
-            )
-        }
-
-        hasLoadedV2OffersOnce = true
-        loadedV2SelectionSignature = signature
-        errorMessage = nil
-        if activeWindow == nil {
-            await store.refreshCachedOriginsIndex()
-        }
-        mergedCurrentOffers = filterOffersForSelectedOrigins(outcome.offers)
-        if !preservePagination {
-            resetLoadMorePagination()
-        }
-        isInitialLoading = false
-        schedulePlanRebuild()
-        refreshSearchIndexIfPresented()
-        return true
-    }
-
-    private func handleFailedV2Outcome(
-        _ outcome: HolidayV2LoadOutcome,
-        preservePagination: Bool,
-        hasExisting: Bool
-    ) async -> Bool {
-        guard !outcome.isCancelled else { return false }
-        guard !hasExisting, !hasLoadedV2OffersOnce else {
-            handleV2LoadFailure(hasExisting: hasExisting)
-            return false
-        }
-        return await fallbackToLegacyV1AfterV2Failure(preservePagination: preservePagination)
-    }
-
-    private func fallbackToLegacyV1AfterV2Failure(preservePagination: Bool) async -> Bool {
-        v2Manifest = nil
-        v2ManifestEtag = nil
-        v2CalendarSelectionKey = nil
-        loadedV2SelectionSignature = nil
-        await refreshLegacyV1Manifest()
-        guard isHolidaysTabEnabled else {
-            isInitialLoading = false
-            return false
-        }
-        let codes = effectiveFetchOriginCodes
-        return await fetchOriginSnapshots(
-            codes: codes,
-            allSelectedCodes: codes,
-            force: preservePagination
-        )
-    }
-
-    private func handleV2LoadFailure(hasExisting: Bool) {
-        isInitialLoading = false
-        isPlanning = false
-        hasCompletedInitialPlan = true
-        guard !hasExisting else { return }
-        errorMessage = "Nie udało się pobrać ofert wycieczek."
-    }
-
-    private func refreshSearchIndexIfPresented() {
-        if isSearchPresented {
-            scheduleHubAndIndexRebuild()
-            return
-        }
-        clearSearchIndexState()
-    }
-
-    private func needsOriginNetworkFetch(for code: String) -> Bool {
-        guard offersByOrigin[code] != nil else { return true }
-        guard let expectedGen = manifestOriginMeta(for: code)?.gen else { return false }
-        return generationByOrigin[code] != expectedGen
-    }
-
-    private func manifestOriginMeta(for code: String) -> HolidayOriginMeta? {
-        manifest?.origins.first { $0.code.uppercased() == code.uppercased() }
-    }
-
-    @discardableResult
-    private func fetchOriginSnapshots(
-        codes: [String],
-        allSelectedCodes: [String],
-        force: Bool
-    ) async -> Bool {
-        guard isHolidaysTabEnabled, allSelectedCodes == effectiveFetchOriginCodes else { return false }
-        originFetchGeneration += 1
-        let generation = originFetchGeneration
-        let hasExisting = !mergedCurrentOffers.isEmpty
-        if !hasExisting {
-            isInitialLoading = true
-        }
-
-        let requests = codes.map { code in
-            (
-                code: code,
-                gen: manifestOriginMeta(for: code)?.gen,
-                etag: etagByOrigin[code]
-            )
-        }
-        let client = httpClient
-        let outcomes = await withTaskGroup(of: OriginFetchOutcome.self) { group in
-            for req in requests {
-                group.addTask {
-                    await Self.performSingleOriginFetch(
-                        code: req.code,
-                        gen: req.gen,
-                        etag: req.etag,
-                        using: client
-                    )
-                }
-            }
-            var collected: [OriginFetchOutcome] = []
-            for await item in group {
-                collected.append(item)
-            }
-            return collected
-        }
-
-        return await handleOriginFetchOutcomes(
-            outcomes,
-            allSelectedCodes: allSelectedCodes,
-            generation: generation,
-            preservePagination: force,
-            hasExisting: hasExisting
-        )
-    }
-
-    private nonisolated static func performSingleOriginFetch(
-        code: String,
-        gen: String?,
-        etag: String?,
-        using client: HTTPClient
-    ) async -> OriginFetchOutcome {
-        do {
-            let result = try await APIClient.fetchHolidaysOriginSnapshot(
-                originCode: code,
-                gen: gen,
-                ifNoneMatch: etag,
-                using: client
-            )
-            return OriginFetchOutcome(
-                code: code,
-                snapshot: result.snapshot,
-                etag: result.etag,
-                existingEtag: etag,
-                succeeded: true,
-                isCancelled: false
-            )
-        } catch {
-            return OriginFetchOutcome(
-                code: code,
-                snapshot: nil,
-                etag: nil,
-                existingEtag: etag,
-                succeeded: false,
-                isCancelled: isCancellationErrorStatic(error)
-            )
-        }
-    }
-
-    private func handleOriginFetchOutcomes(
-        _ outcomes: [OriginFetchOutcome],
-        allSelectedCodes: [String],
-        generation: Int,
-        preservePagination: Bool,
-        hasExisting: Bool
-    ) async -> Bool {
-        guard !Task.isCancelled, isHolidaysTabEnabled else { return false }
-        var anySnapshotUpdated = false
-        var anySucceeded = false
-        for outcome in outcomes where outcome.succeeded {
-            anySucceeded = true
-            await recordSuccessfulOutcome(outcome, anySnapshotUpdated: &anySnapshotUpdated)
-        }
-        guard allSelectedCodes == effectiveFetchOriginCodes, generation == originFetchGeneration else {
-            return false
-        }
-        if !anySucceeded {
-            handleAllOutcomesFailed(outcomes, hasExisting: hasExisting)
-            return false
-        }
-        errorMessage = nil
-        if anySnapshotUpdated || mergedCurrentOffers.isEmpty {
-            await rebuildMergedOffersAndPlan(for: allSelectedCodes, preservePagination: preservePagination)
-        }
-        isInitialLoading = false
-        return true
-    }
-
-    private func recordSuccessfulOutcome(
-        _ outcome: OriginFetchOutcome,
-        anySnapshotUpdated: inout Bool
-    ) async {
-        if let etag = outcome.etag {
-            etagByOrigin[outcome.code] = etag
-        }
-        guard let snapshot = outcome.snapshot else { return }
-        storeOriginOffers(snapshot.offers, for: outcome.code)
-        generationByOrigin[outcome.code] = snapshot.gen
-        await store.saveSnapshot(
-            snapshot,
-            originCode: outcome.code,
-            etag: outcome.etag ?? outcome.existingEtag,
-            now: nowProvider()
-        )
-        anySnapshotUpdated = true
-    }
-
-    private func handleAllOutcomesFailed(_ outcomes: [OriginFetchOutcome], hasExisting: Bool) {
-        let allCancelled = !outcomes.isEmpty && outcomes.allSatisfy(\.isCancelled)
-        guard !allCancelled else { return }
-        isInitialLoading = false
-        hasCompletedInitialPlan = true
-        guard !hasExisting else { return }
-        errorMessage = "Nie udało się pobrać ofert wycieczek."
-    }
-
-    private func rebuildMergedOffersAndPlan(for codes: [String], preservePagination: Bool) async {
-        let perOriginLists = codes.compactMap { offersByOrigin[$0] }
-        let merged: [HolidayOffer]
-        if perOriginLists.count <= 1 {
-            merged = perOriginLists.first ?? []
-        } else {
-            let combined = perOriginLists.flatMap { $0 }
-            merged = await Task.detached(priority: .userInitiated) {
-                HolidayFiltering.deduplicateMultiOriginOffers(combined)
-            }.value
-        }
-        guard codes == effectiveFetchOriginCodes else { return }
-        mergedCurrentOffers = filterOffersForSelectedOrigins(merged)
-        if !preservePagination {
-            resetLoadMorePagination()
-        }
-        schedulePlanRebuild()
-        refreshSearchIndexIfPresented()
-    }
-
-    private func filterOffersForSelectedOrigins(_ offers: [HolidayOffer]) -> [HolidayOffer] {
+    func filterOffersForSelectedOrigins(_ offers: [HolidayOffer]) -> [HolidayOffer] {
         let allowed = selectedOriginCodes
         guard !allowed.isEmpty else { return offers }
         return offers.filter { allowed.contains($0.originCode.uppercased()) }
-    }
-
-    private nonisolated static func isCancellationErrorStatic(_ error: Error) -> Bool {
-        if Task.isCancelled || error is CancellationError { return true }
-        return (error as? URLError)?.code == .cancelled
-    }
-
-    func waitForOriginFetchForTesting() async {
-        await originFetchTask?.value
-    }
-
-    func waitForPlanForTesting() async {
-        await planTask?.value
-    }
-
-    func waitForAllFallbackForTesting() async {
-        await allFallbackFetchTask?.value
-    }
-
-    func waitForSearchForTesting() async {
-        await hubTask?.value
-        await searchTask?.value
-    }
-
-    private func resetLoadMorePagination() {
-        loadMoreState.visibleRowCount = Self.pageSize
-        loadMoreState.hasMore = false
-    }
-
-    private func syncLoadMoreState(resetPage: Bool) {
-        if resetPage {
-            loadMoreState.visibleRowCount = Self.pageSize
-        }
-        loadMoreState.hasMore = loadMoreState.visibleRowCount < feedPlan.groupedHotels.count
-    }
-
-    private func resetPaginationAndRebuild() {
-        loadMoreState.visibleRowCount = Self.pageSize
-        schedulePlanRebuild()
-        if isSearchPresented && trimmedSearchQuery.count >= HolidayFuzzyMatcher.minimumQueryLength {
-            scheduleSearch(debounce: false)
-        }
-    }
-
-    private func schedulePlanRebuild() {
-        planGeneration += 1
-        let generation = planGeneration
-        let originOffers = currentOriginOffers
-        let allFallbackOffers = offersByOrigin[HolidayCatalog.allOriginCode] ?? []
-        let showOrigin = showsOriginTag
-        let originCityLabel = selectedOriginCityLabel
-        let cityMap = originCityByCode
-        let currentFilter = filter
-        let currentTodayIso = todayIso
-        let region = activeRegion
-        let rowLimit = loadMoreState.visibleRowCount
-
-        isPlanning = true
-        planTask?.cancel()
-        planTask = Task.detached(priority: .userInitiated) {
-            let plan = HolidayDiscoveryPlanner.buildPlan(
-                originOffers: originOffers,
-                allCountryFallbackOffers: allFallbackOffers,
-                showsOriginTag: showOrigin,
-                originCityLabel: originCityLabel,
-                originCityByCode: cityMap,
-                filter: currentFilter,
-                todayIso: currentTodayIso,
-                region: region,
-                visibleRowLimit: rowLimit
-            )
-            await MainActor.run { [weak self] in
-                guard let self, self.planGeneration == generation else { return }
-                self.feedPlan = plan
-                self.hasCompletedInitialPlan = true
-                self.isPlanning = false
-                self.syncLoadMoreState(resetPage: false)
-                self.fetchAllFallbackIfNeeded(for: plan)
-            }
-        }
-    }
-
-    private func scheduleHubAndIndexRebuild() {
-        guard isSearchPresented else { return }
-        hubGeneration += 1
-        let generation = hubGeneration
-        let offers = currentOriginOffers
-        let originLabel = selectedOriginCityLabel
-        let showOrigin = showsOriginTag
-        let cityMap = originCityByCode
-        let currentTodayIso = todayIso
-        let region = activeRegion
-
-        hubTask?.cancel()
-        hubTask = Task.detached(priority: .userInitiated) {
-            let hub = HolidayDiscoveryHubBuilder.build(
-                offers: offers,
-                originLabel: originLabel,
-                showsOriginTag: showOrigin,
-                originCityByCode: cityMap,
-                todayIso: currentTodayIso,
-                region: region
-            )
-            let docs = HolidayFuzzyMatcher.prepareDocuments(
-                from: offers,
-                languageCode: region.languageCode
-            )
-            await MainActor.run { [weak self] in
-                guard let self, self.isSearchPresented, self.hubGeneration == generation else { return }
-                self.searchDiscoveryHub = hub
-                self.preparedSearchDocuments = docs
-                self.searchDocumentsGeneration = generation
-                if self.trimmedSearchQuery.count >= HolidayFuzzyMatcher.minimumQueryLength
-                    && self.searchResultRows.isEmpty
-                    && !self.isSearchInFlight
-                {
-                    self.scheduleSearch(debounce: false)
-                }
-            }
-        }
-    }
-
-    private func scheduleSearch(debounce: Bool) {
-        searchGeneration += 1
-        let generation = searchGeneration
-        let query = trimmedSearchQuery
-        searchTask?.cancel()
-        searchTask = nil
-
-        guard query.count >= HolidayFuzzyMatcher.minimumQueryLength else {
-            isSearchDebouncing = false
-            isSearchInFlight = false
-            pendingSearchLogOnComplete = false
-            searchResultRows = []
-            inFilterSearchCount = 0
-            outsideFilterSearchCount = 0
-            return
-        }
-
-        isSearchDebouncing = debounce
-        isSearchInFlight = true
-        let docs = preparedSearchDocuments
-        let fallbackOffers = currentOriginOffers
-        let currentFilter = filter
-        let ignoreFilters = ignoreFiltersInSearch
-        let currentTodayIso = todayIso
-        let currentRefYear = referenceYear
-        let showOrigin = showsOriginTag
-        let cityMap = originCityByCode
-        let region = activeRegion
-
-        searchTask = Task.detached(priority: .userInitiated) {
-            if debounce {
-                try? await Task.sleep(nanoseconds: HolidaysViewModel.searchDebounceNanoseconds)
-                guard !Task.isCancelled else { return }
-            }
-            let effectiveDocs = docs.isEmpty
-                ? HolidayFuzzyMatcher.prepareDocuments(from: fallbackOffers, languageCode: region.languageCode)
-                : docs
-            let result = HolidayFuzzyMatcher.search(
-                query: query,
-                in: effectiveDocs,
-                matchesFilter: { offer in
-                    HolidayFiltering.matchesWithoutSearch(offer, state: currentFilter, todayIso: currentTodayIso)
-                }
-            )
-            let inFilterGroups = HolidayHotelGroup.group(result.inFilter.map(\.offer))
-            let allGroups = HolidayHotelGroup.group((result.inFilter + result.outsideFilter).map(\.offer))
-            let groupedMatches = ignoreFilters ? allGroups : inFilterGroups
-            let inFilterHotelCount = inFilterGroups.count
-            let outsideFilterHotelCount = max(0, allGroups.count - inFilterGroups.count)
-            let rows = groupedMatches.map { group in
-                HolidaySearchResultRow(
-                    offer: group.primaryOffer,
-                    presentation: HolidayRowPresentation.make(
-                        for: group,
-                        todayIso: currentTodayIso,
-                        referenceYear: currentRefYear,
-                        showsOriginTag: showOrigin,
-                        originCityByCode: cityMap,
-                        region: region
-                    )
-                )
-            }
-            guard !Task.isCancelled else { return }
-            await MainActor.run { [weak self] in
-                guard let self, self.isSearchPresented, self.searchGeneration == generation else { return }
-                if self.preparedSearchDocuments.isEmpty && !effectiveDocs.isEmpty {
-                    self.preparedSearchDocuments = effectiveDocs
-                }
-                self.searchResultRows = rows
-                self.inFilterSearchCount = inFilterHotelCount
-                self.outsideFilterSearchCount = outsideFilterHotelCount
-                self.isSearchDebouncing = false
-                self.isSearchInFlight = false
-                self.completePendingSearchLogIfNeeded()
-            }
-        }
-    }
-
-    private func completePendingSearchLogIfNeeded() {
-        guard pendingSearchLogOnComplete else { return }
-        pendingSearchLogOnComplete = false
-        recordCurrentSearchIfNeeded()
-    }
-
-    private func recordSearchResultInteractionIfNeeded() {
-        guard isSearchPresented else { return }
-        recordCurrentSearchIfNeeded()
-    }
-
-    private func recordSettledSearchIfNeeded() {
-        guard !isSearchInFlight else { return }
-        recordCurrentSearchIfNeeded()
-    }
-
-    private func recordCurrentSearchIfNeeded() {
-        let query = trimmedSearchQuery
-        guard query.count >= HolidayFuzzyMatcher.minimumQueryLength else { return }
-        guard lastLoggedSearchKey != query else { return }
-        lastLoggedSearchKey = query
-        analytics.searchUsed("holidays", query.count, searchResultRows.count)
-    }
-
-    private func fetchAllFallbackIfNeeded(for plan: HolidayFeedPlan) {
-        let allCode = HolidayCatalog.allOriginCode
-        guard isHolidaysTabEnabled,
-              !selectedOriginCodes.isEmpty,
-              !currentOriginOffers.isEmpty,
-              offersByOrigin[allCode] == nil,
-              !didAttemptAllFallbackFetch,
-              needsAllFallback(for: plan)
-        else {
-            return
-        }
-        didAttemptAllFallbackFetch = true
-        allFallbackFetchTask?.cancel()
-        allFallbackFetchTask = Task { [weak self] in
-            await self?.fetchAllFallbackSnapshot()
-        }
-    }
-
-    private func needsAllFallback(for plan: HolidayFeedPlan) -> Bool {
-        if currentOriginOffers.count < HolidayDiscoveryPlanner.minimumShelfCards {
-            return true
-        }
-        return plan.filteredOffers.isEmpty && plan.emptyFallbackShelves.isEmpty
-    }
-
-    private func fetchAllFallbackSnapshot() async {
-        let allCode = HolidayCatalog.allOriginCode
-        if let activeManifest = v2Manifest, let client = v2Client {
-            await fetchV2AllFallback(manifest: activeManifest, client: client)
-            return
-        }
-        let targetGen = manifestOriginMeta(for: allCode)?.gen
-        let existingEtag = etagByOrigin[allCode]
-        do {
-            let result = try await APIClient.fetchHolidaysOriginSnapshot(
-                originCode: allCode,
-                gen: targetGen,
-                ifNoneMatch: existingEtag,
-                using: httpClient
-            )
-            await handleAllFallbackResult(result.snapshot, etag: result.etag, existingEtag: existingEtag)
-        } catch {
-            didAttemptAllFallbackFetch = false
-        }
-    }
-
-    private func fetchV2AllFallback(manifest: HolidayV2Manifest, client: HTTPClient) async {
-        let allCode = HolidayCatalog.allOriginCode
-        do {
-            let catalog = try await HolidayV2Loader.loadCatalog(
-                manifest: manifest,
-                client: client,
-                cache: v2ShardCache,
-                now: nowProvider()
-            )
-            let outcome = await HolidayV2Loader.loadBrowseOffers(
-                origins: [allCode],
-                manifest: manifest,
-                catalog: catalog,
-                client: client,
-                cache: v2ShardCache,
-                now: nowProvider()
-            )
-            guard !Task.isCancelled, isHolidaysTabEnabled, outcome.succeeded else {
-                didAttemptAllFallbackFetch = false
-                return
-            }
-            storeOriginOffers(outcome.offers, for: allCode)
-            guard !selectedOriginCodes.isEmpty else { return }
-            schedulePlanRebuild()
-        } catch {
-            didAttemptAllFallbackFetch = false
-        }
-    }
-
-    private func handleAllFallbackResult(
-        _ snapshot: HolidayOriginSnapshot?,
-        etag: String?,
-        existingEtag: String?
-    ) async {
-        guard !Task.isCancelled, isHolidaysTabEnabled else { return }
-        let allCode = HolidayCatalog.allOriginCode
-        if let etag {
-            etagByOrigin[allCode] = etag
-        }
-        guard let snapshot else { return }
-        storeOriginOffers(snapshot.offers, for: allCode)
-        generationByOrigin[allCode] = snapshot.gen
-        await store.saveSnapshot(snapshot, originCode: allCode, etag: etag ?? existingEtag, now: nowProvider())
-        guard !selectedOriginCodes.isEmpty else { return }
-        schedulePlanRebuild()
     }
 }

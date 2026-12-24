@@ -71,7 +71,7 @@ struct HolidayOfferRow: View, Equatable {
 
     @ViewBuilder
     private var termPillsSection: some View {
-        if !presentation.termPills.isEmpty || presentation.overflowTermsCount > 0 {
+        if presentation.showsTermPills {
             HolidayTermPillsStrip(
                 pills: presentation.termPills,
                 overflowTermsCount: presentation.overflowTermsCount,

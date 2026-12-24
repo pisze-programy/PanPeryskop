@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct HolidayFeedEntriesView: View {
-    @ObservedObject var loadMoreState: HolidayLoadMoreState
+    let loadMoreState: HolidayLoadMoreState
     let onLoadNextPage: () -> Void
     let onSelectOffer: (HolidayOffer) -> Void
     let onOpenInSafari: (HolidayOffer) -> Void

@@ -167,6 +167,10 @@ struct HolidayRowPresentation: Equatable, Hashable, Sendable {
         }
     }
 
+    var showsTermPills: Bool {
+        !termPills.isEmpty || overflowTermsCount > 0
+    }
+
     var moreTermsLabel: String? {
         overflowTermsCount > 0 ? "+\(overflowTermsCount) więcej" : nil
     }

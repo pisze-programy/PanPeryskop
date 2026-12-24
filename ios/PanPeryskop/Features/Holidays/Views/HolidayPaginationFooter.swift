@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct HolidayPaginationFooter: View {
-    @ObservedObject var state: HolidayLoadMoreState
+    let state: HolidayLoadMoreState
     let onLoadMore: () -> Void
 
     private static let placeholderCount = 2
@@ -12,17 +12,30 @@ struct HolidayPaginationFooter: View {
         trailing: Theme.Spacing.l
     )
 
+    private struct PlaceholderRow: Identifiable {
+        let id: String
+        let index: Int
+    }
+
     @ViewBuilder
     var body: some View {
         if state.isLoadingMore || state.hasMore {
-            ForEach(0..<Self.placeholderCount, id: \.self) { index in
-                skeletonRow(index: index)
+            let rows = placeholderRows(visibleRowCount: state.visibleRowCount)
+            let showsPills = state.placeholderShowsPills
+            ForEach(rows) { row in
+                skeletonRow(index: row.index, showsPills: showsPills)
             }
         }
     }
 
-    private func skeletonRow(index: Int) -> some View {
-        HolidaySkeletonCardView(showsPills: true)
+    private func placeholderRows(visibleRowCount: Int) -> [PlaceholderRow] {
+        (0..<Self.placeholderCount).map { index in
+            PlaceholderRow(id: "\(visibleRowCount)-\(index)", index: index)
+        }
+    }
+
+    private func skeletonRow(index: Int, showsPills: Bool) -> some View {
+        HolidaySkeletonCardView(showsPills: showsPills)
             .skeletonPulse()
             .listRowSeparator(.hidden)
             .listRowBackground(Color.clear)

@@ -54,6 +54,14 @@ export type RedirectKind = (typeof REDIRECT_KINDS)[number];
 
 const VALID_KINDS = new Set<string>(REDIRECT_KINDS);
 
+function matchesHostList(host: string, hosts: readonly string[]): boolean {
+  return hosts.some((h) => host === h || host.endsWith(`.${h}`));
+}
+
+function isHolidayHost(host: string): boolean {
+  return matchesHostList(host, HOLIDAY_REDIRECT_HOSTS);
+}
+
 function isAllowed(target: string): boolean {
   if (target.includes('\\')) return false;
   let url: URL;
@@ -64,9 +72,10 @@ function isAllowed(target: string): boolean {
   }
   if (url.protocol !== 'https:') return false;
   if (url.username !== '' || url.password !== '' || url.port !== '') return false;
-  if (isBlockedHolidayUrl(target)) return false;
   const host = url.host.toLowerCase();
-  return ALLOWED_HOSTS.some((h) => host === h || host.endsWith(`.${h}`));
+  if (!matchesHostList(host, ALLOWED_HOSTS)) return false;
+  if (isHolidayHost(host) && isBlockedHolidayUrl(target)) return false;
+  return true;
 }
 
 function redirectBase(env: Env): string {

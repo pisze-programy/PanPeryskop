@@ -389,9 +389,43 @@ test('holiday redirect kind allows wakacje.pl and tui.pl and rejects untrusted l
   const fbsmaster = 'https://fbsmaster.fly.pl/tester/4/offer/VITX/2/0/pQUVzL0bho4VE63RnNG6KKAA';
   const fbsmasterSub = 'https://sub.fbsmaster.fly.pl/wycieczka/malta,wyspa-malta/the-district/pcIXoyTq4bfBwUAX_BLGwcAA/';
   const testerPath = 'https://fly.pl/tester/4/offer/VITX';
+  const wakacjeTester = 'https://www.wakacje.pl/tester/promo';
   assert.equal(await signRedirect(env, 'holiday', fbsmaster, futureExp), fbsmaster);
   assert.equal(await signRedirect(env, 'holiday', fbsmasterSub, futureExp), fbsmasterSub);
   assert.equal(await signRedirect(env, 'holiday', testerPath, futureExp), testerPath);
+  assert.equal(await signRedirect(env, 'holiday', wakacjeTester, futureExp), wakacjeTester);
+});
+
+test('P3: /tester/ path block applies only to holiday hosts, not allowlisted non-holiday hosts', async () => {
+  const db = makeDb([]);
+  const ctx = {
+    waitUntil: () => {},
+    passThroughOnException: () => {},
+  } as unknown as ExecutionContext;
+  const env = {
+    DB: db,
+    REDIRECT_BASE: 'https://panperyskop.app',
+    REDIRECT_SIGNING_SECRET: 'test-hmac-secret-key',
+  } as unknown as Env;
+  const futureExp = Math.floor(Date.now() / 1000) + 3600;
+
+  const nonHolidayTargets = [
+    'https://www.ryanair.com/tester/demo',
+    'https://www.eventim.pl/tester/event-123',
+  ];
+  for (const target of nonHolidayTargets) {
+    const signed = new URL(await signRedirect(env, 'event', target, futureExp));
+    assert.equal(signed.pathname, '/r/s');
+    const res = await redirectRoutes.request(signed.pathname + signed.search, { method: 'GET' }, env, ctx);
+    assert.equal(res.status, 302);
+    assert.equal(res.headers.get('location'), target);
+  }
+
+  const holidayTester = 'https://dreamtours.pl/tester/offer';
+  assert.equal(await signRedirect(env, 'holiday', holidayTester, futureExp), holidayTester);
+
+  const untrustedTester = 'https://evil.example/tester/phish';
+  assert.equal(await signRedirect(env, 'event', untrustedTester, futureExp), untrustedTester);
 });
 
 async function withCapturedGa4(

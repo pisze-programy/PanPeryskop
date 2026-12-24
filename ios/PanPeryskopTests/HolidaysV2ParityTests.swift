@@ -743,4 +743,399 @@ final class HolidaysV2ParityTests: XCTestCase {
         )
         XCTAssertEqual(asyncCount, 3)
     }
+
+    func testGen1FloatAndIntegerUnitScaleBrowseDecodingVsGen2ScoreX10() throws {
+        let catalog = try JSONDecoder().decode(HolidayV2Catalog.self, from: makeWave1CatalogData())
+
+        let gen1BerBrowseJSON = """
+        {
+          "v": 2,
+          "gen": "20261223T214616Z-bb96da18",
+          "origin": "BER",
+          "baseDay": "2026-12-23",
+          "count": 3,
+          "h": [1, 2, 3],
+          "src": [0, 1, 0],
+          "d": [10, 14, 21],
+          "ni": [7, 7, 10],
+          "b": [0, 2, 0],
+          "op": [1, 2, 1],
+          "z": [2500, 1899, 3100],
+          "r": [0, 0, 0],
+          "u": [
+            "berGen1FloatToken12345678",
+            "/wakacje/malta,st-julians,the-district/648529",
+            "berGen1CreteToken12345678"
+          ],
+          "fl": [0, 0, 0],
+          "oc": [1, 1, 1],
+          "sc": [71.8, 75, 71.7],
+          "tc": [4, 2, 3]
+        }
+        """.data(using: .utf8)!
+
+        let gen1BerShard = try JSONDecoder().decode(HolidayV2BrowseShard.self, from: gen1BerBrowseJSON)
+        let gen1BerOffers = HolidayV2ShardDecoder.decode(browseShard: gen1BerShard, catalog: catalog)
+        XCTAssertEqual(gen1BerOffers.count, 3)
+        XCTAssertEqual(gen1BerOffers[0].score, 71.8, accuracy: 0.001)
+        XCTAssertEqual(gen1BerOffers[1].score, 75.0, accuracy: 0.001)
+        XCTAssertEqual(gen1BerOffers[2].score, 71.7, accuracy: 0.001)
+
+        let gen1PrgIntBrowseJSON = """
+        {
+          "v": 2,
+          "gen": "20261223T214616Z-bb96da18",
+          "origin": "PRG",
+          "baseDay": "2026-12-23",
+          "count": 2,
+          "h": [1, 3],
+          "src": [0, 0],
+          "d": [10, 15],
+          "ni": [7, 7],
+          "b": [0, 0],
+          "op": [1, 1],
+          "z": [2600, 2900],
+          "r": [0, 0],
+          "u": ["prgGen1IntToken1234567890", "prgGen1IntToken2234567890"],
+          "fl": [0, 0],
+          "oc": [1, 1],
+          "sc": [75, 71],
+          "tc": [2, 1]
+        }
+        """.data(using: .utf8)!
+
+        let gen1PrgShard = try JSONDecoder().decode(HolidayV2BrowseShard.self, from: gen1PrgIntBrowseJSON)
+        let gen1PrgOffers = HolidayV2ShardDecoder.decode(browseShard: gen1PrgShard, catalog: catalog)
+        XCTAssertEqual(gen1PrgOffers.count, 2)
+        XCTAssertEqual(gen1PrgOffers[0].score, 75.0, accuracy: 0.001)
+        XCTAssertEqual(gen1PrgOffers[1].score, 71.0, accuracy: 0.001)
+
+        let gen2BrowseJSON = """
+        {
+          "v": 2,
+          "gen": "20270501",
+          "origin": "BER",
+          "baseDay": "2027-05-01",
+          "count": 3,
+          "h": [1, 2, 3],
+          "src": [0, 1, 0],
+          "d": [10, 14, 21],
+          "ni": [7, 7, 10],
+          "b": [0, 2, 0],
+          "op": [1, 2, 1],
+          "z": [2500, 1899, 3100],
+          "r": [0, 0, 0],
+          "u": [
+            "berGen2Token123456789012",
+            "/malta,st-julians,the-district,648529",
+            "berGen2CreteToken12345678"
+          ],
+          "fl": [0, 0, 0],
+          "oc": [1, 1, 1],
+          "sc": [725, 910, 80],
+          "bm": [1, 4, 1],
+          "fm": [0, 0, 0],
+          "nm": [2, 2, 4],
+          "lm": [0, 0, 0],
+          "tc": [4, 2, 3]
+        }
+        """.data(using: .utf8)!
+
+        let gen2Shard = try JSONDecoder().decode(HolidayV2BrowseShard.self, from: gen2BrowseJSON)
+        let gen2Offers = HolidayV2ShardDecoder.decode(browseShard: gen2Shard, catalog: catalog)
+        XCTAssertEqual(gen2Offers.count, 3)
+        XCTAssertEqual(gen2Offers[0].score, 72.5, accuracy: 0.001)
+        XCTAssertEqual(gen2Offers[1].score, 91.0, accuracy: 0.001)
+        XCTAssertEqual(gen2Offers[2].score, 8.0, accuracy: 0.001)
+    }
+
+    func testSingleOriginTermsOfferIDDisambiguationPreventsDuplicateIDs() throws {
+        let catalog = try JSONDecoder().decode(HolidayV2Catalog.self, from: makeWave1CatalogData())
+        let termsJSON = """
+        {
+          "v": 2,
+          "gen": "20270501",
+          "origin": "RZE",
+          "shardKey": "2027-07",
+          "baseDay": "2027-07-01",
+          "count": 3,
+          "h": [1, 1, 1],
+          "src": [0, 0, 0],
+          "d": [7, 7, 7],
+          "ni": [7, 7, 7],
+          "b": [0, 0, 0],
+          "op": [1, 1, 1],
+          "z": [2500, 2750, 2500],
+          "r": [0, 0, 0],
+          "u": [
+            "roomStandardToken12345678",
+            "roomSeaViewToken123456789",
+            "roomAltFlightToken1234567"
+          ],
+          "fl": [0, 0, 0],
+          "oc": [1, 1, 1],
+          "sc": [850, 840, 830]
+        }
+        """.data(using: .utf8)!
+
+        let shard = try JSONDecoder().decode(HolidayV2TermsShard.self, from: termsJSON)
+        let firstDecode = HolidayV2ShardDecoder.decode(termsShard: shard, catalog: catalog)
+        let secondDecode = HolidayV2ShardDecoder.decode(termsShard: shard, catalog: catalog)
+
+        XCTAssertEqual(firstDecode.count, 3)
+        XCTAssertEqual(Set(firstDecode.map(\.id)).count, 3)
+        XCTAssertEqual(firstDecode.map(\.id), secondDecode.map(\.id))
+        XCTAssertTrue(firstDecode[0].id.hasSuffix(":2500"))
+        XCTAssertTrue(firstDecode[1].id.hasSuffix(":2750"))
+        XCTAssertEqual(firstDecode[2].id, "\(firstDecode[0].id)#2")
+    }
+
+    func testDreamtoursLaunchURLMigrationMerlinXDeepLinksAndRainbowBase64() {
+        let staleGiataOffer = HolidayOffer(
+            id: "dt:giata:185342",
+            hotelName: "Rixos Sharm El Sheikh",
+            country: "Egipt",
+            region: "Sharm El Sheikh",
+            operatorName: "Join Up!",
+            stars: 5,
+            originCode: "RZE",
+            departureDate: "2027-01-24",
+            nights: 7,
+            boardGroup: .allInclusive,
+            boardDescription: "All Inclusive",
+            pricePerPerson: 6073,
+            imageURL: URL(string: "https://cdn.dreamtours.pl/img/rixos.jpg")!,
+            offerURL: URL(string: "https://dreamtours.pl/wakacje/egipt,sharm-el-sheikh,sharm-el-sheikh,rixos-sharm-el-sheikh/185342")!,
+            sourceHost: "dreamtours.pl",
+            score: 82.0,
+            catalogHotelId: "giata:185342"
+        )
+        let migratedGiata = HolidayURLValidator.launchURL(for: staleGiataOffer)
+        XCTAssertEqual(
+            migratedGiata.path,
+            "/egipt,sharm-el-sheikh,sharm-el-sheikh,rixos-sharm-el-sheikh,185342"
+        )
+        let giataItems = queryDictionary(from: migratedGiata)
+        XCTAssertEqual(giataItems["dateF"], "2027-01-24")
+        XCTAssertEqual(giataItems["dateT"], "2027-01-31")
+        XCTAssertEqual(giataItems["durF"], "7")
+        XCTAssertEqual(giataItems["durT"], "7")
+        XCTAssertEqual(giataItems["dep"], "RZE")
+        XCTAssertEqual(giataItems["board"], "AI")
+        XCTAssertEqual(giataItems["adl"], "2")
+        XCTAssertEqual(giataItems["drawer"], "true")
+        XCTAssertNotNil(HolidayURLValidator.validatedOfferURL(migratedGiata.absoluteString))
+
+        let staleMerlinXOffer = HolidayOffer(
+            id: "dt:merlinx:33",
+            hotelName: "Sunrise Holidays Resort",
+            country: "Egipt",
+            region: "Hurghada",
+            operatorName: "Coral Travel",
+            stars: 5,
+            originCode: "WAW",
+            departureDate: "2027-02-10",
+            nights: 10,
+            boardGroup: .hb,
+            boardDescription: "Dwa posiłki",
+            pricePerPerson: 3100,
+            imageURL: URL(string: "https://cdn.dreamtours.pl/img/sunrise.jpg")!,
+            offerURL: URL(string: "https://dreamtours.pl/wakacje/egipt,hurghada,sunrise-holidays-resort/33?departureAirports=WAW&duration=10&TO=TOPT&offerId=old-1")!,
+            sourceHost: "dreamtours.pl",
+            score: 79.0,
+            catalogHotelId: "merlinx:33"
+        )
+        let migratedMerlinX = HolidayURLValidator.launchURL(for: staleMerlinXOffer, adults: 4)
+        XCTAssertEqual(migratedMerlinX.path, "/egipt,hurghada,sunrise-holidays-resort,33-m")
+        let merlinItems = queryDictionary(from: migratedMerlinX)
+        XCTAssertEqual(merlinItems["dateF"], "2027-02-10")
+        XCTAssertEqual(merlinItems["dateT"], "2027-02-20")
+        XCTAssertEqual(merlinItems["durF"], "10")
+        XCTAssertEqual(merlinItems["durT"], "10")
+        XCTAssertEqual(merlinItems["dep"], "WAW")
+        XCTAssertEqual(merlinItems["board"], "HB")
+        XCTAssertEqual(merlinItems["adl"], "4")
+        XCTAssertEqual(merlinItems["drawer"], "true")
+        XCTAssertNil(merlinItems["departureAirports"])
+        XCTAssertNil(merlinItems["offerId"])
+        XCTAssertNotNil(HolidayURLValidator.validatedOfferURL(migratedMerlinX.absoluteString))
+
+        let aggregateOriginOffer = HolidayOffer(
+            id: "dt:all:1342658",
+            hotelName: "White Hills Resort",
+            country: "Egipt",
+            region: "Sharm El Sheikh",
+            operatorName: "Join Up!",
+            stars: 5,
+            originCode: "ALL",
+            departureDate: "2027-01-24",
+            nights: 7,
+            boardGroup: .prog,
+            boardDescription: "Zgodnie z programem",
+            pricePerPerson: 6045,
+            imageURL: URL(string: "https://cdn.dreamtours.pl/img/white-hills.jpg")!,
+            offerURL: URL(string: "https://dreamtours.pl/egipt,sharm-el-sheikh,white-hills-resort,1342658")!,
+            sourceHost: "dreamtours.pl",
+            score: 81.0,
+            catalogHotelId: "giata:1342658"
+        )
+        let clampedLow = HolidayURLValidator.launchURL(for: aggregateOriginOffer, adults: 0)
+        let clampedHigh = HolidayURLValidator.launchURL(for: aggregateOriginOffer, adults: 9)
+        XCTAssertEqual(clampedLow.path, "/egipt,sharm-el-sheikh,white-hills-resort,1342658")
+        XCTAssertNil(queryDictionary(from: clampedLow)["dep"])
+        XCTAssertEqual(queryDictionary(from: clampedLow)["board"], "PROG")
+        XCTAssertEqual(queryDictionary(from: clampedLow)["adl"], "1")
+        XCTAssertEqual(queryDictionary(from: clampedHigh)["adl"], "6")
+
+        let allowedNewURLs = [
+            "https://dreamtours.pl/egipt,sharm-el-sheikh,white-hills-resort,1342658?dateF=2027-01-24&dateT=2027-01-31&durF=7&durT=7&dep=RZE&board=AI&adl=2&drawer=true",
+            "https://r.pl/marsa-alam-wczasy/hilton?unikalnyKluczOferty=ApEGAooxA7jOAwEBA%2B%2FZnwEBAgRsAREBAgEBAQEBAQABAgPO%2FREBAgP%2F%2FREBAgECAQc%3D",
+        ]
+        for raw in allowedNewURLs {
+            XCTAssertNotNil(HolidayURLValidator.validatedOfferURL(raw), "Expected allowed: \(raw)")
+        }
+
+        let blockedNewURLs = [
+            "https://dreamtours.pl/egipt,sharm-el-sheikh,white-hills-resort,1342658?adl=0",
+            "https://dreamtours.pl/egipt,sharm-el-sheikh,white-hills-resort,1342658?adl=7",
+            "https://dreamtours.pl/egipt,sharm-el-sheikh,white-hills-resort,1342658?drawer=yes",
+            "https://dreamtours.pl/egipt,sharm-el-sheikh,white-hills-resort,1342658?durF=0",
+            "https://dreamtours.pl/egipt,sharm-el-sheikh,white-hills-resort,1342658?dep=rze",
+            "https://r.pl/marsa-alam-wczasy/hilton?unikalnyKluczOferty=ApEGAoox==",
+            "https://r.pl/marsa-alam-wczasy/hilton?unikalnyKluczOferty=ApEGA%253D",
+            "https://r.pl/marsa-alam-wczasy/hilton?unikalnyKluczOferty=\(String(repeating: "A", count: 201))",
+        ]
+        for raw in blockedNewURLs {
+            XCTAssertNil(HolidayURLValidator.validatedOfferURL(raw), "Expected blocked: \(raw)")
+        }
+
+        XCTAssertNotNil(
+            HolidayV2ShardDecoder.reconstructOfferURL(
+                sourceIndex: 2,
+                hotelSlug: "",
+                token: "/marsa-alam-wczasy/hilton?unikalnyKluczOferty=ApEGA%2B%2FA%3D%3D"
+            )
+        )
+    }
+
+    func testBrowserFailureReasonMappingAndModelRetryState() {
+        let notFound = BrowserFailureReason.fromHTTPStatus(404, host: "www.dreamtours.pl")
+        XCTAssertEqual(notFound, .notFound(404))
+        XCTAssertEqual(notFound.iconName, "doc.questionmark")
+        XCTAssertEqual(notFound.title, "Oferta może być już nieaktualna")
+        XCTAssertEqual(notFound.subtitle, "Strona organizatora nie została znaleziona (błąd 404).")
+        XCTAssertTrue(notFound.showsSafariCTA)
+
+        XCTAssertEqual(BrowserFailureReason.fromHTTPStatus(410), .notFound(410))
+
+        let rateLimited = BrowserFailureReason.fromHTTPStatus(429)
+        XCTAssertEqual(rateLimited, .rateLimitedOrBlocked(429))
+        XCTAssertEqual(rateLimited.iconName, "exclamationmark.shield")
+        XCTAssertEqual(rateLimited.title, "Strona chwilowo ograniczyła dostęp")
+        XCTAssertTrue(rateLimited.showsSafariCTA)
+        XCTAssertEqual(BrowserFailureReason.fromHTTPStatus(403), .rateLimitedOrBlocked(403))
+
+        let serverError = BrowserFailureReason.fromHTTPStatus(503)
+        XCTAssertEqual(serverError, .serverError(503))
+        XCTAssertEqual(serverError.iconName, "exclamationmark.icloud")
+        XCTAssertEqual(serverError.subtitle, "Błąd serwera (503). Spróbuj ponownie za chwilę.")
+        XCTAssertTrue(serverError.showsSafariCTA)
+
+        let genericHTTP = BrowserFailureReason.fromHTTPStatus(418, host: "www.dreamtours.pl")
+        XCTAssertEqual(genericHTTP, .generic("dreamtours.pl"))
+        XCTAssertEqual(genericHTTP.iconName, "exclamationmark.triangle")
+        XCTAssertEqual(genericHTTP.subtitle, "dreamtours.pl")
+        XCTAssertTrue(genericHTTP.showsSafariCTA)
+
+        let offlineCodes = [
+            NSURLErrorNotConnectedToInternet,
+            NSURLErrorNetworkConnectionLost,
+            NSURLErrorDataNotAllowed,
+        ]
+        for code in offlineCodes {
+            let reason = BrowserFailureReason.fromError(NSError(domain: NSURLErrorDomain, code: code))
+            XCTAssertEqual(reason, .offline)
+            XCTAssertEqual(reason.iconName, "wifi.exclamationmark")
+            XCTAssertFalse(reason.showsSafariCTA)
+        }
+
+        let timeout = BrowserFailureReason.fromError(NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut))
+        XCTAssertEqual(timeout, .timeout)
+        XCTAssertEqual(timeout.iconName, "clock.badge.exclamationmark")
+        XCTAssertTrue(timeout.showsSafariCTA)
+
+        let fallbackURL = URL(string: "https://dreamtours.pl/egipt,sharm-el-sheikh,rixos,185342")!
+        let committedURL = URL(string: "https://fly.pl/wycieczka/egipt/sunrise/token1234567890/")!
+        XCTAssertEqual(
+            BrowserModel.retryTargetURL(current: committedURL, fallback: fallbackURL, hasCommittedPage: false),
+            fallbackURL
+        )
+        XCTAssertEqual(
+            BrowserModel.retryTargetURL(current: committedURL, fallback: fallbackURL, hasCommittedPage: true),
+            committedURL
+        )
+
+        let model = BrowserModel()
+        model.markFailed(reason: .notFound(404))
+        XCTAssertEqual(model.failureReason, .notFound(404))
+        XCTAssertTrue(model.hasFailed)
+        XCTAssertFalse(model.isLoading)
+
+        model.retry(fallback: fallbackURL)
+        XCTAssertNil(model.failureReason)
+        XCTAssertFalse(model.hasFailed)
+        XCTAssertTrue(model.isLoading)
+    }
+
+    func testForceRefreshIgnoreLocalCacheSetsReloadCachePolicy() async throws {
+        let recordedPolicies = ParityLockedList<UInt>()
+        StubURLProtocol.handler = { request in
+            recordedPolicies.append(request.cachePolicy.rawValue)
+            let path = request.url?.path ?? ""
+            if path == "/manifest.json" {
+                let body = """
+                {
+                  "v": 2, "enabled": true, "disabledMessage": null, "gen": "20270501",
+                  "updatedAt": 1809129600000,
+                  "catalogPath": "v2/hotels/catalog.20270501.json",
+                  "catalogEtag": "\\"cat1\\"",
+                  "seoSummaryPath": "v2/seo/summary.20270501.json",
+                  "totalOffers": 10, "totalHotels": 2, "activeSources": ["fly.pl"],
+                  "origins": []
+                }
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            let body = """
+            {"v":1,"enabled":true,"disabledMessage":null,"updatedAt":1809129600000,"origins":[]}
+            """.data(using: .utf8)!
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+        }
+
+        let v2Client = makeHTTPClient(baseURL: "https://cdn.test.local")
+        let v1Client = makeHTTPClient(baseURL: "https://api.test.local")
+
+        _ = try await APIClient.fetchHolidaysV2Manifest(using: v2Client)
+        _ = try await APIClient.fetchHolidaysV2Manifest(ignoreLocalCache: true, using: v2Client)
+        _ = try await APIClient.fetchHolidaysManifest(using: v1Client)
+        _ = try await APIClient.fetchHolidaysManifest(ignoreLocalCache: true, using: v1Client)
+
+        XCTAssertEqual(
+            recordedPolicies.values,
+            [
+                URLRequest.CachePolicy.useProtocolCachePolicy.rawValue,
+                URLRequest.CachePolicy.reloadIgnoringLocalCacheData.rawValue,
+                URLRequest.CachePolicy.useProtocolCachePolicy.rawValue,
+                URLRequest.CachePolicy.reloadIgnoringLocalCacheData.rawValue,
+            ]
+        )
+    }
+
+    private func queryDictionary(from url: URL) -> [String: String] {
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        return Dictionary(items.compactMap { item in
+            guard let value = item.value else { return nil }
+            return (item.name, value)
+        }, uniquingKeysWith: { _, latest in latest })
+    }
 }

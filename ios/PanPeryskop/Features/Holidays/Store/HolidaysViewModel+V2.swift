@@ -520,8 +520,6 @@ extension HolidaysViewModel {
         mergedCurrentOffers = []
         feedPlan = .empty
         clearSearchIndexState()
-        searchResultRows = []
-        inFilterSearchCount = 0
-        outsideFilterSearchCount = 0
+        resetSearchResultState()
     }
 }

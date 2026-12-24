@@ -3,6 +3,8 @@ import SwiftUI
 struct HolidaySearchResultsView: View {
     let trimmedQuery: String
     let results: [HolidaySearchResultRow]
+    let totalResultsCount: Int
+    let hasMoreResults: Bool
     let discoveryHub: HolidaySearchDiscoveryHubData
     let isLoadingHub: Bool
     let filter: HolidayFilterState
@@ -11,22 +13,49 @@ struct HolidaySearchResultsView: View {
     let inFilterCount: Int
     let outsideFilterCount: Int
     let ignoreFiltersInSearch: Bool
-    let isSearchDebouncing: Bool
+    let isSearching: Bool
     let bottomContentInset: CGFloat
     let onSelectOffer: (HolidayOffer) -> Void
     let onOpenInSafari: (HolidayOffer) -> Void
     let onShare: (HolidayOffer) -> Void
     let onShowAllTerms: (HolidayHotelGroup) -> Void
+    let onLoadMore: () -> Void
     let onSelectQuery: (String) -> Void
     let onShowAll: () -> Void
     let onRestoreFilter: () -> Void
     let onClearSearch: () -> Void
 
+    private static let footerSkeletonCount = 2
+    private static let prefetchThreshold = 6
+    private static let offerRowInsets = EdgeInsets(
+        top: Theme.Spacing.xs,
+        leading: Theme.Spacing.l,
+        bottom: Theme.Spacing.xs,
+        trailing: Theme.Spacing.l
+    )
+    private static let bannerRowInsets = EdgeInsets(
+        top: 0,
+        leading: Theme.Spacing.l,
+        bottom: Theme.Spacing.s,
+        trailing: Theme.Spacing.l
+    )
+    private static let countHeaderRowInsets = EdgeInsets(
+        top: Theme.Spacing.xs,
+        leading: Theme.Spacing.l,
+        bottom: Theme.Spacing.xs,
+        trailing: Theme.Spacing.l
+    )
+
+    private struct SkeletonFooterItem: Identifiable {
+        let id: String
+        let index: Int
+    }
+
     var body: some View {
         if trimmedQuery.count < HolidayFuzzyMatcher.minimumQueryLength {
             shortQueryContent
         } else {
-            resultsScrollView
+            resultsListView
         }
     }
 
@@ -60,20 +89,49 @@ struct HolidaySearchResultsView: View {
         .scrollDismissesKeyboard(.interactively)
     }
 
-    private var resultsScrollView: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: Theme.Spacing.m) {
-                conflictBanner
-                resultsSection
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, Theme.Spacing.m)
-            .padding(.bottom, bottomContentInset)
+    private var resultsListView: some View {
+        List {
+            resultsListContent
         }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .environment(\.defaultMinListRowHeight, 1)
+        .contentMargins(.top, Theme.Spacing.m, for: .scrollContent)
+        .contentMargins(.bottom, bottomContentInset, for: .scrollContent)
         .scrollDismissesKeyboard(.interactively)
     }
 
-    private var conflictBanner: some View {
+    @ViewBuilder
+    private var resultsListContent: some View {
+        if results.isEmpty && isSearching {
+            HolidaySkeletonFeedView()
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets())
+        } else if !results.isEmpty {
+            if shouldShowConflictBanner {
+                conflictBannerRow
+            }
+            countHeaderRow
+            resultRows
+            paginationFooterRows
+        } else if shouldShowEmptyState {
+            noResultsRow
+        } else if shouldShowConflictBanner {
+            conflictBannerRow
+        }
+    }
+
+    private var shouldShowEmptyState: Bool {
+        !isSearching && inFilterCount == 0 && outsideFilterCount == 0
+    }
+
+    private var shouldShowConflictBanner: Bool {
+        (ignoreFiltersInSearch && filter.isNarrowedBeyondTopBars)
+            || outsideFilterCount > 0
+    }
+
+    private var conflictBannerRow: some View {
         HolidaySearchConflictBannerView(
             filter: filter,
             datePillTitle: datePillTitle,
@@ -84,26 +142,15 @@ struct HolidaySearchResultsView: View {
             onShowAll: onShowAll,
             onRestoreFilter: onRestoreFilter
         )
-        .padding(.horizontal, Theme.Spacing.l)
-    }
-
-    @ViewBuilder
-    private var resultsSection: some View {
-        if !results.isEmpty {
-            countHeaderRow
-            rowsList
-        } else if shouldShowEmptyState {
-            noResultsView
-        }
-    }
-
-    private var shouldShowEmptyState: Bool {
-        inFilterCount == 0 && outsideFilterCount == 0 && !isSearchDebouncing
+        .buttonStyle(.borderless)
+        .listRowSeparator(.hidden)
+        .listRowBackground(Color.clear)
+        .listRowInsets(Self.bannerRowInsets)
     }
 
     private var countHeaderRow: some View {
         HStack {
-            Text(PolishFuzzyMatcher.resultsCountLabel(results.count))
+            Text(PolishFuzzyMatcher.resultsCountLabel(totalResultsCount))
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
@@ -112,28 +159,62 @@ struct HolidaySearchResultsView: View {
                 .font(.caption)
                 .foregroundStyle(.tertiary)
         }
-        .padding(.horizontal, Theme.Spacing.l)
+        .listRowSeparator(.hidden)
+        .listRowBackground(Color.clear)
+        .listRowInsets(Self.countHeaderRowInsets)
     }
 
-    private var rowsList: some View {
-        LazyVStack(spacing: Theme.Spacing.s) {
-            ForEach(results) { row in
-                HolidayOfferRow(
-                    offer: row.offer,
-                    presentation: row.presentation,
-                    isHighlighted: false,
-                    onSelect: onSelectOffer,
-                    onOpenInSafari: onOpenInSafari,
-                    onShare: onShare,
-                    onShowAllTerms: onShowAllTerms
-                )
-                .equatable()
-                .padding(.horizontal, Theme.Spacing.l)
+    private var prefetchTriggerID: String? {
+        guard hasMoreResults, !results.isEmpty else { return nil }
+        let triggerIndex = max(0, results.count - Self.prefetchThreshold)
+        return results[triggerIndex].id
+    }
+
+    private var resultRows: some View {
+        let triggerID = prefetchTriggerID
+        return ForEach(results) { row in
+            HolidayOfferRow(
+                offer: row.offer,
+                presentation: row.presentation,
+                isHighlighted: false,
+                onSelect: onSelectOffer,
+                onOpenInSafari: onOpenInSafari,
+                onShare: onShare,
+                onShowAllTerms: onShowAllTerms
+            )
+            .equatable()
+            .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
+            .listRowInsets(Self.offerRowInsets)
+            .onAppear {
+                guard row.id == triggerID else { return }
+                onLoadMore()
             }
         }
     }
 
-    private var noResultsView: some View {
+    @ViewBuilder
+    private var paginationFooterRows: some View {
+        if hasMoreResults {
+            let items = (0..<Self.footerSkeletonCount).map { index in
+                SkeletonFooterItem(id: "\(results.count)-\(index)", index: index)
+            }
+            ForEach(items) { item in
+                HolidaySkeletonCardView(showsPills: false)
+                    .skeletonPulse()
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(Self.offerRowInsets)
+                    .accessibilityHidden(true)
+                    .onAppear {
+                        guard item.index == 0 else { return }
+                        onLoadMore()
+                    }
+            }
+        }
+    }
+
+    private var noResultsRow: some View {
         VStack(spacing: 0) {
             EmptyState(
                 icon: "magnifyingglass",
@@ -146,11 +227,14 @@ struct HolidaySearchResultsView: View {
             }
             .font(.subheadline.weight(.semibold))
             .foregroundStyle(Color.accentColor)
-            .buttonStyle(.plain)
+            .buttonStyle(.borderless)
             .padding(.top, -Theme.Spacing.s)
         }
         .frame(maxWidth: .infinity)
         .padding(.horizontal, Theme.Spacing.l)
         .padding(.top, Theme.Spacing.l)
+        .listRowSeparator(.hidden)
+        .listRowBackground(Color.clear)
+        .listRowInsets(EdgeInsets())
     }
 }

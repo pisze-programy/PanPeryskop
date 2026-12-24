@@ -8,6 +8,21 @@ struct HolidaySearchResultRow: Identifiable, Equatable, Sendable {
     var id: String { offer.id }
 }
 
+struct HolidaySearchIndexFingerprint: Equatable, Sendable {
+    let offerRevision: Int
+    let offerCount: Int
+    let languageCode: String
+    let todayIso: String
+}
+
+struct HolidaySearchPresentationContext: Sendable {
+    let todayIso: String
+    let referenceYear: Int
+    let showsOriginTag: Bool
+    let originCityByCode: [String: String]
+    let region: Region
+}
+
 enum HolidayV2FetchTarget: Equatable, Hashable, Sendable {
     case browse
     case dateWindow(HolidayDateWindow)
@@ -93,6 +108,7 @@ struct HolidayAnalyticsSink {
 @MainActor
 final class HolidaysViewModel {
     static let pageSize = HolidayDiscoveryPlanner.defaultVisibleRowLimit
+    static let searchPageSize = 30
     static let refreshCooldownSeconds: TimeInterval = 60
     static let manifestRefreshDebounceSeconds: TimeInterval = 60
     static let prefetchThreshold = 8
@@ -127,10 +143,12 @@ final class HolidaysViewModel {
     var searchQuery: String = ""
     var searchDiscoveryHub: HolidaySearchDiscoveryHubData = .empty
     var searchResultRows: [HolidaySearchResultRow] = []
+    var totalSearchResultCount: Int = 0
     var inFilterSearchCount: Int = 0
     var outsideFilterSearchCount: Int = 0
     var ignoreFiltersInSearch: Bool = false
     var isSearchDebouncing: Bool = false
+    var isSearchInFlight: Bool = false
     var isBuildingSearchHub: Bool = false
 
     var todayIso: String
@@ -139,6 +157,7 @@ final class HolidaysViewModel {
     var offersByOrigin: [String: [HolidayOffer]] = [:]
     var mergedCurrentOffers: [HolidayOffer] = [] {
         didSet {
+            offersRevision += 1
             rebuildCalendarMetricsIfNeeded()
         }
     }
@@ -158,6 +177,11 @@ final class HolidaysViewModel {
     @ObservationIgnored var originRetentionOrder: [String] = []
     @ObservationIgnored var v2OriginBrowseFallbackBySelection: [String: [HolidayOffer]] = [:]
     @ObservationIgnored var preparedSearchDocuments: [PreparedHolidaySearchDocument] = []
+    @ObservationIgnored var preparedSearchDocumentsFingerprint: HolidaySearchIndexFingerprint? = nil
+    @ObservationIgnored var searchIndexTaskFingerprint: HolidaySearchIndexFingerprint? = nil
+    @ObservationIgnored var offersRevision = 0
+    @ObservationIgnored var allSearchMatchedGroups: [HolidayHotelGroup] = []
+    @ObservationIgnored var searchPresentationContext: HolidaySearchPresentationContext? = nil
     @ObservationIgnored var searchDocumentsGeneration = 0
     @ObservationIgnored var etagByOrigin: [String: String] = [:]
     @ObservationIgnored var generationByOrigin: [String: String] = [:]
@@ -182,10 +206,9 @@ final class HolidaysViewModel {
     @ObservationIgnored var allFallbackFetchTask: Task<Void, Never>? = nil
     @ObservationIgnored var searchTask: Task<Void, Never>? = nil
     @ObservationIgnored var hubTask: Task<Void, Never>? = nil
-    @ObservationIgnored var searchIndexTask: Task<Void, Never>? = nil
+    @ObservationIgnored var searchIndexTask: Task<[PreparedHolidaySearchDocument], Never>? = nil
     @ObservationIgnored var didSeedOriginFromCity = false
     @ObservationIgnored var didAttemptAllFallbackFetch = false
-    @ObservationIgnored var isSearchInFlight = false
     @ObservationIgnored var pendingSearchLogOnComplete = false
     @ObservationIgnored var lastLoggedSearchKey: String? = nil
 
@@ -315,6 +338,23 @@ final class HolidaysViewModel {
 
     var trimmedSearchQuery: String {
         searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var isSearching: Bool {
+        isSearchDebouncing || isSearchInFlight
+    }
+
+    var hasMoreSearchResults: Bool {
+        searchResultRows.count < totalSearchResultCount
+    }
+
+    var currentSearchIndexFingerprint: HolidaySearchIndexFingerprint {
+        HolidaySearchIndexFingerprint(
+            offerRevision: offersRevision,
+            offerCount: mergedCurrentOffers.count,
+            languageCode: activeRegion.languageCode,
+            todayIso: todayIso
+        )
     }
 
     var isSearchHubLoading: Bool {
@@ -739,7 +779,7 @@ final class HolidaysViewModel {
 
     func waitForSearchForTesting() async {
         await hubTask?.value
-        await searchIndexTask?.value
+        _ = await searchIndexTask?.value
         await searchTask?.value
     }
 
@@ -813,6 +853,7 @@ final class HolidaysViewModel {
         planTask = nil
         searchTask?.cancel()
         searchTask = nil
+        isSearchDebouncing = false
         isSearchInFlight = false
         pendingSearchLogOnComplete = false
         v2CalendarSelectionKey = nil
@@ -824,9 +865,7 @@ final class HolidaysViewModel {
         feedPlan = .empty
         hasCompletedInitialPlan = false
         clearSearchIndexState()
-        searchResultRows = []
-        inFilterSearchCount = 0
-        outsideFilterSearchCount = 0
+        resetSearchResultState()
         evictExcessRetainedOrigins()
 
         let codes = isV2Active ? effectiveV2OriginCodes : effectiveFetchOriginCodes
@@ -888,6 +927,7 @@ final class HolidaysViewModel {
         loadMoreState.isLoadingMore = false
         searchTask?.cancel()
         searchTask = nil
+        isSearchDebouncing = false
         isSearchInFlight = false
         pendingSearchLogOnComplete = false
         cancelSearchBuildTasks()

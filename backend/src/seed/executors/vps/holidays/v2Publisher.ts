@@ -25,10 +25,16 @@ import {
   type HolidayV2TermsShard,
 } from '../../../../config/holidays';
 import {
+  HOLIDAY_SIGNAL_CITY_BREAK,
   HOLIDAY_SIGNAL_FIRST_MINUTE,
   HOLIDAY_SIGNAL_HIST_DROP,
+  HOLIDAY_SIGNAL_LAST_MINUTE,
   HOLIDAY_SIGNAL_OP_PROMO,
+  HOLIDAY_SIGNAL_ROUND_TRIP,
+  TG_CITY_BREAK,
   TG_FIRST_MINUTE,
+  TG_LAST_MINUTE,
+  TG_ROUND_TRIP,
   TG_ULTRA_OR_24H_ALL_INCLUSIVE,
 } from '../../../../config/holidaySignals';
 import {
@@ -340,9 +346,18 @@ function parseCatalogHotelKey(
 }
 
 function resolveCarriedDiscountSource(flagsMask: number): HolidayDiscountSource | null {
-  if ((flagsMask & HOLIDAY_SIGNAL_OP_PROMO) !== 0) return 'op';
   if ((flagsMask & HOLIDAY_SIGNAL_HIST_DROP) !== 0) return 'hist';
+  if ((flagsMask & HOLIDAY_SIGNAL_OP_PROMO) !== 0) return 'op';
   return null;
+}
+
+function reconstructCarriedSignalTags(flagsMask: number): number {
+  let tags = 0;
+  if ((flagsMask & HOLIDAY_SIGNAL_FIRST_MINUTE) !== 0) tags |= TG_FIRST_MINUTE;
+  if ((flagsMask & HOLIDAY_SIGNAL_LAST_MINUTE) !== 0) tags |= TG_LAST_MINUTE;
+  if ((flagsMask & HOLIDAY_SIGNAL_CITY_BREAK) !== 0) tags |= TG_CITY_BREAK;
+  if ((flagsMask & HOLIDAY_SIGNAL_ROUND_TRIP) !== 0) tags |= TG_ROUND_TRIP;
+  return tags;
 }
 
 function resolveCarriedDiscount(
@@ -407,8 +422,7 @@ function decodeCarriedTermsRow(
 
   const pricePln = shard.z[idx];
   const flagsMask = shard.fl[idx] ?? 0;
-  const firstMinuteTag = (flagsMask & HOLIDAY_SIGNAL_FIRST_MINUTE) !== 0 ? TG_FIRST_MINUTE : 0;
-  const tagsMask = (hotel[9] ?? 0) | boardMeta.extraTags | firstMinuteTag;
+  const tagsMask = (hotel[9] ?? 0) | boardMeta.extraTags | reconstructCarriedSignalTags(flagsMask);
   const { hotelKey, giataCode } = parseCatalogHotelKey(hotel[0], sourceHost);
   const discount = resolveCarriedDiscount(pricePln, shard.r[idx] ?? 0, flagsMask);
   const rawMaxOp = shard.mp?.[idx] ?? 0;

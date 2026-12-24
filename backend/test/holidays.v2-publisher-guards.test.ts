@@ -18,16 +18,25 @@ import type {
   HolidayV2BrowseShard,
   HolidayV2Catalog,
   HolidayV2Manifest,
+  HolidayV2SeoSummary,
   HolidayV2TermsShard,
 } from '../src/config/holidays';
 import {
+  HOLIDAY_SIGNAL_CITY_BREAK,
   HOLIDAY_SIGNAL_FIRST_MINUTE,
+  HOLIDAY_SIGNAL_HIST_DROP,
+  HOLIDAY_SIGNAL_LAST_MINUTE,
   HOLIDAY_SIGNAL_OP_PROMO,
+  HOLIDAY_SIGNAL_ROUND_TRIP,
+  TG_CITY_BREAK,
   TG_FIRST_MINUTE,
+  TG_LAST_MINUTE,
+  TG_ROUND_TRIP,
   TG_ULTRA_OR_24H_ALL_INCLUSIVE,
 } from '../src/config/holidaySignals';
 import {
   clearStagedScoredOffers,
+  iterateStagedScoredOriginMonth,
   openHolidaysLocalDb,
   stageScoredOfferBatch,
 } from '../src/holidays/holidaysLocalDb';
@@ -298,6 +307,161 @@ test('degraded publish carries forward missing origin shards, writes degraded ma
     assert.equal(existsSync(markerPath), false);
     assert.equal(readStoredV2OfferCount(db.sqlite), 138);
     assert.equal(readStoredV2OriginCounts(db.sqlite)?.get('WAW'), 110);
+  } finally {
+    db.close();
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+function makeCarryTagSeedOffers(): {
+  wawOffers: HolidayScoredOffer[];
+  szyOffers: HolidayScoredOffer[];
+} {
+  const wawOffers = Array.from({ length: 120 }, (_, i) =>
+    makeOffer('WAW', i, { stars: 3, boardGroup: 'bb', boardDesc: 'Śniadania' }),
+  );
+  const szyRoundTrip = makeOffer('SZY', 0, {
+    hotelName: 'Grand Nile Round Trip',
+    departureDate: '2027-07-18',
+    stars: 5,
+    boardGroup: 'all_inclusive',
+    boardDesc: 'All Inclusive',
+    pricePln: 2700,
+    previousPricePln: 3600,
+    operatorRefPln: 3600,
+    discountPercent: 25,
+    discountSource: 'hist',
+    tagsMask: TG_ROUND_TRIP | TG_LAST_MINUTE,
+    flagsMask: HOLIDAY_SIGNAL_HIST_DROP | HOLIDAY_SIGNAL_OP_PROMO | HOLIDAY_SIGNAL_LAST_MINUTE,
+    score: 95,
+  });
+  const szyCityBreak = makeOffer('SZY', 1, {
+    hotelName: 'Valletta City Break',
+    departureDate: '2027-07-20',
+    stars: 4,
+    boardGroup: 'bb',
+    boardDesc: 'Śniadania',
+    nights: 3,
+    pricePln: 1800,
+    previousPricePln: 2200,
+    operatorRefPln: 2200,
+    discountPercent: 18,
+    discountSource: 'op',
+    tagsMask: TG_CITY_BREAK | TG_FIRST_MINUTE,
+    flagsMask: HOLIDAY_SIGNAL_OP_PROMO | HOLIDAY_SIGNAL_FIRST_MINUTE,
+    score: 92,
+  });
+  const szyOtherOffers = Array.from({ length: 28 }, (_, i) =>
+    makeOffer('SZY', i + 2, { stars: 3, boardGroup: 'bb', boardDesc: 'Śniadania' }),
+  );
+  return { wawOffers, szyOffers: [szyRoundTrip, szyCityBreak, ...szyOtherOffers] };
+}
+
+function assertCarriedStagedTripTags(carriedSzy: readonly HolidayScoredOffer[]): void {
+  const carriedRoundTrip = carriedSzy.find((offer) => offer.hotelName === 'Grand Nile Round Trip');
+  const carriedCityBreak = carriedSzy.find((offer) => offer.hotelName === 'Valletta City Break');
+  assert.ok(carriedRoundTrip);
+  assert.ok(carriedCityBreak);
+  assert.equal((carriedRoundTrip.tagsMask & TG_ROUND_TRIP) !== 0, true);
+  assert.equal((carriedRoundTrip.tagsMask & TG_LAST_MINUTE) !== 0, true);
+  assert.equal(carriedRoundTrip.discountSource, 'hist');
+  assert.equal(carriedRoundTrip.operatorRefPln, null);
+  assert.equal((carriedCityBreak.tagsMask & TG_CITY_BREAK) !== 0, true);
+  assert.equal((carriedCityBreak.tagsMask & TG_FIRST_MINUTE) !== 0, true);
+  assert.equal(carriedCityBreak.discountSource, 'op');
+  assert.equal(carriedCityBreak.operatorRefPln, 2200);
+}
+
+function assertCarriedSeoTripTags(cdnDir: string): void {
+  const manifest2 = readManifest(cdnDir);
+  const seo2 = readGzipJson<HolidayV2SeoSummary>(cdnDir, manifest2.seoSummaryPath);
+  assert.equal(seo2.byTheme.objazdowe.offerCount, 1);
+  const objazdoweOffer = seo2.byTheme.objazdowe.topOffers.find(
+    (offer) => offer.h === 'Grand Nile Round Trip',
+  );
+  assert.ok(objazdoweOffer);
+  assert.equal(((objazdoweOffer.tg ?? 0) & TG_ROUND_TRIP) !== 0, true);
+  assert.equal(((objazdoweOffer.tg ?? 0) & TG_LAST_MINUTE) !== 0, true);
+  assert.equal(objazdoweOffer.ds, 'hist');
+  assert.equal(seo2.byTheme['dla-rodzin'].offerCount, 0);
+
+  const szyTopCityBreak = seo2.byOrigin.SZY.topOffers.find(
+    (offer) => offer.h === 'Valletta City Break',
+  );
+  assert.ok(szyTopCityBreak);
+  assert.equal(((szyTopCityBreak.tg ?? 0) & TG_CITY_BREAK) !== 0, true);
+  assert.equal(((szyTopCityBreak.tg ?? 0) & TG_FIRST_MINUTE) !== 0, true);
+  assert.equal(szyTopCityBreak.ds, 'op');
+
+  const szyTerms2 = readGzipJson<HolidayV2TermsShard>(
+    cdnDir,
+    'v2/terms/SZY/2027-07.gen_tags_degraded_2.json',
+  );
+  assert.equal(szyTerms2.fl.some((mask) => (mask & HOLIDAY_SIGNAL_ROUND_TRIP) !== 0), true);
+  assert.equal(szyTerms2.fl.some((mask) => (mask & HOLIDAY_SIGNAL_CITY_BREAK) !== 0), true);
+}
+
+test('degraded carry-forward reconstructs trip-type tags, applies hist-first discount precedence, and preserves objazdowe in SEO summary', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'holidays-v2-carry-tags-'));
+  const cdnDir = join(workDir, 'cdn');
+  const dbPath = join(workDir, 'holidays.sqlite');
+  const db = openHolidaysLocalDb(dbPath);
+
+  try {
+    const { wawOffers, szyOffers } = makeCarryTagSeedOffers();
+    stageScoredOfferBatch(db.sqlite, [...wawOffers, ...szyOffers]);
+    const clean1 = await publishV2Shards(
+      db,
+      'tags0001',
+      new Map([
+        ['WAW', 120],
+        ['SZY', 30],
+      ]),
+      [makeFlyResult()],
+      null,
+      {
+        baseUrl: '',
+        token: '',
+        dbPath,
+        todayIso: '2027-05-01',
+        nowMs: Date.parse('2027-05-01T02:00:00Z'),
+        dryRun: false,
+        skipImageHead: true,
+        snitchEnv: {},
+        cdnEnv: { HOLIDAYS_CDN_MODE: 'local', HOLIDAYS_CDN_DIR: cdnDir },
+        v2Generation: 'gen_tags_clean_1',
+      },
+    );
+    assert.equal(clean1.publish?.generation, 'gen_tags_clean_1');
+
+    clearStagedScoredOffers(db.sqlite);
+    stageScoredOfferBatch(db.sqlite, wawOffers.slice(0, 90));
+    const degradedFly = makeFlyResult({
+      completedOrigins: ALL_HOLIDAY_AIRPORT_CODES.filter((code) => code !== 'SZY'),
+      errors: ['SZY/2027-07: HTTP 503'],
+    });
+    const degraded2 = await publishV2Shards(
+      db,
+      'tags0002',
+      new Map([['WAW', 90]]),
+      [degradedFly],
+      null,
+      {
+        baseUrl: '',
+        token: '',
+        dbPath,
+        todayIso: '2027-05-05',
+        nowMs: Date.parse('2027-05-05T02:00:00Z'),
+        dryRun: false,
+        skipImageHead: true,
+        snitchEnv: {},
+        cdnEnv: { HOLIDAYS_CDN_MODE: 'local', HOLIDAYS_CDN_DIR: cdnDir },
+        v2Generation: 'gen_tags_degraded_2',
+      },
+    );
+    assert.equal(degraded2.publish?.generation, 'gen_tags_degraded_2');
+    assertCarriedStagedTripTags([...iterateStagedScoredOriginMonth(db.sqlite, 'SZY', '2027-07')]);
+    assertCarriedSeoTripTags(cdnDir);
   } finally {
     db.close();
     rmSync(workDir, { recursive: true, force: true });

@@ -140,10 +140,7 @@ enum HolidayCatalog: Sendable {
         for selectedCodes: Set<String>,
         in options: [HolidayAirportOption]
     ) -> [String] {
-        let normalized = normalizedOriginSelection(selectedCodes)
-        guard !normalized.isEmpty else { return [allOriginCode] }
-        let ordered = orderedOriginCodes(normalized, in: options)
-        return ordered.isEmpty ? [allOriginCode] : ordered
+        fetchOriginCodes(for: selectedCodes, in: options)
     }
 
     private static let cityIdToOriginCode: [String: String] = [

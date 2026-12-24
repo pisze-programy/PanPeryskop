@@ -110,6 +110,11 @@ private enum FlagDesign {
     case qatar
     case maldives
     case sriLanka
+    case unitedStates
+    case sweden
+    case caribbean
+    case bahrain
+    case brazil
     case fallback
 
     enum FlagEmblem {
@@ -191,6 +196,12 @@ private enum FlagDesign {
         "katar": .qatar,
         "jordania": .jordan,
         "madagaskar": .hoistHorizontal(hoist: white, hoistRatio: 0.33, stripes: [red, green]),
+        "usa": .unitedStates,
+        "stany zjednoczone": .unitedStates,
+        "szwecja": .sweden,
+        "karaiby": .caribbean,
+        "bahrajn": .bahrain,
+        "brazylia": .brazil,
     ]
 }
 
@@ -257,6 +268,16 @@ private enum FlagRenderer {
             drawMaldives(in: ctx, size: size)
         case .sriLanka:
             drawSriLanka(in: ctx, size: size)
+        case .unitedStates:
+            drawUnitedStates(in: ctx, size: size)
+        case .sweden:
+            drawSweden(in: ctx, size: size)
+        case .caribbean:
+            drawCaribbean(in: ctx, size: size)
+        case .bahrain:
+            drawBahrain(in: ctx, size: size)
+        case .brazil:
+            drawBrazil(in: ctx, size: size)
         case .fallback:
             drawFallback(in: ctx, size: size)
         }
@@ -484,6 +505,92 @@ private enum FlagRenderer {
         let maroonX = pad * 2 + size.width * 0.26
         fillRect(CGRect(x: maroonX, y: pad, width: size.width - maroonX - pad, height: size.height - pad * 2), color: maroon, in: ctx)
         fillCircle(center: CGPoint(x: maroonX + (size.width - maroonX - pad) * 0.5, y: size.height * 0.5), radius: size.height * 0.14, color: yellow, in: ctx)
+    }
+
+    private static func drawUnitedStates(in ctx: CGContext, size: CGSize) {
+        let stripes: [UIColor] = [red, .white, red, .white, red, .white, red]
+        drawHorizontal(stripes, weights: nil, in: ctx, size: size)
+        let canton = CGRect(x: 0, y: 0, width: size.width * 0.44, height: size.height * (4.0 / 7.0))
+        fillRect(canton, color: navy, in: ctx)
+        drawUnitedStatesStars(in: canton, ctx: ctx)
+    }
+
+    private static func drawUnitedStatesStars(in canton: CGRect, ctx: CGContext) {
+        let offsets: [(CGFloat, CGFloat)] = [
+            (0.24, 0.28), (0.50, 0.28), (0.76, 0.28),
+            (0.24, 0.72), (0.50, 0.72), (0.76, 0.72),
+        ]
+        let radius = max(0.55, canton.height * 0.11)
+        for (ox, oy) in offsets {
+            let point = CGPoint(x: canton.width * ox, y: canton.height * oy)
+            fillCircle(center: point, radius: radius, color: .white, in: ctx)
+        }
+    }
+
+    private static func drawSweden(in ctx: CGContext, size: CGSize) {
+        fillRect(CGRect(origin: .zero, size: size), color: blue, in: ctx)
+        let bar = size.height * 0.22
+        fillRect(CGRect(x: size.width * 0.28, y: 0, width: bar, height: size.height), color: yellow, in: ctx)
+        fillRect(CGRect(x: 0, y: (size.height - bar) * 0.5, width: size.width, height: bar), color: yellow, in: ctx)
+    }
+
+    private static func drawCaribbean(in ctx: CGContext, size: CGSize) {
+        drawHorizontal([skyBlue, blue], weights: nil, in: ctx, size: size)
+        let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
+        fillCircle(center: center, radius: size.height * 0.24, color: yellow, in: ctx)
+    }
+
+    private static func drawBahrain(in ctx: CGContext, size: CGSize) {
+        fillRect(CGRect(origin: .zero, size: size), color: red, in: ctx)
+        let hoistWidth = size.width * 0.26
+        let tipX = size.width * 0.40
+        fillRect(CGRect(x: 0, y: 0, width: hoistWidth, height: size.height), color: .white, in: ctx)
+        let toothCount = 5
+        let toothHeight = size.height / CGFloat(toothCount)
+        for index in 0..<toothCount {
+            let topY = CGFloat(index) * toothHeight
+            let midY = topY + toothHeight * 0.5
+            let bottomY = topY + toothHeight
+            fillTriangle(
+                CGPoint(x: hoistWidth, y: topY),
+                CGPoint(x: tipX, y: midY),
+                CGPoint(x: hoistWidth, y: bottomY),
+                color: .white,
+                in: ctx
+            )
+        }
+    }
+
+    private static func drawBrazil(in ctx: CGContext, size: CGSize) {
+        fillRect(CGRect(origin: .zero, size: size), color: green, in: ctx)
+        let diamond = CGRect(
+            x: size.width * 0.12,
+            y: size.height * 0.12,
+            width: size.width * 0.76,
+            height: size.height * 0.76
+        )
+        fillDiamond(in: diamond, color: yellow, ctx: ctx)
+        let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
+        let globeRadius = size.height * 0.21
+        fillCircle(center: center, radius: globeRadius, color: navy, in: ctx)
+        strokeLine(
+            from: CGPoint(x: center.x - globeRadius * 0.85, y: center.y - globeRadius * 0.12),
+            to: CGPoint(x: center.x + globeRadius * 0.85, y: center.y + globeRadius * 0.18),
+            color: .white,
+            lineWidth: max(0.8, size.height * 0.07),
+            in: ctx
+        )
+    }
+
+    private static func fillDiamond(in rect: CGRect, color: UIColor, ctx: CGContext) {
+        ctx.setFillColor(color.cgColor)
+        ctx.beginPath()
+        ctx.move(to: CGPoint(x: rect.midX, y: rect.minY))
+        ctx.addLine(to: CGPoint(x: rect.maxX, y: rect.midY))
+        ctx.addLine(to: CGPoint(x: rect.midX, y: rect.maxY))
+        ctx.addLine(to: CGPoint(x: rect.minX, y: rect.midY))
+        ctx.closePath()
+        ctx.fillPath()
     }
 
     private static func drawFallback(in ctx: CGContext, size: CGSize) {

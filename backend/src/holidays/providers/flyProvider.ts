@@ -4,9 +4,13 @@ import { normalizeMerlinxId, normalizeRegionCluster } from '../dedup';
 import type { HolidayProvider, HolidayProviderContext, HolidayProviderResult } from '../provider';
 import {
   isUltraOr24hAllInclusive,
+  TG_BEACHFRONT,
+  TG_CITY_BREAK,
   TG_EXOTIC,
+  TG_FAMILY,
   TG_FIRST_MINUTE,
   TG_LAST_MINUTE,
+  TG_ROUND_TRIP,
   TG_ULTRA_OR_24H_ALL_INCLUSIVE,
 } from '../signals';
 import type { BoardGroup, HolidayRawOffer } from '../types';
@@ -22,10 +26,12 @@ import {
   fnv1aHex,
   isValidFutureIsoDate,
   normalizeBoardGroup,
+  normalizeHolidayCountryName,
   paceRequest,
   resolveOfferOriginIata,
   stripUrlQueryAndHash,
   type HolidayPlanMode,
+  type JsonFetchResult,
 } from './providerUtils';
 
 export const FLY_SEARCH_ENDPOINT = 'https://fly.pl/api/fqs/v1/offers/search';
@@ -33,6 +39,15 @@ export const FLY_DEFAULT_PAGE_SIZE = 1_000;
 export const FLY_MERLINX_SLICE_CAP = 3_500;
 export const FLY_MAX_PAGES_PER_SLICE = 5;
 export const FLY_DEFAULT_RATING_SCALE = 10;
+export const FLY_DEFAULT_CONCURRENCY = 2;
+export const FLY_MAX_CONCURRENCY = 4;
+export const FLY_DEFAULT_MAX_RETRIES = 2;
+export const FLY_MAX_RETRIES = 4;
+export const FLY_DEFAULT_RETRY_BASE_DELAY_MS = 1_000;
+
+const FLY_ROUND_TRIP_REGION_RE = /^(?:wyc\.?|wycieczk[ai])\s*objazdow[ae]$/i;
+const FLY_FAMILY_ATTR_RE = /rodzin/i;
+const FLY_AI_PLUS_RE = /\b(?:all[\s-]*inclusive|ai)\s*\+/i;
 
 export const FLY_DEPARTURE_LOCATION_BY_IATA: Readonly<Record<string, string>> = {
   WAW: 'Warszawa',
@@ -61,6 +76,9 @@ export interface FlyProviderOptions {
   paceMs?: number;
   timeoutMs?: number;
   origins?: readonly string[];
+  concurrency?: number;
+  maxRetries?: number;
+  retryBaseDelayMs?: number;
 }
 
 export interface FlySliceSpec {
@@ -70,6 +88,23 @@ export interface FlySliceSpec {
   fromIso: string;
   toIso: string;
   label: string;
+}
+
+export interface FlyRawCmsAttribute {
+  name?: string;
+}
+
+export interface FlyRawCmsData {
+  tripadvisorRating?: number;
+  tripadvisorNumReviews?: number;
+  googleRating?: number;
+  googleUserRatingsTotal?: number;
+  flyAttributes?: readonly FlyRawCmsAttribute[];
+}
+
+export interface FlyParsedRating {
+  rating5: number | null;
+  reviewsCount: number | null;
 }
 
 export interface FlyRawApiOffer {
@@ -87,6 +122,9 @@ export interface FlyRawApiOffer {
   days?: number;
   catering?: string;
   cateringName?: string;
+  serviceDesc?: string;
+  objectType?: string;
+  attributes?: readonly string[];
   operator?: string;
   operatorName?: string;
   price?: number;
@@ -97,6 +135,7 @@ export interface FlyRawApiOffer {
   ratingScale?: number;
   maxRating?: number;
   reviewsCount?: number;
+  cmsData?: FlyRawCmsData;
   thumbnailUrl?: string;
   publicUrl?: string;
   public_url?: string;
@@ -109,6 +148,32 @@ interface FlyApiSearchResponse {
     count?: number;
     offers?: FlyRawApiOffer[];
   };
+}
+
+function readEnvNonNegativeInt(name: string): number | undefined {
+  if (typeof process === 'undefined' || !process.env) return undefined;
+  const raw = process.env[name]?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return undefined;
+  return Number.parseInt(raw, 10);
+}
+
+function resolveFlyConcurrency(optionValue: number | undefined): number {
+  const raw = optionValue ?? readEnvNonNegativeInt('HOLIDAYS_FLY_CONCURRENCY') ?? FLY_DEFAULT_CONCURRENCY;
+  if (!Number.isFinite(raw)) return FLY_DEFAULT_CONCURRENCY;
+  return Math.min(FLY_MAX_CONCURRENCY, Math.max(1, Math.floor(raw)));
+}
+
+function resolveFlyMaxRetries(optionValue: number | undefined): number {
+  const raw = optionValue ?? readEnvNonNegativeInt('HOLIDAYS_FLY_MAX_RETRIES') ?? FLY_DEFAULT_MAX_RETRIES;
+  if (!Number.isFinite(raw)) return FLY_DEFAULT_MAX_RETRIES;
+  return Math.min(FLY_MAX_RETRIES, Math.max(0, Math.floor(raw)));
+}
+
+function resolveFlyRetryBaseDelayMs(optionValue: number | undefined): number {
+  if (optionValue === undefined || !Number.isFinite(optionValue)) {
+    return FLY_DEFAULT_RETRY_BASE_DELAY_MS;
+  }
+  return Math.max(0, Math.floor(optionValue));
 }
 
 function buildOriginFlySlices(
@@ -189,6 +254,75 @@ export function parseFlyRating5(
   return Math.round((numeric / ratingScale) * 5 * 100) / 100;
 }
 
+function parseDirectFiveScaleRating(rawRating: number | undefined): number | null {
+  if (rawRating === undefined || rawRating === null) return null;
+  const numeric = Number(rawRating);
+  if (!Number.isFinite(numeric) || numeric <= 0 || numeric > 5) return null;
+  const rounded = Math.round(numeric * 100) / 100;
+  return rounded > 0 && rounded <= 5 ? rounded : null;
+}
+
+function parsePositiveReviewCount(rawCount: number | undefined): number | null {
+  if (rawCount === undefined || rawCount === null) return null;
+  const numeric = Math.round(Number(rawCount));
+  return Number.isFinite(numeric) && numeric > 0 ? numeric : null;
+}
+
+export function parseFlyCmsRating(
+  raw: Pick<FlyRawApiOffer, 'cmsData' | 'rating' | 'ratingScale' | 'maxRating' | 'reviewsCount'>,
+): FlyParsedRating {
+  const taRating = parseDirectFiveScaleRating(raw.cmsData?.tripadvisorRating);
+  if (taRating !== null) {
+    return {
+      rating5: taRating,
+      reviewsCount: parsePositiveReviewCount(raw.cmsData?.tripadvisorNumReviews),
+    };
+  }
+  const googleRating = parseDirectFiveScaleRating(raw.cmsData?.googleRating);
+  if (googleRating !== null) {
+    return {
+      rating5: googleRating,
+      reviewsCount: parsePositiveReviewCount(raw.cmsData?.googleUserRatingsTotal),
+    };
+  }
+  const legacyRating = parseFlyRating5(raw.rating, resolveFlyRatingScale(raw));
+  if (legacyRating !== null && legacyRating > 0 && legacyRating <= 5) {
+    return {
+      rating5: legacyRating,
+      reviewsCount: parsePositiveReviewCount(raw.reviewsCount),
+    };
+  }
+  return { rating5: null, reviewsCount: null };
+}
+
+function resolveFlyBoardName(
+  raw: Pick<FlyRawApiOffer, 'serviceDesc' | 'cateringName'>,
+): string | undefined {
+  const serviceDesc = raw.serviceDesc?.trim();
+  if (serviceDesc) return serviceDesc;
+  const cateringName = raw.cateringName?.trim();
+  return cateringName || undefined;
+}
+
+function isFlyUltraAllInclusive(boardGroup: BoardGroup, boardCheckText: string): boolean {
+  if (isUltraOr24hAllInclusive(boardGroup, boardCheckText)) return true;
+  return boardGroup === 'all_inclusive' && FLY_AI_PLUS_RE.test(boardCheckText);
+}
+
+function hasFlyAttribute(raw: Pick<FlyRawApiOffer, 'attributes'>, target: string): boolean {
+  if (!Array.isArray(raw.attributes)) return false;
+  return raw.attributes.some((entry) => typeof entry === 'string' && entry.trim().toLowerCase() === target);
+}
+
+function hasFlyCmsAttributeMatch(
+  raw: Pick<FlyRawApiOffer, 'cmsData'>,
+  pattern: RegExp,
+): boolean {
+  const flyAttributes = raw.cmsData?.flyAttributes;
+  if (!Array.isArray(flyAttributes)) return false;
+  return flyAttributes.some((entry) => typeof entry?.name === 'string' && pattern.test(entry.name));
+}
+
 function resolveFlyNights(raw: FlyRawApiOffer, departureDate: string): number {
   const direct = Math.round(Number(raw.nights ?? 0));
   if (direct >= 1 && direct <= 60) return direct;
@@ -220,12 +354,26 @@ function buildFlyTags(
   boardGroup: BoardGroup,
   boardCheckText: string,
   country: string,
+  region: string,
 ): number {
+  const objectType = raw.objectType?.trim().toLowerCase() ?? '';
   let mask = 0;
   if (raw.isLastMinute === true) mask |= TG_LAST_MINUTE;
   if (raw.isFirstMinute === true) mask |= TG_FIRST_MINUTE;
-  if (isUltraOr24hAllInclusive(boardGroup, boardCheckText)) mask |= TG_ULTRA_OR_24H_ALL_INCLUSIVE;
+  if (isFlyUltraAllInclusive(boardGroup, boardCheckText)) mask |= TG_ULTRA_OR_24H_ALL_INCLUSIVE;
   if (isExoticCountry(country)) mask |= TG_EXOTIC;
+  if (objectType === 'round_trip' || FLY_ROUND_TRIP_REGION_RE.test(region.trim())) {
+    mask |= TG_ROUND_TRIP;
+  }
+  if (objectType === 'city_break' || hasFlyAttribute(raw, 'city_break')) {
+    mask |= TG_CITY_BREAK;
+  }
+  if (hasFlyAttribute(raw, 'family_with_child') || hasFlyCmsAttributeMatch(raw, FLY_FAMILY_ATTR_RE)) {
+    mask |= TG_FAMILY;
+  }
+  if (hasFlyAttribute(raw, 'beach_access')) {
+    mask |= TG_BEACHFRONT;
+  }
   return mask;
 }
 
@@ -251,20 +399,22 @@ function buildMappedFlyOffer(
   nights: number,
 ): HolidayRawOffer | null {
   const hotelName = raw.name?.trim() ?? '';
-  const country = raw.country?.trim() ?? '';
+  const country = normalizeHolidayCountryName(raw.country);
   const region = raw.region?.trim() || raw.city?.trim() || country;
   if (!hotelName || !country || !region) return null;
   const offerUrl = canonicalizeFlyOfferUrl(raw.publicUrl ?? raw.public_url);
   const imageUrl = canonicalizeFlyImageUrl(raw.thumbnailUrl);
   if (!offerUrl || !imageUrl) return null;
-  const boardGroup = normalizeBoardGroup(raw.catering, raw.cateringName);
-  const boardDesc = raw.cateringName?.trim() || defaultBoardDesc(boardGroup);
+  const boardName = resolveFlyBoardName(raw);
+  const boardGroup = normalizeBoardGroup(raw.catering, boardName);
+  const boardDesc = boardName || defaultBoardDesc(boardGroup);
   const hotelKey = String(raw.objectId ?? raw.hotelId ?? '').trim() || fnv1aHex(`${country}:${hotelName}`);
   const merlinxId = normalizeMerlinxId(raw.objectId);
   const operatorCode = (raw.operator ?? 'FLY').trim().toUpperCase() || 'FLY';
   const rawId = String(raw.id ?? '').trim();
   const rawRef = Math.round(Number(raw.beforeDiscountPrice ?? raw.originalPrice ?? 0));
-  const reviewsNum = Math.round(Number(raw.reviewsCount ?? 0));
+  const parsedRating = parseFlyCmsRating(raw);
+  const boardCheckText = `${raw.catering ?? ''} ${boardDesc}`;
   return {
     sourceHost: 'fly.pl',
     sourceOfferId: buildFlySourceOfferId(rawId, hotelKey, originIata, departureDate, nights, operatorCode),
@@ -276,8 +426,8 @@ function buildMappedFlyOffer(
     tourOperator: raw.operatorName?.trim() || operatorCode,
     operatorCode,
     stars: parseFlyStars(raw.categoryRating),
-    rating5: parseFlyRating5(raw.rating, resolveFlyRatingScale(raw)),
-    reviewsCount: reviewsNum > 0 ? reviewsNum : null,
+    rating5: parsedRating.rating5,
+    reviewsCount: parsedRating.reviewsCount,
     originIata,
     departureDate,
     nights,
@@ -287,12 +437,20 @@ function buildMappedFlyOffer(
     operatorRefPln: rawRef > pricePln ? rawRef : null,
     imageUrl,
     offerUrl,
-    tagsMask: buildFlyTags(raw, boardGroup, `${raw.catering ?? ''} ${boardDesc}`, country),
+    tagsMask: buildFlyTags(raw, boardGroup, boardCheckText, country, region),
     flagsMask: 0,
     giataCode: null,
     ...(merlinxId ? { merlinxId } : {}),
     regionCluster: normalizeRegionCluster(region),
   };
+}
+
+export function isTransientFlyFetchError(
+  res: Pick<JsonFetchResult<unknown>, 'ok' | 'status' | 'wafBlocked'>,
+): boolean {
+  if (res.ok || res.wafBlocked) return false;
+  if (res.status === 0 || res.status === 408 || res.status === 429) return true;
+  return res.status >= 500 && res.status <= 599;
 }
 
 interface FlyRunState {
@@ -301,6 +459,12 @@ interface FlyRunState {
   wafBlocked: boolean;
   errors: string[];
   completedByOrigin: Map<string, number>;
+  nextSliceIndex: number;
+  paceTail: Promise<void>;
+  paceSlotCount: number;
+  startGate: Promise<void>;
+  startGateReleased: boolean;
+  resolveStartGate: () => void;
 }
 
 interface FlyPageStepResult {
@@ -308,6 +472,32 @@ interface FlyPageStepResult {
   failed: boolean;
   nextFetchedRaw: number;
   reportedTotal: number | null;
+}
+
+function createFlyRunState(): FlyRunState {
+  let resolveStartGate = () => {};
+  const startGate = new Promise<void>((resolve) => {
+    resolveStartGate = resolve;
+  });
+  return {
+    requestsSent: 0,
+    offersEmitted: 0,
+    wafBlocked: false,
+    errors: [],
+    completedByOrigin: new Map(),
+    nextSliceIndex: 0,
+    paceTail: Promise.resolve(),
+    paceSlotCount: 0,
+    startGate,
+    startGateReleased: false,
+    resolveStartGate,
+  };
+}
+
+function releaseFlyStartGate(state: FlyRunState): void {
+  if (state.startGateReleased) return;
+  state.startGateReleased = true;
+  state.resolveStartGate();
 }
 
 function countFlySlicesPerOrigin(slices: readonly FlySliceSpec[]): Map<string, number> {
@@ -326,6 +516,9 @@ export class FlyProvider implements HolidayProvider {
   private readonly paceMs: number;
   private readonly timeoutMs: number;
   private readonly origins?: readonly string[];
+  private readonly concurrency: number;
+  private readonly maxRetries: number;
+  private readonly retryBaseDelayMs: number;
 
   constructor(options: FlyProviderOptions = {}) {
     this.planMode = options.planMode ?? 'plan_b';
@@ -338,19 +531,21 @@ export class FlyProvider implements HolidayProvider {
     this.paceMs = options.paceMs ?? DEFAULT_PROVIDER_PACE_MS;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.origins = options.origins;
+    this.concurrency = resolveFlyConcurrency(options.concurrency);
+    this.maxRetries = resolveFlyMaxRetries(options.maxRetries);
+    this.retryBaseDelayMs = resolveFlyRetryBaseDelayMs(options.retryBaseDelayMs);
   }
 
   async fetchOffers(ctx: HolidayProviderContext): Promise<HolidayProviderResult> {
     const slices = buildFlySliceMatrix(ctx.todayIso, this.planMode, this.origins);
     const expectedByOrigin = countFlySlicesPerOrigin(slices);
-    const state: FlyRunState = {
-      requestsSent: 0,
-      offersEmitted: 0,
-      wafBlocked: false,
-      errors: [],
-      completedByOrigin: new Map(),
-    };
-    await this.processSlices(slices, 0, ctx, state);
+    const state = createFlyRunState();
+    const workerCount = Math.min(this.concurrency, slices.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, (_, workerIndex) =>
+        this.runWorker(workerIndex, slices, ctx, state),
+      ),
+    );
     return {
       host: this.host,
       requestsSent: state.requestsSent,
@@ -361,19 +556,30 @@ export class FlyProvider implements HolidayProvider {
     };
   }
 
-  private async processSlices(
+  private async runWorker(
+    workerIndex: number,
     slices: readonly FlySliceSpec[],
-    index: number,
     ctx: HolidayProviderContext,
     state: FlyRunState,
   ): Promise<void> {
-    if (index >= slices.length || state.wafBlocked) return;
-    const slice = slices[index];
-    const ok = await this.fetchSlicePages(slice, 1, 0, null, ctx, state);
-    if (ok && !state.wafBlocked) {
-      state.completedByOrigin.set(slice.originIata, (state.completedByOrigin.get(slice.originIata) ?? 0) + 1);
+    if (workerIndex > 0) await state.startGate;
+    while (!state.wafBlocked && state.nextSliceIndex < slices.length) {
+      const slice = slices[state.nextSliceIndex++];
+      await this.runSingleSlice(slice, ctx, state);
     }
-    await this.processSlices(slices, index + 1, ctx, state);
+  }
+
+  private async runSingleSlice(
+    slice: FlySliceSpec,
+    ctx: HolidayProviderContext,
+    state: FlyRunState,
+  ): Promise<void> {
+    const ok = await this.fetchSlicePages(slice, 1, 0, null, ctx, state);
+    if (!ok || state.wafBlocked) return;
+    state.completedByOrigin.set(
+      slice.originIata,
+      (state.completedByOrigin.get(slice.originIata) ?? 0) + 1,
+    );
   }
 
   private async fetchSlicePages(
@@ -385,7 +591,6 @@ export class FlyProvider implements HolidayProvider {
     state: FlyRunState,
   ): Promise<boolean> {
     if (page > this.maxPagesPerSlice || state.wafBlocked) return true;
-    if (state.requestsSent > 0) await paceRequest(ctx, this.paceMs);
     const step = await this.fetchSinglePage(slice, page, fetchedRaw, knownTotal, ctx, state);
     if (step.failed || state.wafBlocked) return false;
     if (step.stop) return true;
@@ -400,6 +605,50 @@ export class FlyProvider implements HolidayProvider {
     ctx: HolidayProviderContext,
     state: FlyRunState,
   ): Promise<FlyPageStepResult> {
+    try {
+      return await this.fetchPageAttempt(slice, page, fetchedRaw, knownTotal, 0, ctx, state);
+    } finally {
+      releaseFlyStartGate(state);
+    }
+  }
+
+  private async acquireRequestPace(
+    ctx: HolidayProviderContext,
+    state: FlyRunState,
+  ): Promise<boolean> {
+    let allowed = false;
+    const next = state.paceTail.then(async () => {
+      if (state.wafBlocked) return;
+      if (state.paceSlotCount > 0 && this.paceMs > 0) {
+        await paceRequest(ctx, this.paceMs);
+      }
+      if (state.wafBlocked) return;
+      state.paceSlotCount += 1;
+      allowed = true;
+    });
+    state.paceTail = next.catch(() => {});
+    await next;
+    return allowed;
+  }
+
+  private async waitRetryBackoff(attempt: number, ctx: HolidayProviderContext): Promise<void> {
+    const delayMs = this.retryBaseDelayMs * 2 ** attempt;
+    if (delayMs > 0) await paceRequest(ctx, delayMs);
+  }
+
+  private async fetchPageAttempt(
+    slice: FlySliceSpec,
+    page: number,
+    fetchedRaw: number,
+    knownTotal: number | null,
+    attempt: number,
+    ctx: HolidayProviderContext,
+    state: FlyRunState,
+  ): Promise<FlyPageStepResult> {
+    const allowed = await this.acquireRequestPace(ctx, state);
+    if (!allowed) {
+      return { stop: true, failed: true, nextFetchedRaw: fetchedRaw, reportedTotal: knownTotal };
+    }
     state.requestsSent++;
     const url = buildFlySearchUrl(slice, page, this.pageSize);
     const res = await fetchJsonWithWafGuard<FlyApiSearchResponse>(this.host, url, ctx, {
@@ -410,11 +659,33 @@ export class FlyProvider implements HolidayProvider {
       state.errors.push(`${slice.originIata}/${slice.label}/p${page}: ${res.error}`);
       return { stop: true, failed: true, nextFetchedRaw: fetchedRaw, reportedTotal: knownTotal };
     }
-    if (!res.ok || !res.data) {
-      state.errors.push(`${slice.originIata}/${slice.label}/p${page}: ${res.error ?? 'empty response'}`);
+    if (res.ok && res.data) {
+      return this.emitFlyPageOffers(res.data, slice, page, fetchedRaw, knownTotal, ctx, state);
+    }
+    if (attempt < this.maxRetries && isTransientFlyFetchError(res)) {
+      return this.retryPageAttempt(slice, page, fetchedRaw, knownTotal, attempt, ctx, state);
+    }
+    state.errors.push(`${slice.originIata}/${slice.label}/p${page}: ${res.error ?? 'empty response'}`);
+    return { stop: true, failed: true, nextFetchedRaw: fetchedRaw, reportedTotal: knownTotal };
+  }
+
+  private async retryPageAttempt(
+    slice: FlySliceSpec,
+    page: number,
+    fetchedRaw: number,
+    knownTotal: number | null,
+    attempt: number,
+    ctx: HolidayProviderContext,
+    state: FlyRunState,
+  ): Promise<FlyPageStepResult> {
+    if (state.wafBlocked) {
       return { stop: true, failed: true, nextFetchedRaw: fetchedRaw, reportedTotal: knownTotal };
     }
-    return this.emitFlyPageOffers(res.data, slice, page, fetchedRaw, knownTotal, ctx, state);
+    await this.waitRetryBackoff(attempt, ctx);
+    if (state.wafBlocked) {
+      return { stop: true, failed: true, nextFetchedRaw: fetchedRaw, reportedTotal: knownTotal };
+    }
+    return this.fetchPageAttempt(slice, page, fetchedRaw, knownTotal, attempt + 1, ctx, state);
   }
 
   private emitFlyPageOffers(

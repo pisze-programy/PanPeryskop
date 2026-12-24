@@ -8,6 +8,8 @@ export type HolidaySourceHost =
 
 export type HolidaySourceIndex = 0 | 1 | 2 | 3 | 4 | 5;
 
+export type HolidayQueryWhitelist = Readonly<Record<string, RegExp>>;
+
 export interface HolidayProviderSpec {
   readonly host: HolidaySourceHost;
   readonly sourceIndex: HolidaySourceIndex;
@@ -15,6 +17,7 @@ export interface HolidayProviderSpec {
   readonly displayName: string;
   readonly canonicalOrigin: string;
   readonly offerUrlPattern: RegExp;
+  readonly allowedQueryParams?: HolidayQueryWhitelist;
   readonly imageCdnHosts: readonly string[];
   readonly imageUrlPattern: RegExp;
   readonly redirectHosts: readonly string[];
@@ -23,6 +26,20 @@ export interface HolidayProviderSpec {
 
 const BLOCKED_HOLIDAY_HOSTS: readonly string[] = ['fbsmaster.fly.pl'];
 const BLOCKED_HOLIDAY_PATH_RE = /(?:^|\/)tester(?:\/|$)/i;
+
+const RAINBOW_ALLOWED_QUERY_PARAMS: HolidayQueryWhitelist = {
+  unikalnyKluczOferty: /^[A-Za-z0-9_.:-]{1,160}$/,
+};
+
+const DREAMTOURS_ALLOWED_QUERY_PARAMS: HolidayQueryWhitelist = {
+  departureAirports: /^[A-Z]{3}$/,
+  dateF: /^\d{4}-\d{2}-\d{2}$/,
+  dateT: /^\d{4}-\d{2}-\d{2}$/,
+  duration: /^(?:[1-9]|[1-5]\d|60)$/,
+  board: /^[A-Za-z0-9_-]{1,24}$/,
+  TO: /^[A-Z0-9_-]{2,16}$/,
+  offerId: /^[A-Za-z0-9_.:-]{1,80}$/,
+};
 
 const FLY_OFFER_URL_RE =
   /^https:\/\/(?:www\.)?fly\.pl\/wycieczka\/(?:[a-z0-9,-]|%[0-9a-fA-F]{2})+\/(?:[a-z0-9-]|%[0-9a-fA-F]{2})+\/[A-Za-z0-9_-]{16,320}\/?$/;
@@ -127,6 +144,7 @@ export const HOLIDAY_PROVIDERS: readonly HolidayProviderSpec[] = [
     displayName: 'Dreamtours.pl',
     canonicalOrigin: 'https://dreamtours.pl',
     offerUrlPattern: DREAMTOURS_OFFER_URL_RE,
+    allowedQueryParams: DREAMTOURS_ALLOWED_QUERY_PARAMS,
     imageCdnHosts: ['cdn.dreamtours.pl'],
     imageUrlPattern: DREAMTOURS_IMAGE_URL_RE,
     redirectHosts: ['dreamtours.pl'],
@@ -139,6 +157,7 @@ export const HOLIDAY_PROVIDERS: readonly HolidayProviderSpec[] = [
     displayName: 'Rainbow',
     canonicalOrigin: 'https://r.pl',
     offerUrlPattern: RAINBOW_OFFER_URL_RE,
+    allowedQueryParams: RAINBOW_ALLOWED_QUERY_PARAMS,
     imageCdnHosts: ['r.pl', 'static.r.pl', 'grafiki.r.pl', 'media.r.pl', 'ir.r.pl', 'dist-cdn.r.pl'],
     imageUrlPattern: RAINBOW_IMAGE_URL_RE,
     redirectHosts: ['r.pl'],
@@ -238,18 +257,71 @@ function isBlockedHolidayHost(host: string): boolean {
   );
 }
 
+function decodePercentMatch(match: string): string {
+  try {
+    return decodeURIComponent(match);
+  } catch {
+    return match;
+  }
+}
+
+function decodePercentOnce(value: string): string {
+  return value.replace(/%[0-9a-fA-F]{2}(?:%[0-9a-fA-F]{2})*/g, decodePercentMatch);
+}
+
+function decodePathSafe(rawPathname: string): string {
+  const pass1 = decodePercentOnce(rawPathname);
+  if (pass1 === rawPathname) return pass1;
+  return decodePercentOnce(pass1);
+}
+
+function isAllowedQuerySegment(
+  segment: string,
+  whitelist: HolidayQueryWhitelist,
+  seenKeys: Set<string>,
+): boolean {
+  const eqIdx = segment.indexOf('=');
+  if (eqIdx <= 0) return false;
+  const key = segment.slice(0, eqIdx);
+  const value = segment.slice(eqIdx + 1);
+  if (value.length === 0 || value.includes('=')) return false;
+  if (seenKeys.has(key)) return false;
+  const pattern = whitelist[key];
+  if (!pattern || !pattern.test(value)) return false;
+  seenKeys.add(key);
+  return true;
+}
+
+function isAllowedQueryString(
+  rawQuery: string,
+  whitelist: HolidayQueryWhitelist | undefined,
+): boolean {
+  if (!whitelist || rawQuery.length === 0 || rawQuery.includes('?')) return false;
+  const seenKeys = new Set<string>();
+  return rawQuery
+    .split('&')
+    .every((segment) => isAllowedQuerySegment(segment, whitelist, seenKeys));
+}
+
 export function isBlockedHolidayUrl(rawUrl: string): boolean {
   const parsed = parseUrlSafe(rawUrl);
   if (!parsed) return true;
   const host = parsed.hostname.toLowerCase();
   if (isBlockedHolidayHost(host)) return true;
-  return BLOCKED_HOLIDAY_PATH_RE.test(parsed.pathname);
+  if (BLOCKED_HOLIDAY_PATH_RE.test(parsed.pathname)) return true;
+  return BLOCKED_HOLIDAY_PATH_RE.test(decodePathSafe(parsed.pathname));
 }
 
 export function isAllowedHolidayOfferUrl(url: string, host: HolidaySourceHost): boolean {
-  if (url.includes('?') || url.includes('#')) return false;
+  if (url.includes('#')) return false;
   if (isBlockedHolidayUrl(url)) return false;
-  return getHolidayProvider(host).offerUrlPattern.test(url);
+  const provider = getHolidayProvider(host);
+  const queryIdx = url.indexOf('?');
+  if (queryIdx < 0) return provider.offerUrlPattern.test(url);
+  const baseUrl = url.slice(0, queryIdx);
+  const rawQuery = url.slice(queryIdx + 1);
+  if (!provider.offerUrlPattern.test(baseUrl)) return false;
+  return isAllowedQueryString(rawQuery, provider.allowedQueryParams);
 }
 
 export function isAllowedHolidayImageUrl(url: string): boolean {

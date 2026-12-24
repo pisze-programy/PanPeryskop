@@ -1,6 +1,6 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { HOLIDAY_PL15_ORIGIN_CODES, type HolidayV2DecadeBucket } from '../config/holidays';
 import { dedupStage1ExactSource, mergeRawOffers } from './dedup';
 import type { HolidayRawOffer, HolidayScoredOffer } from './types';
@@ -222,15 +222,35 @@ export function loadStagedOffersForOrigin(sqlite: DatabaseSync, originIata: stri
   return rows.map((row) => JSON.parse(row.payload) as HolidayRawOffer);
 }
 
+function* iterateJsonPayloads<T>(
+  sqlite: DatabaseSync,
+  sql: string,
+  params: readonly SQLInputValue[],
+): Generator<T> {
+  const stmt = sqlite.prepare(sql);
+  for (const row of stmt.iterate(...params)) {
+    yield JSON.parse(String(row.payload)) as T;
+  }
+}
+
+export function* iterateStagedRawOffersForOriginMonth(
+  sqlite: DatabaseSync,
+  originIata: string,
+  yearMonth: string,
+): Generator<HolidayRawOffer> {
+  yield* iterateJsonPayloads<HolidayRawOffer>(
+    sqlite,
+    'SELECT payload FROM stage_raw_offers WHERE origin_iata = ? AND year_month = ?',
+    [originIata, yearMonth],
+  );
+}
+
 export function loadStagedRawOffersForOriginMonth(
   sqlite: DatabaseSync,
   originIata: string,
   yearMonth: string,
 ): HolidayRawOffer[] {
-  const rows = sqlite
-    .prepare('SELECT payload FROM stage_raw_offers WHERE origin_iata = ? AND year_month = ?')
-    .all(originIata, yearMonth) as Array<{ payload: string }>;
-  return rows.map((row) => JSON.parse(row.payload) as HolidayRawOffer);
+  return [...iterateStagedRawOffersForOriginMonth(sqlite, originIata, yearMonth)];
 }
 
 export function deleteStagedRawOffersForOriginMonth(
@@ -367,15 +387,24 @@ export function listStagedScoredOriginMonths(sqlite: DatabaseSync, originIata: s
   return rows.map((row) => row.year_month);
 }
 
+export function* iterateStagedScoredOriginMonth(
+  sqlite: DatabaseSync,
+  originIata: string,
+  yearMonth: string,
+): Generator<HolidayScoredOffer> {
+  yield* iterateJsonPayloads<HolidayScoredOffer>(
+    sqlite,
+    'SELECT payload FROM stage_scored_offers WHERE origin_iata = ? AND year_month = ?',
+    [originIata, yearMonth],
+  );
+}
+
 export function loadStagedScoredOriginMonth(
   sqlite: DatabaseSync,
   originIata: string,
   yearMonth: string,
 ): HolidayScoredOffer[] {
-  const rows = sqlite
-    .prepare('SELECT payload FROM stage_scored_offers WHERE origin_iata = ? AND year_month = ?')
-    .all(originIata, yearMonth) as Array<{ payload: string }>;
-  return rows.map((row) => JSON.parse(row.payload) as HolidayScoredOffer);
+  return [...iterateStagedScoredOriginMonth(sqlite, originIata, yearMonth)];
 }
 
 export function listStagedScoredAggregateDecades(
@@ -405,20 +434,36 @@ function decadeDayRange(decade: HolidayV2DecadeBucket): readonly [number, number
   return [21, 31];
 }
 
+function aggregateDecadeSql(pl15Only: boolean): string {
+  if (pl15Only) {
+    return `SELECT payload FROM stage_scored_offers
+       WHERE is_pl15 = 1 AND year_month = ? AND day_of_month >= ? AND day_of_month <= ?`;
+  }
+  return `SELECT payload FROM stage_scored_offers
+       WHERE year_month = ? AND day_of_month >= ? AND day_of_month <= ?`;
+}
+
+export function* iterateStagedScoredAggregateDecade(
+  sqlite: DatabaseSync,
+  yearMonth: string,
+  decade: HolidayV2DecadeBucket,
+  pl15Only: boolean,
+): Generator<HolidayScoredOffer> {
+  const [fromDay, toDay] = decadeDayRange(decade);
+  yield* iterateJsonPayloads<HolidayScoredOffer>(
+    sqlite,
+    aggregateDecadeSql(pl15Only),
+    [yearMonth, fromDay, toDay],
+  );
+}
+
 export function loadStagedScoredAggregateDecade(
   sqlite: DatabaseSync,
   yearMonth: string,
   decade: HolidayV2DecadeBucket,
   pl15Only: boolean,
 ): HolidayScoredOffer[] {
-  const [fromDay, toDay] = decadeDayRange(decade);
-  const sql = pl15Only
-    ? `SELECT payload FROM stage_scored_offers
-       WHERE is_pl15 = 1 AND year_month = ? AND day_of_month >= ? AND day_of_month <= ?`
-    : `SELECT payload FROM stage_scored_offers
-       WHERE year_month = ? AND day_of_month >= ? AND day_of_month <= ?`;
-  const rows = sqlite.prepare(sql).all(yearMonth, fromDay, toDay) as Array<{ payload: string }>;
-  return rows.map((row) => JSON.parse(row.payload) as HolidayScoredOffer);
+  return [...iterateStagedScoredAggregateDecade(sqlite, yearMonth, decade, pl15Only)];
 }
 
 export function getCachedImageCheck(

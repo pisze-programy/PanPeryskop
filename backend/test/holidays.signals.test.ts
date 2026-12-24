@@ -1,6 +1,32 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { isUltraOr24hAllInclusive } from '../src/config/holidaySignals';
+import { SOURCE_PRIORITY } from '../src/config/holidays';
+import {
+  FL_MAX_MASK,
+  HOLIDAY_SIGNAL_CITY_BREAK,
+  HOLIDAY_SIGNAL_FIRST_MINUTE,
+  HOLIDAY_SIGNAL_HIST_DROP,
+  HOLIDAY_SIGNAL_LAST_MINUTE,
+  HOLIDAY_SIGNAL_LOWEST_30D,
+  HOLIDAY_SIGNAL_MULTI_SOURCE,
+  HOLIDAY_SIGNAL_NEW_OFFER,
+  HOLIDAY_SIGNAL_OP_PROMO,
+  HOLIDAY_SIGNAL_ROUND_TRIP,
+  HOTEL_LEVEL_TAGS_MASK,
+  isUltraOr24hAllInclusive,
+  TG_AGENT_REVIEWED,
+  TG_BEACHFRONT,
+  TG_CHARTER_DIRECT,
+  TG_CITY_BREAK,
+  TG_EXOTIC,
+  TG_FAMILY,
+  TG_FIRST_MINUTE,
+  TG_LAST_MINUTE,
+  TG_ROUND_TRIP,
+  TG_TOP_10,
+  TG_ULTRA_OR_24H_ALL_INCLUSIVE,
+} from '../src/config/holidaySignals';
+import { encodeV2OfferFlags } from '../src/holidays/v2';
 
 test('isUltraOr24hAllInclusive matches explicit UAI and 24h labels with strict boundaries', () => {
   const positiveLabels = [
@@ -68,4 +94,46 @@ test('isUltraOr24hAllInclusive rejects bare plus, AI Soft plus, surplus, and sub
   assert.equal(isUltraOr24hAllInclusive('hb', 'All Inclusive Plus'), false);
   assert.equal(isUltraOr24hAllInclusive('hb', 'HB Plus'), false);
   assert.equal(isUltraOr24hAllInclusive('bb', 'UAI'), false);
+});
+
+test('HOTEL_LEVEL_TAGS_MASK excludes offer-level trip types while V2 fl carries CITY_BREAK and ROUND_TRIP on high bits', () => {
+  assert.equal(HOLIDAY_SIGNAL_OP_PROMO, 1);
+  assert.equal(HOLIDAY_SIGNAL_HIST_DROP, 2);
+  assert.equal(HOLIDAY_SIGNAL_LOWEST_30D, 4);
+  assert.equal(HOLIDAY_SIGNAL_LAST_MINUTE, 8);
+  assert.equal(HOLIDAY_SIGNAL_MULTI_SOURCE, 16);
+  assert.equal(HOLIDAY_SIGNAL_NEW_OFFER, 32);
+  assert.equal(HOLIDAY_SIGNAL_FIRST_MINUTE, 64);
+  assert.equal(HOLIDAY_SIGNAL_CITY_BREAK, 256);
+  assert.equal(HOLIDAY_SIGNAL_ROUND_TRIP, 512);
+  assert.equal((HOLIDAY_SIGNAL_CITY_BREAK | HOLIDAY_SIGNAL_ROUND_TRIP) & 0xff, 0);
+  assert.equal(FL_MAX_MASK, 1023);
+
+  assert.equal(
+    HOTEL_LEVEL_TAGS_MASK,
+    TG_TOP_10 | TG_EXOTIC | TG_AGENT_REVIEWED | TG_CHARTER_DIRECT | TG_FAMILY | TG_BEACHFRONT,
+  );
+  assert.equal(
+    HOTEL_LEVEL_TAGS_MASK &
+      (TG_CITY_BREAK | TG_ROUND_TRIP | TG_LAST_MINUTE | TG_FIRST_MINUTE | TG_ULTRA_OR_24H_ALL_INCLUSIVE),
+    0,
+  );
+
+  assert.equal(
+    encodeV2OfferFlags(HOLIDAY_SIGNAL_HIST_DROP, TG_CITY_BREAK | TG_ROUND_TRIP | TG_FIRST_MINUTE),
+    HOLIDAY_SIGNAL_HIST_DROP |
+      HOLIDAY_SIGNAL_FIRST_MINUTE |
+      HOLIDAY_SIGNAL_CITY_BREAK |
+      HOLIDAY_SIGNAL_ROUND_TRIP,
+  );
+  assert.equal(encodeV2OfferFlags(0, TG_FAMILY), 0);
+
+  assert.deepEqual(SOURCE_PRIORITY, {
+    'r.pl': 0,
+    'tui.pl': 1,
+    'fly.pl': 2,
+    'dreamtours.pl': 3,
+    'wakacje.pl': 4,
+    'urlop.pl': 5,
+  });
 });

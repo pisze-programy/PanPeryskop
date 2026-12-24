@@ -35,11 +35,14 @@ import {
   HOLIDAY_NIGHTS_BUCKET_6_8,
   HOLIDAY_NIGHTS_BUCKET_9_15,
   HOLIDAY_NIGHTS_BUCKET_16_PLUS,
+  HOLIDAY_SIGNAL_CITY_BREAK,
   HOLIDAY_SIGNAL_FIRST_MINUTE,
   HOLIDAY_SIGNAL_HIST_DROP,
   HOLIDAY_SIGNAL_LAST_MINUTE,
   HOLIDAY_SIGNAL_LOWEST_30D,
   HOLIDAY_SIGNAL_MULTI_SOURCE,
+  HOLIDAY_SIGNAL_ROUND_TRIP,
+  TG_CITY_BREAK,
   TG_EXOTIC,
   TG_FAMILY,
   TG_FIRST_MINUTE,
@@ -336,7 +339,13 @@ test('catalogBuilder stores hotelSlug only (NO per-offer URLs) and round-trips a
   assert.equal(toV2BoardIndex('all_inclusive', 'Ultra All Inclusive 24h', 0), 5);
   assert.equal(toV2BoardIndex('prog', 'Zgodnie z programem', TG_ROUND_TRIP), 6);
 
-  assert.equal(encodeV2OfferFlags(HOLIDAY_SIGNAL_HIST_DROP, TG_FIRST_MINUTE), HOLIDAY_SIGNAL_HIST_DROP | HOLIDAY_SIGNAL_FIRST_MINUTE);
+  assert.equal(
+    encodeV2OfferFlags(HOLIDAY_SIGNAL_HIST_DROP, TG_FIRST_MINUTE | TG_CITY_BREAK | TG_ROUND_TRIP),
+    HOLIDAY_SIGNAL_HIST_DROP |
+      HOLIDAY_SIGNAL_FIRST_MINUTE |
+      HOLIDAY_SIGNAL_CITY_BREAK |
+      HOLIDAY_SIGNAL_ROUND_TRIP,
+  );
   assert.equal(encodeV2OfferFlags(0, 0), 0);
 
   const rplDeep =
@@ -643,7 +652,12 @@ test('V2 wire contract: sc, mp, PROG board 6, FIRST_MINUTE fl bit, Browse cheape
   assert.deepEqual(browse.bm, [(1 << 0) | (1 << 1) | (1 << 6)]);
   assert.deepEqual(
     browse.fm,
-    [HOLIDAY_SIGNAL_MULTI_SOURCE | HOLIDAY_SIGNAL_FIRST_MINUTE | HOLIDAY_SIGNAL_LAST_MINUTE],
+    [
+      HOLIDAY_SIGNAL_MULTI_SOURCE |
+        HOLIDAY_SIGNAL_FIRST_MINUTE |
+        HOLIDAY_SIGNAL_LAST_MINUTE |
+        HOLIDAY_SIGNAL_ROUND_TRIP,
+    ],
   );
   assert.deepEqual(
     browse.nm,
@@ -658,6 +672,7 @@ test('V2 wire contract: sc, mp, PROG board 6, FIRST_MINUTE fl bit, Browse cheape
   assert.deepEqual(julTerms.sc, [744]);
   assert.deepEqual(julTerms.mp, [2350]);
   assert.equal((julTerms.fl[0] & HOLIDAY_SIGNAL_FIRST_MINUTE) !== 0, true);
+  assert.equal((julTerms.fl[0] & HOLIDAY_SIGNAL_ROUND_TRIP) !== 0, true);
 
   const builtCatalog = buildHolidayV2Catalog(offers, gen, NOW_MS);
   async function* asyncStream(): AsyncGenerator<HolidayScoredOffer> {

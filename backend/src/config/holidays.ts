@@ -3,6 +3,15 @@ import type { HolidaySourceHost, HolidaySourceIndex } from './holidayProviders';
 export type HolidayFetchTier = 't1' | 't1_5' | 't2' | 'micro';
 export type HolidayQuotaTier = HolidayFetchTier | 'all' | 'all_sample';
 
+export const SOURCE_PRIORITY: Readonly<Record<HolidaySourceHost, number>> = {
+  'r.pl': 0,
+  'tui.pl': 1,
+  'fly.pl': 2,
+  'dreamtours.pl': 3,
+  'wakacje.pl': 4,
+  'urlop.pl': 5,
+};
+
 export interface HolidayAirportSpec {
   code: string;
   city: string;

@@ -11,6 +11,7 @@ import {
   HOLIDAY_V2_BOARDS,
   ISO_DATE_RE,
   KNOWN_ORIGIN_IATAS,
+  SOURCE_PRIORITY,
   type BoardGroup,
   type HolidayV2BoardIndex,
   type HolidayV2Catalog,
@@ -18,40 +19,18 @@ import {
 } from '../../config/holidays';
 import {
   FL_MAX_MASK,
+  HOLIDAY_SIGNAL_CITY_BREAK,
   HOLIDAY_SIGNAL_FIRST_MINUTE,
+  HOLIDAY_SIGNAL_ROUND_TRIP,
+  HOTEL_LEVEL_TAGS_MASK,
   isUltraOr24hAllInclusive,
-  TG_AGENT_REVIEWED,
-  TG_BEACHFRONT,
-  TG_CHARTER_DIRECT,
   TG_CITY_BREAK,
-  TG_EXOTIC,
-  TG_FAMILY,
   TG_FIRST_MINUTE,
   TG_ROUND_TRIP,
-  TG_TOP_10,
   TG_ULTRA_OR_24H_ALL_INCLUSIVE,
 } from '../../config/holidaySignals';
 import { normalizeGiataCode, resolveAtomicRatingPair } from '../dedup';
 import type { HolidayRawOffer, HolidayScoredOffer } from '../types';
-
-const HOTEL_LEVEL_TAGS_MASK =
-  TG_TOP_10 |
-  TG_CITY_BREAK |
-  TG_EXOTIC |
-  TG_AGENT_REVIEWED |
-  TG_CHARTER_DIRECT |
-  TG_FAMILY |
-  TG_BEACHFRONT |
-  TG_ROUND_TRIP;
-
-const SOURCE_NAME_PRIORITY: Readonly<Record<HolidaySourceHost, number>> = {
-  'r.pl': 0,
-  'tui.pl': 1,
-  'fly.pl': 2,
-  'dreamtours.pl': 3,
-  'wakacje.pl': 4,
-  'urlop.pl': 5,
-};
 
 export interface HolidayV2CatalogBuildResult {
   catalog: HolidayV2Catalog;
@@ -171,7 +150,9 @@ export function toV2BoardIndex(
 export function encodeV2OfferFlags(flagsMask: number, tagsMask: number): number {
   const safeFlags = Number.isFinite(flagsMask) ? flagsMask & FL_MAX_MASK : 0;
   const firstMinuteBit = (tagsMask & TG_FIRST_MINUTE) !== 0 ? HOLIDAY_SIGNAL_FIRST_MINUTE : 0;
-  return safeFlags | firstMinuteBit;
+  const cityBreakBit = (tagsMask & TG_CITY_BREAK) !== 0 ? HOLIDAY_SIGNAL_CITY_BREAK : 0;
+  const roundTripBit = (tagsMask & TG_ROUND_TRIP) !== 0 ? HOLIDAY_SIGNAL_ROUND_TRIP : 0;
+  return safeFlags | firstMinuteBit | cityBreakBit | roundTripBit;
 }
 
 function hasNonEmptyText(value: string): boolean {
@@ -195,7 +176,7 @@ function createHotelAccumulator(offer: HolidayScoredOffer, hotelId: string): Hot
   return {
     hotelId,
     name: offer.hotelName.trim(),
-    nameSourcePrio: SOURCE_NAME_PRIORITY[offer.sourceHost],
+    nameSourcePrio: SOURCE_PRIORITY[offer.sourceHost],
     country: offer.country.trim(),
     region: offer.region.trim(),
     stars: clampStars(offer.stars),
@@ -225,7 +206,7 @@ function selectBestRatingPair(
 }
 
 function mergeHotelMetadata(acc: HotelAccumulator, offer: HolidayScoredOffer): void {
-  const incomingPrio = SOURCE_NAME_PRIORITY[offer.sourceHost];
+  const incomingPrio = SOURCE_PRIORITY[offer.sourceHost];
   if (incomingPrio < acc.nameSourcePrio && offer.hotelName.trim().length > 0) {
     acc.name = offer.hotelName.trim();
     acc.nameSourcePrio = incomingPrio;

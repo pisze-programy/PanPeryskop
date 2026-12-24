@@ -21,6 +21,7 @@ import {
   HOLIDAY_SIGNAL_OP_PROMO,
   TG_BEACHFRONT,
   TG_CHARTER_DIRECT,
+  TG_CITY_BREAK,
   TG_FAMILY,
   TG_FIRST_MINUTE,
   TG_LAST_MINUTE,
@@ -102,12 +103,14 @@ test('Stage 2 preserves exact winner stars (Cardor 2★ vs 3★) and never emits
   assert.equal(sameOut[0].maxOperatorPricePln, 1807);
   assert.equal(sameOut[0].discountPercent, null);
 
-  const rtCheaperUntagged = makeOffer({ sourceOfferId: '10', hotelKey: 'rt-1', operatorCode: 'OP1', pricePln: 2500, tagsMask: 0 });
-  const rtTagged = makeOffer({ sourceOfferId: '11', hotelKey: 'rt-1', operatorCode: 'OP2', pricePln: 2700, tagsMask: TG_ROUND_TRIP });
-  const rtOut = dedupStage2MultiOperator([rtCheaperUntagged, rtTagged]);
+  const beachStayCheaper = makeOffer({ sourceOfferId: '10', hotelKey: 'rt-1', operatorCode: 'OP1', pricePln: 2500, tagsMask: TG_FAMILY });
+  const roundTripPricier = makeOffer({ sourceOfferId: '11', hotelKey: 'rt-1', operatorCode: 'OP2', pricePln: 2700, tagsMask: TG_ROUND_TRIP | TG_CITY_BREAK | TG_BEACHFRONT });
+  const rtOut = dedupStage2MultiOperator([beachStayCheaper, roundTripPricier]);
   assert.equal(rtOut.length, 1);
   assert.equal(rtOut[0].pricePln, 2500);
-  assert.equal((rtOut[0].tagsMask & TG_ROUND_TRIP) !== 0, true);
+  assert.equal((rtOut[0].tagsMask & TG_BEACHFRONT) !== 0, true);
+  assert.equal(rtOut[0].tagsMask & TG_ROUND_TRIP, 0);
+  assert.equal(rtOut[0].tagsMask & TG_CITY_BREAK, 0);
 });
 
 test('Stage 3 keeps distinguishing tokens (Aqua Park vs Aqua Blu) and relaxes regionCluster with multi-token & star guards', () => {
@@ -369,7 +372,7 @@ test('B11: Stage 2 bitwise-ORs hotel-level tags only, blocks offer-level tag lea
     pricePln: 2450,
     rating5: 4.75,
     reviewsCount: 410,
-    tagsMask: TG_TOP_10 | TG_ULTRA_OR_24H_ALL_INCLUSIVE | TG_LAST_MINUTE | TG_ROUND_TRIP,
+    tagsMask: TG_TOP_10 | TG_ULTRA_OR_24H_ALL_INCLUSIVE | TG_LAST_MINUTE | TG_ROUND_TRIP | TG_CITY_BREAK,
   });
   const out = dedupStage2MultiOperator([cheaperUnrated, pricierRated]);
   assert.equal(out.length, 1);
@@ -378,10 +381,12 @@ test('B11: Stage 2 bitwise-ORs hotel-level tags only, blocks offer-level tag lea
   assert.equal(out[0].reviewsCount, 410);
   assert.equal(
     out[0].tagsMask,
-    TG_FAMILY | TG_FIRST_MINUTE | TG_TOP_10 | TG_ROUND_TRIP,
+    TG_FAMILY | TG_FIRST_MINUTE | TG_TOP_10,
   );
   assert.equal((out[0].tagsMask & TG_ULTRA_OR_24H_ALL_INCLUSIVE), 0);
   assert.equal((out[0].tagsMask & TG_LAST_MINUTE), 0);
+  assert.equal((out[0].tagsMask & TG_ROUND_TRIP), 0);
+  assert.equal((out[0].tagsMask & TG_CITY_BREAK), 0);
   assert.equal(out[0].operatorCount, 2);
   assert.equal(out[0].maxOperatorPricePln, 2450);
 });
@@ -642,7 +647,11 @@ test('Test Gap #2 (P1-2 & P1-3): Fly + Dreamtours dedup links mappedMerlinxId ac
   assert.equal(mergedSame.tagsMask, TG_FIRST_MINUTE | TG_BEACHFRONT | TG_FAMILY);
   assert.equal(mergedSame.tagsMask & TG_ULTRA_OR_24H_ALL_INCLUSIVE, 0);
   assert.equal(mergedSame.tagsMask & TG_LAST_MINUTE, 0);
-  assert.equal(HOTEL_LEVEL_TAGS_MASK & (TG_ULTRA_OR_24H_ALL_INCLUSIVE | TG_FIRST_MINUTE | TG_LAST_MINUTE), 0);
+  assert.equal(
+    HOTEL_LEVEL_TAGS_MASK &
+      (TG_ULTRA_OR_24H_ALL_INCLUSIVE | TG_FIRST_MINUTE | TG_LAST_MINUTE | TG_CITY_BREAK | TG_ROUND_TRIP),
+    0,
+  );
 
   assert.equal(pozMerged[0].giataCode, '648529');
 
@@ -723,4 +732,47 @@ test('P1-3: GiataRegistry links same-country hotels fuzzily without mappedMerlin
     giataCode: null,
   });
   assert.equal(ambiguousRegistry.resolveGiataCode(candidate), null);
+});
+
+test('P2-8: shared GIATA hotel does not contaminate beach stays with TG_CITY_BREAK or TG_ROUND_TRIP in catalog', () => {
+  const beachStay = makeOffer({
+    sourceHost: 'fly.pl',
+    sourceOfferId: 'BEACH_1234567890123456',
+    hotelKey: 'shared-giata-hotel',
+    hotelName: 'Shared Resort',
+    giataCode: '888111',
+    originIata: 'WAW',
+    departureDate: '2027-07-10',
+    nights: 7,
+    boardGroup: 'all_inclusive',
+    tagsMask: TG_FAMILY,
+    offerUrl: 'https://fly.pl/wycieczka/grecja,kreta/shared-resort/BEACH_1234567890123456/',
+    imageUrl: 'https://cdn-1.fly.pl/hotels/shared.webp',
+  });
+  const cityBreakAndRoundTrip = makeOffer({
+    sourceHost: 'r.pl',
+    sourceOfferId: '2516_99999',
+    hotelKey: 'rpl-shared',
+    hotelName: 'Shared Resort',
+    giataCode: '888111',
+    originIata: 'WAW',
+    departureDate: '2027-07-17',
+    nights: 4,
+    boardGroup: 'bb',
+    tagsMask: TG_CITY_BREAK | TG_ROUND_TRIP | TG_BEACHFRONT,
+    offerUrl: 'https://r.pl/grecja-wycieczki/shared-resort/2516_99999',
+    imageUrl: 'https://static.r.pl/hotels/2516/main.jpg',
+  });
+
+  const built = buildHolidayV2Catalog(
+    [beachStay, cityBreakAndRoundTrip],
+    'gen00002',
+    Date.parse('2027-06-01T08:00:00Z'),
+  );
+  assert.equal(built.catalog.hotels.length, 1);
+  const hotelTagsMask = built.catalog.hotels[0][9];
+  assert.equal((hotelTagsMask & TG_FAMILY) !== 0, true);
+  assert.equal((hotelTagsMask & TG_BEACHFRONT) !== 0, true);
+  assert.equal(hotelTagsMask & TG_CITY_BREAK, 0);
+  assert.equal(hotelTagsMask & TG_ROUND_TRIP, 0);
 });

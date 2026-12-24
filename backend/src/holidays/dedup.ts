@@ -1,3 +1,4 @@
+import { SOURCE_PRIORITY } from '../config/holidays';
 import { stripDiacriticsLower } from './airports';
 import {
   createGiataRegistry,
@@ -15,20 +16,16 @@ import {
 } from './giataLinker';
 import {
   HOLIDAY_SIGNAL_MULTI_SOURCE,
-  TG_AGENT_REVIEWED,
-  TG_BEACHFRONT,
-  TG_CHARTER_DIRECT,
+  HOTEL_LEVEL_TAGS_MASK,
   TG_CITY_BREAK,
-  TG_EXOTIC,
-  TG_FAMILY,
   TG_ROUND_TRIP,
-  TG_TOP_10,
 } from './signals';
 import type { HolidayRawOffer, HolidayScoredOffer, HolidaySourceHost } from './types';
 
 export {
   createGiataRegistry,
   extractOfferMerlinxId,
+  HOTEL_LEVEL_TAGS_MASK,
   matchesFuzzyHotelPair,
   normalizeGiataCode,
   normalizeMerlinxId,
@@ -41,25 +38,8 @@ export {
   type GiataRegistryStats,
 };
 
-export const HOTEL_LEVEL_TAGS_MASK =
-  TG_TOP_10 |
-  TG_CITY_BREAK |
-  TG_EXOTIC |
-  TG_AGENT_REVIEWED |
-  TG_CHARTER_DIRECT |
-  TG_FAMILY |
-  TG_BEACHFRONT |
-  TG_ROUND_TRIP;
-
-// Prefer direct tour operators over multi-operator aggregators on identical price.
-const SOURCE_TIEBREAK_PRIORITY: Readonly<Record<HolidaySourceHost, number>> = {
-  'r.pl': 0,
-  'tui.pl': 1,
-  'fly.pl': 2,
-  'dreamtours.pl': 3,
-  'wakacje.pl': 4,
-  'urlop.pl': 5,
-};
+// Same (sourceHost, sourceOfferId) merges slices of one identical offer, so trip-type tags stay intact.
+const EXACT_OFFER_MERGE_TAGS_MASK = HOTEL_LEVEL_TAGS_MASK | TG_CITY_BREAK | TG_ROUND_TRIP;
 
 function matchesTripTuple(a: HolidayScoredOffer, b: HolidayScoredOffer): boolean {
   if (a.originIata !== b.originIata) return false;
@@ -147,7 +127,7 @@ export function mergeRawOffers(existing: HolidayRawOffer, incoming: HolidayRawOf
     ...winner,
     rating5: rating.rating5,
     reviewsCount: rating.reviewsCount,
-    tagsMask: winner.tagsMask | (loser.tagsMask & HOTEL_LEVEL_TAGS_MASK),
+    tagsMask: winner.tagsMask | (loser.tagsMask & EXACT_OFFER_MERGE_TAGS_MASK),
     flagsMask: winner.flagsMask,
     giataCode: normalizeGiataCode(winner.giataCode) ?? normalizeGiataCode(loser.giataCode),
     ...(merlinxId ? { merlinxId } : {}),
@@ -290,8 +270,8 @@ function compareCrossSourcePrecedence(
 ): HolidayScoredOffer {
   if (b.pricePln < a.pricePln) return b;
   if (b.pricePln > a.pricePln) return a;
-  const prioA = SOURCE_TIEBREAK_PRIORITY[a.sourceHost];
-  const prioB = SOURCE_TIEBREAK_PRIORITY[b.sourceHost];
+  const prioA = SOURCE_PRIORITY[a.sourceHost];
+  const prioB = SOURCE_PRIORITY[b.sourceHost];
   if (prioB < prioA) return b;
   if (prioB > prioA) return a;
   return b.sourceOfferId < a.sourceOfferId ? b : a;

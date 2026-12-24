@@ -393,7 +393,7 @@ test('config/holidays defines ALL with country ALL, PL15/border presets, and v2 
   assert.deepEqual(HOLIDAY_V2_BOARDS, ['AI', 'HB', 'BB', 'FB', 'RO', 'UAI', 'PROG']);
   assert.equal(DEFAULT_MIN_KEPT_GENERATIONS, 4);
   assert.equal(HOLIDAY_SIGNAL_FIRST_MINUTE, 64);
-  assert.equal(FL_MAX_MASK, 127);
+  assert.equal(FL_MAX_MASK, 1023);
   assert.equal(nightsBucketMaskForNights(1), HOLIDAY_NIGHTS_BUCKET_1_5);
   assert.equal(nightsBucketMaskForNights(5), HOLIDAY_NIGHTS_BUCKET_1_5);
   assert.equal(nightsBucketMaskForNights(6), HOLIDAY_NIGHTS_BUCKET_6_8);

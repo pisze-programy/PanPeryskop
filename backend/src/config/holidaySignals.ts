@@ -12,6 +12,9 @@ export const HOLIDAY_SIGNAL_LAST_MINUTE = 8;
 export const HOLIDAY_SIGNAL_MULTI_SOURCE = 16;
 export const HOLIDAY_SIGNAL_NEW_OFFER = 32;
 export const HOLIDAY_SIGNAL_FIRST_MINUTE = 64;
+// Bit 7 (128) stays unused to keep wire bits 0..7 unchanged.
+export const HOLIDAY_SIGNAL_CITY_BREAK = 256;
+export const HOLIDAY_SIGNAL_ROUND_TRIP = 512;
 
 export const TG_LAST_MINUTE = 1;
 export const TG_FIRST_MINUTE = 2;
@@ -25,8 +28,16 @@ export const TG_FAMILY = 256;
 export const TG_BEACHFRONT = 512;
 export const TG_ROUND_TRIP = 1024;
 
+export const HOTEL_LEVEL_TAGS_MASK =
+  TG_TOP_10 |
+  TG_EXOTIC |
+  TG_AGENT_REVIEWED |
+  TG_CHARTER_DIRECT |
+  TG_FAMILY |
+  TG_BEACHFRONT;
+
 export const TG_MAX_MASK = 4095;
-export const FL_MAX_MASK = 127;
+export const FL_MAX_MASK = 1023;
 
 export const HOLIDAY_NIGHTS_BUCKET_1_5 = 1;
 export const HOLIDAY_NIGHTS_BUCKET_6_8 = 2;

@@ -50,11 +50,13 @@ check_mem_headroom() {
 check_mem_headroom
 HOLIDAYS_CDN_MODE="${HOLIDAYS_CDN_MODE:-local}"
 HOLIDAYS_CDN_DIR="${HOLIDAYS_CDN_DIR:-/var/lib/panperyskop/holidays-cdn}"
-HOLIDAYS_SKIP_IMAGE_HEAD="${HOLIDAYS_SKIP_IMAGE_HEAD:-1}"
-export HOLIDAYS_CDN_MODE HOLIDAYS_CDN_DIR
+HOLIDAYS_SKIP_IMAGE_HEAD="${HOLIDAYS_SKIP_IMAGE_HEAD:-0}"
+HOLIDAYS_IMAGE_HEAD_BUDGET="${HOLIDAYS_IMAGE_HEAD_BUDGET:-1000}"
+export HOLIDAYS_CDN_MODE HOLIDAYS_CDN_DIR HOLIDAYS_IMAGE_HEAD_BUDGET
 mkdir -p "$(dirname "$LOCK_FILE")" "$STATE_DIR"
 if [ "$HOLIDAYS_CDN_MODE" = "local" ]; then
   mkdir -p "$HOLIDAYS_CDN_DIR"
+  chmod 0755 "$STATE_DIR" "$HOLIDAYS_CDN_DIR"
 fi
 export VPS_STATE_DIR="$STATE_DIR"
 
@@ -79,4 +81,8 @@ if [ "$status" -ne 0 ]; then
   echo "ERROR: holidays-job exited with status $status" >&2
   send_failure_alert "$status"
   exit "$status"
+fi
+
+if [ "$HOLIDAYS_CDN_MODE" = "local" ] && [ -d "$HOLIDAYS_CDN_DIR" ]; then
+  chmod -R a+rX "$HOLIDAYS_CDN_DIR"
 fi

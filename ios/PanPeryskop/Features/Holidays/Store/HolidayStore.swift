@@ -110,10 +110,8 @@ final class HolidayStore {
     }
 
     func saveOriginCodes(_ codes: Set<String>) {
-        let normalized = codes
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() }
-            .filter { $0 != HolidayCatalog.allOriginCode && APIClient.isValidHolidayOriginCode($0) }
-        let ordered = Array(Set(normalized)).sorted()
+        let normalized = HolidayCatalog.normalizedOriginSelection(codes)
+        let ordered = Array(normalized).sorted()
         defaults.set(ordered, forKey: Self.originsPrefsKey)
         defaults.set(ordered.first ?? HolidayCatalog.allOriginCode, forKey: Self.originPrefsKey)
     }
@@ -140,6 +138,10 @@ final class HolidayStore {
             saveOriginCodes([])
             return
         }
+        if upper == HolidayCatalog.polandOriginCode {
+            saveOriginCodes(HolidayCatalog.polishOriginCodes)
+            return
+        }
         saveOriginCodes([upper])
     }
 
@@ -153,22 +155,34 @@ final class HolidayStore {
         if let toIso = payload[Self.toKey] {
             return loadBoundedDateWindow(fromIso: fromIso, toIso: toIso, todayIso: todayIso)
         }
-        guard fromIso >= todayIso else { return nil }
+        guard fromIso >= todayIso else {
+            clearSavedDateWindow()
+            return nil
+        }
         return HolidayDateWindow(fromIso: fromIso, toIso: nil)
     }
 
     private func parseSavedOriginList(_ rawList: [String]) -> Set<String> {
         let upper = rawList.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() }
         if upper.contains(HolidayCatalog.allOriginCode) { return [] }
-        let valid = upper.filter { APIClient.isValidHolidayOriginCode($0) }
-        return Set(valid)
+        return HolidayCatalog.normalizedOriginSelection(Set(upper))
     }
 
     private func loadBoundedDateWindow(fromIso: String, toIso: String, todayIso: String) -> HolidayDateWindow? {
         guard HolidayISODate.parse(toIso) != nil, toIso >= todayIso, toIso >= fromIso else {
+            clearSavedDateWindow()
             return nil
         }
-        return HolidayDateWindow(fromIso: max(fromIso, todayIso), toIso: toIso)
+        let clampedFrom = max(fromIso, todayIso)
+        if fromIso < toIso && clampedFrom >= toIso {
+            clearSavedDateWindow()
+            return nil
+        }
+        return HolidayDateWindow(fromIso: clampedFrom, toIso: toIso)
+    }
+
+    private func clearSavedDateWindow() {
+        defaults.removeObject(forKey: Self.dateRangePrefsKey)
     }
 
     func saveDateWindow(_ window: HolidayDateWindow?) {

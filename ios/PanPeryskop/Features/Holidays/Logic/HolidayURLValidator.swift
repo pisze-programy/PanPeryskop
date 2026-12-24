@@ -196,10 +196,11 @@ enum HolidayURLValidator: Sendable {
     private static func hasOnlyValidPercentEscapes(_ value: String) -> Bool {
         let bytes = Array(value.utf8)
         var index = 0
-        while index < bytes.count {
-            guard stepPercentValidation(bytes: bytes, index: &index) else { return false }
+        var isValid = true
+        while index < bytes.count && isValid {
+            isValid = stepPercentValidation(bytes: bytes, index: &index)
         }
-        return true
+        return isValid
     }
 
     private static func stepPercentValidation(bytes: [UInt8], index: inout Int) -> Bool {

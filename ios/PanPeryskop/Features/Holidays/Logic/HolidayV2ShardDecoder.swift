@@ -202,9 +202,10 @@ enum HolidayV2ShardDecoder: Sendable {
         let validatedImages = buildValidatedImageTable(for: catalog.hotels)
         var dayCache: [Int: String] = [:]
         var offers: [HolidayOffer] = []
-        offers.reserveCapacity(min(rowCount, preparedFilter.maxRows ?? rowCount))
-        for index in 0..<rowCount {
-            guard !reachedRowLimit(offers.count, maxRows: preparedFilter.maxRows) else { break }
+        let rowCap = preparedFilter.maxRows ?? Int.max
+        offers.reserveCapacity(min(rowCount, rowCap))
+        var index = 0
+        while index < rowCount && offers.count < rowCap {
             appendDecodedRow(
                 at: index,
                 source: source,
@@ -215,13 +216,9 @@ enum HolidayV2ShardDecoder: Sendable {
                 dayCache: &dayCache,
                 into: &offers
             )
+            index += 1
         }
         return offers
-    }
-
-    private static func reachedRowLimit(_ count: Int, maxRows: Int?) -> Bool {
-        guard let maxRows else { return false }
-        return count >= maxRows
     }
 
     private static func isOriginRejectedUpFront(

@@ -13,6 +13,7 @@ struct HolidayFilterSheet: View {
     @Environment(\.region) private var region
     @Environment(\.dismiss) private var dismiss
     @State private var draft: HolidayFilterState
+    @State private var matchingCount: Int?
     @State private var detent: PresentationDetent = .large
 
     init(
@@ -31,10 +32,22 @@ struct HolidayFilterSheet: View {
         self.availableTripTypes = Self.collectAvailableTripTypes(from: scopedOffers)
         self.availableBoards = Self.collectAvailableBoards(from: scopedOffers)
         _draft = State(initialValue: initialFilter)
+        _matchingCount = State(initialValue: nil)
     }
 
-    private var matchingCount: Int {
-        HolidayFiltering.countMatching(offers, state: draft, todayIso: todayIso)
+    static func countMatchingOffMainActor(
+        offers: [HolidayOffer],
+        state: HolidayFilterState,
+        todayIso: String
+    ) async -> Int? {
+        let worker = Task.detached(priority: .userInitiated) {
+            HolidayFiltering.countMatchingCancellable(offers, state: state, todayIso: todayIso)
+        }
+        return await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
     }
 
     private var visibleTripTypes: [HolidayTripTypeFilter] {
@@ -153,8 +166,21 @@ struct HolidayFilterSheet: View {
                         clearButton
                     }
                 }
+                .task(id: draft) {
+                    await recomputeMatchingCount()
+                }
             }
         }
+    }
+
+    private func recomputeMatchingCount() async {
+        let computed = await Self.countMatchingOffMainActor(
+            offers: offers,
+            state: draft,
+            todayIso: todayIso
+        )
+        guard !Task.isCancelled, let computed else { return }
+        matchingCount = computed
     }
 
     @ViewBuilder
@@ -302,7 +328,7 @@ struct HolidayFilterSheet: View {
     }
 
     private var stickyFooter: some View {
-        let cta = Self.footerCTA(matchingCount: matchingCount, initial: initialFilter, draft: draft)
+        let cta = resolvedFooterCTA
         return VStack(spacing: 0) {
             Divider()
             CapsuleButton(
@@ -319,6 +345,11 @@ struct HolidayFilterSheet: View {
             .padding(.vertical, Theme.Spacing.m)
         }
         .background(.regularMaterial)
+    }
+
+    private var resolvedFooterCTA: (title: String, isEnabled: Bool) {
+        guard let matchingCount else { return ("Zastosuj", true) }
+        return Self.footerCTA(matchingCount: matchingCount, initial: initialFilter, draft: draft)
     }
 
     private func toggleTripType(_ type: HolidayTripTypeFilter) {

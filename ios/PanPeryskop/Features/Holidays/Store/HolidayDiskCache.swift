@@ -17,6 +17,7 @@ actor HolidayDiskCache {
     static let defaultTTLSeconds: TimeInterval = 30 * 24 * 60 * 60
     static let manifestFileName = "manifest.json"
     static let v2ManifestFileName = "v2_manifest.json"
+    static let lzfseMagic = Data([0x50, 0x50, 0x4C, 0x5A])
 
     private struct CacheFileEntry {
         let url: URL
@@ -28,6 +29,7 @@ actor HolidayDiskCache {
     let directoryURL: URL
     private let maxBytes: Int
     private let ttlSeconds: TimeInterval
+    private var activeV2CatalogFileName: String?
 
     init(
         directoryURL: URL? = nil,
@@ -79,8 +81,34 @@ actor HolidayDiskCache {
         return "v2_\(safe.isEmpty ? "payload" : safe).json"
     }
 
+    nonisolated static func v2CatalogFileName(forGen gen: String) -> String {
+        v2PayloadFileName(for: "catalog_\(gen)")
+    }
+
     nonisolated static func snapshotURL(for originCode: String, in directoryURL: URL) -> URL {
         directoryURL.appendingPathComponent(snapshotFileName(for: originCode))
+    }
+
+    nonisolated static func compressPayload(_ raw: Data) -> Data {
+        guard !raw.isEmpty,
+              let compressed = try? (raw as NSData).compressed(using: .lzfse) as Data
+        else {
+            return raw
+        }
+        var framed = Data(capacity: lzfseMagic.count + compressed.count)
+        framed.append(lzfseMagic)
+        framed.append(compressed)
+        return framed
+    }
+
+    nonisolated static func decompressPayload(_ stored: Data) -> Data? {
+        guard stored.starts(with: lzfseMagic) else { return stored }
+        let body = Data(stored.dropFirst(lzfseMagic.count))
+        return try? (body as NSData).decompressed(using: .lzfse) as Data
+    }
+
+    func pinV2Catalog(gen: String) {
+        activeV2CatalogFileName = Self.v2CatalogFileName(forGen: gen)
     }
 
     func loadManifest(now: Date = Date()) -> CachedHolidayManifest? {
@@ -141,15 +169,18 @@ actor HolidayDiskCache {
             removeFile(named: Self.v2ManifestFileName)
             return nil
         }
+        pinV2Catalog(gen: entry.manifest.gen)
         return entry
     }
 
     func saveV2Manifest(_ manifest: HolidayV2Manifest, etag: String?, now: Date = Date()) {
+        pinV2Catalog(gen: manifest.gen)
         let entry = CachedHolidayV2Manifest(manifest: manifest, etag: etag, savedAt: now)
         writeJSON(entry, fileName: Self.v2ManifestFileName, now: now)
     }
 
     func removeV2Manifest() {
+        activeV2CatalogFileName = nil
         removeFile(named: Self.v2ManifestFileName)
     }
 
@@ -160,13 +191,20 @@ actor HolidayDiskCache {
             try? FileManager.default.removeItem(at: url)
             return nil
         }
-        guard let data = try? Data(contentsOf: url) else { return nil }
+        guard let raw = try? Data(contentsOf: url) else { return nil }
+        guard let decoded = Self.decompressPayload(raw) else {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
         touchFile(at: url, date: now)
-        return data
+        return decoded
     }
 
     func saveV2Payload(_ data: Data, key: String, now: Date = Date()) {
         let fileName = Self.v2PayloadFileName(for: key)
+        if key.hasPrefix("catalog_") {
+            activeV2CatalogFileName = fileName
+        }
         writeRawData(data, fileName: fileName, now: now)
     }
 
@@ -192,7 +230,11 @@ actor HolidayDiskCache {
             try? FileManager.default.removeItem(at: url)
             return nil
         }
-        guard let data = try? Data(contentsOf: url) else { return nil }
+        guard let raw = try? Data(contentsOf: url) else { return nil }
+        guard let data = Self.decompressPayload(raw) else {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
         do {
             let decoded = try JSONDecoder().decode(type, from: data)
             touchFile(at: url, date: now)
@@ -211,8 +253,9 @@ actor HolidayDiskCache {
     private func writeRawData(_ data: Data, fileName: String, now: Date) {
         try? FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
         let url = directoryURL.appendingPathComponent(fileName)
+        let encoded = Self.compressPayload(data)
         do {
-            try data.write(to: url, options: [.atomic])
+            try encoded.write(to: url, options: [.atomic])
             touchFile(at: url, date: now)
         } catch {
             return
@@ -240,9 +283,27 @@ actor HolidayDiskCache {
     }
 
     private func enforceLimits(now: Date, protectedFileName: String?) {
+        resolvePinnedCatalogFromDiskIfNeeded()
         let entries = collectEntries()
         let liveEntries = removeExpiredEntries(entries, now: now)
         evictOverflowEntries(liveEntries, protectedFileName: protectedFileName)
+    }
+
+    private func resolvePinnedCatalogFromDiskIfNeeded() {
+        guard activeV2CatalogFileName == nil else { return }
+        let url = directoryURL.appendingPathComponent(Self.v2ManifestFileName)
+        guard let raw = try? Data(contentsOf: url),
+              let data = Self.decompressPayload(raw),
+              let entry = try? JSONDecoder().decode(CachedHolidayV2Manifest.self, from: data)
+        else {
+            return
+        }
+        activeV2CatalogFileName = Self.v2CatalogFileName(forGen: entry.manifest.gen)
+    }
+
+    private func isPinnedFileName(_ fileName: String) -> Bool {
+        if fileName == Self.v2ManifestFileName { return true }
+        return fileName == activeV2CatalogFileName
     }
 
     private func removeExpiredEntries(_ entries: [CacheFileEntry], now: Date) -> [CacheFileEntry] {
@@ -258,13 +319,17 @@ actor HolidayDiskCache {
     private func evictOverflowEntries(_ entries: [CacheFileEntry], protectedFileName: String?) {
         var totalBytes = entries.reduce(0) { $0 + $1.sizeBytes }
         guard totalBytes > maxBytes else { return }
-        let ordered = entries.sorted { lhs, rhs in
-            compareEvictionPriority(lhs, rhs, protectedFileName: protectedFileName)
-        }
-        for entry in ordered {
-            guard totalBytes > maxBytes else { break }
+        let evictable = entries
+            .filter { !isPinnedFileName($0.fileName) }
+            .sorted { lhs, rhs in
+                compareEvictionPriority(lhs, rhs, protectedFileName: protectedFileName)
+            }
+        var index = 0
+        while index < evictable.count && totalBytes > maxBytes {
+            let entry = evictable[index]
             try? FileManager.default.removeItem(at: entry.url)
             totalBytes -= entry.sizeBytes
+            index += 1
         }
     }
 

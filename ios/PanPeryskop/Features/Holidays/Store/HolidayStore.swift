@@ -10,12 +10,15 @@ final class HolidayStore {
     static let originPrefsKey = "holidays.origin"
     static let originsPrefsKey = "holidays.origins"
     static let dateRangePrefsKey = "holidays.dateRange"
+    static let travelersPrefsKey = "holidays.travelers"
     static let manifestEnabledPrefsKey = "holidays.manifestEnabled"
     static let cachedOriginsPrefsKey = "holidays.cachedOrigins"
     static let pl15PresetMigratedPrefsKey = "holidays.pl15PresetMigrated"
 
     private static let fromKey = "from"
     private static let toKey = "to"
+    private static let adultsKey = "adults"
+    private static let childrenKey = "children"
     private static let legacyPolandPresetCodes: Set<String> = Set(
         HolidayCatalog.defaultAirports
             .filter { $0.country.uppercased() == "PL" }
@@ -224,5 +227,26 @@ final class HolidayStore {
             payload[Self.toKey] = toIso
         }
         defaults.set(payload, forKey: Self.dateRangePrefsKey)
+    }
+
+    func loadTravelers() -> HolidayTravelers {
+        guard let payload = defaults.dictionary(forKey: Self.travelersPrefsKey),
+              let adults = payload[Self.adultsKey] as? Int,
+              let children = payload[Self.childrenKey] as? Int
+        else {
+            return .default
+        }
+        return HolidayTravelers(adults: adults, children: children)
+    }
+
+    func saveTravelers(_ travelers: HolidayTravelers) {
+        guard !travelers.isDefault else {
+            defaults.removeObject(forKey: Self.travelersPrefsKey)
+            return
+        }
+        defaults.set(
+            [Self.adultsKey: travelers.adults, Self.childrenKey: travelers.children],
+            forKey: Self.travelersPrefsKey
+        )
     }
 }

@@ -9,8 +9,8 @@ struct HolidayTravelersSheet: View {
     @State private var detent: PresentationDetent = .medium
 
     private static let cardBorderOpacity: Double = 0.06
-    private static let priceDisclaimer =
-        "Ceny w aplikacji podawane są za 1 osobę (bazowo dla 2 dorosłych). Dokładna cena dla wybranej liczby osób jest przeliczana na stronie organizatora."
+    static let priceDisclaimer =
+        "Ceny na liście są podane za 1 osobę dorosłą (przy 2 dorosłych). Wybraną liczbę dorosłych i dzieci (domyślny wiek dziecka: 7 lat) przekazujemy na stronę organizatora."
 
     init(
         initialTravelers: HolidayTravelers,
@@ -90,7 +90,7 @@ struct HolidayTravelersSheet: View {
         Stepper(value: $draft.children, in: HolidayTravelers.childrenRange) {
             travelerRowLabel(
                 title: "Dzieci",
-                subtitle: "Do 17 lat",
+                subtitle: "Do 17 lat (domyślnie 7 lat)",
                 count: draft.children
             )
         }

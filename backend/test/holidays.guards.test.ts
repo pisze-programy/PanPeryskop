@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
+import { openHolidaysLocalDb, stageScoredOfferBatch } from '../src/holidays/holidaysLocalDb';
 import type { HolidayProviderResult } from '../src/holidays/provider';
+import type { HolidayScoredOffer } from '../src/holidays/types';
 import {
   ALL_HOLIDAY_AIRPORT_CODES,
   checkPrimaryFlyGuard,
@@ -9,6 +16,7 @@ import {
   selectAirportsForCommit,
   shouldSkipV2Publish,
 } from '../src/seed/executors/vps/holidays/guards';
+import { publishV2Shards } from '../src/seed/executors/vps/holidays/v2Publisher';
 
 function makeFlyResult(overrides: Partial<HolidayProviderResult> = {}): HolidayProviderResult {
   return {
@@ -194,4 +202,162 @@ test('checkPrimaryFlyGuard aborts on zero emitted offers with errors when previo
 
   assert.ok(guard.abortReason?.includes('emitted 0 offers'));
   assert.equal(guard.warning, null);
+});
+
+interface RecordedSnitchRequest {
+  path: string;
+  body: Record<string, unknown>;
+}
+
+function readHttpBody(req: IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+async function startSnitchStub(): Promise<{
+  server: Server;
+  url: string;
+  requests: RecordedSnitchRequest[];
+}> {
+  const requests: RecordedSnitchRequest[] = [];
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    readHttpBody(req)
+      .then((raw) => {
+        requests.push({ path: req.url ?? '', body: JSON.parse(raw) as Record<string, unknown> });
+        res.statusCode = 200;
+        res.end('{"ok":true}');
+      })
+      .catch(() => {
+        res.statusCode = 500;
+        res.end();
+      });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const port = (server.address() as AddressInfo).port;
+  return { server, url: `http://127.0.0.1:${port}`, requests };
+}
+
+function makeScoredSampleOffer(): HolidayScoredOffer {
+  return {
+    sourceHost: 'fly.pl',
+    sourceOfferId: 'guard-warn-1',
+    offerKey: 'fly.pl:guard-warn-1',
+    routeMonthKey: 'WAW:Egipt:2027-07',
+    hotelKey: '189516',
+    hotelName: 'Sunrise Resort',
+    country: 'Egipt',
+    region: 'Hurghada',
+    city: 'Hurghada',
+    tourOperator: 'Top Touristik',
+    operatorCode: 'TOPT',
+    stars: 5,
+    rating5: 4.6,
+    reviewsCount: 200,
+    originIata: 'WAW',
+    departureDate: '2027-07-10',
+    nights: 7,
+    boardGroup: 'all_inclusive',
+    boardDesc: 'All Inclusive',
+    pricePln: 2899,
+    operatorRefPln: null,
+    imageUrl: 'https://cdn-1.fly.pl/_/rs:fill:400:300/plain/TOPT/IMG/HRG/main.webp@webp',
+    offerUrl:
+      'https://fly.pl/wycieczka/egipt,hurghada/sunrise-resort/pcIXoyTq4bfBwUAX_BLGwcAAogPvEux4w_GUARD1/',
+    tagsMask: 0,
+    flagsMask: 0,
+    giataCode: null,
+    regionCluster: 'hurghada',
+    firstSeenAt: Date.parse('2027-05-01T00:00:00Z'),
+    discountPercent: null,
+    previousPricePln: null,
+    discountSource: null,
+    cornerBadge: null,
+    operatorCount: 1,
+    maxOperatorPricePln: null,
+    score: 82,
+  };
+}
+
+test('publishV2Shards emits degradation warning log and partial Snitch alert on 15/17 fly.pl publish', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'holidays-v2-warn-'));
+  const cdnDir = join(workDir, 'cdn');
+  const db = openHolidaysLocalDb(join(workDir, 'holidays.sqlite'));
+  const snitch = await startSnitchStub();
+  const capturedLogs: string[] = [];
+  const origLog = console.log;
+  console.log = (...args: unknown[]) => {
+    capturedLogs.push(args.map(String).join(' '));
+  };
+
+  try {
+    stageScoredOfferBatch(db.sqlite, [makeScoredSampleOffer()]);
+    const degradedFly = makeFlyResult({
+      completedOrigins: originsWithout(['IEG', 'SZY']),
+      errors: ['IEG/2027-07: timeout', 'SZY/2027-08: HTTP 503'],
+    });
+    const degradedRes = await publishV2Shards(
+      db,
+      'abcd1234',
+      new Map([['WAW', 1]]),
+      [degradedFly],
+      null,
+      {
+        baseUrl: '',
+        token: '',
+        dbPath: join(workDir, 'holidays.sqlite'),
+        todayIso: '2027-05-01',
+        nowMs: Date.parse('2027-05-01T03:00:00Z'),
+        dryRun: false,
+        skipImageHead: true,
+        snitchEnv: { SNITCH_URL: snitch.url, SNITCH_TOKEN: 'snitch-tok' },
+        cdnEnv: { HOLIDAYS_CDN_MODE: 'local', HOLIDAYS_CDN_DIR: cdnDir },
+        v2Generation: 'warn_15_17',
+      },
+    );
+
+    assert.equal(degradedRes.publish?.generation, 'warn_15_17');
+    assert.ok(degradedRes.warning?.includes('15/17'));
+    assert.ok(degradedRes.warning?.includes('IEG'));
+    assert.ok(degradedRes.warning?.includes('SZY'));
+    assert.ok(capturedLogs.some((line) => line.includes('WARN:') && line.includes('15/17')));
+    assert.equal(snitch.requests.length, 1);
+    assert.equal(snitch.requests[0].path, '/v1/report');
+    assert.equal(snitch.requests[0].body.source, 'panperyskop/holidays/v2-publish-degraded');
+    assert.equal(snitch.requests[0].body.status, 'partial');
+
+    capturedLogs.length = 0;
+    const healthyRes = await publishV2Shards(
+      db,
+      'efgh5678',
+      new Map([['WAW', 1]]),
+      [makeFlyResult()],
+      null,
+      {
+        baseUrl: '',
+        token: '',
+        dbPath: join(workDir, 'holidays.sqlite'),
+        todayIso: '2027-05-01',
+        nowMs: Date.parse('2027-05-01T04:00:00Z'),
+        dryRun: false,
+        skipImageHead: true,
+        snitchEnv: { SNITCH_URL: snitch.url, SNITCH_TOKEN: 'snitch-tok' },
+        cdnEnv: { HOLIDAYS_CDN_MODE: 'local', HOLIDAYS_CDN_DIR: cdnDir },
+        v2Generation: 'healthy_17_17',
+      },
+    );
+
+    assert.equal(healthyRes.publish?.generation, 'healthy_17_17');
+    assert.equal(healthyRes.warning, null);
+    assert.equal(capturedLogs.some((line) => line.includes('WARN:')), false);
+    assert.equal(snitch.requests.length, 1);
+  } finally {
+    console.log = origLog;
+    db.close();
+    await new Promise<void>((resolve) => snitch.server.close(() => resolve()));
+    rmSync(workDir, { recursive: true, force: true });
+  }
 });

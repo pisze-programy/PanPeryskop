@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { request as httpRequest, type Server } from 'node:http';
+import { createServer, request as httpRequest, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1892,6 +1892,74 @@ test('Test Gap #6 (P1-3, P1-6, P2-8): run-wide GIATA across dates/origins, 12-mo
     const manifestDay2 = readLocalManifest(cdnDir);
     assert.equal(manifestDay2.totalOffers, 3);
   } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('holidaysJob E2E logs degradation warning and reports partial Snitch alert on 15/17 fly.pl publish', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'holidays-job-degraded-15-'));
+  const dbPath = join(workDir, 'holidays.sqlite');
+  const cdnDir = join(workDir, 'cdn');
+  const snitchReports: Array<Record<string, unknown>> = [];
+  const snitchServer = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      snitchReports.push(JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>);
+      res.statusCode = 200;
+      res.end('{"ok":true}');
+    });
+  });
+  await new Promise<void>((resolve) => snitchServer.listen(0, '127.0.0.1', () => resolve()));
+  const snitchPort = (snitchServer.address() as AddressInfo).port;
+  const capturedLogs: string[] = [];
+  const origLog = console.log;
+  console.log = (...args: unknown[]) => {
+    capturedLogs.push(args.map(String).join(' '));
+  };
+
+  try {
+    const fifteenOrigins = ALL_HOLIDAY_AIRPORT_CODES.filter((code) => code !== 'IEG' && code !== 'SZY');
+    const result = await runHolidaysJob({
+      baseUrl: '',
+      token: '',
+      dbPath,
+      todayIso: TODAY_ISO,
+      nowMs: BASE_NOW_MS,
+      dryRun: false,
+      skipImageHead: true,
+      snitchEnv: {
+        SNITCH_URL: `http://127.0.0.1:${snitchPort}`,
+        SNITCH_TOKEN: 'e2e-snitch-token',
+      },
+      providers: {
+        laneA: [createStaticProvider('fly.pl', buildFlyCorpus(), fifteenOrigins)],
+        laneB: [],
+      },
+      cdnEnv: { HOLIDAYS_CDN_MODE: 'local', HOLIDAYS_CDN_DIR: cdnDir },
+      v2Generation: 'degraded_15_17',
+    });
+
+    assert.equal(result.wafBlocked, false);
+    assert.equal(result.v2Publish?.generation, 'degraded_15_17');
+    assert.equal(readLocalManifest(cdnDir).gen, 'degraded_15_17');
+    assert.ok(
+      capturedLogs.some(
+        (line) =>
+          line.includes('WARN:') &&
+          line.includes('15/17') &&
+          line.includes('IEG') &&
+          line.includes('SZY'),
+      ),
+    );
+    const degradedAlert = snitchReports.find(
+      (entry) => entry.source === 'panperyskop/holidays/v2-publish-degraded',
+    );
+    assert.ok(degradedAlert, 'Expected degraded v2 publish Snitch alert');
+    assert.equal(degradedAlert.status, 'partial');
+  } finally {
+    console.log = origLog;
+    await new Promise<void>((resolve) => snitchServer.close(() => resolve()));
     rmSync(workDir, { recursive: true, force: true });
   }
 });

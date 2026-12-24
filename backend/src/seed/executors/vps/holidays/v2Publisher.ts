@@ -27,7 +27,7 @@ import {
   type HolidayV2OfferSource,
 } from '../../../../holidays/v2';
 import { snitchReport, type SnitchEnv } from '../../../alert';
-import { shouldSkipV2Publish } from './guards';
+import { evaluateV2PublishGuard, type PrimaryFlyGuardResult } from './guards';
 import { fetchWorkerKillSwitchStatus, type WorkerStateResponse } from './killSwitch';
 import { logHolidays } from './log';
 import type {
@@ -122,6 +122,12 @@ export function createSqliteV2OfferSource(sqlite: DatabaseSync): HolidayV2OfferS
   };
 }
 
+export interface PublishV2ShardsResult {
+  publish: HolidayCdnPublishResult | null;
+  prune: HolidayCdnPruneResult | null;
+  warning: string | null;
+}
+
 async function reportV2PublishGuardAbort(
   guardReason: string,
   previousOfferCount: number,
@@ -137,6 +143,26 @@ async function reportV2PublishGuardAbort(
   });
 }
 
+async function reportV2PublishDegradedWarning(
+  warning: string,
+  flyGuard: PrimaryFlyGuardResult,
+  generation: string,
+  nextOfferCount: number,
+  snitchEnv: SnitchEnv,
+): Promise<void> {
+  await snitchReport(snitchEnv, 'panperyskop/holidays/v2-publish-degraded', 'partial', {
+    message: `Published v2 CDN with degraded coverage: ${warning}`,
+    data: {
+      generation,
+      warning,
+      completedCount: flyGuard.completedCount,
+      requiredCount: flyGuard.requiredCount,
+      missingOrigins: flyGuard.missingOrigins,
+      nextOfferCount,
+    },
+  });
+}
+
 export async function publishV2Shards(
   db: HolidaysLocalDb,
   contentHashHex: string,
@@ -144,13 +170,13 @@ export async function publishV2Shards(
   providerResults: readonly HolidayProviderResult[],
   cachedAdminState: WorkerStateResponse | null,
   opts: HolidaysJobOptions,
-): Promise<{ publish: HolidayCdnPublishResult | null; prune: HolidayCdnPruneResult | null }> {
+): Promise<PublishV2ShardsResult> {
   const publisher = resolveCdnPublisher(opts);
-  if (!publisher) return { publish: null, prune: null };
+  if (!publisher) return { publish: null, prune: null, warning: null };
 
   const nextOfferCount = countStagedScoredOffers(db.sqlite);
   const baseline = await resolveV2BaselineSnapshot(db.sqlite, opts);
-  const guardReason = shouldSkipV2Publish({
+  const guard = evaluateV2PublishGuard({
     previousOfferCount: baseline.previousOfferCount,
     nextOfferCount,
     hasPreviousGeneration: baseline.previousGens.length > 0,
@@ -158,15 +184,18 @@ export async function publishV2Shards(
     previousOriginCounts: baseline.previousOriginCounts,
     nextOriginCounts,
   });
-  if (guardReason) {
+  if (guard.abortReason) {
     await reportV2PublishGuardAbort(
-      guardReason,
+      guard.abortReason,
       baseline.previousOfferCount,
       nextOfferCount,
       baseline.previousGens,
       opts.snitchEnv,
     );
-    return { publish: null, prune: null };
+    return { publish: null, prune: null, warning: null };
+  }
+  if (guard.warning) {
+    logHolidays(`WARN: ${guard.warning}; proceeding with degraded v2 CDN publish`);
   }
 
   const killSwitch = await fetchWorkerKillSwitchStatus(
@@ -197,7 +226,16 @@ export async function publishV2Shards(
   logHolidays(
     `v2 CDN published: gen=${publish.generation} enabled=${killSwitch.enabled} files=${publish.filesPublished} rawBytes=${publish.rawBytes} gzipBytes=${publish.gzipBytes} pruned=${prune.deletedCount}`,
   );
-  return { publish, prune };
+  if (guard.warning) {
+    await reportV2PublishDegradedWarning(
+      guard.warning,
+      guard.flyGuard,
+      publish.generation,
+      nextOfferCount,
+      opts.snitchEnv,
+    );
+  }
+  return { publish, prune, warning: guard.warning };
 }
 
 export async function toggleHolidaysManifestEnabled(

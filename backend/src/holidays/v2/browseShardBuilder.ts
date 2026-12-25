@@ -8,6 +8,7 @@ import {
   type HolidayV2CalendarShard,
 } from '../../config/holidays';
 import {
+  HOLIDAY_SIGNAL_FIRST_MINUTE,
   HOLIDAY_SIGNAL_HIST_DROP,
   HOLIDAY_SIGNAL_OP_PROMO,
   isVerifiedDropBadge,
@@ -53,6 +54,8 @@ export interface BrowseBucketAccumulator {
 
 export interface BrowseHotelAccumulator {
   buckets: Map<number, BrowseBucketAccumulator>;
+  bestLastMinute: CompactBrowseRow | null;
+  bestFirstMinute: CompactBrowseRow | null;
   termCount: number;
 }
 
@@ -136,7 +139,15 @@ function isWithinLastMinute30d(dayOffsetFromToday: number): number {
   return dayOffsetFromToday >= 0 && dayOffsetFromToday <= BROWSE_LAST_MINUTE_MAX_DAYS ? 1 : 0;
 }
 
-function bucketKeyForRow(row: EncodedV2OfferRow): number {
+function isLastMinuteRow(row: CompactBrowseRow): boolean {
+  return isWithinLastMinute30d(row.dayOffsetFromToday) === 1;
+}
+
+function isFirstMinuteRow(row: CompactBrowseRow): boolean {
+  return (row.flagsMask & HOLIDAY_SIGNAL_FIRST_MINUTE) !== 0;
+}
+
+function bucketKeyForCompactRow(row: Pick<CompactBrowseRow, 'boardIdx' | 'nights'>): number {
   return (row.boardIdx << 4) | nightsBucketMaskForNights(row.nights);
 }
 
@@ -172,10 +183,38 @@ function updateBrowseBucketAccumulator(
   updateBestDiscounted(bucket, candidate);
 }
 
+function pickBetterCandidate(
+  current: CompactBrowseRow | null,
+  candidate: CompactBrowseRow,
+): CompactBrowseRow {
+  if (!current) return candidate;
+  return compareBrowseCandidateAsc(candidate, current) < 0 ? candidate : current;
+}
+
+function updateHotelTripRepresentatives(
+  acc: BrowseHotelAccumulator,
+  candidate: CompactBrowseRow,
+): void {
+  if (isLastMinuteRow(candidate)) {
+    acc.bestLastMinute = pickBetterCandidate(acc.bestLastMinute, candidate);
+  }
+  if (isFirstMinuteRow(candidate)) {
+    acc.bestFirstMinute = pickBetterCandidate(acc.bestFirstMinute, candidate);
+  }
+}
+
 function createBrowseHotelAccumulator(row: EncodedV2OfferRow): BrowseHotelAccumulator {
+  const candidate = toCompactBrowseRow(row);
   const buckets = new Map<number, BrowseBucketAccumulator>();
-  buckets.set(bucketKeyForRow(row), createBrowseBucketAccumulator(toCompactBrowseRow(row)));
-  return { buckets, termCount: 1 };
+  buckets.set(bucketKeyForCompactRow(candidate), createBrowseBucketAccumulator(candidate));
+  const acc: BrowseHotelAccumulator = {
+    buckets,
+    bestLastMinute: null,
+    bestFirstMinute: null,
+    termCount: 1,
+  };
+  updateHotelTripRepresentatives(acc, candidate);
+  return acc;
 }
 
 function updateBrowseHotelAccumulator(
@@ -188,8 +227,9 @@ function updateBrowseHotelAccumulator(
     return;
   }
   current.termCount += 1;
-  const key = bucketKeyForRow(row);
   const candidate = toCompactBrowseRow(row);
+  updateHotelTripRepresentatives(current, candidate);
+  const key = bucketKeyForCompactRow(candidate);
   const bucket = current.buckets.get(key);
   if (!bucket) {
     current.buckets.set(key, createBrowseBucketAccumulator(candidate));
@@ -202,47 +242,143 @@ function hasDistinctDiscountedRow(bucket: BrowseBucketAccumulator): boolean {
   return bucket.bestDiscounted !== null && !isSameBrowseRow(bucket.best, bucket.bestDiscounted);
 }
 
-function resolveExtraDiscountSlots(buckets: readonly BrowseBucketAccumulator[]): number {
-  const remaining = MAX_BROWSE_ROWS_PER_HOTEL - buckets.length;
-  if (remaining > 0) return remaining;
-  const hasDiscountedBest = buckets.some((bucket) => verifiedDiscountPercent(bucket.best) > 0);
-  return hasDiscountedBest ? 0 : 1;
+interface HotelBrowseSelection {
+  selectedRows: CompactBrowseRow[];
+  extraDiscountBuckets: Set<BrowseBucketAccumulator>;
+  extraRowsByBucket: Map<BrowseBucketAccumulator, CompactBrowseRow[]>;
 }
 
-function selectExtraDiscountBuckets(
+function hasSameSelectedRow(
+  selectedRows: readonly CompactBrowseRow[],
+  target: CompactBrowseRow,
+): boolean {
+  return selectedRows.some((row) => isSameBrowseRow(row, target));
+}
+
+function appendBucketExtraRow(
+  extraRowsByBucket: Map<BrowseBucketAccumulator, CompactBrowseRow[]>,
+  bucket: BrowseBucketAccumulator,
+  row: CompactBrowseRow,
+): void {
+  const existing = extraRowsByBucket.get(bucket);
+  if (existing) {
+    existing.push(row);
+    return;
+  }
+  extraRowsByBucket.set(bucket, [row]);
+}
+
+function trySelectDiscountBucket(
+  bucket: BrowseBucketAccumulator,
+  selection: HotelBrowseSelection,
+): void {
+  if (selection.extraDiscountBuckets.has(bucket) || !hasDistinctDiscountedRow(bucket)) return;
+  const candidate = bucket.bestDiscounted!;
+  if (hasSameSelectedRow(selection.selectedRows, candidate)) return;
+  selection.extraDiscountBuckets.add(bucket);
+  selection.selectedRows.push(candidate);
+}
+
+function trySelectDiscountBucketWithinCap(
+  bucket: BrowseBucketAccumulator,
+  selection: HotelBrowseSelection,
+): void {
+  if (selection.selectedRows.length >= MAX_BROWSE_ROWS_PER_HOTEL) return;
+  trySelectDiscountBucket(bucket, selection);
+}
+
+function selectPrimaryDiscountIfMissing(
+  sortedDiscountBuckets: readonly BrowseBucketAccumulator[],
+  selection: HotelBrowseSelection,
+): void {
+  if (sortedDiscountBuckets.length === 0) return;
+  if (selection.selectedRows.some((row) => verifiedDiscountPercent(row) > 0)) return;
+  trySelectDiscountBucket(sortedDiscountBuckets[0], selection);
+}
+
+function trySelectTripRepresentative(
+  candidate: CompactBrowseRow | null,
+  acc: BrowseHotelAccumulator,
+  selection: HotelBrowseSelection,
+): void {
+  if (!candidate || selection.selectedRows.length >= MAX_BROWSE_ROWS_PER_HOTEL) return;
+  if (hasSameSelectedRow(selection.selectedRows, candidate)) return;
+  const bucket = acc.buckets.get(bucketKeyForCompactRow(candidate));
+  if (!bucket) return;
+  if (bucket.bestDiscounted && isSameBrowseRow(bucket.bestDiscounted, candidate)) {
+    selection.extraDiscountBuckets.add(bucket);
+    selection.selectedRows.push(candidate);
+    return;
+  }
+  appendBucketExtraRow(selection.extraRowsByBucket, bucket, candidate);
+  selection.selectedRows.push(candidate);
+}
+
+function selectMissingTripRepresentatives(
+  acc: BrowseHotelAccumulator,
+  selection: HotelBrowseSelection,
+): void {
+  if (!selection.selectedRows.some(isLastMinuteRow)) {
+    trySelectTripRepresentative(acc.bestLastMinute, acc, selection);
+  }
+  if (!selection.selectedRows.some(isFirstMinuteRow)) {
+    trySelectTripRepresentative(acc.bestFirstMinute, acc, selection);
+  }
+}
+
+function selectHotelBrowseRows(
+  acc: BrowseHotelAccumulator,
   buckets: readonly BrowseBucketAccumulator[],
-): Set<BrowseBucketAccumulator> {
-  const extraSlots = resolveExtraDiscountSlots(buckets);
-  if (extraSlots <= 0) return new Set();
-  const eligible = buckets
+): HotelBrowseSelection {
+  const selection: HotelBrowseSelection = {
+    selectedRows: buckets.map((bucket) => bucket.best),
+    extraDiscountBuckets: new Set(),
+    extraRowsByBucket: new Map(),
+  };
+  const sortedDiscountBuckets = buckets
     .filter(hasDistinctDiscountedRow)
     .sort((a, b) => compareDiscountedCandidate(a.bestDiscounted!, b.bestDiscounted!));
-  return new Set(eligible.slice(0, extraSlots));
+  selectPrimaryDiscountIfMissing(sortedDiscountBuckets, selection);
+  selectMissingTripRepresentatives(acc, selection);
+  sortedDiscountBuckets.forEach((bucket) => trySelectDiscountBucketWithinCap(bucket, selection));
+  trySelectTripRepresentative(acc.bestLastMinute, acc, selection);
+  trySelectTripRepresentative(acc.bestFirstMinute, acc, selection);
+  return selection;
 }
 
 function emitBucketRows(
   bucket: BrowseBucketAccumulator,
   includeDiscounted: boolean,
+  extras: readonly CompactBrowseRow[],
 ): EmittedBrowseRow[] {
+  const extraEmitted = extras.map((row) => ({ row, termCount: 1 }));
+  const remainingCount = bucket.termCount - extras.length;
   if (!includeDiscounted || !bucket.bestDiscounted) {
-    return [{ row: bucket.best, termCount: bucket.termCount }];
+    return [{ row: bucket.best, termCount: remainingCount }, ...extraEmitted];
   }
+  const discountedExtras = extras.filter((row) => verifiedDiscountPercent(row) > 0).length;
+  const remainingDiscounted = Math.max(1, bucket.discountedCount - discountedExtras);
   const discountedTermCount =
     verifiedDiscountPercent(bucket.best) === 0
-      ? Math.min(bucket.termCount - 1, Math.max(1, bucket.discountedCount))
+      ? Math.min(remainingCount - 1, remainingDiscounted)
       : 1;
-  const bestTermCount = bucket.termCount - discountedTermCount;
+  const bestTermCount = remainingCount - discountedTermCount;
   return [
     { row: bucket.best, termCount: bestTermCount },
     { row: bucket.bestDiscounted, termCount: discountedTermCount },
+    ...extraEmitted,
   ];
 }
 
 function emitHotelBrowseRows(acc: BrowseHotelAccumulator): EmittedBrowseRow[] {
   const buckets = [...acc.buckets.values()];
-  const extraDiscountBuckets = selectExtraDiscountBuckets(buckets);
+  const selection = selectHotelBrowseRows(acc, buckets);
   return buckets.flatMap((bucket) =>
-    emitBucketRows(bucket, extraDiscountBuckets.has(bucket)),
+    emitBucketRows(
+      bucket,
+      selection.extraDiscountBuckets.has(bucket),
+      selection.extraRowsByBucket.get(bucket) ?? [],
+    ),
   );
 }
 

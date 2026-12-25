@@ -77,13 +77,52 @@ LOGROTATE
 chmod 0644 /etc/logrotate.d/panperyskop-holidays
 
 TMP_CRON=$(mktemp)
-crontab -l 2>/dev/null \
-  | awk '
-    /^# BEGIN (panperyskop-holidays|PANPERYSKOP HOLIDAYS CRON)$/ { skip = 1; next }
-    /^# END (panperyskop-holidays|PANPERYSKOP HOLIDAYS CRON)$/ { skip = 0; next }
-    !skip && $0 !~ /holidays-run\.sh/
-  ' \
-  > "$TMP_CRON" || true
+TMP_CRON_RAW=$(mktemp)
+TMP_CRON_ERR=$(mktemp)
+cleanup_cron_tmp() {
+  rm -f "$TMP_CRON" "$TMP_CRON_RAW" "$TMP_CRON_ERR"
+}
+trap cleanup_cron_tmp EXIT
+
+read_existing_crontab() {
+  set +e
+  crontab -l > "$TMP_CRON_RAW" 2> "$TMP_CRON_ERR"
+  cron_status=$?
+  set -e
+  if [ "$cron_status" -eq 0 ]; then
+    return 0
+  fi
+  if grep -qi "no crontab" "$TMP_CRON_ERR"; then
+    : > "$TMP_CRON_RAW"
+    return 0
+  fi
+  echo "ERROR: crontab -l failed (exit $cron_status); refusing to modify crontab:" >&2
+  cat "$TMP_CRON_ERR" >&2
+  exit 1
+}
+
+read_existing_crontab
+awk '
+  /^# BEGIN (panperyskop-holidays|PANPERYSKOP HOLIDAYS CRON)$/ && skip {
+    print "ERROR: nested holidays cron BEGIN marker" > "/dev/stderr"
+    failed = 1
+    exit 2
+  }
+  /^# BEGIN (panperyskop-holidays|PANPERYSKOP HOLIDAYS CRON)$/ { skip = 1; next }
+  /^# END (panperyskop-holidays|PANPERYSKOP HOLIDAYS CRON)$/ && !skip {
+    print "ERROR: unexpected holidays cron END marker" > "/dev/stderr"
+    failed = 1
+    exit 2
+  }
+  /^# END (panperyskop-holidays|PANPERYSKOP HOLIDAYS CRON)$/ { skip = 0; next }
+  !skip && $0 !~ /holidays-run\.sh/
+  END {
+    if (!failed && skip) {
+      print "ERROR: unterminated holidays cron BEGIN marker" > "/dev/stderr"
+      exit 2
+    }
+  }
+' "$TMP_CRON_RAW" > "$TMP_CRON"
 cat >> "$TMP_CRON" <<CRON
 # BEGIN PANPERYSKOP HOLIDAYS CRON
 # Host timezone verified as Europe/Warsaw: 03:00 primary, 09:00 retry
@@ -92,7 +131,6 @@ cat >> "$TMP_CRON" <<CRON
 # END PANPERYSKOP HOLIDAYS CRON
 CRON
 crontab "$TMP_CRON"
-rm -f "$TMP_CRON"
 
 echo "holidays-job installed on $(hostname) (node=$(node -v))"
 if [ ! -f /etc/systemd/system/panperyskop-holidays-cdn.service ]; then

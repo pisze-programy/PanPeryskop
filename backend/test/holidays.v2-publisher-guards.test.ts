@@ -797,7 +797,7 @@ exit "\${MOCK_NODE_EXIT:-0}"
   }
 });
 
-test('deploy-holidays.sh verifies Europe/Warsaw timezone and scopes crontab cleanup inside markers', () => {
+test('deploy-holidays.sh verifies Europe/Warsaw timezone, guards crontab -l errors, and rejects broken marker blocks', () => {
   const repoRoot = resolve(import.meta.dirname, '..', '..');
   const deployScript = readFileSync(join(repoRoot, 'admin', 'vps', 'deploy-holidays.sh'), 'utf8');
 
@@ -807,38 +807,139 @@ test('deploy-holidays.sh verifies Europe/Warsaw timezone and scopes crontab clea
   assert.ok(deployScript.includes('# BEGIN PANPERYSKOP HOLIDAYS CRON'));
   assert.ok(deployScript.includes('# END PANPERYSKOP HOLIDAYS CRON'));
   assert.equal(deployScript.includes('grep -vE'), false);
+  assert.equal(deployScript.includes('crontab -l 2>/dev/null'), false);
 
-  const sampleCrontab = [
-    'CRON_TZ=UTC',
-    '0 5 * * * /usr/local/bin/other-job.sh',
-    '# BEGIN panperyskop-holidays',
-    'CRON_TZ=UTC',
-    '0 1 * * * /opt/panperyskop/admin/vps/holidays-run.sh',
-    '# END panperyskop-holidays',
-    '# BEGIN PANPERYSKOP HOLIDAYS CRON',
-    'CRON_TZ=UTC',
-    '0 3 * * * /opt/panperyskop/admin/vps/holidays-run.sh',
-    '# END PANPERYSKOP HOLIDAYS CRON',
-    '15 6 * * * /usr/local/bin/second-job.sh',
+  const cronBlockStart = deployScript.indexOf('TMP_CRON=$(mktemp)');
+  const cronBlockEnd = deployScript.indexOf('\ncrontab "$TMP_CRON"') + '\ncrontab "$TMP_CRON"'.length;
+  assert.ok(cronBlockStart > 0 && cronBlockEnd > cronBlockStart);
+  const cronSnippet = [
+    '#!/bin/sh',
+    'set -eu',
+    'REPO_DIR=/opt/panperyskop',
+    'LOGS_DIR=/opt/panperyskop/admin/vps/logs',
+    deployScript.slice(cronBlockStart, cronBlockEnd),
     '',
   ].join('\n');
 
-  const awkResult = spawnSync(
-    'awk',
-    [
-      '/^# BEGIN (panperyskop-holidays|PANPERYSKOP HOLIDAYS CRON)$/ { skip = 1; next }\n' +
-        '/^# END (panperyskop-holidays|PANPERYSKOP HOLIDAYS CRON)$/ { skip = 0; next }\n' +
-        '!skip && $0 !~ /holidays-run\\.sh/',
-    ],
-    { input: sampleCrontab, encoding: 'utf8' },
+  const workDir = mkdtempSync(join(tmpdir(), 'holidays-deploy-cron-'));
+  const binDir = join(workDir, 'bin');
+  const installedCron = join(workDir, 'installed.cron');
+  const snippetPath = join(workDir, 'run-cron-update.sh');
+  mkdirSync(binDir, { recursive: true });
+  writeFileSync(snippetPath, cronSnippet, { mode: 0o755 });
+  writeExecutableStub(
+    binDir,
+    'crontab',
+    `#!/bin/sh
+if [ "\${1:-}" = "-l" ]; then
+  if [ -n "\${MOCK_CRON_STDOUT:-}" ]; then
+    printf '%s' "$MOCK_CRON_STDOUT"
+  fi
+  if [ -n "\${MOCK_CRON_STDERR:-}" ]; then
+    printf '%s\n' "$MOCK_CRON_STDERR" >&2
+  fi
+  exit "\${MOCK_CRON_LIST_EXIT:-0}"
+fi
+cp "$1" "${installedCron}"
+`,
   );
-  assert.equal(awkResult.status, 0, awkResult.stderr);
-  const remainingLines = awkResult.stdout.trim().split('\n');
-  assert.deepEqual(remainingLines, [
-    'CRON_TZ=UTC',
-    '0 5 * * * /usr/local/bin/other-job.sh',
-    '15 6 * * * /usr/local/bin/second-job.sh',
-  ]);
+
+  const runSnippet = (extraEnv: NodeJS.ProcessEnv) => {
+    rmSync(installedCron, { force: true });
+    return spawnSync('/bin/sh', [snippetPath], {
+      env: {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+        ...extraEnv,
+      },
+      encoding: 'utf8',
+    });
+  };
+
+  try {
+    const sampleCrontab = [
+      'CRON_TZ=UTC',
+      '0 5 * * * /usr/local/bin/other-job.sh',
+      '# BEGIN panperyskop-holidays',
+      'CRON_TZ=UTC',
+      '0 1 * * * /opt/panperyskop/admin/vps/holidays-run.sh',
+      '# END panperyskop-holidays',
+      '# BEGIN PANPERYSKOP HOLIDAYS CRON',
+      'CRON_TZ=UTC',
+      '0 3 * * * /opt/panperyskop/admin/vps/holidays-run.sh',
+      '# END PANPERYSKOP HOLIDAYS CRON',
+      '15 6 * * * /usr/local/bin/second-job.sh',
+      '',
+    ].join('\n');
+
+    const okUpdate = runSnippet({ MOCK_CRON_STDOUT: sampleCrontab, MOCK_CRON_LIST_EXIT: '0' });
+    assert.equal(okUpdate.status, 0, okUpdate.stderr);
+    const updatedText = readFileSync(installedCron, 'utf8');
+    assert.ok(updatedText.includes('0 5 * * * /usr/local/bin/other-job.sh'));
+    assert.ok(updatedText.includes('15 6 * * * /usr/local/bin/second-job.sh'));
+    assert.equal(updatedText.includes('# BEGIN panperyskop-holidays'), false);
+    assert.ok(updatedText.includes('# BEGIN PANPERYSKOP HOLIDAYS CRON'));
+
+    const emptyCrontab = runSnippet({
+      MOCK_CRON_STDERR: 'no crontab for root',
+      MOCK_CRON_LIST_EXIT: '1',
+    });
+    assert.equal(emptyCrontab.status, 0, emptyCrontab.stderr);
+    assert.ok(readFileSync(installedCron, 'utf8').includes('# BEGIN PANPERYSKOP HOLIDAYS CRON'));
+
+    const listFailure = runSnippet({
+      MOCK_CRON_STDERR: 'crontab: cannot open spool: Permission denied',
+      MOCK_CRON_LIST_EXIT: '1',
+    });
+    assert.notEqual(listFailure.status, 0);
+    assert.equal(existsSync(installedCron), false);
+    assert.ok(listFailure.stderr.includes('refusing to modify crontab'));
+
+    const unterminatedBegin = [
+      '0 5 * * * /usr/local/bin/other-job.sh',
+      '# BEGIN PANPERYSKOP HOLIDAYS CRON',
+      '0 3 * * * /opt/panperyskop/admin/vps/holidays-run.sh',
+      '15 6 * * * /usr/local/bin/second-job.sh',
+      '',
+    ].join('\n');
+    const unterminatedRes = runSnippet({
+      MOCK_CRON_STDOUT: unterminatedBegin,
+      MOCK_CRON_LIST_EXIT: '0',
+    });
+    assert.notEqual(unterminatedRes.status, 0);
+    assert.equal(existsSync(installedCron), false);
+    assert.ok(unterminatedRes.stderr.includes('unterminated'));
+
+    const orphanEnd = [
+      '0 5 * * * /usr/local/bin/other-job.sh',
+      '# END PANPERYSKOP HOLIDAYS CRON',
+      '',
+    ].join('\n');
+    const orphanRes = runSnippet({
+      MOCK_CRON_STDOUT: orphanEnd,
+      MOCK_CRON_LIST_EXIT: '0',
+    });
+    assert.notEqual(orphanRes.status, 0);
+    assert.equal(existsSync(installedCron), false);
+    assert.ok(orphanRes.stderr.includes('unexpected'));
+
+    const nestedBegin = [
+      '# BEGIN PANPERYSKOP HOLIDAYS CRON',
+      '# BEGIN panperyskop-holidays',
+      '# END panperyskop-holidays',
+      '# END PANPERYSKOP HOLIDAYS CRON',
+      '',
+    ].join('\n');
+    const nestedRes = runSnippet({
+      MOCK_CRON_STDOUT: nestedBegin,
+      MOCK_CRON_LIST_EXIT: '0',
+    });
+    assert.notEqual(nestedRes.status, 0);
+    assert.equal(existsSync(installedCron), false);
+    assert.ok(nestedRes.stderr.includes('nested'));
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
 });
 
 test('N3: mergeDegradedOriginCounts applies max(prev, next) only to missingOrigins while completed origins adjust naturally', () => {

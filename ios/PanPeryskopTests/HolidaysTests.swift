@@ -3298,6 +3298,188 @@ final class HolidaysTests: XCTestCase {
             facetSourceOffers: nil
         ))
     }
+
+    func testFilterSheetDefersLastMinuteCountOnV2BrowseAndAllowsApply() {
+        let browseCapabilities = HolidayBrowseCapabilities(
+            termCount: 4,
+            boardMask: 1,
+            flagsMask: 0,
+            nightsMask: 2,
+            hasLastMinute30d: false
+        )
+        let v2BrowseOffer = makeOffer(
+            id: "v2:browse",
+            hotel: "Coral Palm",
+            departureDate: "2027-07-10",
+            browseCapabilities: browseCapabilities
+        )
+        let legacyOffer = makeOffer(
+            id: "v1:offer",
+            hotel: "Coral Palm",
+            departureDate: "2027-07-10"
+        )
+
+        let browseInitial = HolidayFilterState()
+        var lastMinuteDraft = browseInitial
+        lastMinuteDraft.tripTypes = [.lastMinute]
+        var multiTripDraft = browseInitial
+        multiTripDraft.tripTypes = [.lastMinute, .deals]
+
+        XCTAssertTrue(HolidayFilterSheet.shouldDeferCount(
+            offers: [v2BrowseOffer],
+            initial: browseInitial,
+            draft: lastMinuteDraft,
+            facetSourceOffers: [v2BrowseOffer]
+        ))
+        XCTAssertTrue(HolidayFilterSheet.shouldDeferCount(
+            offers: [v2BrowseOffer],
+            initial: browseInitial,
+            draft: lastMinuteDraft,
+            facetSourceOffers: nil
+        ))
+        XCTAssertTrue(HolidayFilterSheet.shouldDeferCount(
+            offers: [v2BrowseOffer],
+            initial: browseInitial,
+            draft: multiTripDraft,
+            facetSourceOffers: [v2BrowseOffer]
+        ))
+        XCTAssertFalse(HolidayFilterSheet.shouldDeferCount(
+            offers: [legacyOffer],
+            initial: browseInitial,
+            draft: lastMinuteDraft,
+            facetSourceOffers: []
+        ))
+
+        var datedInitial = browseInitial
+        datedInitial.dateWindow = HolidayDateWindow(fromIso: "2027-07-01", toIso: "2027-07-20")
+        var datedDraft = datedInitial
+        datedDraft.tripTypes = [.lastMinute]
+        XCTAssertFalse(HolidayFilterSheet.shouldDeferCount(
+            offers: [v2BrowseOffer],
+            initial: datedInitial,
+            draft: datedDraft,
+            facetSourceOffers: [v2BrowseOffer]
+        ))
+
+        let deferredCTA = HolidayFilterSheet.footerCTA(
+            matchingCount: 0,
+            initial: browseInitial,
+            draft: lastMinuteDraft,
+            allowsDeferredLastMinute: true
+        )
+        XCTAssertEqual(deferredCTA.title, "Zastosuj")
+        XCTAssertTrue(deferredCTA.isEnabled)
+
+        let lockedCTA = HolidayFilterSheet.footerCTA(
+            matchingCount: 0,
+            initial: browseInitial,
+            draft: lastMinuteDraft
+        )
+        XCTAssertFalse(lockedCTA.isEnabled)
+    }
+
+    func testOfferRowDetectsOverflowTermURLRefreshForTermPillsStrip() {
+        let baseTerms = (0..<6).map { index in
+            makeOffer(
+                id: "term:\(index)",
+                hotel: "Azure Bay",
+                departureDate: String(format: "2027-06-%02d", 10 + index),
+                price: 2000 + index * 50,
+                offerURL: "https://fly.pl/wycieczka/egipt/azure-bay/oldtoken\(index)123456/"
+            )
+        }
+        var refreshedTerms = baseTerms
+        refreshedTerms[5] = makeOffer(
+            id: "term:5",
+            hotel: "Azure Bay",
+            departureDate: "2027-06-15",
+            price: 2250,
+            offerURL: "https://fly.pl/wycieczka/egipt/azure-bay/newtoken5123456/"
+        )
+
+        let oldGroup = HolidayHotelGroup(id: "g1", primaryOffer: baseTerms[0], terms: baseTerms)
+        let newGroup = HolidayHotelGroup(id: "g1", primaryOffer: refreshedTerms[0], terms: refreshedTerms)
+        let oldPresentation = HolidayRowPresentation.make(
+            for: oldGroup,
+            todayIso: "2027-05-01",
+            referenceYear: 2027,
+            showsOriginTag: false,
+            originCityByCode: [:],
+            region: .fallback
+        )
+        let newPresentation = HolidayRowPresentation.make(
+            for: newGroup,
+            todayIso: "2027-05-01",
+            referenceYear: 2027,
+            showsOriginTag: false,
+            originCityByCode: [:],
+            region: .fallback
+        )
+
+        XCTAssertEqual(oldPresentation.termPills, newPresentation.termPills)
+        XCTAssertEqual(oldPresentation.overflowTermsCount, 2)
+        XCTAssertNotEqual(oldPresentation, newPresentation)
+
+        let oldRow = HolidayOfferRow(
+            offer: oldGroup.primaryOffer,
+            presentation: oldPresentation,
+            isHighlighted: false,
+            onSelect: { _ in },
+            onOpenInSafari: { _ in },
+            onShare: { _ in },
+            onShowAllTerms: { _ in }
+        )
+        let newRow = HolidayOfferRow(
+            offer: newGroup.primaryOffer,
+            presentation: newPresentation,
+            isHighlighted: false,
+            onSelect: { _ in },
+            onOpenInSafari: { _ in },
+            onShare: { _ in },
+            onShowAllTerms: { _ in }
+        )
+        XCTAssertNotEqual(oldRow, newRow)
+
+        let browseCaps = HolidayBrowseCapabilities(
+            termCount: 5,
+            boardMask: 1,
+            flagsMask: 0,
+            nightsMask: 2,
+            hasLastMinute30d: false
+        )
+        let oldBrowse = makeOffer(
+            id: "browse:1",
+            hotel: "Azure Bay",
+            offerURL: "https://fly.pl/wycieczka/egipt/azure-bay/oldbrowse123456/",
+            browseCapabilities: browseCaps
+        )
+        let newBrowse = makeOffer(
+            id: "browse:1",
+            hotel: "Azure Bay",
+            offerURL: "https://fly.pl/wycieczka/egipt/azure-bay/newbrowse123456/",
+            browseCapabilities: browseCaps
+        )
+        let oldBrowsePres = HolidayRowPresentation.make(
+            for: oldBrowse,
+            todayIso: "2027-05-01",
+            referenceYear: 2027,
+            showsOriginTag: false,
+            originCityByCode: [:],
+            region: .fallback
+        )
+        let newBrowsePres = HolidayRowPresentation.make(
+            for: newBrowse,
+            todayIso: "2027-05-01",
+            referenceYear: 2027,
+            showsOriginTag: false,
+            originCityByCode: [:],
+            region: .fallback
+        )
+        XCTAssertTrue(oldBrowsePres.termPills.isEmpty)
+        XCTAssertEqual(oldBrowsePres.overflowTermsCount, 4)
+        XCTAssertEqual(newBrowsePres.overflowTermsCount, 4)
+        XCTAssertNotEqual(oldBrowsePres, newBrowsePres)
+    }
 }
 
 @MainActor

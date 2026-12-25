@@ -495,6 +495,9 @@ final class HolidaysV2Tests: XCTestCase {
         XCTAssertEqual(merged.dayMinPrices["2027-06-01"], 1750)
         XCTAssertEqual(merged.dayMinPrices["2027-06-02"], 2100)
         XCTAssertEqual(merged.dayMinPrices["2027-06-03"], 2300)
+        XCTAssertEqual(merged.dayMinAiPrices["2027-06-01"], 2050)
+        XCTAssertNil(merged.dayMinAiPrices["2027-06-02"])
+        XCTAssertEqual(merged.dayMinAiPrices["2027-06-03"], 2600)
     }
 
     func testLazySearchDocumentsReleaseOnDismissAndLazyRowPaginationAndOriginCap() async {
@@ -1400,5 +1403,240 @@ final class HolidaysV2Tests: XCTestCase {
         let group = try XCTUnwrap(vm.feedPlan.groupedHotels.first)
         let terms = await vm.loadHotelTerms(for: group)
         XCTAssertEqual(terms.map(\.departureDate), ["2027-05-29"])
+    }
+
+    func testV2CalendarMetricsUnfilteredAiOnlyCountryAndDateWindowBranches() async {
+        let catalogData = makeSampleCatalogJSON()
+        StubURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path == "/manifest.json" {
+                let body = """
+                {
+                  "v": 2, "enabled": true, "disabledMessage": null, "gen": "20270501",
+                  "updatedAt": 1809129600000,
+                  "catalogPath": "v2/hotels/catalog.20270501.json",
+                  "catalogEtag": "\\"cat1\\"",
+                  "seoSummaryPath": "v2/seo/summary.20270501.json",
+                  "totalOffers": 550000, "totalHotels": 22000, "activeSources": ["fly.pl"],
+                  "origins": [
+                    {"code":"ALL","city":"Wszystkie","name":"Wszystkie","country":"ALL","tier":0,"offerCount":550000,"hotelCount":22000,"minPricePln":1200,"browsePath":"v2/browse/ALL.20270501.json","calendarPath":"v2/calendar/ALL.20270501.json","termShards":["2027-06-d1","2027-06-d2"]}
+                  ]
+                }
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if path == "/v2/hotels/catalog.20270501.json" {
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, catalogData)
+            }
+            if path == "/v2/calendar/ALL.20270501.json" {
+                let body = """
+                {"v":2,"gen":"20270501","origin":"ALL","updatedAt":1809129600000,"days":{
+                  "2027-04-30":{"count":99,"minPrice":1500,"minAiPrice":1700},
+                  "2027-06-02":{"count":420,"minPrice":1899,"minAiPrice":2100},
+                  "2027-07-10":{"count":510,"minPrice":2050,"minAiPrice":null},
+                  "2027-08-15":{"count":610,"minPrice":2299,"minAiPrice":2499},
+                  "2027-09-01":{"count":300,"minPrice":2150,"minAiPrice":null}
+                }}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if path == "/v2/browse/ALL.20270501.json" {
+                let body = """
+                {"v":2,"gen":"20270501","origin":"ALL","baseDay":"2027-05-01","count":2,
+                  "h":[0,1],"or":[0,1],"src":[0,1],"d":[32,33],"ni":[7,7],"b":[0,1],"op":[0,1],
+                  "z":[1999,2399],"r":[0,0],
+                  "u":["browseCalToken1234567890","/wakacje/grecja/kreta/creta-maris-102051"],
+                  "fl":[0,0],"oc":[1,1],"sc":[900,820],"tc":[10,5],"bm":[1,2],"fm":[0,0],"nm":[2,2],"lm":[0,0]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if path == "/v2/terms/ALL/2027-06-d1.20270501.json" {
+                let body = """
+                {"v":2,"gen":"20270501","origin":"ALL","shardKey":"2027-06-d1","baseDay":"2027-06-01","count":1,
+                  "h":[0],"or":[0],"src":[0],"d":[1],"ni":[7],"b":[0],"op":[0],
+                  "z":[2100],"r":[0],"u":["termsCalToken12345678901"],"fl":[0],"oc":[1]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if path == "/v2/terms/ALL/2027-06-d2.20270501.json" {
+                let body = """
+                {"v":2,"gen":"20270501","origin":"ALL","shardKey":"2027-06-d2","baseDay":"2027-06-01","count":0,
+                  "h":[],"or":[],"src":[],"d":[],"ni":[],"b":[],"op":[],"z":[],"r":[],"u":[],"fl":[],"oc":[]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            return (HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+
+        var currentNow = Date(timeIntervalSince1970: 1_809_129_600)
+        let vm = makeViewModel(nowProvider: { currentNow })
+        await vm.refreshManifestIfNeeded(region: .europePoland, force: true)
+        await vm.loadCurrentOriginIfNeeded()
+        await vm.waitForPlanForTesting()
+
+        XCTAssertEqual(vm.calendarDayCounts?["2027-06-02"], 420)
+        XCTAssertEqual(vm.calendarDayCounts?["2027-08-15"], 610)
+        XCTAssertNil(vm.calendarDayCounts?["2027-04-30"])
+        XCTAssertEqual(vm.calendarDayMinPrices?["2027-06-02"], 1899)
+        XCTAssertEqual(vm.calendarDayMinPrices?["2027-08-15"], 2299)
+
+        var aiOnly = vm.filter
+        aiOnly.boards = [.allInclusive]
+        vm.applyFilterSheet(aiOnly)
+        await vm.waitForPlanForTesting()
+        XCTAssertNil(vm.calendarDayCounts)
+        XCTAssertEqual(vm.calendarDayMinPrices?["2027-06-02"], 2100)
+        XCTAssertNil(vm.calendarDayMinPrices?["2027-07-10"])
+        XCTAssertEqual(vm.calendarDayMinPrices?["2027-08-15"], 2499)
+        XCTAssertNil(vm.calendarDayMinPrices?["2027-04-30"])
+
+        var aiPlus24h = vm.filter
+        aiPlus24h.boards = [.allInclusive, .allInclusive24h]
+        vm.applyFilterSheet(aiPlus24h)
+        await vm.waitForPlanForTesting()
+        XCTAssertNil(vm.calendarDayCounts)
+        XCTAssertEqual(vm.calendarDayMinPrices?["2027-08-15"], 2499)
+
+        var ai24hOnly = vm.filter
+        ai24hOnly.boards = [.allInclusive24h]
+        vm.applyFilterSheet(ai24hOnly)
+        await vm.waitForPlanForTesting()
+        XCTAssertNil(vm.calendarDayCounts)
+        XCTAssertNil(vm.calendarDayMinPrices)
+
+        var hbOnly = vm.filter
+        hbOnly.boards = [.halfBoard]
+        vm.applyFilterSheet(hbOnly)
+        await vm.waitForPlanForTesting()
+        XCTAssertNil(vm.calendarDayCounts)
+        XCTAssertNil(vm.calendarDayMinPrices)
+
+        vm.applyFilterSheet(HolidayFilterState())
+        await vm.waitForPlanForTesting()
+        vm.updateCountries(["Grecja"])
+        await vm.waitForPlanForTesting()
+        XCTAssertNil(vm.calendarDayCounts)
+        XCTAssertNil(vm.calendarDayMinPrices)
+        let countryMonths = CalendarMonthGrid.buildMonths(
+            offsets: Array(0...120),
+            availableDayCounts: vm.calendarDayCounts,
+            dayMinPrices: vm.calendarDayMinPrices,
+            now: currentNow
+        )
+        XCTAssertTrue(countryMonths.allSatisfy { $0.totalEvents == nil })
+
+        let jun1Offset = HolidayFormatters.daysBetween(fromIso: vm.todayIso, toIso: "2027-06-01")!
+        let jun14Offset = HolidayFormatters.daysBetween(fromIso: vm.todayIso, toIso: "2027-06-14")!
+        vm.updateDateRange(DayRange(startOffset: jun1Offset, endOffset: jun14Offset))
+        await vm.waitForOriginFetchForTesting()
+        await vm.waitForPlanForTesting()
+        XCTAssertNil(vm.calendarDayCounts)
+        XCTAssertNil(vm.calendarDayMinPrices)
+
+        vm.updateCountries([])
+        await vm.waitForPlanForTesting()
+        XCTAssertEqual(vm.calendarDayCounts?["2027-08-15"], 610)
+        XCTAssertEqual(vm.calendarDayMinPrices?["2027-08-15"], 2299)
+
+        vm.updateDateRange(.defaultOpen)
+        await vm.waitForOriginFetchForTesting()
+        await vm.waitForPlanForTesting()
+        vm.applyFilterSheet(aiOnly)
+        await vm.waitForPlanForTesting()
+        currentNow = Date(timeIntervalSince1970: 1_818_720_000)
+        vm.refreshTodayCache()
+        await vm.waitForPlanForTesting()
+        XCTAssertEqual(vm.todayIso, "2027-08-20")
+        XCTAssertNil(vm.calendarDayCounts)
+        XCTAssertNil(vm.calendarDayMinPrices)
+    }
+
+    func testColdStartV2CatalogFailureOnBerAndPrgKeepsV2AndRecoversOnPullRefresh() async {
+        let catalogData = makeSampleCatalogJSON()
+        let catalogStatus = LockedList<Int>()
+        catalogStatus.append(500)
+        let requestedPaths = LockedList<String>()
+
+        StubURLProtocol.handler = { request in
+            let host = request.url?.host ?? ""
+            let path = request.url?.path ?? ""
+            requestedPaths.append("\(host)\(path)")
+
+            guard host == "cdn.test.local" else {
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            if path == "/manifest.json" {
+                let body = """
+                {
+                  "v": 2, "enabled": true, "disabledMessage": null, "gen": "20270501",
+                  "updatedAt": 1809129600000,
+                  "catalogPath": "v2/hotels/catalog.20270501.json",
+                  "catalogEtag": "\\"cat1\\"",
+                  "seoSummaryPath": "v2/seo/summary.20270501.json",
+                  "totalOffers": 400, "totalHotels": 40, "activeSources": ["fly.pl"],
+                  "origins": [
+                    {"code":"BER","city":"Berlin","name":"Berlin","country":"DE","tier":2,"offerCount":250,"hotelCount":25,"minPricePln":1400,"browsePath":"v2/browse/BER.20270501.json","calendarPath":"v2/calendar/BER.20270501.json","termShards":["2027-06"]},
+                    {"code":"PRG","city":"Praga","name":"Praga","country":"CZ","tier":2,"offerCount":150,"hotelCount":15,"minPricePln":1450,"browsePath":"v2/browse/PRG.20270501.json","calendarPath":"v2/calendar/PRG.20270501.json","termShards":["2027-06"]}
+                  ]
+                }
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if path == "/v2/hotels/catalog.20270501.json" {
+                let status = catalogStatus.values.last ?? 200
+                guard status == 200 else {
+                    return (HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!, Data())
+                }
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, catalogData)
+            }
+            if path == "/v2/calendar/BER.20270501.json" {
+                let body = """
+                {"v":2,"gen":"20270501","origin":"BER","updatedAt":1809129600000,"days":{"2027-06-05":{"count":20,"minPrice":1800,"minAiPrice":1950}}}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            if path == "/v2/browse/BER.20270501.json" {
+                let body = """
+                {"v":2,"gen":"20270501","origin":"BER","baseDay":"2027-05-01","count":1,
+                  "h":[0],"src":[0],"d":[35],"ni":[7],"b":[0],"op":[0],
+                  "z":[1800],"r":[0],"u":["berRecoveredToken1234567"],"fl":[0],"oc":[1],"sc":[860],"tc":[4],"bm":[1],"fm":[0],"nm":[2],"lm":[0]}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+            return (HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+
+        let berVM = makeViewModel(defaultCityId: "berlin")
+        XCTAssertEqual(berVM.selectedOriginCodes, ["BER"])
+        await berVM.refreshManifestIfNeeded(region: .europePoland, preferredCityId: "berlin", force: true)
+        await berVM.loadCurrentOriginIfNeeded()
+        await berVM.waitForPlanForTesting()
+
+        XCTAssertTrue(berVM.isV2Active)
+        XCTAssertNotNil(berVM.v2Manifest)
+        XCTAssertFalse(berVM.shouldShowSkeleton)
+        XCTAssertTrue(berVM.currentOriginOffers.isEmpty)
+        XCTAssertEqual(berVM.errorMessage, HolidayLoadFailureKind.server.polishMessage)
+        XCTAssertFalse(requestedPaths.values.contains { $0.hasPrefix("api.test.local/") })
+
+        catalogStatus.append(200)
+        await berVM.refreshByPull()
+        await berVM.waitForPlanForTesting()
+
+        XCTAssertTrue(berVM.isV2Active)
+        XCTAssertNil(berVM.errorMessage)
+        XCTAssertEqual(berVM.currentOriginOffers.map(\.originCode), ["BER"])
+
+        catalogStatus.append(408)
+        let prgVM = makeViewModel(defaultCityId: "praga")
+        XCTAssertEqual(prgVM.selectedOriginCodes, ["PRG"])
+        await prgVM.refreshManifestIfNeeded(region: .europePoland, preferredCityId: "praga", force: true)
+        await prgVM.loadCurrentOriginIfNeeded()
+        await prgVM.waitForPlanForTesting()
+
+        XCTAssertTrue(prgVM.isV2Active)
+        XCTAssertNotNil(prgVM.v2Manifest)
+        XCTAssertEqual(prgVM.errorMessage, HolidayLoadFailureKind.timeout.polishMessage)
+        XCTAssertFalse(requestedPaths.values.contains { $0.hasPrefix("api.test.local/") })
     }
 }

@@ -3,53 +3,49 @@ import SwiftUI
 
 extension HolidaysViewModel {
     func rebuildCalendarMetricsIfNeeded() {
+        if isV2Active {
+            rebuildV2CalendarMetrics()
+            return
+        }
         let hasCalendarFilter = !filter.countries.isEmpty || !filter.boards.isEmpty
-        if hasCalendarFilter {
-            rebuildFilteredCalendarMetrics()
-            return
-        }
-        if applyRawV2CalendarMetricsIfCurrent() {
-            return
-        }
-        applyOfferDerivedCalendarMetrics(from: mergedCurrentOffers, applyFilter: false)
+        applyOfferDerivedCalendarMetrics(from: mergedCurrentOffers, applyFilter: hasCalendarFilter)
     }
 
-    private func applyRawV2CalendarMetricsIfCurrent() -> Bool {
+    private func rebuildV2CalendarMetrics() {
+        guard let raw = currentRawV2CalendarMetrics() else {
+            clearCalendarMetrics()
+            return
+        }
+        if filter.countries.isEmpty && filter.boards.isEmpty {
+            let counts = raw.dayCounts.filter { $0.key >= todayIso }
+            let prices = raw.dayMinPrices.filter { $0.key >= todayIso }
+            calendarDayCounts = counts.isEmpty ? nil : counts
+            calendarDayMinPrices = prices.isEmpty ? nil : prices
+            return
+        }
+        if isAllInclusiveV2CalendarFilter {
+            let aiPrices = raw.dayMinAiPrices.filter { $0.key >= todayIso }
+            calendarDayCounts = nil
+            calendarDayMinPrices = aiPrices.isEmpty ? nil : aiPrices
+            return
+        }
+        clearCalendarMetrics()
+    }
+
+    private func clearCalendarMetrics() {
+        calendarDayCounts = nil
+        calendarDayMinPrices = nil
+    }
+
+    private func currentRawV2CalendarMetrics() -> HolidayV2CalendarMetrics? {
         let currentV2Key = originSelectionKey(for: effectiveV2OriginCodes)
-        guard isV2Active,
-              v2CalendarSelectionKey == currentV2Key,
-              let raw = v2RawCalendarMetrics
-        else {
-            return false
-        }
-        calendarDayCounts = raw.dayCounts.filter { $0.key >= todayIso }
-        calendarDayMinPrices = raw.dayMinPrices.filter { $0.key >= todayIso }
-        return true
+        guard v2CalendarSelectionKey == currentV2Key else { return nil }
+        return v2RawCalendarMetrics
     }
 
-    private func rebuildFilteredCalendarMetrics() {
-        let sourceOffers = calendarMetricSourceOffers()
-        guard !sourceOffers.isEmpty else {
-            if !applyRawV2CalendarMetricsIfCurrent() {
-                calendarDayCounts = nil
-                calendarDayMinPrices = nil
-            }
-            return
-        }
-        applyOfferDerivedCalendarMetrics(from: sourceOffers, applyFilter: true)
-    }
-
-    private func calendarMetricSourceOffers() -> [HolidayOffer] {
-        guard isV2Active, filter.dateWindow != nil else {
-            return mergedCurrentOffers
-        }
-        let browseFallback = currentV2OriginFallbackOffers()
-        guard !browseFallback.isEmpty else {
-            return mergedCurrentOffers
-        }
-        var seenIDs: Set<String> = []
-        seenIDs.reserveCapacity(browseFallback.count + mergedCurrentOffers.count)
-        return (browseFallback + mergedCurrentOffers).filter { seenIDs.insert($0.id).inserted }
+    private var isAllInclusiveV2CalendarFilter: Bool {
+        guard filter.countries.isEmpty else { return false }
+        return filter.boards == [.allInclusive] || filter.boards == [.allInclusive, .allInclusive24h]
     }
 
     private func applyOfferDerivedCalendarMetrics(

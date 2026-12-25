@@ -3,9 +3,20 @@ import Foundation
 struct HolidayV2CalendarMetrics: Equatable, Sendable {
     let dayCounts: [String: Int]
     let dayMinPrices: [String: Int]
+    let dayMinAiPrices: [String: Int]
+
+    init(
+        dayCounts: [String: Int],
+        dayMinPrices: [String: Int],
+        dayMinAiPrices: [String: Int] = [:]
+    ) {
+        self.dayCounts = dayCounts
+        self.dayMinPrices = dayMinPrices
+        self.dayMinAiPrices = dayMinAiPrices
+    }
 
     var isEmpty: Bool {
-        dayCounts.isEmpty && dayMinPrices.isEmpty
+        dayCounts.isEmpty && dayMinPrices.isEmpty && dayMinAiPrices.isEmpty
     }
 }
 
@@ -161,19 +172,36 @@ enum HolidayV2ShardDecoder: Sendable {
     static func mergeCalendarMetrics(_ shards: [HolidayV2CalendarShard]) -> HolidayV2CalendarMetrics {
         var counts: [String: Int] = [:]
         var minPrices: [String: Int] = [:]
+        var minAiPrices: [String: Int] = [:]
         for shard in shards {
-            accumulateCalendar(shard, counts: &counts, minPrices: &minPrices)
+            accumulateCalendar(
+                shard,
+                counts: &counts,
+                minPrices: &minPrices,
+                minAiPrices: &minAiPrices
+            )
         }
-        return HolidayV2CalendarMetrics(dayCounts: counts, dayMinPrices: minPrices)
+        return HolidayV2CalendarMetrics(
+            dayCounts: counts,
+            dayMinPrices: minPrices,
+            dayMinAiPrices: minAiPrices
+        )
     }
 
     private static func accumulateCalendar(
         _ shard: HolidayV2CalendarShard,
         counts: inout [String: Int],
-        minPrices: inout [String: Int]
+        minPrices: inout [String: Int],
+        minAiPrices: inout [String: Int]
     ) {
         for (day, entry) in shard.days {
-            accumulateCalendarEntry(day: day, entry: entry, counts: &counts, minPrices: &minPrices)
+            accumulateCalendarEntry(
+                day: day,
+                entry: entry,
+                counts: &counts,
+                minPrices: &minPrices,
+                minAiPrices: &minAiPrices
+            )
         }
     }
 
@@ -181,12 +209,24 @@ enum HolidayV2ShardDecoder: Sendable {
         day: String,
         entry: HolidayV2CalendarDayEntry,
         counts: inout [String: Int],
-        minPrices: inout [String: Int]
+        minPrices: inout [String: Int],
+        minAiPrices: inout [String: Int]
     ) {
         guard entry.count > 0 else { return }
         counts[day, default: 0] += entry.count
-        guard entry.minPrice > 0 else { return }
-        minPrices[day] = min(minPrices[day] ?? entry.minPrice, entry.minPrice)
+        recordMinimumPrice(entry.minPrice, forDay: day, into: &minPrices)
+        if let minAiPrice = entry.minAiPrice {
+            recordMinimumPrice(minAiPrice, forDay: day, into: &minAiPrices)
+        }
+    }
+
+    private static func recordMinimumPrice(
+        _ price: Int,
+        forDay day: String,
+        into table: inout [String: Int]
+    ) {
+        guard price > 0 else { return }
+        table[day] = min(table[day] ?? price, price)
     }
 
     private static func decode(

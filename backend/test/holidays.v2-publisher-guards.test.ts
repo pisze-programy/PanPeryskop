@@ -49,12 +49,15 @@ import { ALL_HOLIDAY_AIRPORT_CODES } from '../src/seed/executors/vps/holidays/gu
 import { runHolidaysJob } from '../src/seed/executors/vps/holidays/pipeline';
 import type { HolidaysJobResult } from '../src/seed/executors/vps/holidays/types';
 import {
+  readStoredGenHistory,
   readStoredV2OfferCount,
   readStoredV2OriginCounts,
 } from '../src/seed/executors/vps/holidays/v2MetaStore';
 import {
   DEGRADED_MARKER_FILENAME,
+  mergeDegradedOriginCounts,
   publishV2Shards,
+  readStoredCarriedOriginSince,
 } from '../src/seed/executors/vps/holidays/v2Publisher';
 
 const FLY_TOKEN_PREFIX = 'pcIXoyTq4bfBwUAX_BLGwcAAogPvEux4w';
@@ -245,8 +248,9 @@ test('degraded publish carries forward missing origin shards, writes degraded ma
 
     assert.equal(readStoredV2OfferCount(db.sqlite), 151);
     const storedOrigins = readStoredV2OriginCounts(db.sqlite);
-    assert.equal(storedOrigins?.get('WAW'), 120);
+    assert.equal(storedOrigins?.get('WAW'), 80);
     assert.equal(storedOrigins?.get('SZY'), 31);
+    assert.equal(readStoredCarriedOriginSince(db.sqlite).get('SZY'), '2027-05-05');
 
     clearStagedScoredOffers(db.sqlite);
     stageScoredOfferBatch(
@@ -307,6 +311,7 @@ test('degraded publish carries forward missing origin shards, writes degraded ma
     assert.equal(existsSync(markerPath), false);
     assert.equal(readStoredV2OfferCount(db.sqlite), 138);
     assert.equal(readStoredV2OriginCounts(db.sqlite)?.get('WAW'), 110);
+    assert.equal(readStoredCarriedOriginSince(db.sqlite).size, 0);
   } finally {
     db.close();
     rmSync(workDir, { recursive: true, force: true });
@@ -834,4 +839,395 @@ test('deploy-holidays.sh verifies Europe/Warsaw timezone and scopes crontab clea
     '0 5 * * * /usr/local/bin/other-job.sh',
     '15 6 * * * /usr/local/bin/second-job.sh',
   ]);
+});
+
+test('N3: mergeDegradedOriginCounts applies max(prev, next) only to missingOrigins while completed origins adjust naturally', () => {
+  const previous = new Map([
+    ['WAW', 120],
+    ['POZ', 80],
+    ['SZY', 35],
+    ['IEG', 25],
+    ['RDO', 12],
+  ]);
+  const next = new Map([
+    ['WAW', 90],
+    ['POZ', 95],
+    ['SZY', 30],
+  ]);
+
+  const merged = mergeDegradedOriginCounts(previous, next, ['SZY', 'IEG']);
+  assert.equal(merged.get('WAW'), 90);
+  assert.equal(merged.get('POZ'), 95);
+  assert.equal(merged.get('SZY'), 35);
+  assert.equal(merged.get('IEG'), 25);
+  assert.equal(merged.has('RDO'), false);
+});
+
+test('N2: post-carry per-airport retention guard aborts when carry-forward yields 0 rows for an origin with prev >= 20', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'holidays-v2-post-carry-guard-'));
+  const cdnDir = join(workDir, 'cdn');
+  const dbPath = join(workDir, 'holidays.sqlite');
+  const db = openHolidaysLocalDb(dbPath);
+
+  try {
+    const wawOffers = Array.from({ length: 120 }, (_, i) => makeOffer('WAW', i));
+    const szyShortLived = Array.from({ length: 25 }, (_, i) =>
+      makeOffer('SZY', i, { departureDate: '2027-05-03' }),
+    );
+    stageScoredOfferBatch(db.sqlite, [...wawOffers, ...szyShortLived]);
+
+    const clean = await publishV2Shards(
+      db,
+      'postc001',
+      new Map([
+        ['WAW', 120],
+        ['SZY', 25],
+      ]),
+      [makeFlyResult()],
+      null,
+      {
+        baseUrl: '',
+        token: '',
+        dbPath,
+        todayIso: '2027-05-01',
+        nowMs: Date.parse('2027-05-01T02:00:00Z'),
+        dryRun: false,
+        skipImageHead: true,
+        snitchEnv: {},
+        cdnEnv: { HOLIDAYS_CDN_MODE: 'local', HOLIDAYS_CDN_DIR: cdnDir },
+        v2Generation: 'gen_postc_base',
+      },
+    );
+    assert.equal(clean.publish?.generation, 'gen_postc_base');
+
+    clearStagedScoredOffers(db.sqlite);
+    stageScoredOfferBatch(db.sqlite, wawOffers);
+    const degradedFly = makeFlyResult({
+      completedOrigins: ALL_HOLIDAY_AIRPORT_CODES.filter((code) => code !== 'SZY'),
+      errors: ['SZY/2027-05: timeout'],
+    });
+    const abortedEmptyCarry = await publishV2Shards(
+      db,
+      'postc002',
+      new Map([['WAW', 120]]),
+      [degradedFly],
+      null,
+      {
+        baseUrl: '',
+        token: '',
+        dbPath,
+        todayIso: '2027-05-05',
+        nowMs: Date.parse('2027-05-05T02:00:00Z'),
+        dryRun: false,
+        skipImageHead: true,
+        snitchEnv: {},
+        cdnEnv: { HOLIDAYS_CDN_MODE: 'local', HOLIDAYS_CDN_DIR: cdnDir },
+        v2Generation: 'gen_postc_empty_szy',
+      },
+    );
+    assert.equal(abortedEmptyCarry.publish, null);
+    assert.equal(readManifest(cdnDir).gen, 'gen_postc_base');
+    assert.equal(readManifest(cdnDir).origins.find((o) => o.code === 'SZY')?.offerCount, 25);
+  } finally {
+    db.close();
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('N2: consecutive carry-forward caps at 2 days per origin, aborts on day > 2, and clears key on fresh publish', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'holidays-v2-carry-cap-'));
+  const cdnDir = join(workDir, 'cdn');
+  const dbPath = join(workDir, 'holidays.sqlite');
+  const db = openHolidaysLocalDb(dbPath);
+
+  try {
+    const wawOffers = Array.from({ length: 120 }, (_, i) => makeOffer('WAW', i));
+    const szyOffers = Array.from({ length: 25 }, (_, i) =>
+      makeOffer('SZY', i, { departureDate: '2027-07-18' }),
+    );
+    const iegOffers = Array.from({ length: 25 }, (_, i) =>
+      makeOffer('IEG', i, { departureDate: '2027-07-18' }),
+    );
+    stageScoredOfferBatch(db.sqlite, [...wawOffers, ...szyOffers, ...iegOffers]);
+
+    const day0 = await publishV2Shards(
+      db,
+      'capday00',
+      new Map([
+        ['WAW', 120],
+        ['SZY', 25],
+        ['IEG', 25],
+      ]),
+      [makeFlyResult()],
+      null,
+      {
+        baseUrl: '',
+        token: '',
+        dbPath,
+        todayIso: '2027-05-01',
+        nowMs: Date.parse('2027-05-01T02:00:00Z'),
+        dryRun: false,
+        skipImageHead: true,
+        snitchEnv: {},
+        cdnEnv: { HOLIDAYS_CDN_MODE: 'local', HOLIDAYS_CDN_DIR: cdnDir },
+        v2Generation: 'cap_day0',
+      },
+    );
+    assert.equal(day0.publish?.generation, 'cap_day0');
+    assert.equal(readStoredCarriedOriginSince(db.sqlite).size, 0);
+
+    const missingSzyAndIeg = makeFlyResult({
+      completedOrigins: ALL_HOLIDAY_AIRPORT_CODES.filter((code) => code !== 'SZY' && code !== 'IEG'),
+      errors: ['SZY/2027-07: HTTP 503', 'IEG/2027-07: HTTP 503'],
+    });
+    const missingSzyOnly = makeFlyResult({
+      completedOrigins: ALL_HOLIDAY_AIRPORT_CODES.filter((code) => code !== 'SZY'),
+      errors: ['SZY/2027-07: HTTP 503'],
+    });
+
+    clearStagedScoredOffers(db.sqlite);
+    stageScoredOfferBatch(db.sqlite, wawOffers);
+    const day1 = await publishV2Shards(
+      db,
+      'capday01',
+      new Map([['WAW', 120]]),
+      [missingSzyAndIeg],
+      null,
+      {
+        baseUrl: '',
+        token: '',
+        dbPath,
+        todayIso: '2027-05-02',
+        nowMs: Date.parse('2027-05-02T02:00:00Z'),
+        dryRun: false,
+        skipImageHead: true,
+        snitchEnv: {},
+        cdnEnv: { HOLIDAYS_CDN_MODE: 'local', HOLIDAYS_CDN_DIR: cdnDir },
+        v2Generation: 'cap_day1',
+      },
+    );
+    assert.equal(day1.publish?.generation, 'cap_day1');
+    assert.equal(readStoredCarriedOriginSince(db.sqlite).get('SZY'), '2027-05-02');
+    assert.equal(readStoredCarriedOriginSince(db.sqlite).get('IEG'), '2027-05-02');
+
+    clearStagedScoredOffers(db.sqlite);
+    stageScoredOfferBatch(db.sqlite, [...wawOffers, ...iegOffers]);
+    const day2 = await publishV2Shards(
+      db,
+      'capday02',
+      new Map([
+        ['WAW', 120],
+        ['IEG', 25],
+      ]),
+      [missingSzyOnly],
+      null,
+      {
+        baseUrl: '',
+        token: '',
+        dbPath,
+        todayIso: '2027-05-03',
+        nowMs: Date.parse('2027-05-03T02:00:00Z'),
+        dryRun: false,
+        skipImageHead: true,
+        snitchEnv: {},
+        cdnEnv: { HOLIDAYS_CDN_MODE: 'local', HOLIDAYS_CDN_DIR: cdnDir },
+        v2Generation: 'cap_day2',
+      },
+    );
+    assert.equal(day2.publish?.generation, 'cap_day2');
+    assert.equal(readStoredCarriedOriginSince(db.sqlite).get('SZY'), '2027-05-02');
+    assert.equal(readStoredCarriedOriginSince(db.sqlite).has('IEG'), false);
+
+    clearStagedScoredOffers(db.sqlite);
+    stageScoredOfferBatch(db.sqlite, [...wawOffers, ...iegOffers]);
+    const day3 = await publishV2Shards(
+      db,
+      'capday03',
+      new Map([
+        ['WAW', 120],
+        ['IEG', 25],
+      ]),
+      [missingSzyOnly],
+      null,
+      {
+        baseUrl: '',
+        token: '',
+        dbPath,
+        todayIso: '2027-05-04',
+        nowMs: Date.parse('2027-05-04T02:00:00Z'),
+        dryRun: false,
+        skipImageHead: true,
+        snitchEnv: {},
+        cdnEnv: { HOLIDAYS_CDN_MODE: 'local', HOLIDAYS_CDN_DIR: cdnDir },
+        v2Generation: 'cap_day3',
+      },
+    );
+    assert.equal(day3.publish?.generation, 'cap_day3');
+    assert.equal(readStoredCarriedOriginSince(db.sqlite).get('SZY'), '2027-05-02');
+
+    clearStagedScoredOffers(db.sqlite);
+    stageScoredOfferBatch(db.sqlite, [...wawOffers, ...iegOffers]);
+    const day4Expired = await publishV2Shards(
+      db,
+      'capday04',
+      new Map([
+        ['WAW', 120],
+        ['IEG', 25],
+      ]),
+      [missingSzyOnly],
+      null,
+      {
+        baseUrl: '',
+        token: '',
+        dbPath,
+        todayIso: '2027-05-05',
+        nowMs: Date.parse('2027-05-05T02:00:00Z'),
+        dryRun: false,
+        skipImageHead: true,
+        snitchEnv: {},
+        cdnEnv: { HOLIDAYS_CDN_MODE: 'local', HOLIDAYS_CDN_DIR: cdnDir },
+        v2Generation: 'cap_day4_blocked',
+      },
+    );
+    assert.equal(day4Expired.publish, null);
+    assert.equal(readManifest(cdnDir).gen, 'cap_day3');
+    assert.equal(readStoredCarriedOriginSince(db.sqlite).get('SZY'), '2027-05-02');
+
+    clearStagedScoredOffers(db.sqlite);
+    stageScoredOfferBatch(db.sqlite, [...wawOffers, ...szyOffers, ...iegOffers]);
+    const day5Recovered = await publishV2Shards(
+      db,
+      'capday05',
+      new Map([
+        ['WAW', 120],
+        ['SZY', 25],
+        ['IEG', 25],
+      ]),
+      [makeFlyResult()],
+      null,
+      {
+        baseUrl: '',
+        token: '',
+        dbPath,
+        todayIso: '2027-05-06',
+        nowMs: Date.parse('2027-05-06T02:00:00Z'),
+        dryRun: false,
+        skipImageHead: true,
+        snitchEnv: {},
+        cdnEnv: { HOLIDAYS_CDN_MODE: 'local', HOLIDAYS_CDN_DIR: cdnDir },
+        v2Generation: 'cap_day5_clean',
+      },
+    );
+    assert.equal(day5Recovered.publish?.generation, 'cap_day5_clean');
+    assert.equal(readStoredCarriedOriginSince(db.sqlite).size, 0);
+  } finally {
+    db.close();
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('N6: degraded marker writes before publishGeneration, restores on publish throw, and never blocks SQLite baseline persistence', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'holidays-v2-marker-n6-'));
+  const cdnDir = join(workDir, 'cdn');
+  const dbPath = join(workDir, 'holidays.sqlite');
+  const db = openHolidaysLocalDb(dbPath);
+  const markerPath = join(cdnDir, DEGRADED_MARKER_FILENAME);
+
+  try {
+    stageScoredOfferBatch(db.sqlite, [makeOffer('WAW', 0)]);
+    const degradedFly = makeFlyResult({
+      completedOrigins: ALL_HOLIDAY_AIRPORT_CODES.filter((code) => code !== 'SZY'),
+      errors: ['SZY/2027-07: HTTP 503'],
+    });
+    const localPublisher = new LocalStaticCdnPublisher({ cdnDir });
+    let markerSeenDuringPublish: string | null = null;
+    const observingPublisher = {
+      async publishGeneration(gen: string, artifacts: Iterable<readonly [string, string]>) {
+        markerSeenDuringPublish = existsSync(markerPath)
+          ? readFileSync(markerPath, 'utf8').trim()
+          : null;
+        return localPublisher.publishGeneration(gen, artifacts);
+      },
+      pruneOldGenerations: localPublisher.pruneOldGenerations.bind(localPublisher),
+    };
+
+    const pub1 = await publishV2Shards(
+      db,
+      'n6gen001',
+      new Map([['WAW', 1]]),
+      [degradedFly],
+      null,
+      {
+        baseUrl: '',
+        token: '',
+        dbPath,
+        todayIso: '2027-05-01',
+        nowMs: Date.parse('2027-05-01T02:00:00Z'),
+        dryRun: false,
+        skipImageHead: true,
+        snitchEnv: {},
+        cdnPublisher: observingPublisher,
+        cdnEnv: { HOLIDAYS_CDN_MODE: 'local', HOLIDAYS_CDN_DIR: cdnDir },
+        v2Generation: 'n6_degraded_1',
+      },
+    );
+    assert.equal(pub1.publish?.generation, 'n6_degraded_1');
+    assert.equal(markerSeenDuringPublish, 'n6_degraded_1');
+
+    const throwingPublisher = {
+      async publishGeneration() {
+        throw new Error('simulated publish crash');
+      },
+      pruneOldGenerations: localPublisher.pruneOldGenerations.bind(localPublisher),
+    };
+    await assert.rejects(
+      () =>
+        publishV2Shards(db, 'n6gen002', new Map([['WAW', 1]]), [degradedFly], null, {
+          baseUrl: '',
+          token: '',
+          dbPath,
+          todayIso: '2027-05-01',
+          nowMs: Date.parse('2027-05-01T04:00:00Z'),
+          dryRun: false,
+          skipImageHead: true,
+          snitchEnv: {},
+          cdnPublisher: throwingPublisher,
+          cdnEnv: { HOLIDAYS_CDN_MODE: 'local', HOLIDAYS_CDN_DIR: cdnDir },
+          v2Generation: 'n6_degraded_crash',
+        }),
+      /simulated publish crash/,
+    );
+    assert.equal(readFileSync(markerPath, 'utf8').trim(), 'n6_degraded_1');
+    assert.deepEqual(readStoredGenHistory(db.sqlite), ['n6_degraded_1']);
+
+    rmSync(markerPath, { force: true });
+    mkdirSync(markerPath, { recursive: true });
+    writeFileSync(join(markerPath, 'blocker.txt'), 'blocks renameSync');
+
+    const pub3 = await publishV2Shards(
+      db,
+      'n6gen003',
+      new Map([['WAW', 1]]),
+      [degradedFly],
+      null,
+      {
+        baseUrl: '',
+        token: '',
+        dbPath,
+        todayIso: '2027-05-01',
+        nowMs: Date.parse('2027-05-01T06:00:00Z'),
+        dryRun: false,
+        skipImageHead: true,
+        snitchEnv: {},
+        cdnEnv: { HOLIDAYS_CDN_MODE: 'local', HOLIDAYS_CDN_DIR: cdnDir },
+        v2Generation: 'n6_marker_fail_safe',
+      },
+    );
+    assert.equal(pub3.publish?.generation, 'n6_marker_fail_safe');
+    assert.equal(readStoredGenHistory(db.sqlite)[0], 'n6_marker_fail_safe');
+    assert.equal(readStoredV2OfferCount(db.sqlite), 1);
+  } finally {
+    db.close();
+    rmSync(workDir, { recursive: true, force: true });
+  }
 });

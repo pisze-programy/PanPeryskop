@@ -313,7 +313,7 @@ function findDroppedAirportReason(
   return `v2 airport ${airportCode} dropped >50% (${next} < ${minAllowed}, prev=${prev})`;
 }
 
-function checkPerAirportRetentionGuard(
+export function checkPerAirportRetentionGuard(
   previousCounts: ReadonlyMap<string, number> | undefined,
   nextCounts: ReadonlyMap<string, number> | undefined,
   excludedOrigins: ReadonlySet<string> = new Set(),

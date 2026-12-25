@@ -15,6 +15,7 @@ import { gunzipSync } from 'node:zlib';
 import type { HolidaySourceHost } from '../../../../config/holidayProviders';
 import {
   ISO_DATE_RE,
+  KNOWN_ORIGIN_IATAS,
   v2SingleOriginTermsPath,
   type BoardGroup,
   type HolidayDiscountSource,
@@ -25,12 +26,14 @@ import {
   type HolidayV2TermsShard,
 } from '../../../../config/holidays';
 import {
+  diffIsoDays,
   HOLIDAY_SIGNAL_CITY_BREAK,
   HOLIDAY_SIGNAL_FIRST_MINUTE,
   HOLIDAY_SIGNAL_HIST_DROP,
   HOLIDAY_SIGNAL_LAST_MINUTE,
   HOLIDAY_SIGNAL_OP_PROMO,
   HOLIDAY_SIGNAL_ROUND_TRIP,
+  isValidIsoDate,
   TG_CITY_BREAK,
   TG_FIRST_MINUTE,
   TG_LAST_MINUTE,
@@ -66,7 +69,11 @@ import {
   type HolidayV2OfferSource,
 } from '../../../../holidays/v2';
 import { snitchReport, type SnitchEnv } from '../../../alert';
-import { evaluateV2PublishGuard, type PrimaryFlyGuardResult } from './guards';
+import {
+  checkPerAirportRetentionGuard,
+  evaluateV2PublishGuard,
+  type PrimaryFlyGuardResult,
+} from './guards';
 import { fetchWorkerKillSwitchStatus, type WorkerStateResponse } from './killSwitch';
 import { logHolidays } from './log';
 import type {
@@ -81,6 +88,8 @@ import {
 } from './v2ManifestStore';
 
 export const DEGRADED_MARKER_FILENAME = '.v2-degraded-gen';
+export const META_V2_CARRIED_ORIGIN_SINCE_KEY = 'v2_carried_origin_since';
+export const MAX_CARRY_FORWARD_DAYS = 2;
 
 const VALID_GENERATION_RE = /^[A-Za-z0-9_-]+$/;
 const SCORED_STREAM_BATCH_SIZE = 2_000;
@@ -235,46 +244,178 @@ function resolveLocalCdnDir(
   return null;
 }
 
-function writeDegradedMarker(cdnDir: string, gen: string): void {
-  mkdirSync(cdnDir, { recursive: true, mode: MARKER_DIR_MODE });
-  chmodSync(cdnDir, MARKER_DIR_MODE);
+function readDegradedMarkerSafe(cdnDir: string): string | null {
   const markerPath = join(cdnDir, DEGRADED_MARKER_FILENAME);
-  const tmpPath = `${markerPath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
-  writeFileSync(tmpPath, `${gen}\n`, { mode: MARKER_FILE_MODE });
-  chmodSync(tmpPath, MARKER_FILE_MODE);
-  renameSync(tmpPath, markerPath);
+  if (!existsSync(markerPath)) return null;
+  try {
+    const content = readFileSync(markerPath, 'utf8').trim();
+    return content.length > 0 ? content : null;
+  } catch {
+    return null;
+  }
 }
 
-function clearDegradedMarker(cdnDir: string): void {
-  const markerPath = join(cdnDir, DEGRADED_MARKER_FILENAME);
+function unlinkIgnoreMissing(filePath: string): void {
   try {
-    unlinkSync(markerPath);
+    unlinkSync(filePath);
   } catch (err) {
     if ((err as NodeJS.ErrnoException | null)?.code !== 'ENOENT') throw err;
   }
 }
 
-function syncDegradedMarker(cdnDir: string | null, gen: string, isDegraded: boolean): void {
-  if (!cdnDir) return;
-  if (isDegraded) {
-    writeDegradedMarker(cdnDir, gen);
+function unlinkBestEffort(filePath: string): void {
+  try {
+    unlinkIgnoreMissing(filePath);
+  } catch {
     return;
   }
-  clearDegradedMarker(cdnDir);
+}
+
+function writeDegradedMarker(cdnDir: string, gen: string): void {
+  mkdirSync(cdnDir, { recursive: true, mode: MARKER_DIR_MODE });
+  chmodSync(cdnDir, MARKER_DIR_MODE);
+  const markerPath = join(cdnDir, DEGRADED_MARKER_FILENAME);
+  const tmpPath = `${markerPath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
+  try {
+    writeFileSync(tmpPath, `${gen}\n`, { mode: MARKER_FILE_MODE });
+    chmodSync(tmpPath, MARKER_FILE_MODE);
+    renameSync(tmpPath, markerPath);
+  } catch (err) {
+    unlinkBestEffort(tmpPath);
+    throw err;
+  }
+}
+
+function writeDegradedMarkerSafely(cdnDir: string | null, gen: string): boolean {
+  if (!cdnDir) return false;
+  try {
+    writeDegradedMarker(cdnDir, gen);
+    return true;
+  } catch (err) {
+    logHolidays(`WARN: failed to write degraded marker for ${gen}: ${(err as Error).message}`);
+    return false;
+  }
+}
+
+function clearDegradedMarkerSafely(cdnDir: string | null): void {
+  if (!cdnDir) return;
+  try {
+    unlinkIgnoreMissing(join(cdnDir, DEGRADED_MARKER_FILENAME));
+  } catch (err) {
+    logHolidays(`WARN: failed to clear degraded marker: ${(err as Error).message}`);
+  }
+}
+
+function restoreDegradedMarkerSafely(
+  cdnDir: string | null,
+  previousMarkerGen: string | null,
+): void {
+  if (!cdnDir) return;
+  if (previousMarkerGen) {
+    writeDegradedMarkerSafely(cdnDir, previousMarkerGen);
+    return;
+  }
+  clearDegradedMarkerSafely(cdnDir);
+}
+
+function ensureCarriedMetaTable(sqlite: DatabaseSync): void {
+  sqlite.exec(
+    `CREATE TABLE IF NOT EXISTS local_holidays_meta (
+       key TEXT PRIMARY KEY,
+       value TEXT NOT NULL,
+       updated_at INTEGER NOT NULL
+     );`,
+  );
+}
+
+function recordValidCarriedOriginSince(
+  target: Map<string, string>,
+  code: string,
+  rawSince: unknown,
+): void {
+  if (!KNOWN_ORIGIN_IATAS.has(code)) return;
+  if (typeof rawSince !== 'string' || !isValidIsoDate(rawSince)) return;
+  target.set(code, rawSince);
+}
+
+function parseCarriedOriginSinceObject(parsed: unknown): Map<string, string> {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return new Map();
+  const map = new Map<string, string>();
+  Object.entries(parsed as Record<string, unknown>).forEach(([code, value]) =>
+    recordValidCarriedOriginSince(map, code, value),
+  );
+  return map;
+}
+
+function parseCarriedOriginSinceJson(raw: string): Map<string, string> {
+  try {
+    return parseCarriedOriginSinceObject(JSON.parse(raw) as unknown);
+  } catch {
+    return new Map();
+  }
+}
+
+export function readStoredCarriedOriginSince(sqlite: DatabaseSync): Map<string, string> {
+  ensureCarriedMetaTable(sqlite);
+  const row = sqlite
+    .prepare('SELECT value FROM local_holidays_meta WHERE key = ?')
+    .get(META_V2_CARRIED_ORIGIN_SINCE_KEY) as { value?: string } | undefined;
+  if (!row?.value) return new Map();
+  return parseCarriedOriginSinceJson(row.value);
+}
+
+export function persistCarriedOriginSince(
+  sqlite: DatabaseSync,
+  carriedSince: ReadonlyMap<string, string>,
+  nowMs: number,
+): void {
+  ensureCarriedMetaTable(sqlite);
+  const serialized = JSON.stringify(Object.fromEntries(carriedSince.entries()));
+  sqlite
+    .prepare(
+      `INSERT INTO local_holidays_meta (key, value, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET
+         value = excluded.value,
+         updated_at = excluded.updated_at`,
+    )
+    .run(META_V2_CARRIED_ORIGIN_SINCE_KEY, serialized, nowMs);
+}
+
+export function computeNextCarriedOriginSince(
+  previousSince: ReadonlyMap<string, string>,
+  carriedCounts: ReadonlyMap<string, number>,
+  missingOrigins: readonly string[],
+  freshOriginCounts: ReadonlyMap<string, number>,
+  todayIso: string,
+): Map<string, string> {
+  const missingSet = new Set(missingOrigins);
+  const next = new Map<string, string>();
+  [...previousSince.entries()]
+    .filter(([code]) => missingSet.has(code) && (freshOriginCounts.get(code) ?? 0) === 0)
+    .forEach(([code, sinceIso]) => next.set(code, sinceIso));
+  [...carriedCounts.keys()]
+    .filter((code) => !next.has(code))
+    .forEach((code) => next.set(code, todayIso));
+  return next;
 }
 
 export function mergeDegradedOriginCounts(
   previousCounts: ReadonlyMap<string, number>,
   nextCounts: ReadonlyMap<string, number>,
+  missingOrigins: readonly string[] = [],
 ): Map<string, number> {
+  const missingSet = new Set(missingOrigins);
   const merged = new Map<string, number>();
-  for (const [code, prev] of previousCounts) {
-    merged.set(code, prev);
-  }
-  for (const [code, next] of nextCounts) {
-    const prev = merged.get(code) ?? 0;
-    merged.set(code, Math.max(prev, next));
-  }
+  nextCounts.forEach((next, code) => {
+    const prev = previousCounts.get(code) ?? 0;
+    merged.set(code, missingSet.has(code) ? Math.max(prev, next) : next);
+  });
+  [...missingSet]
+    .filter((code) => !merged.has(code) && previousCounts.has(code))
+    .forEach((code) => {
+      merged.set(code, previousCounts.get(code)!);
+    });
   return merged;
 }
 
@@ -298,13 +439,18 @@ export function resolvePersistedV2Baseline(
   nextOfferCount: number,
   previousOriginCounts: ReadonlyMap<string, number>,
   nextOriginCounts: ReadonlyMap<string, number>,
+  missingOrigins: readonly string[] = [],
 ): { offerCount: number; originCounts: ReadonlyMap<string, number> } {
   if (!isDegraded) {
     return { offerCount: nextOfferCount, originCounts: nextOriginCounts };
   }
   return {
     offerCount: Math.max(previousOfferCount, nextOfferCount),
-    originCounts: mergeDegradedOriginCounts(previousOriginCounts, nextOriginCounts),
+    originCounts: mergeDegradedOriginCounts(
+      previousOriginCounts,
+      nextOriginCounts,
+      missingOrigins,
+    ),
   };
 }
 
@@ -512,17 +658,35 @@ function carryForwardSingleOrigin(
   return originCount;
 }
 
+function isOriginCarryExpired(
+  originCode: string,
+  carriedSince: ReadonlyMap<string, string>,
+  todayIso: string,
+): boolean {
+  const sinceIso = carriedSince.get(originCode);
+  if (!sinceIso) return false;
+  const ageDays = diffIsoDays(sinceIso, todayIso);
+  if (ageDays === null || ageDays <= MAX_CARRY_FORWARD_DAYS) return false;
+  logHolidays(
+    `WARN: skipping carry-forward for ${originCode}: carried since ${sinceIso} (${ageDays}d > ${MAX_CARRY_FORWARD_DAYS}d cap)`,
+  );
+  return true;
+}
+
 function selectCarryForwardTargets(
   sqlite: DatabaseSync,
   missingOrigins: readonly string[],
   priorManifest: HolidayV2Manifest,
+  carriedSince: ReadonlyMap<string, string>,
+  todayIso: string,
 ): HolidayV2OriginManifestEntry[] {
   const missingSet = new Set(missingOrigins);
   return priorManifest.origins.filter(
     (entry) =>
       missingSet.has(entry.code) &&
       entry.termShards.length > 0 &&
-      listStagedScoredOriginMonths(sqlite, entry.code).length === 0,
+      listStagedScoredOriginMonths(sqlite, entry.code).length === 0 &&
+      !isOriginCarryExpired(entry.code, carriedSince, todayIso),
   );
 }
 
@@ -530,6 +694,7 @@ function carryForwardMissingOrigins(
   sqlite: DatabaseSync,
   cdnDir: string | null,
   missingOrigins: readonly string[],
+  carriedSince: ReadonlyMap<string, string>,
   todayIso: string,
   nowMs: number,
 ): Map<string, number> {
@@ -539,7 +704,13 @@ function carryForwardMissingOrigins(
   if (!priorManifest || priorManifest.v !== 2 || !Array.isArray(priorManifest.origins)) {
     return carried;
   }
-  const targets = selectCarryForwardTargets(sqlite, missingOrigins, priorManifest);
+  const targets = selectCarryForwardTargets(
+    sqlite,
+    missingOrigins,
+    priorManifest,
+    carriedSince,
+    todayIso,
+  );
   if (targets.length === 0) return carried;
   const priorCatalog = readLocalJsonArtifact<HolidayV2Catalog>(cdnDir, priorManifest.catalogPath);
   if (!priorCatalog || priorCatalog.v !== 2 || !Array.isArray(priorCatalog.hotels)) {
@@ -566,26 +737,70 @@ function logCarriedOriginsIfAny(carried: ReadonlyMap<string, number>): void {
   logHolidays(`carried forward prior-generation v2 offers for missing origins: ${summary}`);
 }
 
+interface EffectivePublishCounts {
+  offerCount: number;
+  originCounts: ReadonlyMap<string, number>;
+  carried: ReadonlyMap<string, number>;
+}
+
 function prepareEffectivePublishCounts(
   sqlite: DatabaseSync,
   localCdnDir: string | null,
   warning: string | null,
   missingOrigins: readonly string[],
+  carriedSince: ReadonlyMap<string, string>,
   nextOfferCount: number,
   nextOriginCounts: ReadonlyMap<string, number>,
   todayIso: string,
   nowMs: number,
-): { offerCount: number; originCounts: ReadonlyMap<string, number> } {
+): EffectivePublishCounts {
   if (!warning) {
-    return { offerCount: nextOfferCount, originCounts: nextOriginCounts };
+    return { offerCount: nextOfferCount, originCounts: nextOriginCounts, carried: new Map() };
   }
   logHolidays(`WARN: ${warning}; proceeding with degraded v2 CDN publish`);
-  const carried = carryForwardMissingOrigins(sqlite, localCdnDir, missingOrigins, todayIso, nowMs);
+  const carried = carryForwardMissingOrigins(
+    sqlite,
+    localCdnDir,
+    missingOrigins,
+    carriedSince,
+    todayIso,
+    nowMs,
+  );
   logCarriedOriginsIfAny(carried);
   return {
     offerCount: countStagedScoredOffers(sqlite),
     originCounts: mergeOriginCountsWithCarried(nextOriginCounts, carried),
+    carried,
   };
+}
+
+function rollbackDegradedMarkerSafely(
+  cdnDir: string | null,
+  markerWritten: boolean,
+  previousMarkerGen: string | null,
+): void {
+  if (!markerWritten) return;
+  restoreDegradedMarkerSafely(cdnDir, previousMarkerGen);
+}
+
+async function publishGenerationWithDegradedMarker(
+  publisher: HolidayCdnPublisher,
+  localCdnDir: string | null,
+  gen: string,
+  artifacts: Iterable<readonly [string, string]>,
+  isDegraded: boolean,
+): Promise<HolidayCdnPublishResult> {
+  if (!isDegraded) {
+    return publisher.publishGeneration(gen, artifacts);
+  }
+  const previousMarkerGen = localCdnDir ? readDegradedMarkerSafe(localCdnDir) : null;
+  const markerWritten = writeDegradedMarkerSafely(localCdnDir, gen);
+  try {
+    return await publisher.publishGeneration(gen, artifacts);
+  } catch (err) {
+    rollbackDegradedMarkerSafely(localCdnDir, markerWritten, previousMarkerGen);
+    throw err;
+  }
 }
 
 export async function publishV2Shards(
@@ -622,16 +837,32 @@ export async function publishV2Shards(
 
   const isDegraded = guard.warning !== null;
   const localCdnDir = resolveLocalCdnDir(opts);
+  const carriedSince = readStoredCarriedOriginSince(db.sqlite);
   const effective = prepareEffectivePublishCounts(
     db.sqlite,
     localCdnDir,
     guard.warning,
     guard.flyGuard.missingOrigins,
+    carriedSince,
     nextOfferCount,
     nextOriginCounts,
     opts.todayIso,
     opts.nowMs,
   );
+  const postCarryAbort =
+    guard.flyGuard.missingOrigins.length > 0
+      ? checkPerAirportRetentionGuard(baseline.previousOriginCounts, effective.originCounts)
+      : null;
+  if (postCarryAbort) {
+    await reportV2PublishGuardAbort(
+      postCarryAbort,
+      baseline.previousOfferCount,
+      effective.offerCount,
+      baseline.previousGens,
+      opts.snitchEnv,
+    );
+    return { publish: null, prune: null, warning: null };
+  }
 
   const killSwitch = await fetchWorkerKillSwitchStatus(
     opts,
@@ -652,8 +883,13 @@ export async function publishV2Shards(
     disabledMessage: killSwitch.disabledMessage,
     computeEtag: computeArtifactEtag,
   });
-  const publish = await publisher.publishGeneration(gen, artifacts);
-  syncDegradedMarker(localCdnDir, publish.generation, isDegraded);
+  const publish = await publishGenerationWithDegradedMarker(
+    publisher,
+    localCdnDir,
+    gen,
+    artifacts,
+    isDegraded,
+  );
   const keepGens = computeKeptGenerations(gen, baseline.previousGens);
   const persistedBaseline = resolvePersistedV2Baseline(
     isDegraded,
@@ -661,6 +897,7 @@ export async function publishV2Shards(
     effective.offerCount,
     baseline.previousOriginCounts,
     effective.originCounts,
+    guard.flyGuard.missingOrigins,
   );
   persistV2PublishedBaseline(
     db.sqlite,
@@ -669,6 +906,17 @@ export async function publishV2Shards(
     persistedBaseline.originCounts,
     opts.nowMs,
   );
+  const nextCarriedSince = computeNextCarriedOriginSince(
+    carriedSince,
+    effective.carried,
+    guard.flyGuard.missingOrigins,
+    nextOriginCounts,
+    opts.todayIso,
+  );
+  persistCarriedOriginSince(db.sqlite, nextCarriedSince, opts.nowMs);
+  if (!isDegraded) {
+    clearDegradedMarkerSafely(localCdnDir);
+  }
   const prune = await publisher.pruneOldGenerations(keepGens, {
     minKeepGenerations: DEFAULT_MIN_KEPT_GENERATIONS,
   });

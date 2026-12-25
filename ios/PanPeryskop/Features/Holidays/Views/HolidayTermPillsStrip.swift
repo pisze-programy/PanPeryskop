@@ -1,6 +1,6 @@
 import SwiftUI
 
-struct HolidayTermPillsStrip: View, Equatable {
+struct HolidayTermPillsStrip: View {
     let pills: [HolidayTermPillPresentation]
     let overflowTermsCount: Int
     let onInvertedSurface: Bool
@@ -28,12 +28,6 @@ struct HolidayTermPillsStrip: View, Equatable {
         self.onInvertedSurface = onInvertedSurface
         self.onSelectOffer = onSelectOffer
         self.onShowAllTerms = onShowAllTerms
-    }
-
-    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.pills == rhs.pills
-            && lhs.overflowTermsCount == rhs.overflowTermsCount
-            && lhs.onInvertedSurface == rhs.onInvertedSurface
     }
 
     var body: some View {

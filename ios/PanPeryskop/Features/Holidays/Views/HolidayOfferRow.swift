@@ -79,7 +79,6 @@ struct HolidayOfferRow: View, Equatable {
                 onSelectOffer: onSelect,
                 onShowAllTerms: showAllTermsAction
             )
-            .equatable()
         }
     }
 

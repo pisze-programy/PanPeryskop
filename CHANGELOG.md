@@ -4,6 +4,45 @@ All notable changes to PanPeryskop. Format based on
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/); versions follow
 [SemVer](https://semver.org/).
 
+## [2.1.0] — build 133, 2026-12-25
+
+### Added
+
+- Added `HolidayTravelersSheet` and `HolidayStore` persistence for adults and
+  children, forwarding occupancy parameters across `dreamtours.pl`, `r.pl`,
+  `fly.pl`, and `wakacje.pl` deep links.
+- Added shimmer skeletons for Search Hub and Search Results, 2-row pagination
+  skeleton footer, and typed `InAppBrowserView` error states (`404`, `403`/`429`,
+  `5xx`, offline, timeout) with retry.
+- Added CoreGraphics flags for USA, Sweden, Caribbean, Bahrain, and Brazil.
+
+### Changed
+
+- Rebuilt `HolidayFilterBar` into two sticky rows: Search, icon-only Filters
+  with active blue border highlight, and Departure Airport on row 1; sticky
+  Sort plus Destination, Dates, and Travelers on row 2 without duplicate chips.
+- Removed preset airport clutter (`PL15`, `Cała Polska`, `Przygraniczne`) and
+  formatted `WMI` as `Warszawa-Modlin`.
+- Replaced price labels in `CalendarMonthGrid` with per-month Ryanair/Wizzair
+  color tiers and V2 `minAiPrice` calendar support without false zero counts.
+- Migrated Holidays feed and Search Results to plain `List` with `@Observable`
+  `HolidayLoadMoreState`, paginated search results (`30` per page), parallel
+  `DiskImageCache` reads, and linear `HolidayCoverRanker` cover selection.
+- Switched `r.pl` deep links to clean non-expiring SSR query parameters and
+  switched multi-select trip types to OR matching.
+
+### Fixed
+
+- Fixed Dreamtours `404` links (`/<slug>,<giata|merlinx-m>` with deep-link
+  query parameters and legacy Gen-1 migration) and `.equatable()` stale
+  `offerURL` retention across daily refreshes.
+- Fixed feed top-edge overlap under filters, scroll-to-top resets on filter and
+  sort changes, search autofocus on open, false empty-state flash on hub taps,
+  and `"Last Minute"` 15–30 day search indexing.
+- Fixed `BER` and `PRG` per-selection V2 resilience with `ALL`-shard fallback,
+  past-departure filtering across midnight rollovers, `fly.pl` ratings/UAI/trip
+  signals, and daily VPS `eve` refresh guards and retry cron.
+
 ## [2.1.0] — build 132, 2026-12-24
 
 ### Added

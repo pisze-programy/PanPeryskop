@@ -107,13 +107,56 @@ struct HolidayFilterSheet: View {
             && (facetSourceOffers?.isEmpty ?? true)
     }
 
-    static func shouldDeferCount(
+    static func isV2BrowseSlice(
+        offers: [HolidayOffer] = [],
+        initial: HolidayFilterState,
+        facetSourceOffers: [HolidayOffer]?
+    ) -> Bool {
+        guard initial.dateWindow == nil, initial.tripTypes != [.lastMinute] else {
+            return false
+        }
+        if let fallback = facetSourceOffers, !fallback.isEmpty {
+            return true
+        }
+        return offers.contains { $0.browseCapabilities != nil }
+    }
+
+    static func isEnablingLastMinuteOnV2Browse(
+        offers: [HolidayOffer] = [],
         initial: HolidayFilterState,
         draft: HolidayFilterState,
         facetSourceOffers: [HolidayOffer]?
     ) -> Bool {
-        isUnbackedLastMinuteSlice(filter: initial, facetSourceOffers: facetSourceOffers)
+        guard draft.dateWindow == nil,
+              draft.tripTypes.contains(.lastMinute),
+              draft != initial
+        else {
+            return false
+        }
+        return isV2BrowseSlice(
+            offers: offers,
+            initial: initial,
+            facetSourceOffers: facetSourceOffers
+        )
+    }
+
+    static func shouldDeferCount(
+        offers: [HolidayOffer] = [],
+        initial: HolidayFilterState,
+        draft: HolidayFilterState,
+        facetSourceOffers: [HolidayOffer]?
+    ) -> Bool {
+        if isUnbackedLastMinuteSlice(filter: initial, facetSourceOffers: facetSourceOffers)
             && draft.tripTypes != [.lastMinute]
+        {
+            return true
+        }
+        return isEnablingLastMinuteOnV2Browse(
+            offers: offers,
+            initial: initial,
+            draft: draft,
+            facetSourceOffers: facetSourceOffers
+        )
     }
 
     private static func resolveUnbackedFacets(
@@ -228,10 +271,14 @@ struct HolidayFilterSheet: View {
     static func footerCTA(
         matchingCount: Int,
         initial: HolidayFilterState,
-        draft: HolidayFilterState
+        draft: HolidayFilterState,
+        allowsDeferredLastMinute: Bool = false
     ) -> (title: String, isEnabled: Bool) {
         if matchingCount > 0 {
             return (HolidayFormatters.offersCountCTA(matchingCount), true)
+        }
+        if allowsDeferredLastMinute {
+            return ("Zastosuj", true)
         }
         if draft != initial && draft.sheetFilterCount < initial.sheetFilterCount {
             let title = draft.sheetFilterCount == 0 ? "Wyczyść filtry" : "Zastosuj"
@@ -277,6 +324,7 @@ struct HolidayFilterSheet: View {
 
     private func recomputeMatchingCount() async {
         guard !Self.shouldDeferCount(
+            offers: offers,
             initial: initialFilter,
             draft: draft,
             facetSourceOffers: facetSourceOffers
@@ -463,6 +511,14 @@ struct HolidayFilterSheet: View {
     }
 
     private var resolvedFooterCTA: (title: String, isEnabled: Bool) {
+        if Self.shouldDeferCount(
+            offers: offers,
+            initial: initialFilter,
+            draft: draft,
+            facetSourceOffers: facetSourceOffers
+        ) {
+            return ("Zastosuj", true)
+        }
         guard let matchingCount else { return ("Zastosuj", true) }
         return Self.footerCTA(matchingCount: matchingCount, initial: initialFilter, draft: draft)
     }

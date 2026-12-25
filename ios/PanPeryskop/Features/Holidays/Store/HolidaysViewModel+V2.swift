@@ -12,6 +12,8 @@ private struct V2SelectionRequest {
 }
 
 extension HolidaysViewModel {
+    private static let v2OnlyOriginCodes: Set<String> = ["BER", "PRG"]
+
     static func resolveV2FetchTarget(
         dateWindow: HolidayDateWindow?,
         tripTypes: Set<HolidayTripTypeFilter>,
@@ -82,6 +84,7 @@ extension HolidaysViewModel {
             resetPaginationAndRebuild()
             return
         }
+        rebuildCalendarMetricsIfNeeded()
         resetLoadMorePagination()
         isPlanning = true
         startOriginFetchTask { viewModel in
@@ -176,12 +179,6 @@ extension HolidaysViewModel {
             return HolidayLoadFailureKind.offline.polishMessage
         }
         return (failureKind ?? .generic).polishMessage
-    }
-
-    func hasLoadedV2Target(_ fetchTarget: HolidayV2FetchTarget, selectionKey: String) -> Bool {
-        fetchTarget == .browse
-            ? loadedV2BrowseSelections.contains(selectionKey)
-            : loadedV2TermsSelections.contains(selectionKey)
     }
 
     private func makeV2SelectionRequest(
@@ -354,7 +351,7 @@ extension HolidaysViewModel {
         preservePagination: Bool
     ) async {
         guard !Self.isCancellationErrorStatic(error) else { return }
-        guard !request.hasMatchingTargetOffers, !hasLoadedAnyV2Selection else {
+        guard canFallbackToLegacyV1(for: request) else {
             handleV2LoadFailure(
                 hasMatchingTargetOffers: request.hasMatchingTargetOffers,
                 failureKind: HolidayLoadFailureKind.classify(error)
@@ -610,8 +607,18 @@ extension HolidaysViewModel {
         return filterOffersForSelectedOrigins(outcome.offers)
     }
 
+    private func canFallbackToLegacyV1(for request: V2SelectionRequest) -> Bool {
+        !request.hasMatchingTargetOffers
+            && !hasLoadedAnyV2Selection
+            && !targetsV2OnlyOrigin(request)
+    }
+
+    private func targetsV2OnlyOrigin(_ request: V2SelectionRequest) -> Bool {
+        !request.selectedSnapshot.isDisjoint(with: Self.v2OnlyOriginCodes)
+    }
+
     private func shouldFallbackToLegacyV1(for request: V2SelectionRequest) -> Bool {
-        guard !request.hasMatchingTargetOffers, !hasLoadedAnyV2Selection else {
+        guard canFallbackToLegacyV1(for: request) else {
             return false
         }
         let isSingleOriginBrowse = request.fetchTarget == .browse

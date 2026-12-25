@@ -18,6 +18,12 @@ export const PRIMARY_V2_HOSTS: ReadonlySet<HolidaySourceHost> = new Set([
 ]);
 export const AUXILIARY_V2_HOSTS: ReadonlySet<HolidaySourceHost> = new Set(['wakacje.pl']);
 
+const DEGRADABLE_PRIMARY_V2_HOSTS: ReadonlySet<HolidaySourceHost> = new Set(['r.pl']);
+const MAJOR_PRIMARY_V2_HOSTS: ReadonlySet<HolidaySourceHost> = new Set([
+  'fly.pl',
+  'dreamtours.pl',
+]);
+
 export const MIN_PRIMARY_FLY_COMPLETED_ORIGINS = 14;
 
 const MIN_TIER1_FOR_ALL_AND_META = 6;
@@ -326,6 +332,19 @@ function checkAggregateRetentionGuard(input: V2PublishGuardInput): string | null
   return `v2 offer count dropped >50% (${input.nextOfferCount} < ${minAllowed}, prev=${input.previousOfferCount})`;
 }
 
+function isOnlyDegradablePrimaryWafBlocked(
+  providerResults: readonly HolidayProviderResult[],
+  blockedPrimaryHosts: readonly HolidaySourceHost[],
+): boolean {
+  const onlyDegradableBlocked = blockedPrimaryHosts.every((host) =>
+    DEGRADABLE_PRIMARY_V2_HOSTS.has(host),
+  );
+  if (!onlyDegradableBlocked) return false;
+  const majorResults = providerResults.filter((res) => MAJOR_PRIMARY_V2_HOSTS.has(res.host));
+  if (majorResults.length === 0) return false;
+  return majorResults.every((res) => !res.wafBlocked);
+}
+
 function checkPrimaryProviderWafGuard(
   providerResults: readonly HolidayProviderResult[],
   hasPreviousGeneration: boolean,
@@ -333,6 +352,12 @@ function checkPrimaryProviderWafGuard(
   const waf = classifyProviderWafState(providerResults);
   if (!waf.primaryWafBlocked) return { abortReason: null, warning: null };
   const hosts = waf.blockedPrimaryHosts.join(', ');
+  if (isOnlyDegradablePrimaryWafBlocked(providerResults, waf.blockedPrimaryHosts)) {
+    return {
+      abortReason: null,
+      warning: `small-share primary provider WAF-blocked (${hosts}); publishing degraded v2 catalog`,
+    };
+  }
   if (hasPreviousGeneration) {
     return {
       abortReason: `primary provider WAF-blocked (${hosts}) while prior v2 generation exists`,

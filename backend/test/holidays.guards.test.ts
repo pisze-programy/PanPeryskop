@@ -280,8 +280,16 @@ test('evaluateV2PublishGuard excludes degraded Fly missingOrigins from per-airpo
   assert.equal(healthyDrop.warning, null);
 });
 
-test('evaluateV2PublishGuard blocks r.pl and dreamtours.pl WAF blocks when prior generation exists and flags bootstrap degradation', () => {
+test('evaluateV2PublishGuard degrades r.pl WAF when major primaries stay healthy and aborts on dreamtours.pl or fly.pl WAF with prior gen', () => {
   const healthyFly = makeFlyResult();
+  const healthyDreamtours: HolidayProviderResult = {
+    host: 'dreamtours.pl',
+    requestsSent: 100,
+    offersEmitted: 60_000,
+    wafBlocked: false,
+    errors: [],
+    completedOrigins: [...ALL_HOLIDAY_AIRPORT_CODES],
+  };
   const blockedRainbow: HolidayProviderResult = {
     host: 'r.pl',
     requestsSent: 12,
@@ -309,13 +317,37 @@ test('evaluateV2PublishGuard blocks r.pl and dreamtours.pl WAF blocks when prior
 
   const withPriorRainbow = evaluateV2PublishGuard({
     previousOfferCount: 500_000,
+    nextOfferCount: 490_000,
+    hasPreviousGeneration: true,
+    providerResults: [healthyFly, healthyDreamtours, blockedRainbow],
+  });
+  assert.equal(withPriorRainbow.abortReason, null);
+  assert.ok(withPriorRainbow.warning?.includes('r.pl'));
+  assert.ok(withPriorRainbow.warning?.includes('WAF-blocked'));
+
+  const rainbowOnlyWithPrior = evaluateV2PublishGuard({
+    previousOfferCount: 500_000,
     nextOfferCount: 470_000,
     hasPreviousGeneration: true,
-    providerResults: [healthyFly, blockedRainbow],
+    providerResults: [blockedRainbow],
   });
-  assert.ok(withPriorRainbow.abortReason?.includes('WAF-blocked'));
-  assert.ok(withPriorRainbow.abortReason?.includes('r.pl'));
-  assert.equal(withPriorRainbow.warning, null);
+  assert.ok(rainbowOnlyWithPrior.abortReason?.includes('WAF-blocked'));
+  assert.ok(rainbowOnlyWithPrior.abortReason?.includes('r.pl'));
+  assert.equal(rainbowOnlyWithPrior.warning, null);
+
+  const degradedFlyWithRainbowWaf = evaluateV2PublishGuard({
+    previousOfferCount: 500_000,
+    nextOfferCount: 470_000,
+    hasPreviousGeneration: true,
+    providerResults: [
+      makeFlyResult({ completedOrigins: originsWithout(['IEG', 'SZY']) }),
+      healthyDreamtours,
+      blockedRainbow,
+    ],
+  });
+  assert.equal(degradedFlyWithRainbowWaf.abortReason, null);
+  assert.ok(degradedFlyWithRainbowWaf.warning?.includes('15/17'));
+  assert.ok(degradedFlyWithRainbowWaf.warning?.includes('r.pl'));
 
   const withPriorDreamtours = evaluateV2PublishGuard({
     previousOfferCount: 500_000,
@@ -325,21 +357,30 @@ test('evaluateV2PublishGuard blocks r.pl and dreamtours.pl WAF blocks when prior
   });
   assert.ok(withPriorDreamtours.abortReason?.includes('WAF-blocked'));
   assert.ok(withPriorDreamtours.abortReason?.includes('dreamtours.pl'));
+  assert.equal(withPriorDreamtours.warning, null);
 
-  const bootstrapBlocked = evaluateV2PublishGuard({
+  const withPriorDreamtoursAndRainbow = evaluateV2PublishGuard({
+    previousOfferCount: 500_000,
+    nextOfferCount: 450_000,
+    hasPreviousGeneration: true,
+    providerResults: [healthyFly, blockedDreamtours, blockedRainbow],
+  });
+  assert.ok(withPriorDreamtoursAndRainbow.abortReason?.includes('dreamtours.pl'));
+
+  const bootstrapDreamtoursBlocked = evaluateV2PublishGuard({
     previousOfferCount: 0,
     nextOfferCount: 470_000,
     hasPreviousGeneration: false,
-    providerResults: [healthyFly, blockedRainbow],
+    providerResults: [healthyFly, blockedDreamtours],
   });
-  assert.equal(bootstrapBlocked.abortReason, null);
-  assert.ok(bootstrapBlocked.warning?.includes('r.pl'));
+  assert.equal(bootstrapDreamtoursBlocked.abortReason, null);
+  assert.ok(bootstrapDreamtoursBlocked.warning?.includes('dreamtours.pl'));
 
   const auxOnlyBlocked = evaluateV2PublishGuard({
     previousOfferCount: 500_000,
     nextOfferCount: 490_000,
     hasPreviousGeneration: true,
-    providerResults: [healthyFly, blockedWakacje],
+    providerResults: [healthyFly, healthyDreamtours, blockedWakacje],
   });
   assert.equal(auxOnlyBlocked.abortReason, null);
   assert.equal(auxOnlyBlocked.warning, null);

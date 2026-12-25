@@ -40,6 +40,9 @@ export const RAINBOW_SEARCH_LIMIT = 3_000;
 export const RAINBOW_MAX_PAGES_PER_SLICE = 10;
 export const RAINBOW_BLOCKS_BATCH_SIZE = 250;
 export const RAINBOW_BLOCKS_MAX_RETRIES = 2;
+export const RAINBOW_DEFAULT_MAX_RETRIES = 2;
+export const RAINBOW_MAX_RETRIES = 4;
+export const RAINBOW_DEFAULT_RETRY_BASE_DELAY_MS = 1_000;
 export const RAINBOW_ADULT_BIRTH_DATES: readonly [string, string] = ['1990-01-01', '1990-01-01'];
 
 export const RAINBOW_AIRPORTS: readonly string[] = [
@@ -65,6 +68,8 @@ export interface RainbowProviderOptions {
   maxPagesPerSlice?: number;
   blockBatchSize?: number;
   blockRetries?: number;
+  maxRetries?: number;
+  retryBaseDelayMs?: number;
   origins?: readonly string[];
 }
 
@@ -557,6 +562,19 @@ function isTransientBlocksFailure(res: JsonFetchResult<RainbowBloczek[]>): boole
   return res.status === 0 || res.status >= 500;
 }
 
+function resolveRainbowMaxRetries(optionValue: number | undefined): number {
+  const raw = optionValue ?? RAINBOW_DEFAULT_MAX_RETRIES;
+  if (!Number.isFinite(raw)) return RAINBOW_DEFAULT_MAX_RETRIES;
+  return Math.min(RAINBOW_MAX_RETRIES, Math.max(0, Math.floor(raw)));
+}
+
+function resolveRainbowRetryBaseDelayMs(optionValue: number | undefined): number {
+  if (optionValue === undefined || !Number.isFinite(optionValue)) {
+    return RAINBOW_DEFAULT_RETRY_BASE_DELAY_MS;
+  }
+  return Math.max(0, Math.floor(optionValue));
+}
+
 function hasMoreRainbowPages(
   pageItemsCount: number,
   nextFetchedRaw: number,
@@ -578,6 +596,8 @@ export class RainbowProvider implements HolidayProvider {
   private readonly maxPagesPerSlice: number;
   private readonly blockBatchSize: number;
   private readonly blockRetries: number;
+  private readonly maxRetries: number;
+  private readonly retryBaseDelayMs: number;
   private readonly origins: readonly string[];
 
   constructor(options: RainbowProviderOptions = {}) {
@@ -590,6 +610,8 @@ export class RainbowProvider implements HolidayProvider {
       Math.min(RAINBOW_BLOCKS_BATCH_SIZE, options.blockBatchSize ?? RAINBOW_BLOCKS_BATCH_SIZE),
     );
     this.blockRetries = Math.max(0, options.blockRetries ?? RAINBOW_BLOCKS_MAX_RETRIES);
+    this.maxRetries = resolveRainbowMaxRetries(options.maxRetries);
+    this.retryBaseDelayMs = resolveRainbowRetryBaseDelayMs(options.retryBaseDelayMs);
     this.origins = options.origins ?? RAINBOW_AIRPORTS;
   }
 
@@ -642,15 +664,31 @@ export class RainbowProvider implements HolidayProvider {
     await this.processSlices(slices, index + 1, ctx, state);
   }
 
-  private async fetchSearchSlicePages(
+  private async waitRetryBackoff(attempt: number, ctx: HolidayProviderContext): Promise<void> {
+    const delayMs = this.retryBaseDelayMs * 2 ** attempt;
+    if (delayMs > 0) await paceRequest(ctx, delayMs);
+  }
+
+  private escalateRateLimitResult<T>(
+    res: JsonFetchResult<T>,
+    ctx: HolidayProviderContext,
+  ): JsonFetchResult<T> {
+    ctx.onWafBlock?.(this.host, res.status, res.xIsBot);
+    return {
+      ...res,
+      wafBlocked: true,
+      error: `WAF block (${res.status}, x-is-bot=${res.xIsBot})`,
+    };
+  }
+
+  private async fetchSearchWithRateLimitRetries(
     slice: RainbowSliceSpec,
     page: number,
-    fetchedRaw: number,
+    attempt: number,
     ctx: HolidayProviderContext,
     state: RainbowRunState,
-  ): Promise<boolean> {
-    if (page > this.maxPagesPerSlice || state.wafBlocked) return true;
-    if (state.requestsSent > 0) await paceRequest(ctx, this.paceMs);
+  ): Promise<JsonFetchResult<RainbowSearchResponse>> {
+    if (attempt === 0 && state.requestsSent > 0) await paceRequest(ctx, this.paceMs);
     state.requestsSent++;
     const res = await fetchJsonWithWafGuard<RainbowSearchResponse>(
       this.host,
@@ -661,8 +699,26 @@ export class RainbowProvider implements HolidayProvider {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(buildRainbowSearchPayload(slice, this.searchLimit, page)),
         timeoutMs: this.timeoutMs,
+        treat429AsTransient: true,
       },
     );
+    if (res.ok || res.wafBlocked || res.status !== 429) return res;
+    if (attempt < this.maxRetries) {
+      await this.waitRetryBackoff(attempt, ctx);
+      return this.fetchSearchWithRateLimitRetries(slice, page, attempt + 1, ctx, state);
+    }
+    return this.escalateRateLimitResult(res, ctx);
+  }
+
+  private async fetchSearchSlicePages(
+    slice: RainbowSliceSpec,
+    page: number,
+    fetchedRaw: number,
+    ctx: HolidayProviderContext,
+    state: RainbowRunState,
+  ): Promise<boolean> {
+    if (page > this.maxPagesPerSlice || state.wafBlocked) return true;
+    const res = await this.fetchSearchWithRateLimitRetries(slice, page, 0, ctx, state);
     if (res.wafBlocked) {
       state.wafBlocked = true;
       state.failedOrigins.add(slice.originIata);
@@ -729,8 +785,7 @@ export class RainbowProvider implements HolidayProvider {
     ctx: HolidayProviderContext,
     state: RainbowRunState,
   ): Promise<JsonFetchResult<RainbowBloczek[]>> {
-    const delayMs = attempt > 0 ? this.paceMs * attempt : this.paceMs;
-    if (state.requestsSent > 0) await paceRequest(ctx, delayMs);
+    if (attempt === 0 && state.requestsSent > 0) await paceRequest(ctx, this.paceMs);
     state.requestsSent++;
     const res = await fetchJsonWithWafGuard<RainbowBloczek[]>(
       this.host,
@@ -741,9 +796,19 @@ export class RainbowProvider implements HolidayProvider {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(buildRainbowBlocksPayload(items)),
         timeoutMs: this.timeoutMs,
+        treat429AsTransient: true,
       },
     );
+    if (res.ok || res.wafBlocked) return res;
+    if (res.status === 429 && attempt < this.maxRetries) {
+      await this.waitRetryBackoff(attempt, ctx);
+      return this.fetchBlocksWithRetries(items, attempt + 1, ctx, state);
+    }
+    if (res.status === 429) {
+      return this.escalateRateLimitResult(res, ctx);
+    }
     if (isTransientBlocksFailure(res) && attempt < this.blockRetries) {
+      await paceRequest(ctx, this.paceMs * (attempt + 1));
       return this.fetchBlocksWithRetries(items, attempt + 1, ctx, state);
     }
     return res;

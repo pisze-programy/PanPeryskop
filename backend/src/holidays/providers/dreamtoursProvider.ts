@@ -35,11 +35,15 @@ import {
   resolveOfferOriginIata,
   ROUND_TRIP_REGION_RE,
   stripUrlQueryAndHash,
+  type JsonFetchResult,
 } from './providerUtils';
 
 export const DREAMTOURS_SEARCH_ENDPOINT = 'https://dreamtours.pl/api/search';
 export const DREAMTOURS_PAGE_LIMIT = 500;
 export const DREAMTOURS_MAX_PAGE = 2;
+export const DREAMTOURS_DEFAULT_MAX_RETRIES = 2;
+export const DREAMTOURS_MAX_RETRIES = 4;
+export const DREAMTOURS_DEFAULT_RETRY_BASE_DELAY_MS = 1_000;
 
 export const DREAMTOURS_POLISH_OPERATOR_CODES: readonly string[] = [
   'OREX',
@@ -77,6 +81,8 @@ export interface DreamtoursProviderOptions {
   paceMs?: number;
   timeoutMs?: number;
   maxPages?: number;
+  maxRetries?: number;
+  retryBaseDelayMs?: number;
   origins?: readonly string[];
   destCountries?: readonly string[];
   destSliceOrigins?: ReadonlySet<string>;
@@ -481,11 +487,26 @@ function countDreamtoursSlicesPerOrigin(slices: readonly DreamtoursSliceSpec[]):
   return counts;
 }
 
+function resolveDreamtoursMaxRetries(optionValue: number | undefined): number {
+  const raw = optionValue ?? DREAMTOURS_DEFAULT_MAX_RETRIES;
+  if (!Number.isFinite(raw)) return DREAMTOURS_DEFAULT_MAX_RETRIES;
+  return Math.min(DREAMTOURS_MAX_RETRIES, Math.max(0, Math.floor(raw)));
+}
+
+function resolveDreamtoursRetryBaseDelayMs(optionValue: number | undefined): number {
+  if (optionValue === undefined || !Number.isFinite(optionValue)) {
+    return DREAMTOURS_DEFAULT_RETRY_BASE_DELAY_MS;
+  }
+  return Math.max(0, Math.floor(optionValue));
+}
+
 export class DreamtoursProvider implements HolidayProvider {
   readonly host = 'dreamtours.pl' as const;
   private readonly paceMs: number;
   private readonly timeoutMs: number;
   private readonly maxPages: number;
+  private readonly maxRetries: number;
+  private readonly retryBaseDelayMs: number;
   private readonly origins?: readonly string[];
   private readonly destCountries?: readonly string[];
   private readonly destSliceOrigins?: ReadonlySet<string>;
@@ -494,6 +515,8 @@ export class DreamtoursProvider implements HolidayProvider {
     this.paceMs = options.paceMs ?? DEFAULT_PROVIDER_PACE_MS;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.maxPages = Math.min(DREAMTOURS_MAX_PAGE, Math.max(1, options.maxPages ?? DREAMTOURS_MAX_PAGE));
+    this.maxRetries = resolveDreamtoursMaxRetries(options.maxRetries);
+    this.retryBaseDelayMs = resolveDreamtoursRetryBaseDelayMs(options.retryBaseDelayMs);
     this.origins = options.origins;
     this.destCountries = options.destCountries;
     this.destSliceOrigins = options.destSliceOrigins;
@@ -539,6 +562,43 @@ export class DreamtoursProvider implements HolidayProvider {
     await this.processSlices(slices, index + 1, ctx, state);
   }
 
+  private async waitRetryBackoff(attempt: number, ctx: HolidayProviderContext): Promise<void> {
+    const delayMs = this.retryBaseDelayMs * 2 ** attempt;
+    if (delayMs > 0) await paceRequest(ctx, delayMs);
+  }
+
+  private escalateRateLimitResult(
+    res: JsonFetchResult<DreamtoursSearchResponse>,
+    ctx: HolidayProviderContext,
+  ): JsonFetchResult<DreamtoursSearchResponse> {
+    ctx.onWafBlock?.(this.host, res.status, res.xIsBot);
+    return {
+      ...res,
+      wafBlocked: true,
+      error: `WAF block (${res.status}, x-is-bot=${res.xIsBot})`,
+    };
+  }
+
+  private async fetchSearchWithRateLimitRetries(
+    url: string,
+    attempt: number,
+    ctx: HolidayProviderContext,
+    state: DreamtoursRunState,
+  ): Promise<JsonFetchResult<DreamtoursSearchResponse>> {
+    if (attempt === 0 && state.requestsSent > 0) await paceRequest(ctx, this.paceMs);
+    state.requestsSent++;
+    const res = await fetchJsonWithWafGuard<DreamtoursSearchResponse>(this.host, url, ctx, {
+      timeoutMs: this.timeoutMs,
+      treat429AsTransient: true,
+    });
+    if (res.ok || res.wafBlocked || res.status !== 429) return res;
+    if (attempt < this.maxRetries) {
+      await this.waitRetryBackoff(attempt, ctx);
+      return this.fetchSearchWithRateLimitRetries(url, attempt + 1, ctx, state);
+    }
+    return this.escalateRateLimitResult(res, ctx);
+  }
+
   private async fetchSlicePages(
     slice: DreamtoursSliceSpec,
     page: number,
@@ -546,12 +606,8 @@ export class DreamtoursProvider implements HolidayProvider {
     state: DreamtoursRunState,
   ): Promise<boolean> {
     if (page > this.maxPages || state.wafBlocked) return true;
-    if (state.requestsSent > 0) await paceRequest(ctx, this.paceMs);
-    state.requestsSent++;
     const url = buildDreamtoursSearchUrl(slice, page);
-    const res = await fetchJsonWithWafGuard<DreamtoursSearchResponse>(this.host, url, ctx, {
-      timeoutMs: this.timeoutMs,
-    });
+    const res = await this.fetchSearchWithRateLimitRetries(url, 0, ctx, state);
     if (res.wafBlocked) {
       state.wafBlocked = true;
       state.errors.push(`${slice.originIata}/${slice.label}/p${page}: ${res.error}`);

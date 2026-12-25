@@ -1035,9 +1035,9 @@ test('WakacjeTuiProvider queries 11 PL airports with tourId [740], caps pages at
 test('All Plan B providers abort cleanly on WAF blocks (403, 429, 202) and notify onWafBlock', async () => {
   const scenarios = [
     { provider: new FlyProvider({ origins: ['WAW', 'KTW'], paceMs: 0 }), status: 403, host: 'fly.pl' },
-    { provider: new RainbowProvider({ origins: ['WAW', 'KTW'], paceMs: 0 }), status: 429, host: 'r.pl' },
+    { provider: new RainbowProvider({ origins: ['WAW', 'KTW'], paceMs: 0 }), status: 403, host: 'r.pl' },
     { provider: new DreamtoursProvider({ origins: ['WAW', 'KTW'], paceMs: 0 }), status: 202, host: 'dreamtours.pl' },
-    { provider: new WakacjeTuiProvider({ origins: ['WAW', 'KTW'], paceMs: 0 }), status: 403, host: 'wakacje.pl' },
+    { provider: new WakacjeTuiProvider({ origins: ['WAW', 'KTW'], paceMs: 0 }), status: 429, host: 'wakacje.pl' },
   ] as const;
 
   for (const scenario of scenarios) {
@@ -1810,4 +1810,162 @@ test('P2-2/P2-6/P2-8: Dreamtours strips trailing slug IDs and maps trip tags, an
     ),
     null,
   );
+});
+
+test('N1: RainbowProvider retries transient HTTP 429 with exponential backoff on search and bloczki before WAF escalation', async () => {
+  const searchSleeps: number[] = [];
+  const searchWafBlocks: number[] = [];
+  let julySearchAttempts = 0;
+  let blockAttempts = 0;
+  const recovered: HolidayRawOffer[] = [];
+  const recoverProvider = new RainbowProvider({
+    origins: ['WAW'],
+    paceMs: 0,
+    maxRetries: 2,
+    retryBaseDelayMs: 250,
+  });
+  const recoverRes = await recoverProvider.fetchOffers({
+    todayIso: '2026-12-31',
+    sleepMs: async (ms) => {
+      searchSleeps.push(ms);
+    },
+    onOfferBatch: (batch) => recovered.push(...batch),
+    onWafBlock: (_host, status) => searchWafBlocks.push(status),
+    fetchImpl: async (url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      if (String(url) === RAINBOW_SEARCH_ENDPOINT) {
+        const attrs = body.Atrybuty as { TerminWyjazdu: [string, string] };
+        if (attrs.TerminWyjazdu[0].slice(0, 7) !== '2027-07') {
+          return new Response(JSON.stringify({ Count: 0, CzyCenaZaOsobe: true, Wynik: [] }), {
+            status: 200,
+          });
+        }
+        julySearchAttempts += 1;
+        if (julySearchAttempts <= 2) return new Response('rate limited', { status: 429 });
+        return new Response(
+          JSON.stringify({ Count: 1, CzyCenaZaOsobe: true, Wynik: [makeRainbowSearchItem()] }),
+          { status: 200 },
+        );
+      }
+      blockAttempts += 1;
+      if (blockAttempts === 1) return new Response('rate limited', { status: 429 });
+      return new Response(JSON.stringify([makeRainbowBloczek()]), { status: 200 });
+    },
+  });
+  assert.equal(recoverRes.wafBlocked, false);
+  assert.deepEqual(searchWafBlocks, []);
+  assert.deepEqual(searchSleeps, [250, 500, 250]);
+  assert.equal(julySearchAttempts, 3);
+  assert.equal(blockAttempts, 2);
+  assert.equal(recovered.length, 1);
+  assert.deepEqual(recoverRes.completedOrigins, ['WAW']);
+
+  const exhaustSleeps: number[] = [];
+  const exhaustBlocks: Array<{ host: string; status: number }> = [];
+  const exhaustProvider = new RainbowProvider({
+    origins: ['WAW', 'KTW'],
+    paceMs: 0,
+    maxRetries: 2,
+    retryBaseDelayMs: 100,
+  });
+  const exhaustRes = await exhaustProvider.fetchOffers({
+    todayIso: '2026-12-31',
+    sleepMs: async (ms) => {
+      exhaustSleeps.push(ms);
+    },
+    onOfferBatch: () => {},
+    onWafBlock: (host, status) => exhaustBlocks.push({ host, status }),
+    fetchImpl: async () => new Response('too many requests', { status: 429 }),
+  });
+  assert.equal(exhaustRes.wafBlocked, true);
+  assert.equal(exhaustRes.requestsSent, 3);
+  assert.deepEqual(exhaustSleeps, [100, 200]);
+  assert.deepEqual(exhaustBlocks, [{ host: 'r.pl', status: 429 }]);
+  assert.deepEqual(exhaustRes.completedOrigins, []);
+
+  const botBlocks: number[] = [];
+  const botRes = await exhaustProvider.fetchOffers({
+    todayIso: '2026-12-31',
+    sleepMs: async () => {},
+    onOfferBatch: () => {},
+    onWafBlock: (_host, status) => botBlocks.push(status),
+    fetchImpl: async () => new Response('bot blocked', { status: 429, headers: { 'x-is-bot': '1' } }),
+  });
+  assert.equal(botRes.wafBlocked, true);
+  assert.equal(botRes.requestsSent, 1);
+  assert.deepEqual(botBlocks, [429]);
+});
+
+test('N1: DreamtoursProvider retries transient HTTP 429 with exponential backoff before escalating to WAF', async () => {
+  const retrySleeps: number[] = [];
+  const retryWafBlocks: number[] = [];
+  let julyAttempts = 0;
+  const emitted: HolidayRawOffer[] = [];
+  const recoverProvider = new DreamtoursProvider({
+    origins: ['WAW'],
+    paceMs: 0,
+    maxRetries: 2,
+    retryBaseDelayMs: 300,
+  });
+  const recoverRes = await recoverProvider.fetchOffers({
+    todayIso: '2026-12-31',
+    sleepMs: async (ms) => {
+      retrySleeps.push(ms);
+    },
+    onOfferBatch: (batch) => emitted.push(...batch),
+    onWafBlock: (_host, status) => retryWafBlocks.push(status),
+    fetchImpl: async (url) => {
+      const dateF = new URL(String(url)).searchParams.get('dateF') ?? '';
+      if (!dateF.startsWith('2027-07')) {
+        return new Response(JSON.stringify({ offers: [], hasMore: false }), { status: 200 });
+      }
+      julyAttempts += 1;
+      if (julyAttempts <= 2) return new Response('rate limited', { status: 429 });
+      return new Response(
+        JSON.stringify({ offers: [makeDreamtoursRaw()], hasMore: false }),
+        { status: 200 },
+      );
+    },
+  });
+  assert.equal(recoverRes.wafBlocked, false);
+  assert.deepEqual(retryWafBlocks, []);
+  assert.deepEqual(retrySleeps, [300, 600]);
+  assert.equal(julyAttempts, 3);
+  assert.equal(emitted.length, 1);
+  assert.deepEqual(recoverRes.completedOrigins, ['WAW']);
+
+  const exhaustSleeps: number[] = [];
+  const exhaustBlocks: Array<{ host: string; status: number }> = [];
+  const exhaustProvider = new DreamtoursProvider({
+    origins: ['WAW', 'KTW'],
+    paceMs: 0,
+    maxRetries: 2,
+    retryBaseDelayMs: 100,
+  });
+  const exhaustRes = await exhaustProvider.fetchOffers({
+    todayIso: '2026-12-31',
+    sleepMs: async (ms) => {
+      exhaustSleeps.push(ms);
+    },
+    onOfferBatch: () => {},
+    onWafBlock: (host, status) => exhaustBlocks.push({ host, status }),
+    fetchImpl: async () => new Response('too many requests', { status: 429 }),
+  });
+  assert.equal(exhaustRes.wafBlocked, true);
+  assert.equal(exhaustRes.requestsSent, 3);
+  assert.deepEqual(exhaustSleeps, [100, 200]);
+  assert.deepEqual(exhaustBlocks, [{ host: 'dreamtours.pl', status: 429 }]);
+  assert.deepEqual(exhaustRes.completedOrigins, []);
+
+  const botBlocks: number[] = [];
+  const botRes = await exhaustProvider.fetchOffers({
+    todayIso: '2026-12-31',
+    sleepMs: async () => {},
+    onOfferBatch: () => {},
+    onWafBlock: (_host, status) => botBlocks.push(status),
+    fetchImpl: async () => new Response('bot blocked', { status: 429, headers: { 'x-is-bot': '1' } }),
+  });
+  assert.equal(botRes.wafBlocked, true);
+  assert.equal(botRes.requestsSent, 1);
+  assert.deepEqual(botBlocks, [429]);
 });
